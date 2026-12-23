@@ -8,7 +8,6 @@
 // `session/load`; then one `session/prompt` for each turn. Stop is `session/cancel`. The agent's updates go to the core
 // whole, as events of type `acp`; its selectors and its requests for permission go to the user as it sends them.
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { EventEmitter } from 'node:events';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -18,14 +17,9 @@ import { afterInitialize, startOf, type Start } from './agent-server.ts';
 import {
   AGY_SAFE_ID,
   AGY_TURN_FAILURE_NOTICE,
-  antigravitySubagentInfo,
-  antigravitySubagentsFor,
-  antigravityTranscriptPath,
   createAgySubagentTracker,
   readAntigravitySubagent,
-  readAntigravityTranscript,
   relativeTo,
-  type AgySubagentMeta,
 } from './acp-antigravity.ts';
 import {
   createOcSubagentTracker,
@@ -33,24 +27,18 @@ import {
   sanitizeChildSessionId,
 } from './acp-opencode.ts';
 import { killProcessTree } from './platform/index.ts';
-import type { AgentCommand, AgentSelector, ApprovalChoice, FileChange, ServerAuth, StepKind, SubagentRecord } from './contract.ts';
-
-export {
-  antigravitySubagentInfo,
-  antigravitySubagentsFor,
-  antigravityTranscriptPath,
-  readAntigravitySubagent,
-  readAntigravityTranscript,
-  type AgySubagentMeta,
-};
+import type { AgentCommand, AgentSelector, ApprovalChoice, FileChange, ServerAuth, StepKind } from './contract.ts';
 import { PolyError } from './contract.ts';
 import type { SessionRecord } from './session-records.ts';
+
+export { antigravitySubagentInfo, antigravitySubagentsFor, readAntigravitySubagent } from './acp-antigravity.ts';
 import { antigravityFull, antigravityMode, levelOf, profileOf } from './permission-modes.ts';
 import { harnessAcp, harnessModes, harnessNeeds, offered, ownPlanPicked, type HarnessAcp } from './providers.ts';
 import { cursorAnswers, cursorQuestions, type CursorAskQuestionParams } from './questions.ts';
 import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
+import { JsonRpcStdioClient, type RpcError, type RpcMessage as Message } from './json-rpc-stdio.ts';
 import { POLY_VERSION } from './version.ts';
-import type { ApprovalAnswer, ApprovalAsk, EventItem, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
+import type { ApprovalAnswer, ApprovalAsk, EventItem, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
 
 const CLIENT_INFO = { name: 'poly', title: 'Poly', version: POLY_VERSION };
 const NOCA_ACP_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'final-machines', 'noca-acp.ts');
@@ -62,10 +50,6 @@ const NOCA_ACP_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)
  * printed would wait as long as the user does; an agent's exit ends the wait here too (`AcpClient`).
  */
 const STARTUP_MS = 90_000;
-/** Maximum pre-newline stdout frame size (64 MiB) before failing cleanly to avoid OOMing the worker. */
-const MAX_FRAME_BYTES = 64 * 1024 * 1024;
-/** Grace period after child `exit` to drain pipes before forcing teardown when a descendant holds FDs open. */
-const EXIT_DRAIN_MS = 1_500;
 /** The selectors kept from the protocol's older fields, named by the field each comes from (H8). */
 const MODES = 'modes';
 const MODELS = 'models';
@@ -73,14 +57,7 @@ const CATEGORIES: string[] = ['mode', 'model', 'thought_level', 'model_config'];
 /** The protocol's four kinds of permission option, as the contract names what each grants (`tool-calls.mdx:227-241`). */
 const CHOICE_KINDS: Record<string, ApprovalChoice['kind']> = { allow_once: 'once', allow_always: 'always', reject_once: 'deny', reject_always: 'deny' };
 
-interface RpcMessage {
-  id?: number | string;
-  method?: string;
-  params?: Record<string, unknown>;
-  result?: unknown;
-  error?: { code?: number; message?: string; data?: unknown };
-}
-interface Pending { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout | undefined }
+interface RpcMessage extends Message { params?: Record<string, unknown> }
 
 interface SelectValue { value: string; name?: string; description?: string | null }
 interface ConfigOption {
@@ -94,7 +71,6 @@ interface SessionCapabilities {
   resume?: unknown;
   fork?: unknown;
   close?: unknown;
-  load?: unknown;
   /** `session/delete` (stable): pi-acp, goose, Kimi. */
   delete?: unknown;
   additionalDirectories?: unknown;
@@ -433,30 +409,22 @@ function withOwn(env: NodeJS.ProcessEnv, own: Record<string, string>): NodeJS.Pr
 }
 
 /** The agent's process over stdio: JSON-RPC 2.0, one message a line, nothing else on stdout (`transports.mdx:14-24`). */
-class AcpClient extends EventEmitter {
-  child!: ChildProcessWithoutNullStreams;
-  pending = new Map<number, Pending>();
-  counter = 0;
-  closed = false;
-  /** What the agent wrote that is not a protocol message, as it came: its error stream and its output's other lines. */
-  heard = '';
-  /** Output not yet ended by a line feed: a question the agent waits on has none (`words`). */
-  buffered = '';
+class AcpClient extends JsonRpcStdioClient {
   /** The agent's command and the folder it starts in. */
   private readonly command: { bin: string; args: string[]; cwd: string };
   /** How this process started: its environment, and the local server password Poly gave it (`src/agent-server.ts`). */
   private start: Start;
   /** The process's own report of itself at `initialize`, as OpenCode or Kilo (`afterInitialize`); null for any other. */
   server: ServerAuth | null = null;
-  /** The process being replaced at `initialize`, whose output and end are no longer heard while it is ended (`endTree`). */
-  private retiring: ChildProcessWithoutNullStreams | null = null;
-  /** Clears any active post-`exit` drain timer for the current child. */
-  private clearDrain: (() => void) | null = null;
-
   /** The agent's id, whose `initialize` facts are told (`heard`). */
   private readonly agent: string;
   /** Variables of the agent's own its process starts with besides (`HarnessAcp.fullEnv`, `withOwn`), on each start. */
   private readonly own: Record<string, string>;
+  protected readonly says = {
+    who: 'The agent',
+    closed: 'The agent\'s process has ended.',
+    timedOut: (method: string, ms: number) => `The agent did not answer ${method} in ${Math.round(ms / 1000)} s.`,
+  };
 
   constructor(agent: string, bin: string, args: string[], cwd: string, own: Record<string, string> = {}) {
     super();
@@ -469,140 +437,41 @@ class AcpClient extends EventEmitter {
 
   /** Starts the process as `start` says, ending one it replaces; only the current one's output and end are heard. */
   private spawn(): void {
-    this.clearDrain?.();
-    this.clearDrain = null;
     const before = this.child as ChildProcessWithoutNullStreams | undefined;
     if (before) this.stop(before);
-    this.heard = '';
-    this.buffered = '';
     const { bin, args, cwd } = this.command;
     const launchBin = this.agent === 'noca-agent' ? process.execPath : bin;
     const launchArgs = this.agent === 'noca-agent' ? [NOCA_ACP_SCRIPT, '--bin', bin, ...args] : args;
-    const child = spawn(launchBin, launchArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env: withOwn(this.start.env, this.own) });
-    this.child = child;
-    const current = () => this.child === child && this.retiring !== child;
-    // The last 16 KB, as Zed keeps an agent's stderr to show when its start fails (`crates/agent_servers/src/acp/transport.rs:120-136`).
-    const hear = (text: string) => { this.heard = (this.heard + text).slice(-16_000); };
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => { if (current()) hear(chunk); });
-    let exitDrain: NodeJS.Timeout | null = null;
-    const clearExitDrain = () => {
-      if (exitDrain) { clearTimeout(exitDrain); exitDrain = null; }
-    };
-    this.clearDrain = clearExitDrain;
-    const end = (error: Error) => {
-      clearExitDrain();
-      if (this.closed || !current()) return;
-      this.closed = true;
-      for (const entry of this.pending.values()) {
-        clearTimeout(entry.timer);
-        entry.reject(error);
-      }
-      this.pending.clear();
-      this.emit('closed', error);
-    };
-    const receive = (line: string) => {
-      if (this.closed || !current() || !line.trim()) return;
-      let message: RpcMessage;
-      try {
-        message = JSON.parse(line);
-      } catch {
-        // Not a protocol message, which ends the connection, as Coincide's does (`provider_transport.rs:302-303`): it is
-        // the agent's own words, shown as they are, with what the agent wrote before them.
-        hear(`${line}\n`);
-        this.close();
-        end(new Error(`${this.words()}\nThe agent wrote this where an ACP message was due.`));
-        return;
-      }
-      if (message.method === undefined) {
-        const waiting = this.pending.get(Number(message.id));
-        if (!waiting) return;
-        clearTimeout(waiting.timer);
-        this.pending.delete(Number(message.id));
-        if (message.error) {
-          const base = message.error.message || 'The agent refused the request.';
-          const detail = rpcErrorDetail(message.error.data);
-          const full = detail && !base.includes(detail) ? `${base}: ${detail}` : base;
-          waiting.reject(Object.assign(new Error(full), { code: message.error.code, data: message.error.data }));
-        } else waiting.resolve(message.result);
-      } else {
-        this.emit(message.id === undefined ? 'notification' : 'request', message);
-      }
-    };
-    // Only LF ends a frame, as in Poly's Codex client: U+2028 and U+2029 are valid inside JSON strings.
-    let bufferedBytes = 0;
-    const failOversized = () => {
-      this.buffered = '';
-      bufferedBytes = 0;
-      const error = new Error(`The agent sent an oversized stdout frame exceeding ${MAX_FRAME_BYTES / (1024 * 1024)} MiB without a newline.`);
-      this.stop(child);
-      end(error);
-      child.stdout.destroy();
-      child.stderr.destroy();
-    };
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      if (!current() || this.closed) return;
-      const nlInChunk = chunk.indexOf('\n');
-      if (nlInChunk === -1) {
-        bufferedBytes += Buffer.byteLength(chunk, 'utf8');
-        if (bufferedBytes > MAX_FRAME_BYTES) {
-          failOversized();
-          return;
-        }
-        this.buffered += chunk;
-        return;
-      }
-      if (bufferedBytes + Buffer.byteLength(chunk.slice(0, nlInChunk), 'utf8') > MAX_FRAME_BYTES) {
-        failOversized();
-        return;
-      }
-      const buf = this.buffered + chunk;
-      this.buffered = '';
-      let start = 0;
-      let newline: number;
-      while (!this.closed && current() && (newline = buf.indexOf('\n', start)) !== -1) {
-        const line = buf.slice(start, newline);
-        start = newline + 1;
-        if (line.length * 3 > MAX_FRAME_BYTES && Buffer.byteLength(line, 'utf8') > MAX_FRAME_BYTES) {
-          failOversized();
-          return;
-        }
-        receive(line);
-      }
-      if (!this.closed && current()) {
-        this.buffered = start < buf.length ? buf.slice(start) : '';
-        bufferedBytes = this.buffered ? Buffer.byteLength(this.buffered, 'utf8') : 0;
-        if (bufferedBytes > MAX_FRAME_BYTES) failOversized();
-      }
-    });
-    child.stdout.on('end', () => {
-      if (!current()) return;
-      const rest = this.buffered;
-      this.buffered = '';
-      bufferedBytes = 0;
-      if (rest && !this.closed) receive(rest);
-    });
-    const exitError = (code: number | null, signal: NodeJS.Signals | null) =>
-      Object.assign(new Error(this.words() || `The agent's process ended (${code ?? signal}).`), this.words() ? {} : { silent: true });
-    child.on('error', end);
-    child.on('exit', (code, signal) => {
-      if (this.closed || !current() || exitDrain) return;
-      exitDrain = setTimeout(() => {
-        exitDrain = null;
-        if (this.closed || !current()) return;
-        end(exitError(code, signal));
-        child.stdout.destroy();
-        child.stderr.destroy();
-      }, EXIT_DRAIN_MS);
-      exitDrain.unref?.();
-    });
-    // An end with no words of the agent's is marked `silent`, which `runAcp` names for what it is where nothing was answered.
-    child.on('close', (code, signal) => {
-      clearExitDrain();
-      end(exitError(code, signal));
-    });
-    child.stdin.on('error', () => {});
+    this.attach(spawn(launchBin, launchArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env: withOwn(this.start.env, this.own) }));
+  }
+
+  /** A message with no `method` answers a request; any other is the agent's notification or request. */
+  protected isReply(message: RpcMessage): boolean {
+    return message.method === undefined;
+  }
+
+  protected heardMessage(message: RpcMessage): void {
+    this.emit(message.id === undefined ? 'notification' : 'request', message);
+  }
+
+  protected refused(error: RpcError): Error {
+    const base = error.message || 'The agent refused the request.';
+    const detail = rpcErrorDetail(error.data);
+    const full = detail && !base.includes(detail) ? `${base}: ${detail}` : base;
+    return Object.assign(new Error(full), { code: error.code, data: error.data });
+  }
+
+  protected notMessage(line: string): Error | null {
+    if (!line.trim()) return null;
+    // Not a protocol message, which ends the connection, as Coincide's does (`provider_transport.rs:302-303`): it is
+    // the agent's own words, shown as they are, with what the agent wrote before them.
+    this.hear(`${line}\n`);
+    return new Error(`${this.words()}\nThe agent wrote this where an ACP message was due.`);
+  }
+
+  /** An end with no words of the agent's is marked `silent`, which `runAcp` names for what it is where nothing was answered. */
+  protected exitError(code: number | null, signal: NodeJS.Signals | null): Error {
+    return Object.assign(new Error(this.words() || `The agent's process ended (${code ?? signal}).`), this.words() ? {} : { silent: true });
   }
 
   /**
@@ -640,26 +509,14 @@ class AcpClient extends EventEmitter {
 
   /** The agent's own words: what it wrote that is not a protocol message, and output it left without a line feed. */
   words(): string {
-    const open = this.buffered.trimStart().startsWith('{') ? '' : this.buffered;
+    const left = this.unfinished();
+    const open = left.trimStart().startsWith('{') ? '' : left;
     return `${this.heard}${open}`.trim();
   }
 
+  /** Every message with its `jsonrpc` version first, as JSON-RPC 2.0 has it. */
   send(message: Record<string, unknown>): void {
-    if (!this.closed) this.child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`);
-  }
-
-  /** A request; `timeout` null waits as long as the agent works, as a turn does. */
-  request<T = unknown>(method: string, params: unknown, timeout: number | null = 20_000): Promise<T> {
-    if (this.closed) return Promise.reject(new Error('The agent\'s process has ended.'));
-    const id = ++this.counter;
-    return new Promise<T>((resolve, reject) => {
-      const timer = timeout === null ? undefined : setTimeout(() => {
-        this.pending.delete(id);
-        reject(Object.assign(new Error(`The agent did not answer ${method} in ${Math.round(timeout / 1000)} s.`), { timedOut: true }));
-      }, timeout);
-      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
-      this.send({ id, method, params });
-    });
+    super.send({ jsonrpc: '2.0', ...message });
   }
 
   close(): void {
@@ -675,7 +532,7 @@ class AcpClient extends EventEmitter {
       this.closed = true;
       for (const entry of this.pending.values()) {
         clearTimeout(entry.timer);
-        entry.reject(new Error('The agent\'s process has ended.'));
+        entry.reject(new Error(this.says.closed));
       }
       this.pending.clear();
     }
@@ -1263,40 +1120,18 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   });
 
   const isSuppressedMetaTool = (id: string): boolean => todoCalls.has(id) || agySteps.has(id) || oc.hasTaskCall(id);
-  const hasActiveOpenTools = (now = Date.now()): boolean => {
-    if (openTools.size === 0) return false;
-    let allMeta = true;
-    let newest = 0;
-    for (const [id, at] of openTools) {
-      if (!isSuppressedMetaTool(id)) allMeta = false;
-      if (at > newest) newest = at;
-    }
-    return now - newest < (allMeta ? AUTONOMOUS_META_STALE_MS : AUTONOMOUS_STALE_MS);
+  // When what is still open is taken as gone unreported, by the newest of the tools and of the sub-agents; 0 with none.
+  const staleAt = (): number => {
+    const tools = openTools.size === 0 ? 0
+      : Math.max(...openTools.values()) + ([...openTools.keys()].every(isSuppressedMetaTool) ? AUTONOMOUS_META_STALE_MS : AUTONOMOUS_STALE_MS);
+    return Math.max(tools, oc.staleAt());
   };
   let steerInFlight = 0;
   const clearAutonomousSettle = () => {
     if (autonomousSettleTimer) { clearTimeout(autonomousSettleTimer); autonomousSettleTimer = null; }
   };
-  const canSettleAutonomous = (now = Date.now()): boolean =>
-    autonomous && steerInFlight === 0 && pendingPermissions === 0 && waitingSubIds.size === 0
-    && !hasActiveOpenTools(now) && !oc.hasRunningSubagents(now);
-  const nextAutonomousSettleDelay = (now = Date.now()): number | null => {
-    if (!autonomous || steerInFlight > 0 || pendingPermissions > 0 || waitingSubIds.size > 0) return null;
-    let staleAt = 0;
-    if (openTools.size > 0) {
-      let allMeta = true;
-      let newest = 0;
-      for (const [id, at] of openTools) {
-        if (!isSuppressedMetaTool(id)) allMeta = false;
-        if (at > newest) newest = at;
-      }
-      const deadline = newest + (allMeta ? AUTONOMOUS_META_STALE_MS : AUTONOMOUS_STALE_MS);
-      if (deadline > now && deadline > staleAt) staleAt = deadline;
-    }
-    const ocDeadline = oc.nextStaleDeadline(now);
-    if (ocDeadline > now && ocDeadline > staleAt) staleAt = ocDeadline;
-    return staleAt > now ? Math.max(AUTONOMOUS_SETTLE_MS, staleAt - now) : AUTONOMOUS_SETTLE_MS;
-  };
+  const autonomousHeld = (): boolean => !autonomous || steerInFlight > 0 || pendingPermissions > 0 || waitingSubIds.size > 0;
+  const canSettleAutonomous = (): boolean => !autonomousHeld() && staleAt() <= Date.now();
 
   const launchPrompt = (prompt: Record<string, unknown>[]): ActivePrompt => {
     const request = client.request<PromptResult>('session/prompt', { sessionId: sessionId!, prompt }, null);
@@ -1313,13 +1148,12 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   let endAutonomous!: (failure: Error | null, reason?: string) => void;
   scheduleAutonomousSettle = () => {
     clearAutonomousSettle();
-    const delay = nextAutonomousSettleDelay();
-    if (delay === null) return;
+    if (autonomousHeld()) return;
     autonomousSettleTimer = setTimeout(() => {
       autonomousSettleTimer = null;
       if (canSettleAutonomous()) endAutonomous(null, 'end_turn');
-      else if (autonomous) scheduleAutonomousSettle();
-    }, delay);
+      else scheduleAutonomousSettle();
+    }, Math.max(AUTONOMOUS_SETTLE_MS, staleAt() - Date.now()));
     autonomousSettleTimer.unref?.();
   };
   endAutonomous = (failure: Error | null, reason = 'end_turn') => {
@@ -1589,14 +1423,14 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       if (!subTarget) {
         pendingPermissions = Math.max(0, pendingPermissions - 1);
         updateSteerable();
-        if (autonomous) scheduleAutonomousSettle();
+        scheduleAutonomousSettle();
       } else {
         const next = Math.max(0, (waitingSubIds.get(subTarget.id) ?? 1) - 1);
         if (next === 0) {
           waitingSubIds.delete(subTarget.id);
           if (isAntigravity) agy.sync(false);
           else if (isOpenCodeLike) oc.publishTasks();
-          if (autonomous) scheduleAutonomousSettle();
+          scheduleAutonomousSettle();
         } else {
           waitingSubIds.set(subTarget.id, next);
         }
@@ -1866,31 +1700,22 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         if (images.length && !takesImages) throw new Error('This agent does not take images, so nothing was sent.');
         steerInFlight += 1;
         clearAutonomousSettle();
-        let answer: { outcome?: unknown } | null;
-        let steerErr: unknown = null;
         try {
-          const blocks = await buildPrompt(text, images);
-          answer = await client.request<{ outcome?: unknown } | null>('_session/steering', {
-            sessionId: session, prompt: blocks, _meta: { steering: { idleBehavior: 'promptRequired' } },
+          const answer = await client.request<{ outcome?: unknown } | null>('_session/steering', {
+            sessionId: session, prompt: await buildPrompt(text, images), _meta: { steering: { idleBehavior: 'promptRequired' } },
           }, 30_000);
+          if (answer?.outcome !== 'injected') {
+            throw new Error(`${config.name ?? 'The agent'} did not take the message into its turn (${String(answer?.outcome ?? 'no answer')}).`);
+          }
         } catch (error) {
-          steerErr = error;
-          answer = null;
-        } finally {
           steerInFlight -= 1;
-        }
-        if (steerErr) {
           if (!joined && canSettleAutonomous()) endAutonomous(null, 'end_turn');
-          else if (autonomous && canSettleAutonomous()) scheduleAutonomousSettle();
-          throw steerErr;
+          else scheduleAutonomousSettle();
+          throw error;
         }
-        if (answer?.outcome !== 'injected') {
-          if (!joined && canSettleAutonomous()) endAutonomous(null, 'end_turn');
-          else if (autonomous && canSettleAutonomous()) scheduleAutonomousSettle();
-          throw new Error(`${config.name ?? 'The agent'} did not take the message into its turn (${String(answer?.outcome ?? 'no answer')}).`);
-        }
+        steerInFlight -= 1;
         if (!joined) callbacks.taken([id]);
-        if (autonomous && canSettleAutonomous()) scheduleAutonomousSettle();
+        scheduleAutonomousSettle();
       };
       steerHandler = (text, id, joined = false, images = []) => {
         const attempt = steerSerial.then(() => runSteer(text, id, joined, images));

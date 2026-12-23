@@ -1,8 +1,6 @@
 /* What `final-frame/hand.js` draws, linked as it loads: a menu's submenus, headings, marks and details; a dialog's
    parts; the ⌘/ sheet's and Storage's lists; a tab's drag and rename. Each rule as it stood in styles.css. */
-.pane-tab.dragging { opacity: .5; }
 body.tab-dragging { -webkit-user-select: none; user-select: none; }
-body.tab-dragging .poly-tooltip { display: none; }
 .pane-tab .pane-tab-field { flex: 1; height: 24px; font-size: var(--text-sm); }
 .menu-detail { color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; white-space: normal; }
 /* A row's value at its right end (`menu` `value`), in `.menu-key`'s place and colour; a count's digits keep one width. */

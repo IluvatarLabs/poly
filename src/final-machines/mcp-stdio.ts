@@ -2,8 +2,8 @@
 // (`chats-mcp.ts`, `cua-mcp.ts`, `noca-mcp.ts`). Zero network imports; line-delimited stdio only.
 import fs from 'node:fs';
 import path from 'node:path';
-import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { eachLine } from './lines.ts';
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -73,7 +73,7 @@ export function serveMcpStdio(options: McpStdioOptions): void {
     writeJsonRpc({ id, error: { code: -32601, message: `Method not found: ${method}` } });
   };
 
-  readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', line => {
+  eachLine(process.stdin, line => {
     const trimmed = line.trim();
     if (!trimmed) return;
     let parsed: unknown;
@@ -96,5 +96,5 @@ export function serveMcpStdio(options: McpStdioOptions): void {
         });
       }
     });
-  });
+  }, { last: true });
 }

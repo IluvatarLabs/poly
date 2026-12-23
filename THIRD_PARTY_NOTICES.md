@@ -769,7 +769,8 @@ Installed by `npm ci` into `node_modules/`, each with its own licence there: `@a
 under Anthropic's terms ("© Anthropic PBC. All rights reserved. Use is subject to the Legal Agreements outlined here:
 https://code.claude.com/docs/en/legal-and-compliance.", its `LICENSE.md`); `node-pty` 1.1.0, MIT, Copyright (c)
 2012-2015, Christopher Jeffrey, Copyright (c) 2016, Daniel Imms, and Copyright (c) 2018 - present Microsoft Corporation;
-and, for development (`npm run typecheck`), `typescript` 5.9.3, Apache-2.0, Microsoft Corp., and `@types/node` 26.6.6,
+`jsonc-parser` 3.3.1 (reading and editing JSON with comments), MIT, Copyright (c) Microsoft; `yaml` 2.9.1 (reading
+Markdown frontmatter), ISC, Copyright Eemeli Aro; and, for development (`npm run typecheck`), `typescript` 5.9.3, Apache-2.0, Microsoft Corp., and `@types/node` 26.6.6,
 MIT, Copyright (c) Microsoft Corporation.
 
 ## atomic-editor (the Live Markdown view's lists)

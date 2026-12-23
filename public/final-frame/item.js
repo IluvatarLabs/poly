@@ -3,6 +3,8 @@
 // unsent. A sub-agent's tab is an agent session drawn as the chat is (`final-conversation/side.js` `mountSubagent`), not
 // this log view.
 
+import { fenced } from '../terminals.js';
+
 export function mountItem(context, host) {
   const { view, poly, make, button, enc, task, id, chatId, nameOf, stopped, stopTask, stopAll, active, tasksPath, tabs, opened, follow, STATE_WORD } = context;
   const element = make('div', 'wb-fill item-tab');
@@ -32,11 +34,8 @@ export function mountItem(context, host) {
   const live = () => ['running', 'waiting'].includes(current().state);
   // "Ask the agent" on a command that failed: the command and its last output in the box, unsent.
   function askAgent(now) {
-    const text = String(body.textContent || '').replace(/\r\n?/g, '\n').split('\n').map(line => line.trimEnd()).join('\n').replace(/^\n+|\n+$/g, '');
-    const kept = text.split('\n').slice(-200).join('\n');
-    const fence = '`'.repeat(Math.max(3, ...(kept.match(/`+/g) || []).map(run => run.length + 1)));
     if (!poly.composer?.insert) { poly.ui.toast('Open the chat to ask its agent'); return; }
-    poly.composer.insert(`\`${String(now.title || '').trim()}\` failed:\n${fence}text\n${kept}\n${fence}\n`);
+    poly.composer.insert(`\`${String(now.title || '').trim()}\` failed:\n${fenced(body.textContent, 200)}`);
     poly.composer.focus?.();
   }
   const drawHead = () => {

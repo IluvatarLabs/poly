@@ -2,25 +2,6 @@
 // controls, macOS permission cards, deny-list/kill-switch banners, and Esc kill switch with zero external dependencies.
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
-const DEFAULT_STATUS = {
-  active: false,
-  mode: null,
-  paused: false,
-  pauseReason: null,
-  target: null,
-  lastAction: null,
-  permissions: { accessibility: null, screenRecording: null },
-  startedAt: null,
-  updatedAt: null,
-  takeover: false,
-  takenOver: false,
-  killed: false,
-};
-
-const SENSITIVE_RE = /\b(auth|sign[\s-]?in|log[\s-]?in|mfa|2fa|otp|captcha|payment|checkout|password|kill|esc)\b/i;
-const TAKEOVER_RE = /\b(take\s*over|takeover|human|manual)\b/i;
-const DANGER_RE = /\b(kill|denied|blocked|stop)\b/i;
-
 const ICONS = {
   monitor: 'M4 5h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM8 21h8M12 18v3',
   globe: 'M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17zM3.5 12h17M12 3.5c2.5 2.6 3.5 5.5 3.5 8.5s-1 5.9-3.5 8.5c-2.5-2.6-3.5-5.5-3.5-8.5s1-5.9 3.5-8.5z',
@@ -34,36 +15,8 @@ const ICONS = {
   external: 'M14 4h6v6M20 4l-9 9M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4',
 };
 
-function isTakeover(status) {
-  if (status.takenOver === true || status.takeover === true) return true;
-  if (!status.paused || !status.pauseReason) return false;
-  return TAKEOVER_RE.test(status.pauseReason);
-}
-
-function mergeStatus(prev, next) {
-  const nextPerms = next.permissions;
-  const permissions = nextPerms
-    ? {
-        accessibility: typeof nextPerms.accessibility === 'boolean' ? nextPerms.accessibility : null,
-        screenRecording: typeof nextPerms.screenRecording === 'boolean' ? nextPerms.screenRecording : null,
-      }
-    : prev.permissions;
-  return {
-    ...DEFAULT_STATUS,
-    ...next,
-    permissions,
-    takenOver: next.takenOver === true,
-    takeover: next.takeover === true,
-    killed: next.killed === true,
-    available: next.available,
-  };
-}
-
 function frameSrc(frame) {
-  if (!frame?.image) return null;
-  if (frame.image.startsWith('data:')) return frame.image;
-  const mime = frame.mime === 'image/png' ? 'image/png' : 'image/jpeg';
-  return `data:${mime};base64,${frame.image}`;
+  return frame?.image ? `data:${frame.mime};base64,${frame.image}` : null;
 }
 
 function formatClock(iso) {
@@ -120,7 +73,7 @@ function setIconPath(svg, pathData) {
  * Returns a disposer that removes the view and releases all listeners and timers.
  */
 export function mountCuaViewer(container, api) {
-  let status = { ...DEFAULT_STATUS, permissions: { ...DEFAULT_STATUS.permissions } };
+  let status = { active: false, permissions: {} };
   let frame = null;
   let busy = null;
   let error = null;
@@ -131,8 +84,7 @@ export function mountCuaViewer(container, api) {
   let escAttached = false;
 
   const isVisible = () => {
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return false;
-    return container.isConnected && container.offsetParent !== null;
+    return document.visibilityState !== 'hidden' && container.offsetParent !== null;
   };
 
   // ---- Persistent DOM scaffold (updated in place to keep focus, live-region calm, and smooth frame swaps) ----
@@ -308,8 +260,8 @@ export function mountCuaViewer(container, api) {
     if (!mounted) return;
     syncEffects();
 
-    const takeover = isTakeover(status);
-    const stoppedLocked = status.available !== false && !status.active && (status.killed === true || status.paused);
+    const takeover = status.takenOver;
+    const stoppedLocked = status.available !== false && !status.active && status.paused;
     const stateKey = !status.active
       ? (stoppedLocked ? 'stopped' : 'idle')
       : takeover
@@ -386,9 +338,8 @@ export function mountCuaViewer(container, api) {
     }
 
     // Pause / deny-list / kill-switch banner
-    const showBanner = Boolean(status.pauseReason && (status.paused || status.killed || SENSITIVE_RE.test(status.pauseReason)));
-    if (showBanner && status.pauseReason) {
-      const tone = DANGER_RE.test(status.pauseReason) ? 'danger' : 'warn';
+    if (status.pauseReason) {
+      const tone = status.killed ? 'danger' : 'warn';
       if (pauseBanner.getAttribute('data-tone') !== tone) pauseBanner.setAttribute('data-tone', tone);
       if (pauseBannerText.textContent !== status.pauseReason) pauseBannerText.textContent = status.pauseReason;
       if (pauseBanner.parentNode !== root) root.insertBefore(pauseBanner, errorBanner.parentNode === root ? errorBanner : stage);
@@ -489,7 +440,7 @@ export function mountCuaViewer(container, api) {
     try {
       const next = await api.get('/api/cua/status');
       if (!mounted || !next) return null;
-      status = mergeStatus(status, next);
+      status = next;
       error = null;
       loaded = true;
       render();
@@ -527,12 +478,8 @@ export function mountCuaViewer(container, api) {
     try {
       const updated = await api.post('/api/cua/control', payload);
       if (!mounted) return;
-      if (updated && typeof updated.active === 'boolean') {
-        status = mergeStatus(status, updated);
-        render();
-      } else {
-        await readStatus();
-      }
+      status = updated;
+      render();
       if (payload.action === 'resume') void readFrame();
     } catch (err) {
       if (!mounted) return;
@@ -555,21 +502,11 @@ export function mountCuaViewer(container, api) {
   });
 
   const offCua = api.on?.('cua', payload => {
-    if (!mounted || !payload || typeof payload !== 'object') return;
-    const nextStatus = payload.status || (typeof payload.active === 'boolean' ? payload : null);
-    let dirty = false;
-    if (nextStatus) {
-      status = mergeStatus(status, nextStatus);
-      loaded = true;
-      dirty = true;
-    }
-    if (payload.frame?.image) {
-      frame = payload.frame;
-      dirty = true;
-    } else if (nextStatus?.active && isVisible()) {
-      void readFrame();
-    }
-    if (dirty) render();
+    status = payload.status;
+    loaded = true;
+    if (payload.frame?.image) frame = payload.frame;
+    else if (status.active && isVisible()) void readFrame();
+    render();
   });
 
   const onVisibility = () => {

@@ -21,7 +21,9 @@ enum TaskServices {
 
     static func soundName(_ value: String) throws -> String {
         if let name = customSound(value) { return name }
-        guard let system = systemSounds[value] else { return "\(value).aiff" }
+        guard let system = systemSounds[value] else {
+            throw SoundError(errorDescription: "Poly has no sound named \(value).")
+        }
         let folder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Sounds")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let target = folder.appendingPathComponent("poly-\(value.lowercased()).aiff")
@@ -57,9 +59,9 @@ enum TaskServices {
         return "custom:\(id)"
     }
 
-    private enum SoundError: LocalizedError {
-        case invalid
-        var errorDescription: String? { "Choose an audio file under 30 seconds and 10 MB." }
+    private struct SoundError: LocalizedError {
+        static let invalid = SoundError(errorDescription: "Choose an audio file under 30 seconds and 10 MB.")
+        let errorDescription: String?
     }
 
     static func call(_ fields: [String: Any], window: NSWindow) async -> (Any?, String?) {

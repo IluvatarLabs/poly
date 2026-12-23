@@ -59,8 +59,9 @@ Claude Code, Codex, and Antigravity report live plan-usage windows in the status
 
 Run one prompt across 2–3 agents or models side by side to compare approaches before committing to one:
 
-- Click the **Compare** button in the top tab bar (or `+` → **Compare agents…**), press `⌥⌘C`, toggle **Compare agents** in the composer model menu, or type `/compare [prompt]`.
-- Pick 2 or 3 agents/models and choose **Isolated worktrees** (one dedicated Git worktree per agent so parallel edits never collide, optionally carrying uncommitted changes) or the shared folder.
+- Tick 2 or 3 agents or models under **Compare agents** in the message box's model menu, then send. The **Compare** button in the top tab bar (or `+` → **Compare agents…**), `⌥⌘C`, a chat's menu, and `/compare [prompt]` tick the current agent and the next installed one, on its default model from **Settings › Agents**, for you. Untick to go back to one agent.
+- A comparison continues from the chat's latest reply, each agent on the model ticked and its default effort from **Settings › Agents**. To start from an earlier point, right-click a reply and choose **Compare from here**, or right-click a prompt and choose **Compare on this prompt**; **From earlier ✕** above the box goes back to the latest reply.
+- The chip under the box picks where the agents run: **Worktrees** (one Git worktree each, so parallel edits never collide) or **This folder, read-only**.
 - Each pane shows live status and diff counts as the agents work. When you are ready, click **Keep this one** on the result you want — Poly confirms before archiving any losing worktree that still has uncommitted edits, new commits, or a running turn.
 
 ## Side chats, forks, and rewind
@@ -71,6 +72,7 @@ Run one prompt across 2–3 agents or models side by side to compare approaches 
   - From a side chat's menu, choose **Switch worktree…** to move it to another worktree, or **Move to main chat** to promote it into a standalone top-level chat.
   - Set where side chats open by default in **Settings › General › Open side chats** (*Right of the chat*, *Left of the chat*, *Below the chat*, *In the chat's pane*, *In another pane*, or *Where the last one went*).
 - **Fork chat (`/fork` or `⌘K` → `Fork Chat…`):** create a new standalone chat branching from the current conversation, staying on the same agent or switching to another agent at the fork point.
+- **Fork from here (right-click any message):** a reply forks with everything up to it; your own message forks from just before it, and goes in the new chat's message box to change or send.
 - **Rewind (`/rewind` or `⌘K` → `Rewind…`):** browse a checkpoint timeline of earlier messages, preview the exact file changes first, and choose **Restore code and conversation**, **Restore conversation**, or **Restore code**. For Claude Code turns, Rewind uses Claude Code's native file checkpoints to restore only files changed by the withdrawn turns without overwriting your own manual edits. Rewinds can be undone until you send the next message.
 
 ## Chat-to-chat messages (opt-in)

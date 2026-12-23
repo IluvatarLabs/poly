@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { PolyError } from '../contract.ts';
 import { readJson, writeJson } from '../log.ts';
@@ -38,12 +39,10 @@ export const SPEECH_CATALOG: readonly SpeechModelSpec[] = [
     filename: 'parakeet-unified-en-0.6b-Q8_0.gguf',
     size: 731_357_568,
     sha256: '4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795',
-    license: 'cc-by-4.0',
     languages: ['en'],
     languageSummary: 'English · live streaming',
     recommended: true,
     supportsStreaming: true,
-    supportsLanguageDetection: false,
   },
   {
     id: 'handy-computer/parakeet-tdt-0.6b-v2-gguf',
@@ -53,11 +52,9 @@ export const SPEECH_CATALOG: readonly SpeechModelSpec[] = [
     filename: 'parakeet-tdt-0.6b-v2-Q8_0.gguf',
     size: 729_574_912,
     sha256: 'f0d0e99cebb6d3b83f1f7069b82b5d3c2e39a54545b0da039cb4bafd9c4e5caa',
-    license: 'cc-by-4.0',
     languages: ['en'],
     languageSummary: 'English',
     supportsStreaming: false,
-    supportsLanguageDetection: false,
   },
   {
     id: 'handy-computer/parakeet-tdt-0.6b-v3-gguf',
@@ -67,11 +64,9 @@ export const SPEECH_CATALOG: readonly SpeechModelSpec[] = [
     filename: 'parakeet-tdt-0.6b-v3-Q8_0.gguf',
     size: 739_508_576,
     sha256: '5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7',
-    license: 'cc-by-4.0',
     languages: EUROPEAN_25,
     languageSummary: '25 European languages · auto-detect',
     supportsStreaming: false,
-    supportsLanguageDetection: true,
   },
   {
     id: 'handy-computer/parakeet-ultra-gguf',
@@ -81,11 +76,9 @@ export const SPEECH_CATALOG: readonly SpeechModelSpec[] = [
     filename: 'parakeet-ultra-Q8_0.gguf',
     size: 740_363_168,
     sha256: '007a59761e9258779f189df396b50d12b83bb5b79e66df4b955c230d2f2a0a59',
-    license: 'cc-by-4.0',
     languages: EUROPEAN_25,
     languageSummary: '25 European languages',
     supportsStreaming: false,
-    supportsLanguageDetection: true,
   },
   {
     id: 'handy-computer/Qwen3-ASR-0.6B-gguf',
@@ -95,12 +88,9 @@ export const SPEECH_CATALOG: readonly SpeechModelSpec[] = [
     filename: 'Qwen3-ASR-0.6B-Q8_0.gguf',
     size: 850_423_456,
     sha256: 'f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8',
-    license: 'apache-2.0',
     languages: QWEN_30,
     languageSummary: '30 languages · context-aware',
     supportsStreaming: false,
-    supportsLanguageDetection: true,
-    supportsContextPrompt: true,
   },
   {
     id: 'handy-computer/Qwen3-ASR-1.7B-gguf',
@@ -110,12 +100,9 @@ export const SPEECH_CATALOG: readonly SpeechModelSpec[] = [
     filename: 'Qwen3-ASR-1.7B-Q8_0.gguf',
     size: 2_185_030_624,
     sha256: '9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7',
-    license: 'apache-2.0',
     languages: QWEN_30,
     languageSummary: '30 languages · highest accuracy',
     supportsStreaming: false,
-    supportsLanguageDetection: true,
-    supportsContextPrompt: true,
   },
   {
     id: 'handy-computer/whisper-large-v3-turbo-gguf',
@@ -125,11 +112,9 @@ export const SPEECH_CATALOG: readonly SpeechModelSpec[] = [
     filename: 'whisper-large-v3-turbo-Q8_0.gguf',
     size: 886_381_760,
     sha256: 'b2e30cc286bc9f3aba4db9099fc7403543497c05ce7100d0d83091ddfd25a183',
-    license: 'apache-2.0',
     languages: ['multi'],
     languageSummary: '~100 languages',
     supportsStreaming: false,
-    supportsLanguageDetection: true,
   },
   {
     id: 'handy-computer/whisper-tiny-gguf',
@@ -139,11 +124,9 @@ export const SPEECH_CATALOG: readonly SpeechModelSpec[] = [
     filename: 'whisper-tiny-Q8_0.gguf',
     size: 45_981_088,
     sha256: '325b9c7997cd1eff81ef709d55766565e71be696130cc3a3d444713798706834',
-    license: 'apache-2.0',
     languages: ['multi'],
     languageSummary: '~99 languages · quick try',
     supportsStreaming: false,
-    supportsLanguageDetection: true,
   },
 ];
 
@@ -200,28 +183,8 @@ function isGgufFile(filePath: string): boolean {
 
 async function sha256File(filePath: string, signal?: AbortSignal): Promise<string> {
   const hash = createHash('sha256');
-  const stream = fs.createReadStream(filePath);
-  return await new Promise<string>((resolve, reject) => {
-    const onAbort = () => {
-      stream.destroy(new Error('Cancelled.'));
-    };
-    if (signal) {
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-    stream.on('data', chunk => hash.update(chunk));
-    stream.on('error', err => {
-      signal?.removeEventListener('abort', onAbort);
-      reject(err);
-    });
-    stream.on('end', () => {
-      signal?.removeEventListener('abort', onAbort);
-      resolve(hash.digest('hex'));
-    });
-  });
+  for await (const chunk of fs.createReadStream(filePath, { signal })) hash.update(chunk);
+  return hash.digest('hex');
 }
 
 function externalSearchRoots(): string[] {
@@ -322,22 +285,14 @@ export class SpeechCatalog {
     return path.join(this.modelsDir, filename);
   }
 
-  private inspectInstalled(destPath: string, expectedSize?: number): { installed: boolean; reusedFrom: string | null } {
-    let lstat: fs.Stats;
-    try {
-      lstat = fs.lstatSync(destPath);
-    } catch {
-      return { installed: false, reusedFrom: null };
-    }
+  private inspectInstalled(destPath: string, expectedSize: number): { installed: boolean; reusedFrom: string | null } {
     try {
       const stat = fs.statSync(destPath);
-      if (!stat.isFile()) return { installed: false, reusedFrom: null };
-      if (expectedSize !== undefined && stat.size !== expectedSize) return { installed: false, reusedFrom: null };
-      const reusedFrom = lstat.isSymbolicLink() ? fs.realpathSync(destPath) : null;
-      return { installed: true, reusedFrom };
-    } catch {
-      return { installed: false, reusedFrom: null };
-    }
+      if (stat.isFile() && stat.size === expectedSize) {
+        return { installed: true, reusedFrom: fs.lstatSync(destPath).isSymbolicLink() ? fs.realpathSync(destPath) : null };
+      }
+    } catch { /* Not there, or a link to nothing. */ }
+    return { installed: false, reusedFrom: null };
   }
 
   resolveModelPath(modelId: string): string | null {
@@ -351,14 +306,9 @@ export class SpeechCatalog {
     return null;
   }
 
-  sileroVadPath(): string | null {
-    const dest = this.modelDestPath(SILERO_VAD.filename);
-    return this.inspectInstalled(dest, SILERO_VAD.size).installed ? dest : null;
-  }
-
   sileroVadStatus(): { installed: boolean; downloading: boolean; size: number } {
     return {
-      installed: this.sileroVadPath() !== null,
+      installed: this.resolveModelPath(SILERO_VAD.id) !== null,
       downloading: this.downloads.has(SILERO_VAD.id),
       size: SILERO_VAD.size,
     };
@@ -366,10 +316,7 @@ export class SpeechCatalog {
 
   firstInstalledModelId(preferredId?: string): string | null {
     if (preferredId && this.resolveModelPath(preferredId)) return preferredId;
-    for (const model of this.listModels()) {
-      if (model.installed) return model.id;
-    }
-    return null;
+    return this.listModels().find(model => model.installed)?.id ?? null;
   }
 
   activeDownloads(): SpeechDownloadProgress[] {
@@ -412,13 +359,10 @@ export class SpeechCatalog {
         filename: custom.filename,
         size,
         sha256: '',
-        license: 'custom',
         languages: ['multi'],
         languageSummary: 'Custom local GGUF',
         supportsStreaming: false,
-        supportsLanguageDetection: true,
         custom: true,
-        customPath: custom.path,
         installed,
         path: installed ? custom.path : null,
         reusedFrom: custom.path,
@@ -490,17 +434,11 @@ export class SpeechCatalog {
     return linked;
   }
 
-  private symlinkIntoStore(filename: string, sourceRealPath: string): string {
+  private symlinkIntoStore(filename: string, sourceRealPath: string): void {
     this.ensureModelsDir();
     const dest = this.modelDestPath(filename);
-    try {
-      const existing = fs.lstatSync(dest);
-      if (existing.isSymbolicLink() || existing.isFile()) fs.unlinkSync(dest);
-    } catch {
-      // Destination does not exist yet.
-    }
+    fs.rmSync(dest, { force: true });
     fs.symlinkSync(sourceRealPath, dest);
-    return dest;
   }
 
   /** Downloads a curated catalog model or Silero VAD (reusing local caches when found) with SHA-256 verification. */
@@ -522,37 +460,25 @@ export class SpeechCatalog {
       state: 'downloading',
     };
 
+    const { signal } = controller;
     const run = async (): Promise<string> => {
-      // Fast path: check existing local caches (Handy / T3 Code / Hugging Face) before downloading over the network.
       try {
-        const linked = await this.scanExistingModels(new Set([modelId]), controller.signal);
-        if (controller.signal.aborted) {
-          progress.state = 'cancelled';
-          progress.error = undefined;
-          this.onProgress({ ...progress });
-          throw new PolyError('cancelled', 'Model download cancelled.');
-        }
-        if (linked.includes(modelId)) {
-          const resolved = this.resolveModelPath(modelId);
-          if (resolved) {
-            progress.downloadedBytes = spec.size;
-            progress.totalBytes = spec.size;
-            progress.state = 'installed';
-            this.onProgress({ ...progress });
-            return resolved;
-          }
-        }
+        // Fast path: existing local caches (Handy / T3 Code / Hugging Face) before the network; one that cannot be read is no reason to stop.
+        const linked = await this.scanExistingModels(new Set([modelId]), signal).catch(() => []);
+        signal.throwIfAborted();
+        const dest = (linked.length ? this.resolveModelPath(modelId) : null) ?? await this.performDownload(spec, signal, progress);
+        progress.downloadedBytes = spec.size;
+        progress.totalBytes = spec.size;
+        progress.state = 'installed';
+        return dest;
       } catch (error) {
-        if (controller.signal.aborted || (error instanceof PolyError && error.code === 'cancelled')) {
-          progress.state = 'cancelled';
-          progress.error = undefined;
-          this.onProgress({ ...progress });
-          throw new PolyError('cancelled', 'Model download cancelled.');
-        }
-        // Best-effort local scan; continue to network download on non-abort errors.
+        progress.state = signal.aborted ? 'cancelled' : 'error';
+        if (signal.aborted) throw new PolyError('cancelled', 'Model download cancelled.');
+        progress.error = error instanceof Error ? error.message : String(error);
+        throw error;
+      } finally {
+        this.onProgress({ ...progress });
       }
-
-      return await this.performDownload(spec, controller.signal, progress);
     };
 
     const promise = run().finally(() => {
@@ -576,52 +502,9 @@ export class SpeechCatalog {
     const part = `${dest}.${process.pid}.${randomUUID()}.part`;
     const url = `https://huggingface.co/${spec.id}/resolve/${spec.revision}/${spec.filename}`;
 
-    const cleanupPart = () => {
-      try { fs.unlinkSync(part); } catch { /* ignore */ }
-    };
-
     try {
-      const MAX_REDIRECTS = 5;
-      let currentUrl = url;
-      let response: Response | null = null;
-      for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-        let parsed: URL;
-        try {
-          parsed = new URL(currentUrl);
-        } catch {
-          throw new Error('Invalid model download URL.');
-        }
-        if (parsed.protocol !== 'https:') {
-          throw new Error('Model download URL must use HTTPS.');
-        }
-        const res = await fetch(parsed.toString(), {
-          redirect: 'manual',
-          signal,
-          headers: { 'User-Agent': 'Poly/1.0' },
-        });
-        if (res.status >= 300 && res.status < 400) {
-          const location = res.headers.get('location');
-          try { await res.body?.cancel(); } catch { /* ignore */ }
-          if (!location) {
-            throw new Error(`Model download redirect (${res.status}) missing Location header.`);
-          }
-          if (hop === MAX_REDIRECTS) {
-            throw new Error('Model download exceeded maximum redirects.');
-          }
-          const nextUrl = new URL(location, parsed);
-          if (nextUrl.protocol !== 'https:') {
-            throw new Error('Model download redirected to a non-HTTPS URL.');
-          }
-          currentUrl = nextUrl.toString();
-          continue;
-        }
-        response = res;
-        break;
-      }
-
-      if (!response || !response.ok || !response.body) {
-        throw new Error(`Download failed with HTTP ${response?.status ?? 'unknown'}.`);
-      }
+      const response = await fetch(url, { signal, headers: { 'User-Agent': 'Poly/1.0' } });
+      if (!response.ok || !response.body) throw new Error(`Download failed with HTTP ${response.status}.`);
 
       const rawContentLen = response.headers.get('content-length');
       if (rawContentLen !== null && rawContentLen.trim() !== '') {
@@ -639,48 +522,21 @@ export class SpeechCatalog {
       const writer = fs.createWriteStream(part, { mode: 0o600 });
       let lastEmit = 0;
 
-      const nodeStream = Readable.fromWeb(response.body as unknown as WebReadableStream);
-      await new Promise<void>((resolve, reject) => {
-        let done = false;
-        const fail = (err: unknown) => {
-          if (done) return;
-          done = true;
-          signal.removeEventListener('abort', onAbort);
-          nodeStream.destroy();
-          writer.destroy();
-          reject(err);
-        };
-        const onAbort = () => fail(new PolyError('cancelled', 'Model download cancelled.'));
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener('abort', onAbort, { once: true });
-
-        nodeStream.on('data', (chunk: Buffer) => {
-          if (done) return;
+      const report = () => this.onProgress({ ...progress });
+      const counted = async function* (source: AsyncIterable<Buffer>) {
+        for await (const chunk of source) {
           progress.downloadedBytes += chunk.length;
-          if (progress.downloadedBytes > spec.size) {
-            fail(new Error(`Downloaded data exceeds expected model size (${spec.size} bytes).`));
-            return;
-          }
+          if (progress.downloadedBytes > spec.size) throw new Error(`Downloaded data exceeds expected model size (${spec.size} bytes).`);
           hash.update(chunk);
           const now = Date.now();
           if (now - lastEmit >= PROGRESS_EMIT_INTERVAL_MS) {
             lastEmit = now;
-            this.onProgress({ ...progress });
+            report();
           }
-        });
-        nodeStream.on('error', err => fail(err));
-        writer.on('error', err => fail(err));
-        writer.on('finish', () => {
-          if (done) return;
-          done = true;
-          signal.removeEventListener('abort', onAbort);
-          resolve();
-        });
-        nodeStream.pipe(writer);
-      });
+          yield chunk;
+        }
+      };
+      await pipeline(Readable.fromWeb(response.body as unknown as WebReadableStream), counted, writer, { signal });
 
       progress.state = 'verifying';
       this.onProgress({ ...progress });
@@ -690,32 +546,12 @@ export class SpeechCatalog {
         throw new Error(`Downloaded file checksum mismatch for ${spec.filename}.`);
       }
 
-      if (signal.aborted) {
-        cleanupPart();
-        throw new PolyError('cancelled', 'Model download cancelled.');
-      }
-
-      try {
-        const existing = fs.lstatSync(dest);
-        if (existing.isSymbolicLink() || existing.isFile()) fs.unlinkSync(dest);
-      } catch {
-        // Fresh install.
-      }
+      signal.throwIfAborted();
+      // Over an earlier file or link.
       fs.renameSync(part, dest);
-
-      progress.downloadedBytes = spec.size;
-      progress.totalBytes = spec.size;
-      progress.state = 'installed';
-      this.onProgress({ ...progress });
       return dest;
-    } catch (error) {
-      cleanupPart();
-      const aborted = signal.aborted || (error instanceof PolyError && error.code === 'cancelled');
-      progress.state = aborted ? 'cancelled' : 'error';
-      progress.error = aborted ? undefined : (error instanceof Error ? error.message : String(error));
-      this.onProgress({ ...progress });
-      if (aborted) throw new PolyError('cancelled', 'Model download cancelled.');
-      throw error;
+    } finally {
+      fs.rmSync(part, { force: true });
     }
   }
 
@@ -827,7 +663,6 @@ export class SpeechCatalog {
     if (spec) {
       const dest = this.modelDestPath(spec.filename);
       try {
-        fs.lstatSync(dest);
         fs.unlinkSync(dest);
         return true;
       } catch (error) {

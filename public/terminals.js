@@ -4,7 +4,7 @@
 // the engine snapshot on initial mount or after a flood reset. Each shell is its own tab; splitting opens a new shell
 // tab in an adjacent pane (`split`). Tab placement and active tab state are managed by the frame.
 
-import { shell as page } from './core.js';
+import { keepSame, poly as root, shell as page } from './core.js';
 
 // Shared divider and window-resize tracker across all terminal instances so PTY resize RPCs are held while a drag is
 // active and coalesced into one resize once the drag settles.
@@ -45,20 +45,64 @@ function trackResizeDrags() {
   });
 }
 
-// POSIX single-quote shell escaping for Finder-dropped paths.
-const shellQuote = value => (/^[A-Za-z0-9@%_+=:,./-]+$/.test(value) ? value : `'${String(value).replace(/'/g, "'\\''")}'`);
+// POSIX single-quote shell escaping.
+export const shellQuote = value => (/^[A-Za-z0-9@%_+=:,./-]+$/.test(value) ? value : `'${String(value).replace(/'/g, "'\\''")}'`);
 const POLY_DRAGS = ['application/x-poly-tab', 'application/x-poly-chat', 'application/x-poly-path'];
 const isFileDrop = event => {
   const types = [...(event.dataTransfer?.types || [])];
   return types.includes('Files') && !types.some(type => POLY_DRAGS.includes(type));
 };
 
+// The last `rows` lines of `text` as a code block for a message, its fence longer than any backtick run in them.
+export function fenced(text, rows = Infinity) {
+  const body = text.replace(/\r\n?/g, '\n').split('\n').map(line => line.trimEnd()).join('\n').replace(/^\n+|\n+$/g, '')
+    .split('\n').slice(-rows).join('\n');
+  const fence = '`'.repeat(Math.max(3, ...(body.match(/`+/g) || []).map(run => run.length + 1)));
+  return `${fence}text\n${body}\n${fence}\n`;
+}
+
+// ---- xterm.js, loaded when a shell is first drawn (Settings' sign-in terminal draws with it too) ---------------------
+let library = null;
+let sheet = null;
+export function loadXterm() {
+  if (library) return library;
+  if (!sheet) {
+    sheet = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: 'vendor/xterm/xterm.css' });
+    document.head.append(sheet);
+    // xterm.js injects <style> elements without a CSP nonce option, so attach the page's nonce to them.
+    const create = document.createElement.bind(document);
+    document.createElement = (tag, options) => {
+      const element = create(tag, options);
+      if (String(tag).toLowerCase() === 'style') element.nonce = root.nonce;
+      return element;
+    };
+  }
+  library = Promise.all([
+    import('./vendor/xterm/xterm.mjs'), import('./vendor/xterm/addon-fit.mjs'),
+    import('./vendor/xterm/addon-web-links.mjs'), import('./vendor/xterm/addon-webgl.mjs'),
+    import('./vendor/xterm/addon-search.mjs'), import('./vendor/xterm/addon-unicode11.mjs'),
+  ]).then(modules => Object.assign({}, ...modules));
+  library.catch(() => { library = null; });
+  return library;
+}
+// The colour a theme token has now, as `getComputedStyle` gives it.
+let probe = null;
+export function colour(token) {
+  if (!probe) {
+    probe = document.createElement('span');
+    probe.hidden = true;
+    document.body.append(probe);
+  }
+  probe.style.setProperty('color', `var(${token})`);
+  return getComputedStyle(probe).color;
+}
+
 export function terminals(poly, kit) {
   trackResizeDrags();
   const { make, iconButton } = kit;
   const enc = encodeURIComponent;
   let chatId = null;          // the chat whose terminals are drawn
-  let tabs = [];              // { id, shell (its shell's id, null while `hold` waits for it), box, title }
+  let tabs = [];              // { id, shell (its shell's id, null while `hold` waits for it), box }
   const infos = new Map();    // shell id → TerminalInfo, for that chat
   const views = new Map();    // shell id → what is drawn of it (active chat)
   const PARK_LIMIT = 24;
@@ -67,57 +111,13 @@ export function terminals(poly, kit) {
   let listing = null;         // the list being read for the chat
   let openWhenListed = null;  // { id, pane, beside, focus }: a shell just opened, whose tab comes to the front once listed
   const opening = new Map();  // chat id → how many shells this page has asked the engine to open there, not yet answered
-  const pairs = new Map();    // chat id → the pairs its stale `terminals.splits` key held, read once (`list`)
   let leaving = null;         // the active chat holding no message whose terminal the user closed
   const made = new Set();     // chats created by opening a terminal (`ensureChat`), by id
-  let library = null;
   let lib = null;             // the library, once loaded
-
-  // ---- Library, loaded lazily when a shell is first drawn -------------------------------------------------------------
-  function load() {
-    if (library) return library;
-    // xterm.js injects <style> elements without a CSP nonce option, so attach the page's nonce to them.
-    const nonce = poly.nonce;
-    if (nonce && !document.createElement.polyNonce) {
-      const create = document.createElement.bind(document);
-      document.createElement = Object.assign((tag, options) => {
-        const element = create(tag, options);
-        if (String(tag).toLowerCase() === 'style') element.nonce = nonce;
-        return element;
-      }, { polyNonce: true });
-    }
-    if (!document.querySelector('link[data-xterm]')) {
-      const sheet = document.createElement('link');
-      sheet.rel = 'stylesheet';
-      sheet.href = 'vendor/xterm/xterm.css';
-      sheet.dataset.xterm = '';
-      document.head.append(sheet);
-    }
-    library = Promise.all([
-      import('./vendor/xterm/xterm.mjs'), import('./vendor/xterm/addon-fit.mjs'),
-      import('./vendor/xterm/addon-web-links.mjs'), import('./vendor/xterm/addon-webgl.mjs'),
-      import('./vendor/xterm/addon-search.mjs'), import('./vendor/xterm/addon-unicode11.mjs'),
-    ]).then(([xterm, fit, links, webgl, search, unicode11]) => ({
-      Terminal: xterm.Terminal, FitAddon: fit.FitAddon, WebLinksAddon: links.WebLinksAddon,
-      WebglAddon: webgl.WebglAddon, SearchAddon: search.SearchAddon, Unicode11Addon: unicode11.Unicode11Addon,
-    }));
-    library.catch(() => { library = null; });
-    return library;
-  }
 
   // ---- Theme colours --------------------------------------------------------------------------------------------------
   // Background, foreground, cursor, and selection come from the theme's tokens (code surface/text and page selection);
   // the 16 ANSI colours come from `--term-*` in xterm's `ITheme` order, read from live computed styles.
-  let probe = null;
-  function colour(token) {
-    if (!probe) {
-      probe = make('span');
-      probe.hidden = true;
-      document.body.append(probe);
-    }
-    probe.style.setProperty('color', `var(${token})`);
-    return getComputedStyle(probe).color;
-  }
   const HUES = ['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white'];
   const SIXTEEN = [
     ...HUES.map(hue => [hue, `--term-${hue}`]),
@@ -393,7 +393,7 @@ export function terminals(poly, kit) {
     linkTip.hidden = true;
     pane.append(warning, host, failed, ended, linkTip);
     view = {
-      id, chatId, pane, host, ended, failed, command: null, warning, linkTip, dismissedWorkspace: null, programTitle: '', records: new Map(),
+      id, chatId, pane, host, ended, failed, command: null, warning, linkTip, workspaces: '', dismissedWorkspace: null, programTitle: '', records: new Map(),
       term: null, fit: null, find: null, webgl: null, webglRetries: 0, webglRetryTimer: null, webglHealthyTimer: null,
       base: 0, syncing: false, replaying: false, buffer: [], queue: '', sending: false,
       resizeTimer: null, fitTimer: null, fitPending: false, pendingResize: null, lastSentSize: null, drawing: false, gone: false,
@@ -518,7 +518,7 @@ export function terminals(poly, kit) {
     if (view.drawing || view.term) return;
     view.drawing = true;
     let xterm;
-    try { xterm = await load(); } catch (error) {
+    try { xterm = await loadXterm(); } catch (error) {
       view.drawing = false;
       showEnded(view, `The terminal could not load: ${error.message}`);
       return;
@@ -630,25 +630,14 @@ export function terminals(poly, kit) {
       view.replaying = false;
       // Initialize tab status from engine's authoritative `programStatus` so hidden-tab status shows immediately
       // even if the OSC 7501 sequence scrolled past the 256 KB ring buffer (or was already cleared).
-      const engineStatus = shot.programStatus !== undefined ? shot.programStatus : shot.info?.programStatus;
-      if (engineStatus === null) {
-        view.records.clear();
-      } else if (engineStatus && view.records.size === 0) {
-        view.records.set('', {
-          state: engineStatus.state,
-          ...(engineStatus.kind ? { kind: engineStatus.kind } : {}),
-          ...(engineStatus.app ? { app: engineStatus.app } : {}),
-          ...(engineStatus.detail ? { msg: engineStatus.detail } : {}),
-        });
-      }
+      if (!shot.programStatus) view.records.clear();
+      else if (view.records.size === 0) view.records.set('', { ...shot.programStatus, msg: shot.programStatus.detail });
       const lastSize = shot.sizes.at(-1);
       if (!lastSize && shot.info?.cols && shot.info?.rows && (term.cols !== shot.info.cols || term.rows !== shot.info.rows)) {
         view.replaying = true;
         term.resize(shot.info.cols, shot.info.rows);
         view.replaying = false;
       }
-      view.pane.dataset.cols = String(term.cols);
-      view.pane.dataset.rows = String(term.rows);
       view.lastSentSize = lastSize ? { cols: lastSize.cols, rows: lastSize.rows } : null;
       if (!view.parked) fit(view);
       view.pane.dataset.cols = String(term.cols);
@@ -724,21 +713,23 @@ export function terminals(poly, kit) {
     const key = roots.join('\n');
     const outside = info && roots.length && !roots.some(root => info.cwd === root || info.cwd.startsWith(`${root}/`));
     view.warning.hidden = !outside || view.dismissedWorkspace === key;
+    // Its bars are drawn again at each chat event: what reads the same stays in the page, and with it a press under way
+    // (`keepSame`). Dismiss dismisses the workspaces of when it is pressed.
+    view.workspaces = key;
     if (!view.warning.hidden) {
       view.warning.title = `Terminal opened in ${info.cwd}`;
-      view.warning.replaceChildren(make('span', '', "This terminal is outside this chat's workspaces"),
+      keepSame(view.warning, [make('span', '', "This terminal is outside this chat's workspaces"),
         kit.button('Open new terminal', 'btn', () => create()),
-        kit.button('Dismiss', 'btn', () => { view.dismissedWorkspace = key; view.warning.hidden = true; }));
+        kit.button('Dismiss', 'btn', () => { view.dismissedWorkspace = view.workspaces; view.warning.hidden = true; })]);
     }
     if (!exited(view.id)) { view.ended.hidden = true; view.ended.replaceChildren(); return; }
     dropLive(view, false);
-    showEnded(view, `Exited with code ${info.exited}`, true);
-    // Offer "Ask the agent" for a shell that exited with a non-zero status.
-    if (info.exited !== 0) view.ended.insertBefore(kit.button('Ask the agent', 'btn', () => askAgent(`${titleOf(view.id)} exited with code ${info.exited}`, lastLines(view))), view.ended.lastChild);
+    // "Ask the agent" for a shell that exited with a non-zero status.
+    showEnded(view, `Exited with code ${info.exited}`, true, info.exited !== 0
+      ? kit.button('Ask the agent', 'btn', () => askAgent(`${titleOf(view.id)} exited with code ${infos.get(view.id)?.exited}`, lastLines(view))) : null);
   }
-  function showEnded(view, words, restart = false) {
-    view.ended.replaceChildren(make('span', 'wb-term-ended-words', words));
-    if (restart) view.ended.append(kit.button('Restart', 'btn', () => restartShell(view)));
+  function showEnded(view, words, restart = false, ask = null) {
+    keepSame(view.ended, [make('span', 'wb-term-ended-words', words), ask, restart ? kit.button('Restart', 'btn', () => restartShell(view)) : null].filter(Boolean));
     view.ended.hidden = false;
   }
 
@@ -793,11 +784,8 @@ export function terminals(poly, kit) {
   // The shell's last 200 rows, for one that ended.
   const lastLines = view => (view.term ? readRows(view, view.term.buffer.active.length - 200, view.term.buffer.active.length - 1) : '');
   function askAgent(heading, output) {
-    const body = String(output).replace(/\r\n?/g, '\n').split('\n').map(line => line.trimEnd()).join('\n').replace(/^\n+|\n+$/g, '');
-    const kept = body.split('\n').slice(-200).join('\n');
-    const fence = '`'.repeat(Math.max(3, ...(kept.match(/`+/g) || []).map(run => run.length + 1)));
     if (!poly.composer?.insert) { poly.ui.toast('Open the chat to ask its agent'); return; }
-    poly.composer.insert(`${heading}:\n${fence}text\n${kept}\n${fence}\n`);
+    poly.composer.insert(`${heading}:\n${fenced(output, 200)}`);
     poly.composer.focus?.();
   }
 
@@ -920,8 +908,7 @@ export function terminals(poly, kit) {
             leave: () => hideLinkTip(view),
             activate(event) {
               if (!event?.metaKey || (event.button !== undefined && event.button !== 0)) return;
-              Promise.resolve(poly.openThread ? poly.openThread(id) : poly.openChat(id, { reveal: true, focus: true }))
-                .catch(page.fail);
+              poly.openThread(id).catch(page.fail);
             },
           });
         }
@@ -1101,8 +1088,7 @@ export function terminals(poly, kit) {
     if (!event?.metaKey || (event.button !== undefined && event.button !== 0)) return;
     const threadId = polyThreadId(uri);
     if (threadId) {
-      Promise.resolve(poly.openThread ? poly.openThread(threadId) : poly.openChat(threadId, { reveal: true, focus: true }))
-        .catch(page.fail);
+      poly.openThread(threadId).catch(page.fail);
       return;
     }
     const url = safeUrl(uri);
@@ -1133,13 +1119,8 @@ export function terminals(poly, kit) {
       '-', { label: 'Clear', focus: here, run: () => view.term.clear() },
     ]);
   }
-  // Insert the selection as a fenced code block (using a fence longer than any backtick run in it). Nothing reaches an
-  // agent until the user sends the message.
-  function addToMessage(text) {
-    const body = String(text).replace(/\r\n?/g, '\n').split('\n').map(line => line.trimEnd()).join('\n').replace(/^\n+|\n+$/g, '');
-    const fence = '`'.repeat(Math.max(3, ...(body.match(/`+/g) || []).map(run => run.length + 1)));
-    poly.composer?.insert(`${fence}text\n${body}\n${fence}\n`);
-  }
+  // Nothing reaches an agent until the user sends the message.
+  const addToMessage = text => poly.composer?.insert(fenced(text));
   // ⇧⌘L adds the active terminal's selection to the composer; returns false elsewhere. Titled so it appears in
   // Keyboard shortcuts and can be rebound; the context menu reflects the active shortcut.
   poly.commands.register('terminal.add-to-message', { title: 'Add to Message', key: '⇧⌘L', run: () => {
@@ -1176,8 +1157,7 @@ export function terminals(poly, kit) {
   poly.commands.register('terminal.find-prev', { key: '⇧⌘G', run: () => step(-1) });
 
   // ---- Tabs ------------------------------------------------------------------------------------------------------------
-  // One shell per tab (`terminal:{shell id}`). Migrates legacy `terminals.splits.{chat}` pairs on first list by opening
-  // the second shell of each pair in a split pane beside its primary shell after restoring tabs with saved positions.
+  // One shell per tab (`terminal:{shell id}`).
   const tabOf = id => tabs.find(tab => tab.shell === id);
   const titleOf = id => infos.get(id)?.title || 'Terminal';
 
@@ -1326,13 +1306,8 @@ export function terminals(poly, kit) {
     const entries = view ? [...view.records] : [];
     const first = state => entries.find(([, record]) => record.state === state);
     const lead = first('blocked') || first('working') || first('done') || first('error') || first('idle');
-    const engineStatus = !lead && info?.programStatus ? info.programStatus : null;
-    const record = lead?.[1] || (engineStatus ? {
-      state: engineStatus.state,
-      ...(engineStatus.kind ? { kind: engineStatus.kind } : {}),
-      ...(engineStatus.app ? { app: engineStatus.app } : {}),
-      ...(engineStatus.detail ? { msg: engineStatus.detail } : {}),
-    } : null);
+    const engineStatus = lead ? null : info?.programStatus;
+    const record = lead?.[1] || (engineStatus ? { ...engineStatus, msg: engineStatus.detail } : null);
     const words = !record ? '' : record.state === 'blocked' ? WAITING[record.kind] || 'Needs input'
       : record.state === 'working' ? 'Working' : record.state === 'done' ? 'Done' : record.state === 'error' ? 'Failed' : '';
     const said = record?.msg ? record.msg.replace(HIDDEN, '') : '';
@@ -1355,7 +1330,6 @@ export function terminals(poly, kit) {
     const before = tab.look || {};
     const changed = Object.fromEntries(Object.entries(look).filter(([key, value]) => before[key] !== value));
     tab.look = look;
-    tab.title = look.title;
     if (Object.keys(changed).length) poly.tabs.update(tab.id, changed);
   }
   function retitle(id) {
@@ -1382,7 +1356,6 @@ export function terminals(poly, kit) {
       return;
     }
     const { title, tooltip } = lookOf(tab);
-    tab.title = title;
     // ⇧⌘T opens a fresh shell in the same folder (chat's folder, secondary project folder, or custom folder) and returns the new tab id.
     const cwd = infos.get(tab.shell)?.cwd;
     const reopen = () => openShell(cwd && cwd !== poly.state.chat?.cwd ? { folder: cwd } : {}, true).then(shell => (shell ? `terminal:${shell}` : null));
@@ -1465,7 +1438,7 @@ export function terminals(poly, kit) {
     for (const info of list) {
       const known = tabOf(info.id);
       if (known) next.push(known);
-      else if (!holding || waiting?.id === info.id) next.push({ id: `terminal:${info.id}`, shell: info.id, box: null, title: null });
+      else if (!holding || waiting?.id === info.id) next.push({ id: `terminal:${info.id}`, shell: info.id, box: null });
     }
     for (const tab of [...tabs]) if (!next.includes(tab)) takeOut(tab, { forgetPlace: true });
     tabs = next;
@@ -1476,27 +1449,13 @@ export function terminals(poly, kit) {
       if (!info || (info.exited !== null && info.exited !== undefined)) dropView(id);
     }
     if (waiting) openWhenListed = null;
-    // A tab without a kept place opened before one with a kept place would have the frame drop that place as a closed
-    // shell's (core.js `openTab`): a saved pair's second shell opens last.
-    const paired = pairs.get(chatId) || {};
-    pairs.delete(chatId);
-    const second = tab => !poly.tabs.has(tab.id) && infos.has(paired[tab.shell]?.of) && paired[tab.shell].of !== tab.shell;
-    for (const tab of [...tabs.filter(tab => !second(tab)), ...tabs.filter(second)]) {
-      if (waiting && tab.shell === waiting.id) show(tab, { front: true, pane: waiting.pane, beside: waiting.beside });
-      else if (second(tab)) show(tab, { beside: { tab: `terminal:${paired[tab.shell].of}`, side: paired[tab.shell].direction === 'down' ? 'down' : 'right' } });
-      else show(tab);
-    }
+    for (const tab of tabs) show(tab, waiting && tab.shell === waiting.id ? { front: true, pane: waiting.pane, beside: waiting.beside } : {});
     for (const view of views.values()) showState(view);
     if (waiting?.focus) focusView(viewFor(waiting.id));
   }
   function list() {
     const id = chatId;
     if (!id) return Promise.resolve();
-    const kept = poly.store.get(`terminals.splits.${id}`, null);
-    if (kept) {
-      poly.store.set(`terminals.splits.${id}`, undefined);
-      if (typeof kept === 'object' && !Array.isArray(kept)) pairs.set(id, kept);
-    }
     const reading = poly.get(`/api/chats/${enc(id)}/terminals`).then(
       shells => { if (id === chatId) reconcile(shells); },
       error => { if (id === chatId) page.fail(error); },
@@ -1542,15 +1501,13 @@ export function terminals(poly, kit) {
     reconcile([]);
   });
   // A chat the list says has no shell (its summary's `terminals`, the engine's count of its shells and of the tabs it keeps
-  // from before a restart, `engine.ts` `shellsOf`), on a machine reached and with no pair kept to bring over (`list`), is
-  // not read on its way to the screen: its reading is an empty list. A chat not in the list (a side chat) is read. A shell
+  // from before a restart, `engine.ts` `shellsOf`), on a machine reached, is not read on its way to the screen: its reading is an empty list. A chat not in the list (a side chat) is read. A shell
   // opened there since by another window comes with its `terminals` event (above), or, where that came before the chat
   // did, with the summary counting it (`quiet`, the chat not read).
   let quiet = null;
   function shellless(id) {
     const summary = page.chatSummary(id);
     if (!summary || summary.terminals > 0 || !poly.state.connected) return false;
-    if (poly.store.get(`terminals.splits.${id}`, null)) return false;
     // One with a shell this page keeps parked or is opening is read, whatever a summary not yet come says.
     if ((opening.get(id) || 0) > 0 || [...parked.values()].some(view => view.chatId === id)) return false;
     const machine = page.projectById(summary.project)?.connection;
@@ -1593,7 +1550,7 @@ export function terminals(poly, kit) {
   // created, then adopts the live shell once ready (`adopt`). If creation fails or the user navigates away, release the
   // placeholder (`release`).
   function hold(words, where) {
-    const tab = { id: `terminal:new:${poly.state.project?.id || ''}`, shell: null, box: make('div', 'wb-term'), title: 'Terminal' };
+    const tab = { id: `terminal:new:${poly.state.project?.id || ''}`, shell: null, box: make('div', 'wb-term') };
     tab.box.append(make('p', 'wb-held', words));
     show(tab, { front: true, ...where });
     return tab;

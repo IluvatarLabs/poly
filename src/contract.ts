@@ -111,7 +111,6 @@ export interface Engine {
   forkConflictedConversation(chatId: string): Promise<ChatSummary>;
   /** `agent`: the side chat's agent; when absent, uses the chat's own agent (its CLI's own fork); when different, starts a new session with the switch handoff note. */
   createSideConversation(chatId: string, agent?: Agent): Promise<ChatSummary>;
-  closeSideConversation(chatId: string): Promise<void>;
   /** Promotes a side chat into a standalone main chat in the same project, preserving its conversation and working folder. */
   promoteSideChat(chatId: string): Promise<ChatSummary>;
 }
@@ -274,8 +273,6 @@ export interface ChatSitrep extends SitrepStatus {
   gated: boolean;
   sessions: { agent: Agent; session: string; url: string | null; trace: SitrepTrace | null }[];
 }
-/** Each agent's latest plan-usage reading in this run. */
-export interface UsageReadings { [agent: string]: { reading: PlanUsage; connection?: string } }
 export interface ChatSummary {
   /** How many shells the chat holds: a chat with terminals and no message stays listed. */
   terminals?: number;
@@ -287,8 +284,8 @@ export interface ChatSummary {
   remote?: { on: boolean; url: string | null; state: string | null } | null;
   /** Size of a Poly chat's log in bytes for History (`historyChats` only). */
   size?: number;
-  /** The chat a fork was made from, and its title at fork time. */
-  forkedFrom?: { chat: string; title: string; forked: boolean } | null;
+  /** The chat a fork was made from, by its current title, while that chat exists (`engine.ts` `forkedFromOf`). */
+  forkedFrom?: { chat: string; title: string } | null;
 }
 export interface ChatCheckout {
   /** The Git working tree the chat works in: its top folder (omitted when it is the project's own), its display name, and whether it is the main checkout. */
@@ -380,8 +377,6 @@ export interface Engine {
   undoRewind(chatId: string, rewind: string): Promise<void>;
   /** Toggles automatic Continue when the usage limit window resets. */
   continueAtReset(chatId: string, on: boolean): ChatState;
-  /** Each agent's latest plan-usage reading. */
-  usageReadings(): UsageReadings;
   /** SITREP's connection state, and a chat's sessions in it. */
   sitrep(): Promise<SitrepStatus>;
   chatSitrep(chatId: string): Promise<ChatSitrep>;
@@ -669,8 +664,8 @@ export type RecordBody =
       during?: string;
       agent: Agent | null; text: string; steer?: true; partial?: true; questions?: ReplyQuestion[];
       displayOnly?: true;
-      /** A `displayOnly` notice of a background sub-agent's end, as Claude Code's terminal shows it ("Agent \"…\" finished
-       *  · 15s"; `src/claude.ts`, `ends`): over the turn it leads, else in its place, never folded. */
+      /** A `displayOnly` notice Claude Code's terminal shows: a background sub-agent's end ("Agent \"…\" finished · 15s";
+       *  `src/claude.ts`, `ends`) or Fast mode not serving (`fastTold`): over the turn it leads, else in its place, never folded. */
       agentEnd?: true;
       /** A `displayOnly` notice that a provider's key was refused and its next key put in its place (`src/engine.ts`
        *  `keyRefused`): drawn as one line in the style of a switch's, and in no note an agent is given. `continued`: the same
@@ -862,18 +857,21 @@ export interface ProjectAppearance { icon: 'folder' | 'code' | 'terminal' | 'glo
 export interface Project { appearance?: ProjectAppearance; updatedAt?: string }
 export interface Worktree { owner?: string }
 /** `agent`: the fork's agent when different from the reply's; starts a new session with the switch note at its first turn. */
-export interface BranchChatInput { turn?: string; worktree?: boolean; agent?: Agent }
-/** `native`: whether the reply's own agent CLI can fork there (a recorded fork point); every completed reply is listed. */
-export interface BranchPoint { turn: string; text: string; agent: string; native: boolean }
+/** The fork ends with `turn` (default the last completed), or at `message`: with a reply, before the user's, which comes back (`ForkedChat.prompt`). */
+export interface BranchChatInput { turn?: string; message?: string; worktree?: boolean; agent?: Agent }
+/** `prompt`: the user's message the fork was made at, for the new chat's box; nothing is sent. */
+export type ForkedChat = ChatSummary & { prompt?: { text: string; images: string[]; imageNames: string[] } };
+/** A completed turn: `text`, the message that started it. */
+export interface BranchPoint { turn: string; text: string; at: string; agent: string }
 export interface Engine {
   keepRemoteStandalone(machine: string, project: Project): void;
   projectAppearance(id: string, value: ProjectAppearance): Project;
-  moveChatProject(chatId: string, target: string | null, options?: string[] | { folders?: string[]; mode?: 'keep-folder' | 'switch-folder' }): Promise<{ chat?: ChatSummary; folders?: string[] }>;
+  moveChatProject(chatId: string, target: string | null, options?: { folders?: string[]; mode?: 'keep-folder' | 'switch-folder' }): Promise<{ chat?: ChatSummary; folders?: string[] }>;
   createStandaloneChat(): ChatSummary;
   /** `draft`: the reference to the saved copy, for the new chat's message box; nothing is sent. */
   continueChat(chatId: string, input: BranchChatInput): Promise<ChatSummary & { draft: string; reference: string; agent: Agent }>;
   branchPoints(chatId: string): BranchPoint[];
-  forkChat(chatId: string, input: BranchChatInput): Promise<ChatSummary>;
+  forkChat(chatId: string, input: BranchChatInput): Promise<ForkedChat>;
   projectEnvironments(id: string, key?: string): Promise<ReturnType<typeof import('./final-projects/environments.ts').listEnvironments>>;
   /** Makes a new project's folder (and missing parents); with `gitInit`, `git init` in it. Answers a warning, or null. */
   createProjectFolder(folder: string, options?: { gitInit?: boolean }): Promise<string | null>;
@@ -887,8 +885,6 @@ export interface CompareMeta {
   peers: string[];
   label?: string;
   baseCommit?: string | null;
-  /** Git tree SHA captured after `carry: true` worktree creation so status diffs ignore unchanged carried edits. */
-  carryTree?: string | null;
 }
 export interface CompareImageInput {
   name?: string;
@@ -898,28 +894,28 @@ export interface CompareImageInput {
   chatId?: string;
   file?: string;
 }
+/** One agent of a comparison, on its Settings › Agents defaults: its permissions are its CLI's own (`worktree` mode) or
+ * read-only (`shared`). */
 export interface CompareTarget {
   agent: Agent;
   model?: string | null;
   effort?: string | null;
-  access?: Access;
-  approval?: Approval;
-  speed?: string | null;
-  plan?: boolean;
   /** An ACP agent's other picks, its mode and effort among them (`Selection.options`); `null` clears an inherited pick. */
   options?: Record<string, string | null>;
   label?: string;
 }
+/** Where `sourceChatId`'s comparison starts: `turn`, that completed reply; `before`, the last completed reply before that
+ * turn (none: fresh chats); neither, the latest completed reply (none: fresh chats). */
 export interface CompareCreateInput {
   projectId?: string;
   sourceChatId?: string | null;
   turn?: string | null;
+  before?: string | null;
   targets: CompareTarget[];
   mode: CompareMode;
   prompt?: string;
   images?: CompareImageInput[];
   branch?: string;
-  carry?: boolean;
   setup?: string;
 }
 export interface CompareCreateResult {
@@ -1140,7 +1136,6 @@ export interface Connection { color?: string | null }
 export interface Engine {
   setConnectionColor(id: string, color: string | null): ConnectionStatus;
   chatLocations(chatId: string): { folder: string; conversation: string; link: string };
-  historyResumeCommand(session: { agent: HistoryAgent; id: string; folder: string }): { command: string };
 }
 export interface EndedSubagent { id: string; agent: Agent; name: string; state: 'done' | 'failed' | 'stopped' }
 /**
@@ -1373,14 +1368,12 @@ export interface ProjectFolder { path: string; name: string; available: boolean;
 export const GLOBAL_HARNESS_SETTINGS_KEYS = [
   'order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents', 'atLimit',
 ] as const;
-export type GlobalHarnessSettingKey = (typeof GLOBAL_HARNESS_SETTINGS_KEYS)[number];
 
 /** Other shared settings may still be overridden on one machine. Global harness settings may not. */
 export const SHARED_SETTINGS_KEYS = [
   'tags', ...GLOBAL_HARNESS_SETTINGS_KEYS,
   'autoDeleteWorktrees', 'worktreesToKeep', 'upstreamRefresh', 'forcePush', 'deleteAgentHistory',
 ] as const;
-export type SharedSettingKey = (typeof SHARED_SETTINGS_KEYS)[number];
 
 /**
  * User settings persisted in `settings.json`. `GLOBAL_HARNESS_SETTINGS_KEYS` always copy from the primary Mac.
@@ -1933,15 +1926,12 @@ export interface CuaCodexPolicy {
 export interface CuaPresetStatus {
   id: CuaPresetId;
   name: string;
-  target: 'browser' | 'desktop';
   kind: 'cli' | 'mcp';
   /** True for CLI presets that offer per-agent native skill toggles (e.g. `noca agent-skill`). */
   skillAgents?: boolean;
   /** Restricts the preset to specific Node platforms (e.g. `['darwin']`); omitted means cross-platform. */
   platforms?: string[];
   description: string;
-  tokenNote: string;
-  recommended?: boolean;
   ready: boolean;
   installed: boolean;
   installCommand: string | null;
@@ -2029,11 +2019,6 @@ export interface CommandsAnswer { commands: AgentCommand[]; note: string | null 
 export interface Editor { name: string; app: string;
   /** Target kind (`editor` or `terminal`); a terminal app opens a file's folder. Absent: `editor`. */
   kind?: 'editor' | 'terminal' }
-/**
- * What `/api/files/all` and `/api/files/find` add for each other folder of the chat's project: `others`, each
- * folder's own answer, as the chat's folder's is (`paths`, or `matches`), with its path and name.
- */
-export interface OtherFolders<T> { others: ({ folder: string; name: string } & T)[] }
 
 // ---- Other machines -------------------------------------------------------------------------------------------------
 
@@ -2083,9 +2068,10 @@ export interface Remotes {
   settings(fields: SettingsPatch): Promise<string[]>;
   /**
    * Carries one request to the machine's engine as one line and resolves with its answer. Refused with
-   * `unavailable`, "{name} is not connected.", while it is not Connected; `not-found` for no such connection.
+   * `unavailable`, "{name} is not connected.", while it is not Connected, or with `waits` once a link that just dropped
+   * is not back within a minute; `not-found` for no such connection.
    */
-  request(id: string, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string; remoteClient?: boolean }): Promise<RelayReply>;
+  request(id: string, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string; remoteClient?: boolean; waits?: boolean }): Promise<RelayReply>;
   /** The connection whose machine holds a chat, terminal, or compare group, learned from what each machine's engine answered or sent; null for the local machine. */
   machineOf(ref: { chat?: string; terminal?: string; group?: string }): string | null;
   /** The chat id owning a known remote terminal (`''` for host-level terminals, null if unknown). */
@@ -2465,8 +2451,6 @@ export interface Engine {
   gitContents(folder: WorkFolder, query: { path: string; oldPath?: string; source: GitPatchSource; ref?: string }): Promise<GitContents>;
   /** Stages, unstages, or reverts a single hunk using `git apply`. */
   gitHunk(folder: WorkFolder, input: HunkInput): Promise<void>;
-  /** Returns comments on the folder's branch's pull request. */
-  prComments(folder: WorkFolder): Promise<{ comments: PrComment[] }>;
   /** Lists repositories accessible to the user's `gh` account for Clone Repository. */
   listGithubRepos(limit?: number): Promise<GithubRepository[]>;
   /** Clones a GitHub repository or Git URL into `destination` and adds it as a project. */
@@ -2505,8 +2489,6 @@ export interface Engine {
   revokeRemoteAccessDevice(id: string): Promise<RemoteAccessStatus>;
   /** Revokes all paired devices, push subscriptions, and SSE streams. */
   revokeAllRemoteAccessDevices(): Promise<RemoteAccessStatus>;
-  /** Current Web Push VAPID public key (null when Phone Push is disabled). */
-  pushVapidKey(): { enabled: boolean; publicKey: string | null };
   /** Registers a Web Push subscription for the calling device. */
   pushSubscribe(input: { endpoint: string; keys: { p256dh: string; auth: string } }, deviceId?: string | null): { ok: true; subscribed: boolean };
   /** Removes a Web Push subscription (or all for the calling device when `endpoint` is omitted). */

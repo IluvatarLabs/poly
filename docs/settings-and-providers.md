@@ -11,7 +11,7 @@ Open Settings anytime with `⌘,` (**Poly › Settings…**). Use the search fie
 | **Set Up** | **General** | Send shortcut, follow-up behavior, side chat placement, **Split opens**, plain text composer, file openers & auto save, storage inspection, scheduled tasks, Computer & Browser Use, optional local session-trace viewer (SITREP), Mac app preferences & updates |
 | **Set Up** | **Voice** | Microphone, Auto/Hold/Toggle shortcut, local Metal GPU speech models (`transcribe-cpp` GGUF + Silero VAD), Apple Speech fallback, BYOK cloud STT & custom commands, filler stripping, personal dictionary, active project context, opt-in AI cleanup (Claude/Codex/Cloud/custom), and inline **Test dictation** |
 | **Set Up** | **Extensions** | **MCP servers**, **Plugins**, **Customize** (skills, commands, sub-agents, hooks, instructions), and **Prompts** |
-| **Interface** | **Appearance** | 88 light/dark themes, contrast & custom colors, **Mark agents by** (*Logo* or *Color*), chat style & width, Sidebar (Pinned style/grouping/order, tags, worktree line), status bar items, fonts, CSS snippets, and notifications |
+| **Interface** | **Appearance** | 88 light/dark themes, contrast & custom colors, **Mark agents by** (*Logo*, *Color*, *Tag* or *None*), chat style & width, Sidebar (Pinned style/grouping/order, tags, worktree line), status bar items, fonts, CSS snippets, and notifications |
 | **Interface** | **Keyboard Shortcuts** | Categorized shortcut list, search by name or keys, live Shortcut Recorder with **Press** and **Long press** (hold) triggers, conflict reassignment, and per-command or global reset |
 | **Workflows** | **Git & Worktrees** | `/review` delivery, PR draft/merge defaults, diff settings, branch prefix, worktree root, auto-cleanup, and managed worktrees |
 | **Workflows** | **Terminal** | Default shell, terminal placement, font, cursor, scrollback, Option as Meta, Copy on select, and OSC 52 clipboard |
@@ -42,10 +42,10 @@ Poly uses the same agent defaults, model visibility, custom agents and takeover 
 - **Per-agent controls:**
   - **Program (`Change…`):** override the binary path if a CLI is installed outside your login shell's `PATH`, or revert with **Use the one found**.
   - **Show in the model menu / `Manage models…`:** hide whole agents or untick individual models you do not use. For OpenCode 2.x the same action also changes OpenCode’s own configuration on the selected machine.
-  - **Default model & effort:** fallback model and effort used for new chats, switches, and takeovers.
-  - **Sub-agent default:** set native default model and effort for Claude Code and Codex sub-agents.
+  - **Default model & effort:** model and effort used for new chats, switches, and takeovers; an effort can be set while the model stays the CLI's default. A new chat takes the model and effort **New chats start with** names, else these.
+  - **Sub-agent model & effort:** set native default model and effort for Claude Code and Codex sub-agents.
   - **Configuration (`Edit config`):** open the CLI's own config file in Poly (or reveal it in Finder).
-- **Delete agent history when a chat is deleted:** off by default. When enabled, deleting a chat in Poly also removes its Claude Code, Codex, and Antigravity CLI sessions through each CLI's own mechanism.
+- **Delete agent history with chats:** off by default. When enabled, deleting a chat in Poly also removes its Claude Code, Codex, and Antigravity CLI sessions through each CLI's own mechanism.
 
 ## Third-party providers & multiple API keys
 
@@ -105,7 +105,7 @@ Open **Settings › Extensions** to manage each CLI's native extensions across *
 
 ## Appearance, notifications, and Mac app preferences
 
-- **Themes, sidebar & colors (`Settings › Appearance`):** pick **System**, **Light**, or **Dark** mode across **88 built-in themes** (32 light, 56 dark), toggle **Increase contrast** or **Translucent sidebar**, open **Colors › Customize…** to override accent, background, text, and contrast per mode, choose **Mark agents by** (*Logo* or *Color*), configure **Sidebar tags** (*Off*, *Compact*, or *Full*) and **Show tag bar**, adjust **Reduce motion**, and customize **UI font**, **Content font**, **Code font**, and font sizes in half-pixel steps: **UI font size**, **Chat font size** (the conversation's text alone; the UI font size's until set) and **Code font size**.
+- **Themes, sidebar & colors (`Settings › Appearance`):** pick **System**, **Light**, or **Dark** mode across **88 built-in themes** (32 light, 56 dark), toggle **Increase contrast** or **Translucent sidebar**, open **Colors › Customize…** to override accent, background, text, and contrast per mode, choose **Mark agents by** (*Logo*, *Color*, *Tag* or *None*), configure **Sidebar tags** (*Off*, *Compact*, or *Full*) and **Show tag bar**, adjust **Reduce motion**, and customize **UI font**, **Content font**, **Code font**, and font sizes in half-pixel steps: **UI font size**, **Chat font size** (the conversation's text alone; the UI font size's until set) and **Code font size**.
 - **Notifications (`Settings › Appearance › Notifications`):** check macOS notification permission, choose when turn-finished alerts fire (**When a turn ends**: *Never*, *When Poly is not in front*, *Always*), toggle **Permission notifications** and **Question notifications**, and pick or test a built-in or custom notification sound (Mac app).
 - **Mac app & General preferences (`Settings › General`):**
   - **Split opens:** choose what a pane's **Split** button opens by default (*New terminal* unless changed, or *New chat*, *New side chat*, *New browser tab*, *New file*, *Open file…*, or *Show the menu*).
@@ -116,7 +116,7 @@ Open **Settings › Extensions** to manage each CLI's native extensions across *
   - **Launch at login:** automatically start Poly when you sign in to macOS (native macOS Login Items).
   - **Dock icon:** *Poly*, *Light*, or *Dark*.
   - **Search from anywhere with ⌥K:** opt-in global macOS hotkey to open Poly's Command Menu from any app.
-  - **Keep the Mac awake while an agent works:** uses macOS `caffeinate` while turns are running.
+  - **Keep Mac awake while agents work:** uses macOS `caffeinate` while turns are running.
   - **Update automatically:** Sparkle 2 background downloads; once ready, click **Restart to Update** in the status bar, **Poly** menu, or menu bar to install immediately, or let it install when you quit (release builds).
   - **Storage (`Inspect…`):** inspect disk usage across chats, archives, worktrees, and caches.
   - **SITREP (optional local session-trace viewer):** configure the URL of a local SITREP session-trace viewer server if you run one, enabling one-click links to open chat traces in your browser.

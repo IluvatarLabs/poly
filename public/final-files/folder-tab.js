@@ -5,50 +5,22 @@
 // upload, contextual selection footer bar, full CRUD context menus, and per-tab zoom (`⌃=` / `⌃-` / `⌃0`).
 import { shell } from '../core.js';
 import { fileIcon } from '../files.js';
+import { copyText } from '../projects.js';
 import {
-  ANY_IMAGE, DEFAULT_ORDER, FILTER_DEBOUNCE_MS, RASTER_IMAGE, SORT_COLS, SORT_LABELS, SVG_IMAGE,
+  ANY_IMAGE, DEFAULT_ORDER, FILTER_DEBOUNCE_MS, SORT_COLS, SORT_LABELS,
   VIEW_PREF_KEY, ZOOM_MAX, ZOOM_MIN, ZOOM_STEP, createThumbLoader, crumbParts, folderTitle,
   formatDate, formatSize, joinAbs, kindLabel, parentFolder, readViewPrefs, resolveDots,
-  sortOrderDetail, svgDataUrl, trimPath,
+  sortOrderDetail, trimPath, zoomText,
 } from './folder-helpers.js';
 
-export { folderTitle, svgDataUrl };
-
 export function createFolderTab({
-  poly,
-  kit,
-  scope = null,
-  scopeOf = null,
-  path: initialPath,
-  isRemote = false,
-  hostName = null,
-  canOpenTerminal = true,
-  projectRoots = () => [],
-  onNavigate,
-  onNotDirectory = null,
-  openFile,
-  previewFile = null,
-  closePreview = null,
-  canPromote = () => true,
-  fileMenu,
-  folderMenu,
-  revealInFinder,
-  openTerminal,
-  createEntry = null,
-  renameEntry = null,
-  trashEntries = null,
-  duplicateEntry = null,
-  copyEntry = null,
-  pasteInto = null,
-  hasCopied = () => false,
-  downloadEntries = null,
-  uploadFiles = null,
-  attachToChat = null,
+  poly, kit, scopeOf: currentScope, path: initialPath, hostName, canOpenTerminal, projectRoots,
+  onNavigate, onNotDirectory, openFile, previewFile, closePreview, canPromote, entryMenu, revealInFinder, openTerminal,
+  createEntry, renameEntry, trashEntries, duplicateEntry, copyEntry, pasteInto, hasCopied, downloadEntries, uploadFiles, attachToChat,
 }) {
   const { make, button, iconButton } = kit;
-  const currentScope = () => (typeof scopeOf === 'function' ? scopeOf() : scope);
+  const isRemote = Boolean(hostName);
   const isRemoteSession = () => poly.state.remoteSession?.remote === true;
-  const copyText = text => navigator.clipboard.writeText(text).then(() => poly.ui.toast('Copied'), shell.fail);
 
   function confinementRoot(absPath) {
     const clean = trimPath(absPath);
@@ -235,8 +207,8 @@ export function createFolderTab({
   const viewSeg = make('div', 'segmented wb-doc-seg');
   viewSeg.setAttribute('role', 'group');
   viewSeg.setAttribute('aria-label', 'Folder view');
-  const listBtn = button('List', '', () => setMode('list', true));
-  const gridBtn = button('Grid', '', () => setMode('grid', true));
+  const listBtn = button('List', '', () => setMode('list'));
+  const gridBtn = button('Grid', '', () => setMode('grid'));
   viewSeg.append(listBtn, gridBtn);
 
   const newBtn = button(null, 'btn wb-head-btn wb-folder-new-btn', event => openNewMenu(event.currentTarget));
@@ -404,46 +376,25 @@ export function createFolderTab({
   // ---- Server-side filter debounce ------------------------------------------------------------------------------------
   function scheduleFilter() {
     clearTimeout(filterTimer);
-    const next = filterField.value.trim();
-    if (!next) {
-      if (serverQuery) {
-        serverQuery = '';
-        load(0);
-      }
-      return;
-    }
-    filterTimer = setTimeout(() => {
-      filterTimer = null;
-      if (next !== serverQuery) {
-        serverQuery = next;
-        load(0);
-      }
-    }, FILTER_DEBOUNCE_MS);
+    if (filterField.value.trim()) filterTimer = setTimeout(flushFilterNow, FILTER_DEBOUNCE_MS); else flushFilterNow();
   }
 
   function flushFilterNow() {
     clearTimeout(filterTimer);
-    filterTimer = null;
     const next = filterField.value.trim();
-    if (next !== serverQuery) {
-      serverQuery = next;
-      load(0);
-    }
+    if (next === serverQuery) return;
+    serverQuery = next;
+    load(0);
   }
 
   function clearFilter(keepFocus = false) {
-    clearTimeout(filterTimer);
-    filterTimer = null;
     filterField.value = '';
-    const hadQuery = Boolean(serverQuery);
-    serverQuery = '';
-    if (hadQuery) load(0);
+    flushFilterNow();
     if (keepFocus) filterField.focus();
   }
 
   // ---- Sorting & View preferences -------------------------------------------------------------------------------------
   function setSort(col) {
-    if (!SORT_COLS.includes(col)) return;
     if (prefs.sort === col) {
       prefs.order = prefs.order === 'asc' ? 'desc' : 'asc';
     } else {
@@ -466,7 +417,7 @@ export function createFolderTab({
       { label: 'New folder…', mark: kit.icon('folder'), run: () => promptNew('folder', currentPath) },
       { label: 'New file…', mark: kit.icon('file-plus'), run: () => promptNew('file', currentPath) },
     ];
-    if (!isRemoteSession() && uploadFiles) {
+    if (!isRemoteSession()) {
       items.push('-', { label: 'Upload files…', mark: kit.icon('upload'), run: () => triggerUpload() });
     }
     poly.ui.menu(anchor, items);
@@ -497,7 +448,7 @@ export function createFolderTab({
     if (canOpenTerminal) {
       items.push({ label: 'Open terminal here', run: () => openTerminal(currentPath) });
     }
-    if (!isRemoteSession() && hasCopied?.() && pasteInto) {
+    if (!isRemoteSession() && hasCopied()) {
       items.push('-', { label: 'Paste into folder', key: '⌘V', run: () => doPaste(currentPath) });
     }
     poly.ui.menu(anchor, items);
@@ -510,9 +461,9 @@ export function createFolderTab({
     const items = [
       { label: 'New folder…', run: () => promptNew('folder', currentPath) },
       { label: 'New file…', run: () => promptNew('file', currentPath) },
-      ...(!isRemoteSession() && uploadFiles ? [{ label: 'Upload files…', run: () => triggerUpload() }] : []),
+      ...(!isRemoteSession() ? [{ label: 'Upload files…', run: () => triggerUpload() }] : []),
       '-',
-      ...(!isRemoteSession() && hasCopied?.() && pasteInto ? [{ label: 'Paste', key: '⌘V', run: () => doPaste(currentPath) }] : []),
+      ...(!isRemoteSession() && hasCopied() ? [{ label: 'Paste', key: '⌘V', run: () => doPaste(currentPath) }] : []),
       { label: 'Refresh', run: () => load(0) },
       '-',
       ...(canOpenTerminal ? [{ label: 'Open terminal here', run: () => openTerminal(currentPath) }] : []),
@@ -523,10 +474,9 @@ export function createFolderTab({
   }
 
   // ---- CRUD dialogs & actions -----------------------------------------------------------------------------------------
-  async function promptName({ title, initial = '', placeholder = '' }) {
-    const raw = await poly.ui.prompt({ title, value: initial, placeholder });
-    if (raw === null || raw === undefined) return null;
-    const value = String(raw).trim();
+  async function promptName(asked) {
+    const value = await poly.ui.prompt(asked);
+    if (value === null) return null;
     if (!value) {
       poly.ui.toast('Enter a name.');
       return null;
@@ -539,7 +489,6 @@ export function createFolderTab({
   }
 
   async function promptNew(kind, targetDir = currentPath) {
-    if (!createEntry) return;
     const name = await promptName({
       title: kind === 'folder' ? 'New folder' : 'New file',
       placeholder: kind === 'folder' ? 'Folder name' : 'File name',
@@ -549,28 +498,28 @@ export function createFolderTab({
     try {
       const created = await createEntry(kind, targetDir, name);
       if (trimPath(targetDir) === currentPath) {
-        pendingSelectPath = created?.absPath || joinAbs(currentPath, name);
+        pendingSelectPath = created.absPath;
         await load(0);
       }
-      if (kind === 'file' && created?.absPath) openFile(created.absPath, { preview: false });
+      if (kind === 'file') openFile(created.absPath);
     } catch (error) {
       shell.fail(error);
     }
   }
 
   async function promptRename(entry) {
-    if (!renameEntry || !entry) return;
+    const dot = entry.kind === 'directory' ? 0 : entry.name.lastIndexOf('.');
     const nextName = await promptName({
       title: `Rename “${entry.name}”`,
-      initial: entry.name,
+      value: entry.name,
       placeholder: 'New name',
       submit: 'Rename',
-      selectStem: entry.kind !== 'directory',
+      ...(dot > 0 ? { stem: dot } : {}),
     });
     if (!nextName || nextName === entry.name) return;
     try {
       const renamed = await renameEntry(entry.absPath, nextName);
-      pendingSelectPath = renamed?.absPath || joinAbs(parentFolder(entry.absPath) || currentPath, nextName);
+      pendingSelectPath = renamed.absPath;
       await load(0);
     } catch (error) {
       shell.fail(error);
@@ -578,7 +527,6 @@ export function createFolderTab({
   }
 
   async function handleTrash(list) {
-    if (!trashEntries || !list?.length) return;
     const trashed = await trashEntries(list);
     if (trashed > 0) {
       clearSelection();
@@ -587,7 +535,6 @@ export function createFolderTab({
   }
 
   async function handleDuplicate(entry) {
-    if (!duplicateEntry || !entry) return;
     try {
       await duplicateEntry(entry.absPath);
       await load(0);
@@ -597,7 +544,7 @@ export function createFolderTab({
   }
 
   async function doPaste(targetDir = currentPath) {
-    if (isRemoteSession() || !pasteInto || !hasCopied?.()) return;
+    if (isRemoteSession() || !hasCopied()) return;
     try {
       await pasteInto(targetDir);
       if (trimPath(targetDir) === currentPath) await load(0);
@@ -607,14 +554,14 @@ export function createFolderTab({
   }
 
   async function triggerUpload() {
-    if (isRemoteSession() || !uploadFiles) return;
-    if (!poly.app?.native || typeof poly.app.pickFiles !== 'function') {
+    if (isRemoteSession()) return;
+    if (!poly.app.native) {
       poly.ui.toast('Upload files is available in the Poly Mac app');
       return;
     }
     try {
       const paths = await poly.app.pickFiles();
-      if (!paths?.length) return;
+      if (!paths.length) return;
       await uploadFiles(currentPath, paths);
       await load(0);
     } catch (error) {
@@ -636,9 +583,8 @@ export function createFolderTab({
     gridBtn.setAttribute('aria-pressed', String(activeMode === 'grid'));
   }
 
-  function setMode(next, explicit = false) {
-    if (explicit) userMode = next;
-    activeMode = next;
+  function setMode(next) {
+    userMode = activeMode = next;
     syncModeButtons();
     renderBody();
   }
@@ -653,23 +599,11 @@ export function createFolderTab({
 
   function applyZoom() {
     drawZoom();
-    if (zoomPct === 100) {
-      body.classList.remove('wb-doc-zoomed');
-      for (const prop of ['--doc-zoom', '--text-sm', '--text-base']) body.style.removeProperty(prop);
-      return;
-    }
-    const scale = zoomPct / 100;
-    const rootStyle = getComputedStyle(document.documentElement);
-    const baseSm = parseFloat(rootStyle.getPropertyValue('--text-sm')) || 13;
-    const baseText = parseFloat(rootStyle.getPropertyValue('--text-base')) || 14;
-    body.classList.add('wb-doc-zoomed');
-    body.style.setProperty('--doc-zoom', String(scale));
-    body.style.setProperty('--text-sm', `${+(baseSm * scale).toFixed(2)}px`);
-    body.style.setProperty('--text-base', `${+(baseText * scale).toFixed(2)}px`);
+    zoomText(body, zoomPct, ['--text-sm', '--text-base']);
   }
 
   function setZoom(pct) {
-    zoomPct = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(pct)));
+    zoomPct = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, pct));
     applyZoom();
   }
 
@@ -779,37 +713,27 @@ export function createFolderTab({
     syncSelectionDOM();
   }
 
+  const items = () => [...(activeList || activeGrid)?.children || []];
   function scrollItemIntoView(absPath) {
-    const container = activeList || activeGrid;
-    if (!container) return;
-    for (const node of container.children) {
-      if (node.dataset?.path === absPath) {
-        node.scrollIntoView({ block: 'nearest' });
-        break;
-      }
-    }
+    items().find(node => node.dataset.path === absPath)?.scrollIntoView({ block: 'nearest' });
+  }
+
+  function markItem(node) {
+    const selected = selectedPaths.has(node.dataset.path);
+    node.classList.toggle('is-selected', selected);
+    node.classList.toggle('is-focused', node.dataset.path === focusPath);
+    node.setAttribute('aria-selected', String(selected));
   }
 
   function syncSelectionDOM() {
-    const container = activeList || activeGrid;
-    if (container) {
-      for (const node of container.children) {
-        const p = node.dataset?.path;
-        if (!p) continue;
-        const sel = selectedPaths.has(p);
-        const foc = p === focusPath;
-        node.classList.toggle('is-selected', sel);
-        node.classList.toggle('is-focused', foc);
-        node.setAttribute('aria-selected', String(sel));
-      }
-    }
+    items().forEach(markItem);
     renderFooter();
   }
 
   function triggerQuickPreview(entry, { toggle = false } = {}) {
-    if (!entry || entry.kind === 'directory' || !previewFile) return;
+    if (entry.kind === 'directory') return;
     if (toggle && quickPreviewActive && lastPreviewedPath === entry.absPath) {
-      if (previewTabId) closePreview?.(previewTabId);
+      if (previewTabId) closePreview(previewTabId);
       quickPreviewActive = false;
       lastPreviewedPath = null;
       previewTabId = null;
@@ -828,7 +752,6 @@ export function createFolderTab({
   }
 
   function activateOpen(entry) {
-    if (!entry) return;
     if (entry.kind === 'directory') {
       go(entry.absPath);
       return;
@@ -847,25 +770,8 @@ export function createFolderTab({
       selectSingle(entry.absPath);
     }
     if (quickPreviewActive && selectedPaths.size === 1 && entry.kind !== 'directory') {
-      triggerQuickPreview(entry, { toggle: false });
+      triggerQuickPreview(entry);
     }
-  }
-
-  function onItemDoubleClick(event, entry) {
-    event.stopPropagation();
-    activateOpen(entry);
-  }
-
-  function menuHelpers() {
-    return {
-      promptNew: (kind, dir) => promptNew(kind, dir),
-      promptRename: item => promptRename(item),
-      trash: list => handleTrash(list),
-      duplicate: item => handleDuplicate(item),
-      paste: dir => doPaste(dir),
-      preview: item => triggerQuickPreview(item, { toggle: false }),
-      openDir: dirPath => go(dirPath),
-    };
   }
 
   function onEntryMenu(event, entry) {
@@ -878,19 +784,18 @@ export function createFolderTab({
     if (chosen.length > 1) {
       const paths = chosen.map(item => item.absPath);
       const items = [
-        ...(attachToChat ? [{ label: `Attach ${chosen.length} items to chat`, run: () => attachToChat(paths) }] : []),
-        ...(isRemote && !isRemoteSession() && downloadEntries ? [{ label: `Download ${chosen.length} items`, run: () => downloadEntries(paths) }] : []),
+        { label: `Attach ${chosen.length} items to chat`, run: () => attachToChat(paths) },
+        ...(isRemote && !isRemoteSession() ? [{ label: `Download ${chosen.length} items`, run: () => downloadEntries(paths) }] : []),
         { label: `Copy ${chosen.length} paths`, run: () => copyText(paths.join('\n')) },
         '-',
-        ...(trashEntries ? [{ label: `Move ${chosen.length} items to Trash`, key: '⌘⌫', danger: true, run: () => handleTrash(chosen) }] : []),
+        { label: `Move ${chosen.length} items to Trash`, key: '⌘⌫', danger: true, run: () => handleTrash(chosen) },
       ];
-      if (items.length) poly.ui.menu(at, items);
+      poly.ui.menu(at, items);
       return;
     }
-    const helpers = menuHelpers();
-    const promise = entry.kind === 'directory' ? folderMenu(entry, helpers) : fileMenu(entry, helpers);
-    if (!promise) return;
-    Promise.resolve(promise).then(items => { if (items?.length) poly.ui.menu(at, items); }, shell.fail);
+    entryMenu(entry, {
+      promptNew, promptRename, trash: handleTrash, duplicate: handleDuplicate, paste: doPaste, preview: triggerQuickPreview, openDir: dirPath => go(dirPath),
+    }).then(items => poly.ui.menu(at, items)).catch(shell.fail);
   }
 
   // ---- Grid column geometry for keyboard navigation -------------------------------------------------------------------
@@ -931,12 +836,12 @@ export function createFolderTab({
       const chosen = selectedEntries();
       if (!chosen.length) return;
       event.preventDefault();
-      if (chosen.length === 1 && copyEntry) copyEntry(chosen[0]);
+      if (chosen.length === 1) copyEntry(chosen[0]);
       else copyText(chosen.map(item => item.absPath).join('\n'));
       return;
     }
     if (mod && key.toLowerCase() === 'v') {
-      if (isRemoteSession() || !hasCopied?.() || !pasteInto) return;
+      if (isRemoteSession() || !hasCopied()) return;
       event.preventDefault();
       doPaste(currentPath);
       return;
@@ -949,7 +854,7 @@ export function createFolderTab({
     }
     if (mod && key === 'Backspace') {
       const chosen = selectedEntries();
-      if (!chosen.length || !trashEntries) return;
+      if (!chosen.length) return;
       event.preventDefault();
       handleTrash(chosen);
       return;
@@ -1018,7 +923,7 @@ export function createFolderTab({
     if (event.shiftKey) selectRangeTo(nextEntry.absPath, { scroll: true });
     else selectSingle(nextEntry.absPath, { scroll: true });
     if (quickPreviewActive && nextEntry.kind !== 'directory') {
-      triggerQuickPreview(nextEntry, { toggle: false });
+      triggerQuickPreview(nextEntry);
     }
   });
 
@@ -1026,7 +931,7 @@ export function createFolderTab({
   const clearDrop = () => body.classList.remove('wb-drop');
   for (const type of ['dragenter', 'dragover']) {
     body.addEventListener(type, event => {
-      if (isRemoteSession() || !uploadFiles) return;
+      if (isRemoteSession()) return;
       const types = [...(event.dataTransfer?.types || [])];
       if (!types.includes('Files')) return;
       event.preventDefault();
@@ -1040,7 +945,7 @@ export function createFolderTab({
   });
   body.addEventListener('drop', async event => {
     clearDrop();
-    if (isRemoteSession() || !uploadFiles) return;
+    if (isRemoteSession()) return;
     const types = [...(event.dataTransfer?.types || [])];
     if (!types.includes('Files')) return;
     event.preventDefault();
@@ -1095,26 +1000,16 @@ export function createFolderTab({
       const sizeStr = bytes > 0 ? ` · ${formatSize(bytes)}` : '';
       const countSpan = make('span', 'wb-sel-summary', `${chosen.length} selected${sizeStr}`);
       const paths = chosen.map(item => item.absPath);
-      const nodes = [countSpan];
-      if (attachToChat) {
-        const attachBtn = button(null, 'wb-sel-btn wb-sel-attach', () => attachToChat(paths));
-        attachBtn.append(kit.icon('paperclip'), make('span', '', 'Attach to chat'));
-        nodes.push(attachBtn);
-      }
-      if (isRemote && !isRemoteSession() && downloadEntries) {
-        const dlBtn = button(null, 'wb-sel-btn', () => downloadEntries(paths));
-        dlBtn.append(kit.icon('download'), make('span', '', 'Download'));
-        nodes.push(dlBtn);
-      }
-      const copyPathsBtn = button(null, 'wb-sel-btn', () => copyText(paths.join('\n')));
-      copyPathsBtn.append(kit.icon('copy'), make('span', '', chosen.length === 1 ? 'Copy path' : 'Copy paths'));
-      nodes.push(copyPathsBtn);
-      if (trashEntries) {
-        const trashBtn = button(null, 'wb-sel-btn wb-sel-danger', () => handleTrash(chosen));
-        trashBtn.append(kit.icon('trash'), make('span', '', 'Trash'));
-        nodes.push(trashBtn);
-      }
-      selBar.replaceChildren(...nodes);
+      const act = (icon, label, className, run) => {
+        const node = button(null, `wb-sel-btn${className}`, run);
+        node.append(kit.icon(icon), make('span', '', label));
+        return node;
+      };
+      selBar.replaceChildren(countSpan,
+        act('paperclip', 'Attach to chat', ' wb-sel-attach', () => attachToChat(paths)),
+        ...(isRemote && !isRemoteSession() ? [act('download', 'Download', '', () => downloadEntries(paths))] : []),
+        act('copy', chosen.length === 1 ? 'Copy path' : 'Copy paths', '', () => copyText(paths.join('\n'))),
+        act('trash', 'Trash', ' wb-sel-danger', () => handleTrash(chosen)));
       return;
     }
 
@@ -1125,7 +1020,6 @@ export function createFolderTab({
     if (sortCapped && !loadError && !loading) {
       capBadge.hidden = false;
       capBadge.textContent = `Sorted first 5,000 of ${Math.max(totalCount, entries.length).toLocaleString()}`;
-      capBadge.title = 'Async stat sort capped at 5,000 items to keep Poly responsive. Use Filter to narrow first.';
     } else {
       capBadge.hidden = true;
     }
@@ -1168,9 +1062,9 @@ export function createFolderTab({
         const iconNode = kit.icon('folder');
         iconNode.classList.add('wb-placeholder-icon');
         const actions = make('div', 'wb-placeholder-actions');
-        if (createEntry) actions.append(button('New folder', 'btn', () => promptNew('folder', currentPath)));
-        if (!isRemoteSession() && uploadFiles) actions.append(button('Upload files…', 'btn', () => triggerUpload()));
-        box.append(iconNode, make('p', 'wb-placeholder-words', 'This folder is empty.'), ...(actions.childNodes.length ? [actions] : []));
+        actions.append(button('New folder', 'btn', () => promptNew('folder', currentPath)));
+        if (!isRemoteSession()) actions.append(button('Upload files…', 'btn', () => triggerUpload()));
+        box.append(iconNode, make('p', 'wb-placeholder-words', 'This folder is empty.'), actions);
       }
       body.replaceChildren(box);
       renderFooter();
@@ -1225,20 +1119,20 @@ export function createFolderTab({
     return header;
   }
 
+  function makeItem(entry, className) {
+    const node = make('div', className);
+    node.setAttribute('role', 'option');
+    node.dataset.path = entry.absPath;
+    node.title = entry.isLink ? `${entry.absPath}\nSymbolic link` : entry.absPath;
+    markItem(node);
+    node.addEventListener('click', event => onItemClick(event, entry));
+    node.addEventListener('dblclick', event => { event.stopPropagation(); activateOpen(entry); });
+    node.addEventListener('contextmenu', event => onEntryMenu(event, entry));
+    return node;
+  }
+
   function makeListRow(entry) {
-    const row = make('div', 'wb-row wb-folder-item');
-    row.setAttribute('role', 'option');
-    row.dataset.path = entry.absPath;
-    row.title = entry.isLink ? `${entry.absPath}\nSymbolic link` : entry.absPath;
-    const isSel = selectedPaths.has(entry.absPath);
-    row.classList.toggle('is-selected', isSel);
-    row.classList.toggle('is-focused', entry.absPath === focusPath);
-    row.setAttribute('aria-selected', String(isSel));
-
-    row.addEventListener('click', event => onItemClick(event, entry));
-    row.addEventListener('dblclick', event => onItemDoubleClick(event, entry));
-    row.addEventListener('contextmenu', event => onEntryMenu(event, entry));
-
+    const row = makeItem(entry, 'wb-row wb-folder-item');
     const nameCell = make('span', 'wb-folder-name-cell');
     nameCell.append(fileIcon(entry.name, entry.kind), make('span', 'wb-name', entry.name));
     if (entry.isLink) nameCell.append(make('span', 'wb-folder-link-badge', 'link'));
@@ -1268,22 +1162,10 @@ export function createFolderTab({
   }
 
   function makeGridTile(entry) {
-    const tile = make('div', 'wb-folder-tile');
-    tile.setAttribute('role', 'option');
-    tile.dataset.path = entry.absPath;
-    tile.title = entry.isLink ? `${entry.absPath}\nSymbolic link` : entry.absPath;
-    const isSel = selectedPaths.has(entry.absPath);
-    tile.classList.toggle('is-selected', isSel);
-    tile.classList.toggle('is-focused', entry.absPath === focusPath);
-    tile.setAttribute('aria-selected', String(isSel));
-
-    tile.addEventListener('click', event => onItemClick(event, entry));
-    tile.addEventListener('dblclick', event => onItemDoubleClick(event, entry));
-    tile.addEventListener('contextmenu', event => onEntryMenu(event, entry));
-
+    const tile = makeItem(entry, 'wb-folder-tile');
     const thumb = make('div', 'wb-folder-thumb');
     thumb.append(fileIcon(entry.name, entry.kind));
-    if (entry.kind !== 'directory' && (RASTER_IMAGE.test(entry.name) || SVG_IMAGE.test(entry.name))) {
+    if (entry.kind !== 'directory' && ANY_IMAGE.test(entry.name)) {
       thumb.classList.add('wb-folder-thumb-img');
       thumbs.observe(thumb, entry);
     }
@@ -1306,9 +1188,7 @@ export function createFolderTab({
       make('strong', '', SORT_LABELS[prefs.sort]),
       make('span', 'wb-sort-arrow', prefs.order === 'asc' ? '▴' : '▾'),
     );
-    const hint = make('span', 'wb-folder-grid-hint');
-    hint.append('Press ', make('kbd', 'wb-folder-key', 'Space'), ' to preview · ', make('kbd', 'wb-folder-key', '⏎'), ' to open');
-    subBar.append(sortBtn, hint);
+    subBar.append(sortBtn);
 
     const grid = make('div', 'wb-folder-grid');
     grid.setAttribute('role', 'listbox');
@@ -1362,22 +1242,17 @@ export function createFolderTab({
         const resolved = trimPath(page.folder);
         if (resolved && resolved !== currentPath && (!currentPath.startsWith('/') || currentPath.startsWith('~') || !currentPath.startsWith(`${resolved}/`))) {
           currentPath = resolved;
-          onNavigate?.(currentPath);
+          onNavigate(currentPath);
         }
       }
-      const raw = Array.isArray(page.entries) ? page.entries : [];
-      const mapped = raw.map(item => {
-        const rawPath = typeof item.path === 'string' ? item.path : '';
-        const absPath = /^~?\//.test(rawPath) ? trimPath(rawPath) : joinAbs(currentPath, item.name);
-        return {
-          name: item.name,
-          kind: item.kind === 'directory' ? 'directory' : 'file',
-          absPath,
-          isLink: Boolean(item.link || item.symlink),
-          size: typeof item.size === 'number' ? item.size : null,
-          mtime: item.mtime ?? null,
-        };
-      });
+      const mapped = page.entries.map(item => ({
+        name: item.name,
+        kind: item.kind,
+        absPath: /^~?\//.test(item.path) ? trimPath(item.path) : joinAbs(currentPath, item.name),
+        isLink: Boolean(item.link),
+        size: item.size ?? null,
+        mtime: item.mtime ?? null,
+      }));
       if (offset === 0) {
         entries = mapped;
         if (!serverQuery) activeMode = pickAutoMode();
@@ -1387,7 +1262,7 @@ export function createFolderTab({
       }
       totalCount = typeof page.total === 'number' ? page.total : entries.length;
       sortCapped = page.sortCapped === true;
-      nextOffset = typeof page.nextOffset === 'number' ? page.nextOffset : page.hasMore ? offset + raw.length : null;
+      nextOffset = page.nextOffset ?? null;
       if (offset === 0 && pendingSelectPath) {
         const wanted = pendingSelectPath;
         pendingSelectPath = null;
@@ -1399,7 +1274,7 @@ export function createFolderTab({
       }
     } catch (error) {
       if (destroyed || ask !== ticket) return;
-      if (offset === 0 && !hasNavigated && /Choose a directory|ENOTDIR|not a directory/i.test(error?.message || '') && onNotDirectory) {
+      if (offset === 0 && !hasNavigated && /Choose a directory|ENOTDIR|not a directory/i.test(error?.message || '')) {
         fellBack = true;
         onNotDirectory(currentPath);
         return;
@@ -1440,14 +1315,13 @@ export function createFolderTab({
     if (!keepForward) forwardStack.length = 0;
     currentPath = clean;
     clearTimeout(filterTimer);
-    filterTimer = null;
     filterField.value = '';
     serverQuery = '';
     quickPreviewActive = false;
     lastPreviewedPath = null;
     previewTabId = null;
     body.scrollTop = 0;
-    onNavigate?.(currentPath);
+    onNavigate(currentPath);
     load(0);
   }
 
@@ -1462,16 +1336,12 @@ export function createFolderTab({
     navigate: nextPath => go(nextPath),
     zoom,
     reapplyZoom: () => { if (zoomPct !== 100) applyZoom(); },
-    focus: () => focusStage(),
-    focusStage,
-    focusPath: () => enterPathEdit(),
-    focusFilter: () => { exitPathEdit(); filterField.focus(); filterField.select(); },
-    stepHistory: delta => { if (delta < 0) stepBack(); else if (delta > 0) stepForward(); },
+    focus: focusStage,
+    focusPath: enterPathEdit,
     destroy() {
       destroyed = true;
       ticket += 1;
       clearTimeout(filterTimer);
-      filterTimer = null;
       resetThumbs();
       el.remove();
     },

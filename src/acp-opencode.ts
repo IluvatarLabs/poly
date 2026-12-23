@@ -208,31 +208,14 @@ export function createOcSubagentTracker(ctx: OcTrackerContext) {
 
   const resolveSubId = (id: string): string => aliases.get(id) ?? callToSub.get(id) ?? id;
 
-  const hasRunningSubagents = (now = Date.now()): boolean => {
-    if (!ctx.enabled) return false;
-    for (const item of pending.values()) {
-      if (!item.background && now - item.updatedAt < ctx.autonomousStaleMs) return true;
-    }
-    for (const sub of subs.values()) {
-      if (!sub.background && !sub.reportedEnd && (ctx.subWaiting(sub.id) || now - sub.lastActivityAt < ctx.autonomousStaleMs)) return true;
-    }
-    return false;
-  };
-
-  const nextStaleDeadline = (now: number): number => {
+  // When the last sub-agent the turn waits for is taken as gone unreported; 0 with none.
+  const staleAt = (): number => {
     if (!ctx.enabled) return 0;
-    let staleAt = 0;
-    for (const item of pending.values()) {
-      if (item.background) continue;
-      const deadline = item.updatedAt + ctx.autonomousStaleMs;
-      if (deadline > now && deadline > staleAt) staleAt = deadline;
-    }
-    for (const sub of subs.values()) {
-      if (sub.background || sub.reportedEnd) continue;
-      const deadline = sub.lastActivityAt + ctx.autonomousStaleMs;
-      if (deadline > now && deadline > staleAt) staleAt = deadline;
-    }
-    return staleAt;
+    const heard = [
+      ...[...pending.values()].filter(item => !item.background).map(item => item.updatedAt),
+      ...[...subs.values()].filter(sub => !sub.background && !sub.reportedEnd).map(sub => sub.lastActivityAt),
+    ];
+    return heard.length ? Math.max(...heard) + ctx.autonomousStaleMs : 0;
   };
 
   const publishTasks = () => {
@@ -261,7 +244,7 @@ export function createOcSubagentTracker(ctx: OcTrackerContext) {
       lastTasksJson = nextJson;
       ctx.tasks(activeList);
     }
-    if (ctx.getAutonomous()) ctx.scheduleAutonomousSettle();
+    ctx.scheduleAutonomousSettle();
   };
 
   const emitSubStart = (sub: TrackedOcSub) => {
@@ -468,7 +451,7 @@ export function createOcSubagentTracker(ctx: OcTrackerContext) {
       if (content?.type !== 'text' || typeof content.text !== 'string') return;
       if (sub.pendingRole !== role) { flushChildText(sub); sub.pendingRole = role; }
       sub.pendingText += content.text;
-      if (ctx.getAutonomous()) ctx.scheduleAutonomousSettle();
+      ctx.scheduleAutonomousSettle();
       return;
     }
     if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
@@ -774,8 +757,7 @@ export function createOcSubagentTracker(ctx: OcTrackerContext) {
   return {
     subs,
     hasTaskCall: (id: string) => taskCalls.has(id),
-    hasRunningSubagents,
-    nextStaleDeadline,
+    staleAt,
     publishTasks,
     settleForeground,
     handleChildNotification,

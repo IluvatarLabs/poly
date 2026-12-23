@@ -56,8 +56,7 @@ export function remoteSocketPaths(dataDir: string): RemoteSocketPaths {
   }
   const uid = process.geteuid ? process.geteuid() : 0;
   const sshControl = sshControlSocketSupport();
-  const base = sshControl.baseDir || '/tmp';
-  const dir = path.join(base, `poly-remote-${uid}`);
+  const dir = path.join(sshControl.baseDir, `poly-remote-${uid}`);
   sshControl.validateDir(dir, uid);
   const hash = createHash('sha256').update(resolved).digest('hex').slice(0, 16);
   return {

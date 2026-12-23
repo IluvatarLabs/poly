@@ -1,6 +1,7 @@
 // Accessibility tree walking, element matching, Powerbox ownership checks, and window/screen capture helpers for PolyCUA.
 import AppKit
 import ApplicationServices
+import Carbon.HIToolbox
 import CoreGraphics
 import Darwin
 import Foundation
@@ -54,7 +55,7 @@ struct WindowRecord: Sendable {
 }
 
 struct SnapshotElementData: Sendable {
-    let key: String
+    /// Its role, subrole, title and place among those alike.
     let stableKey: String
     let role: String
     let title: String
@@ -73,7 +74,7 @@ struct SnapshotElementData: Sendable {
 
 struct WindowSnapshotCache: Sendable {
     /// Each element's index by the element itself, and, for one the app made anew, by its role, title and place among
-    /// those alike (`SnapshotElementData.key`), never by its position, which a scroll changes.
+    /// those alike (`SnapshotElementData.stableKey`), never by its position, which a scroll changes.
     var indexByElement: [AXElementBox: Int]
     var indexByKey: [String: Int]
     var nextIndex: Int
@@ -268,6 +269,14 @@ extension CuaEngine {
         if let reason = pidRefusalReason(for: pid) {
             throw CuaError.deniedApp(reason)
         }
+    }
+
+    /// Refused while any process holds Secure Event Input: a password or authentication prompt is focused.
+    nonisolated static func refuseSecureInput() async throws {
+        guard await MainActor.run(body: { IsSecureEventInputEnabled() }) else { return }
+        throw CuaError.deniedApp(
+            "Refused: macOS Secure Event Input is active (a password or authentication prompt is focused), "
+                + "so computer use synthetic input is blocked.")
     }
 
     nonisolated static func validateOwnerPid(_ ownerPid: pid_t, hostPid: pid_t) throws {
@@ -724,7 +733,7 @@ extension CuaEngine {
                                 let focused = axBool(element, kAXFocusedAttribute) ?? false
                                 state.results.append(
                                     SnapshotElementData(
-                                        key: baseKey, stableKey: stableKey, role: role,
+                                        stableKey: stableKey, role: role,
                                         title: String(title.prefix(120)), value: String(rawValue.prefix(160)),
                                         placeholder: String(placeholder.prefix(80)), enabled: enabled,
                                         focused: focused, frame: frame, isSecure: isSecure, ownerPid: ownerPid,

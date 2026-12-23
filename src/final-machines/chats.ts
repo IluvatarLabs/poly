@@ -14,8 +14,8 @@ import type { AcpMcpServer } from '../worker-types.ts';
 import { acpMcpAgents, acpMcpOn, setAcpMcp } from './acp-mcp.ts';
 import { parse as parseToml } from 'smol-toml';
 import { POLY_CHATS, applyPresetToHarness, readCodexState } from './cua.ts';
-import type { CodexRunner, IntegrationInput, IntegrationPrograms } from './integrations.ts';
-import { claudeJsonFile, readAntigravityMcpServers, readClaudeMcpServers } from './mcp.ts';
+import type { IntegrationInput, IntegrationPrograms } from './integrations.ts';
+import { claudeJsonFile, codexServerOn, readAntigravityMcpServers, readClaudeMcpServers, serverOn, type CodexRunner } from './mcp.ts';
 
 export const CHATS_SERVER = POLY_CHATS.serverName;
 const SPEC = POLY_CHATS;
@@ -31,20 +31,17 @@ export function chatsServer(chat: string, mailbox: string): AcpMcpServer {
   return { name: CHATS_SERVER, command: SPEC.mcpConfig.command, args: [...SPEC.mcpConfig.args], env: [{ name: 'POLY_CHAT', value: chat }, { name: 'POLY_MAILBOX', value: mailbox }] };
 }
 
-async function chatsState(cwd: string, programs: IntegrationPrograms, withCodex?: CodexRunner): Promise<ChatsState> {
-  const on = (servers: { name: string; enabled?: boolean }[]) => servers.some(server => server.name === CHATS_SERVER && server.enabled !== false);
-  const codex = await readCodexState(programs.codex, cwd, withCodex);
-  const codexServers = codex.config?.config.mcp_servers;
-  const entry = codexServers && typeof codexServers === 'object' ? (codexServers as Record<string, unknown>)[CHATS_SERVER] : undefined;
+async function chatsState(cwd: string, programs: IntegrationPrograms, withCodex: CodexRunner): Promise<ChatsState> {
+  const codex = await readCodexState(cwd, withCodex);
   return {
-    claude: programs.claude ? on(readClaudeMcpServers(cwd).servers) : null,
-    codex: codex.config ? Boolean(entry && typeof entry === 'object' && (entry as { enabled?: unknown }).enabled !== false) : null,
-    antigravity: programs.antigravity ? on(readAntigravityMcpServers().servers) : null,
+    claude: programs.claude ? serverOn(readClaudeMcpServers(cwd).servers, CHATS_SERVER) : null,
+    codex: codex.config ? codexServerOn(codex.config.config.mcp_servers, CHATS_SERVER) : null,
+    antigravity: programs.antigravity ? serverOn(readAntigravityMcpServers().servers, CHATS_SERVER) : null,
     ...Object.fromEntries(acpMcpAgents('chats').map(agent => [agent, true])),
   };
 }
 
-export async function chatsAction(cwd: string, input: IntegrationInput, programs: IntegrationPrograms, withCodex?: CodexRunner): Promise<ChatsState> {
+export async function chatsAction(cwd: string, input: IntegrationInput, programs: IntegrationPrograms, withCodex: CodexRunner): Promise<ChatsState> {
   if (input.action === 'list') return chatsState(cwd, programs, withCodex);
   if (input.action !== 'set') throw new PolyError('invalid', 'Choose list or set.');
   if (typeof input.enabled !== 'boolean') throw new PolyError('invalid', 'Choose on or off.');
@@ -83,27 +80,16 @@ export function chatsOn(agent: string, cwd: string): boolean {
   if (agent !== 'claude' && agent !== 'codex' && agent !== 'antigravity') return harnessAcp(agent).clientMcp !== false && acpMcpOn('chats', agent);
   const project = path.resolve(cwd) === path.resolve(os.homedir()) ? null : cwd;
   const files = agent === 'claude' ? [claudeJsonFile(), ...(project ? [path.join(project, '.mcp.json')] : [])]
-    : agent === 'codex' ? [path.join(codexHome(), 'config.toml')]
-      : agent === 'antigravity' ? [path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json')]
-        : [];
-  if (!files.length) return false;
+    : [agent === 'codex' ? path.join(codexHome(), 'config.toml') : path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json')];
   const key = `${agent}\0${agent === 'claude' ? cwd : ''}`;
   const stamps = files.map(stamp).join(' ');
   const kept = switchReads.get(key);
   if (kept?.stamps === stamps) return kept.on;
-  const named = (servers: { name: string; enabled?: boolean }[]) => servers.some(server => server.name === CHATS_SERVER && server.enabled !== false);
   let on = false;
   try {
-    if (agent === 'claude') on = named(readClaudeMcpServers(cwd).servers);
-    else if (agent === 'antigravity') on = named(readAntigravityMcpServers().servers);
-    else {
-      const servers = parseToml(fs.readFileSync(files[0], 'utf8')).mcp_servers;
-      const entry = servers && typeof servers === 'object' ? (servers as Record<string, unknown>)[CHATS_SERVER] : undefined;
-      on = Boolean(entry && typeof entry === 'object' && (entry as { enabled?: unknown }).enabled !== false);
-    }
-  } catch {
-    on = false;
-  }
+    on = agent === 'codex' ? codexServerOn(parseToml(fs.readFileSync(files[0], 'utf8')).mcp_servers, CHATS_SERVER)
+      : serverOn((agent === 'claude' ? readClaudeMcpServers(cwd) : readAntigravityMcpServers()).servers, CHATS_SERVER);
+  } catch { /* Not read: off. */ }
   switchReads.set(key, { stamps, on });
   return on;
 }

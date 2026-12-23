@@ -3,15 +3,17 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  PolyError, type Agent, type BranchChatInput, type BranchPoint, type ChatSummary, type LogRecord,
+  PolyError, type Agent, type BranchChatInput, type BranchPoint, type ChatSummary, type ForkedChat, type LogRecord,
   type RecordBody, type Selection, type SideChat, type Worktree,
 } from '../contract.ts';
+import { drawnOrder } from '../brief.ts';
 import { classifyError } from '../providers.ts';
-import { createWorktree, notCopied } from '../worktree.ts';
+import { createWorktree } from '../worktree.ts';
+import { readEnvironment } from '../final-projects/environments.ts';
 import {
   IMAGE_NAME, invalid, ofSession, type ChatEntry, type Meta, type Of, type Proc, type Run,
 } from './engine-types.ts';
-import { agentRecordFilter, derive, shown, stateOf, withdrawnOf, type Derived } from './log-derive.ts';
+import { agentRecordFilter, derive, shown, stateOf, withdrawnOf, type Derived, type TurnInfo } from './log-derive.ts';
 import { raised, type ReaderPool } from './reader-pool.ts';
 import type { SettingsService } from './settings-service.ts';
 import { codexModel } from '../final-machines/provider-catalogue.ts';
@@ -146,7 +148,7 @@ export class ChatBranchService {
     return records.some(record => record.type === 'session' && !imported.has(record.turn));
   }
 
-  async closeSideConversation(chatId: string): Promise<void> {
+  private async closeSideConversation(chatId: string): Promise<void> {
     const entry = this.host.entry(chatId);
     if (!entry.meta.sideParent) throw invalid('This is not a side chat.');
     if (entry.run) this.host.stopRun(entry, entry.run);
@@ -341,43 +343,46 @@ export class ChatBranchService {
     });
   }
 
-  private copyHistoryAttachments(source: ChatEntry, target: ChatEntry, records: LogRecord[]): void {
+  private copyImages(source: ChatEntry, target: ChatEntry, images: string[]): void {
     const folder = this.host.attachments(target);
-    const copied = new Set<string>();
-    for (const record of records) {
-      if (record.type !== 'message') continue;
-      for (const image of record.images ?? []) {
-        if (!IMAGE_NAME.test(image)) throw invalid('Invalid image in the source chat.');
-        if (copied.has(image)) continue;
-        fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-        fs.copyFileSync(path.join(this.host.attachments(source), image), path.join(folder, image));
-        copied.add(image);
-      }
-      for (const file of record.audio ?? []) {
-        if (copied.has(file)) continue;
-        const audio = this.host.audio(source.id, file);
-        fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-        fs.writeFileSync(path.join(folder, file), audio.data, { mode: 0o600 });
-        copied.add(file);
-      }
+    for (const image of new Set(images)) {
+      if (!IMAGE_NAME.test(image)) throw invalid('Invalid image in the source chat.');
+      fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+      fs.copyFileSync(path.join(this.host.attachments(source), image), path.join(folder, image));
     }
   }
 
+  private copyHistoryAttachments(source: ChatEntry, target: ChatEntry, records: LogRecord[]): void {
+    const messages = records.filter((r): r is Of<'message'> => r.type === 'message');
+    this.copyImages(source, target, messages.flatMap(r => r.images ?? []));
+    const folder = this.host.attachments(target);
+    for (const file of new Set(messages.flatMap(r => r.audio ?? []))) {
+      const audio = this.host.audio(source.id, file);
+      fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
+      fs.writeFileSync(path.join(folder, file), audio.data, { mode: 0o600 });
+    }
+  }
+
+  /** The session the turn's own agent CLI can fork there, and the point in it (none: its end); null where it cannot. */
+  private forkable(all: LogRecord[], d: Derived, turn: TurnInfo): { session: string; anchor?: string } | null {
+    if (turn.end?.status !== 'completed' || turn.rewound) return null;
+    const { agent } = turn.rec, { seq, anchor } = turn.end;
+    // A fork's copied turns keep their source's points, which the fork's own session, recorded after them, does not have.
+    const then = stateOf(derive(shown(all.filter(r => r.seq <= seq), d.withdrawn)), agent).session;
+    if (then && anchor && (agent === 'claude' || agent === 'codex')) return { session: then, anchor };
+    const now = turn === d.turns.at(-1) ? stateOf(d, agent).session : null;
+    return now ? { session: now } : null;
+  }
+
   branchPoints(chatId: string): BranchPoint[] {
-    const entry = this.host.entry(chatId);
-    const all = this.host.load(entry);
-    const d = derive(all);
-    return d.turns.filter(t => t.end?.status === 'completed').map(t => {
-      const isNativeAgent = t.rec.agent === 'claude' || t.rec.agent === 'codex';
-      const atTip = !t.rewound && t === d.turns.at(-1);
-      const native = isNativeAgent
-        ? !t.rewound && Boolean(t.end?.anchor || t === d.turns.at(-1))
-        : atTip && Boolean(stateOf(d, t.rec.agent).session);
-      return {
-        turn: t.rec.turn, agent: t.rec.agent, native,
-        text: all.filter(r => r.type === 'message' && r.turn === t.rec.turn && r.role === 'assistant').map(r => (r as Of<'message'>).text).join('\n').slice(0, 300) || t.text || t.rec.at,
-      };
-    });
+    const all = this.host.load(this.host.entry(chatId));
+    const words = new Map<string, string>();
+    for (const r of all) {
+      if (r.type === 'message' && r.role === 'user' && r.turn && !words.has(r.turn)) words.set(r.turn, r.from?.text ?? r.text);
+    }
+    return derive(all).turns.filter(t => t.end?.status === 'completed').map(t => ({
+      turn: t.rec.turn, agent: t.rec.agent, at: t.rec.at, text: (words.get(t.rec.turn) ?? t.rec.words ?? '').trim().slice(0, 300),
+    }));
   }
 
   async branchDestination(source: ChatEntry, worktree: boolean): Promise<ChatEntry> {
@@ -390,9 +395,8 @@ export class ChatBranchService {
     const made = await createWorktree(this.host.cwd(source), id, this.host.worktreeRoot(), { fetch: this.host.settings.current.upstreamRefresh });
     const entry = this.host.newChat(source.project, made.worktree, id);
     if (source.meta.projectId !== undefined) this.host.setMeta(entry, { projectId: source.meta.projectId });
-    if (made.refused.length) this.host.notice(entry, notCopied(made.refused));
     if (made.fetchWarning) this.host.notice(entry, made.fetchWarning);
-    const environment = await (await import('../final-projects/environments.ts')).readEnvironment(source.project);
+    const environment = readEnvironment(source.project);
     if (environment?.setup.trim()) this.host.runSetup(entry, environment.setup);
     return entry;
   }
@@ -426,68 +430,104 @@ export class ChatBranchService {
     copyForkRecords(entry, records, all, afterSeq, (target, body) => this.host.append(target, body));
   }
 
-  async forkChat(chatId: string, input: BranchChatInput): Promise<ChatSummary> {
+  /**
+   * A new chat with this one's conversation up to a turn (`turn`) or a message (`message`: a reply with it, the user's own
+   * before it, given back for the new chat's box with its images copied there). At a turn's end, on its own agent, where
+   * that agent's CLI can fork the session there, a fork of that session; else the records are copied, and the first send
+   * opens a new session with the switch note.
+   */
+  async forkChat(chatId: string, input: BranchChatInput): Promise<ForkedChat> {
     if (input.agent !== undefined && (typeof input.agent !== 'string' || !this.host.settings.known(input.agent))) throw invalid('Choose an agent Poly knows.');
-    const into = input.agent;
-    if (into !== undefined) {
+    return this.host.writeIn(chatId, async () => {
       const source = this.host.entry(chatId);
       const all = this.host.wholeRecords(source);
       const d = derive(all);
-      const done = d.turns.filter(t => t.end?.status === 'completed');
-      const point = input.turn ? done.find(t => t.rec.turn === input.turn) : done.at(-1);
-      if (!point) throw invalid('Choose a completed reply to fork from.');
-      if (into !== point.rec.agent) {
-        return this.host.writeIn(chatId, async () => {
-          const end = point.end as Of<'turn-end'>;
-          const records = shown(all.filter(r => r.seq <= end.seq), d.withdrawn);
-          const entry = await this.branchDestination(source, input.worktree === true);
-          this.copyHistoryAttachments(source, entry, records);
-          this.copyRecordsToFork(entry, records, all, end.seq);
-          this.host.append(entry, { type: 'selection', ...this.host.pick(derive(records), { agent: into }) });
-          this.host.setMeta(entry, this.forkedOf(source));
-          return this.host.summary(entry);
-        });
-      }
-    }
-    return this.host.writeIn(chatId, async () => {
-      const source = this.host.entry(chatId);
-      const points = this.branchPoints(chatId).filter(p => p.native);
-      const point = input.turn ? points.find(p => p.turn === input.turn) : points.at(-1);
-      if (!point) throw invalid('Choose a completed native reply with a recorded fork point.');
-      const all = this.host.wholeRecords(source);
-      const end = all.find(r => r.type === 'turn-end' && r.turn === point.turn) as Of<'turn-end'>;
-      const records = shown(all.filter(r => r.seq <= end.seq), withdrawnOf(all));
-      const d = derive(records);
-      const session = d.agents[point.agent]?.session;
-      if (!session) throw invalid('That reply has no native session to fork.');
-      const worktree = input.worktree === true;
-      const early = worktree ? await this.branchDestination(source, true) : null;
-      let forked: string | null;
-      try {
-        forked = await this.forkUnarchived(point.agent, session, this.host.cwd(source), early ? this.host.cwd(early) : this.host.cwd(source), end.anchor ?? undefined,
-          point.agent === 'codex' ? threadProvider(d.lastTurn.codex) : null);
-      } catch (error) {
-        if (early) await this.host.discardChat(early.id);
-        throw new PolyError('unavailable', `Fork failed: ${(error as Error).message}. No source session was changed.`);
-      }
-      const entry = early ?? await this.branchDestination(source, false);
-      try {
-        this.copyHistoryAttachments(source, entry, records);
-        this.copyRecordsToFork(entry, records, all, end.seq);
-        // Native fork succeeded (Claude, Codex, or ACP `session/fork`); when an ACP agent does not advertise
-        // `sessionCapabilities.fork`, `forked` is null so the first turn opens a new session with the switch note.
-        if (forked) {
-          this.host.append(entry, { type: 'session', turn: point.turn, agent: point.agent, id: forked, ...(d.own[point.agent] ? { own: d.own[point.agent] } : {}) });
+      // The turn the fork ends with (none: it starts empty), and, where it ends inside that turn, the records kept of it.
+      let point = input.turn ? d.turns.find(t => t.rec.turn === input.turn && t.end) : d.turns.findLast(t => t.end?.status === 'completed');
+      let part: Set<LogRecord> | null = null;
+      let last = Infinity;
+      let prompt: ForkedChat['prompt'];
+      if (input.message) {
+        const message = all.find((r): r is Of<'message'> => r.type === 'message' && r.id === input.message);
+        // A Continue's own words, drawn as a message (`public/conversation.js` `turnsOf`), are on its turn.
+        const at = d.turns.findIndex(t => (message ? t.rec.turn === message.turn : `continue-${t.rec.turn}` === input.message));
+        const turn = d.turns[at];
+        if (!turn) throw invalid('Choose a message of this chat.');
+        // The turn's messages and steps, as the page draws them; a sub-agent's steps, logged late, are no part of the order.
+        const drawn = drawnOrder(all.filter(r => 'turn' in r && r.turn === turn.rec.turn && !(r.type === 'step' && r.sub)));
+        const told = drawn.filter(r => r.type === 'step' || (r.type === 'message' && (r.role === 'user' || r.role === 'assistant')));
+        const own = !message || message.role === 'user';
+        if (own) prompt = message ? { text: message.from?.text ?? message.text, images: message.images ?? [], imageNames: message.imageNames ?? [] } : { text: turn.rec.words ?? '', images: [], imageNames: [] };
+        if (own && (!message || told[0] === message)) point = d.turns.slice(0, at).findLast(t => t.end);
+        else {
+          point = turn;
+          if (own || told.at(-1) !== message || !turn.end) {
+            part = new Set(drawn.slice(0, drawn.indexOf(message as LogRecord) + (own ? 0 : 1)));
+            last = (message as Of<'message'>).seq;
+          }
         }
-        this.host.append(entry, { type: 'selection', ...this.host.pick(d, { agent: point.agent }) });
-        this.host.setMeta(entry, this.forkedOf(source));
-        return this.host.summary(entry);
-      } catch (error) {
-        await this.host.discardChat(entry.id);
-        const words = (error as Error).message;
-        if (classifyError(words) === 'session-archived') throw new PolyError('unavailable', `This chat's Codex thread is archived in Codex. Unarchive it in the chat ("Unarchive and resume"), then fork again. Codex said: ${words}`);
-        throw new PolyError('unavailable', `Fork failed: ${words}. No source session was changed.`);
-      }
+      } else if (!point) throw invalid('Choose a finished reply to fork from.');
+      if (point && !part) last = (point.end as Of<'turn-end'>).seq;
+      const id = point?.rec.turn;
+      const records = shown(all.filter(r => (part && 'turn' in r && r.turn === id ? part.has(r) : point !== undefined && r.seq <= last)), d.withdrawn);
+      const agent = input.agent ?? point?.rec.agent ?? d.selection?.agent;
+      const from = point && !part && agent === point.rec.agent ? this.forkable(all, d, point) : null;
+      const entry = (from && point ? await this.forkSession(source, all, records, last, point, from, input.worktree === true) : null)
+        ?? await this.forkCopy(source, all, records, last, agent, input.worktree === true, part ? id : undefined);
+      if (!prompt) return this.host.summary(entry);
+      try { this.copyImages(source, entry, prompt.images); } catch (error) { await this.host.discardChat(entry.id); throw error; }
+      return { ...this.host.summary(entry), prompt };
     });
+  }
+
+  /** A fork without a session: `records` on `agent`; `open`, the turn they cut short, ended there. */
+  private async forkCopy(source: ChatEntry, all: LogRecord[], records: LogRecord[], last: number, agent: Agent | undefined, worktree: boolean, open?: string): Promise<ChatEntry> {
+    const entry = await this.branchDestination(source, worktree);
+    try {
+      this.copyHistoryAttachments(source, entry, records);
+      this.copyRecordsToFork(entry, records, all, last);
+      if (open) this.host.append(entry, { type: 'turn-end', turn: open, status: 'completed', error: null, usage: null, totals: null, context: null, cache: null, effectiveModel: null, effectiveEffort: null });
+      this.host.append(entry, { type: 'selection', ...this.host.pick(derive(records), { agent }) });
+      // Forked before the chat's first message, it is a new chat with that message in its box.
+      if (records.some(r => r.type === 'turn')) this.host.setMeta(entry, this.forkedOf(source));
+      return entry;
+    } catch (error) {
+      await this.host.discardChat(entry.id);
+      throw error;
+    }
+  }
+
+  /** A fork of the turn's session by its CLI; null where the CLI no longer has that session. */
+  private async forkSession(source: ChatEntry, all: LogRecord[], records: LogRecord[], last: number, turn: TurnInfo, from: { session: string; anchor?: string }, worktree: boolean): Promise<ChatEntry | null> {
+    const { turn: id, agent } = turn.rec;
+    const d = derive(records);
+    const early = worktree ? await this.branchDestination(source, true) : null;
+    let forked: string | null;
+    try {
+      forked = await this.forkUnarchived(agent, from.session, this.host.cwd(source), early ? this.host.cwd(early) : this.host.cwd(source), from.anchor,
+        agent === 'codex' ? threadProvider(d.lastTurn.codex) : null);
+    } catch (error) {
+      if (early) await this.host.discardChat(early.id);
+      if (classifyError((error as Error).message) === 'session-gone') return null;
+      throw new PolyError('unavailable', `Fork failed: ${(error as Error).message}. No source session was changed.`);
+    }
+    const entry = early ?? await this.branchDestination(source, false);
+    try {
+      this.copyHistoryAttachments(source, entry, records);
+      this.copyRecordsToFork(entry, records, all, last);
+      // Native fork succeeded (Claude, Codex, or ACP `session/fork`); when an ACP agent does not advertise
+      // `sessionCapabilities.fork`, `forked` is null so the first turn opens a new session with the switch note.
+      if (forked) {
+        this.host.append(entry, { type: 'session', turn: id, agent, id: forked, ...(d.own[agent] ? { own: d.own[agent] } : {}) });
+      }
+      this.host.append(entry, { type: 'selection', ...this.host.pick(d, { agent }) });
+      this.host.setMeta(entry, this.forkedOf(source));
+      return entry;
+    } catch (error) {
+      await this.host.discardChat(entry.id);
+      const words = (error as Error).message;
+      if (classifyError(words) === 'session-archived') throw new PolyError('unavailable', `This chat's Codex thread is archived in Codex. Unarchive it in the chat ("Unarchive and resume"), then fork again. Codex said: ${words}`);
+      throw new PolyError('unavailable', `Fork failed: ${words}. No source session was changed.`);
+    }
   }
 }

@@ -4,18 +4,14 @@
 // user-facing refusal messages. Also exports shared sidebar formatting helpers (ages, tag chips, machine labels) so
 // `sidebar.js` and `history.js` share them without circular imports.
 import { baseName, plural, poly, shell } from './core.js';
-// Agent logos (`marks.js` `agentLogo(id, size)`), imported as a namespace so a missing export falls back cleanly.
-import * as marks from './marks.js';
+import { agentName, tagPie } from './marks.js';
 import { chatCopyItems, connectionLabel } from './final-sidebar/shared.js';
 export { baseName, plural };
+export { agentMark, agentName } from './marks.js';
 export { connectionMark, connectionLabel, STATE_WORDS, machineState } from './final-sidebar/shared.js';
 
 const { el, icon, menu, toast } = poly.ui;
 const enc = encodeURIComponent;
-// Agent display name from the engine's list, falling back to capitalized id.
-export const agentName = id => poly.state.agents.find(agent => agent.id === id)?.name || String(id || '').replace(/^./, c => c.toUpperCase());
-// CLI display name for session listings.
-export const cliName = agentName;
 // Eight project icon colors; yellow, purple, and pink use mid-tone shades readable on both light and dark themes.
 export const PROJECT_COLORS = {
   default: 'var(--muted)',
@@ -64,12 +60,6 @@ export function nextRunLabel(date, now = new Date()) {
   if (days > 1 && days < 7) return `${date.toLocaleDateString(undefined, { weekday: 'long' })} at ${time}`;
   return date.toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
 }
-// Shared agent mark (`agent-mark agent-{id}`) wrapping the agent's logo wherever an agent is shown.
-export function agentMark(id) {
-  const label = agentName(id);
-  const logo = typeof marks.agentLogo === 'function' && id ? marks.agentLogo(id, 14, label) : null;
-  return el('span', { class: `agent-mark agent-${String(id || '').replace(/[^\w-]/g, '')}${logo ? ' has-logo' : ''}`, title: label, 'aria-hidden': 'true' }, logo);
-}
 export const TAG_COLORS = [
   ['grey', 'Grey'], ['blue', 'Blue'], ['amber', 'Amber'], ['green', 'Green'],
   ['red', 'Red'], ['purple', 'Purple'], ['teal', 'Teal'], ['pink', 'Pink'],
@@ -110,7 +100,7 @@ export function tagDots(ids, max = 3) {
 export const tagDot = (tag, { title = true } = {}) => el('span', {
   class: 'tag-dot', dataset: { color: tag.color || 'grey' }, title: title ? tag.name : null, 'aria-label': tag.name,
 });
-export const tagPieMark = ids => marks.tagPie(matchingTags(ids));
+export const tagPieMark = ids => tagPie(matchingTags(ids));
 // Remote host lookup, display name, and disconnected check; connection state labels live in `final-sidebar/shared.js`.
 export const connectionOf = id => (id ? (poly.state.connections || []).find(connection => connection.id === id) || null : null);
 export const machineName = id => connectionOf(id)?.name || String(id || '');
@@ -296,7 +286,8 @@ export const putProject = async (projectId, patch) => {
 };
 // Edit project… dialog: name, icon/color, and source folders (with one primary folder).
 export function editProject(...args) { return import('./final-projects/dialogs.js').then(module => module.editProject(...args)); }
-// Pinned projects lead the list; unpinning places a project at the top of the unpinned group.
+// A pinned project stands in Pinned as a folder (and leads the list where pinned items also show there, `sidebar.js`);
+// unpinning places a project at the top of the unpinned group.
 export async function pinProject(projectId) {
   const project = shell.projectById(projectId);
   if (!project) return;
@@ -540,7 +531,6 @@ function chatMenuItems(anchor, chatId, extra, tail = []) {
 export const titleOf = chatId => summaryOf(chatId)?.title || '';
 export function chooseChatFolder(...args) { return import('./final-projects/dialogs.js').then(module => module.chooseChatFolder(...args)); }
 export function moveChatProject(...args) { return import('./final-projects/dialogs.js').then(module => module.moveChatProject(...args)); }
-export function continueChat(...args) { return import('./final-projects/dialogs.js').then(module => module.continueChat(...args)); }
 export function forkChat(...args) { return import('./final-projects/dialogs.js').then(module => module.forkChat(...args)); }
 export function renameChat(...args) { return import('./final-projects/dialogs.js').then(module => module.renameChat(...args)); }
 // User renames take precedence over agent auto-titling; undo restores the previous title when non-empty.
@@ -787,7 +777,7 @@ export async function archiveMany(ids) {
       if (changed.length !== done.length) throw new Error('Some chats could not be restored. See the reported errors.');
     };
     const entry = poly.undo.push({ location: { chatId: done[0] }, label: 'Archived chats restored', undo: () => restore(false), redo: () => restore(true) });
-    if (done.length === chats.length) toast(`Archived ${done.length} chats`, { action: 'Undo', run: () => Promise.resolve(entry.undo()).catch(shell.fail) });
+    if (done.length === chats.length) toast(`Archived ${plural(done.length, 'chat', 'chats')}`, { action: 'Undo', run: () => Promise.resolve(entry.undo()).catch(shell.fail) });
   }
 }
 // Unarchive chat: restores it to its project in the sidebar without switching to it.

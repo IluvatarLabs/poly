@@ -6,6 +6,7 @@ import AVFoundation
 import CoreAudio
 import CoreMedia
 import Darwin
+import IOKit
 
 @MainActor
 final class Media {
@@ -17,12 +18,7 @@ final class Media {
     private var stoppingRecording = false
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
     private var sessionGeneration: UInt64 = 0
-    private var lastRecordingURL: URL?
     private let transcription = MediaTranscription()
-
-    static var microphoneConfigured: Bool {
-        !(Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") as? String ?? "").isEmpty
-    }
 
     func request(_ body: Any) async throws -> Any {
         guard let fields = body as? [String: Any], let action = fields["action"] as? String else {
@@ -30,12 +26,7 @@ final class Media {
         }
         switch action {
         case "capabilities":
-            let appleSpeech = Self.microphoneConfigured ? await MediaTranscription.available : false
-            return [
-                "audio": Self.microphoneConfigured,
-                "dictation": Self.microphoneConfigured,
-                "appleSpeech": appleSpeech,
-            ]
+            return ["audio": true, "dictation": true, "appleSpeech": await MediaTranscription.available]
         case "record":
             let started = try await startRecording(
                 device: fields["microphone"] as? String,
@@ -58,49 +49,18 @@ final class Media {
             if let notice = recording.takeNotice() { payload["notice"] = notice }
             return payload
         case "stopAudio": return try await stopAudio()
-        case "retryAudio": return try retryAudio()
+        case "retryAudio": return ["wavPath": try lastRecording().path]
         case "appleTranscribe":
             return try await appleTranscribe(
-                wavPath: fields["wavPath"] as? String,
                 language: fields["language"] as? String,
                 noiseReduction: fields["noiseReduction"] as? Bool ?? false,
-                contextualStrings: Self.parseContextualStrings(fields["contextualStrings"]))
+                contextualStrings: fields["contextualStrings"] as? [String] ?? [])
         case "cancel":
             await cancelAndWait()
             return [:] as [String: String]
         case "microphones": return await Self.microphones()
         default: throw Self.failure("Unknown media action.")
         }
-    }
-
-    private static func parseContextualStrings(_ raw: Any?) -> [String] {
-        guard let items = raw as? [Any] else { return [] }
-        return items.compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-    }
-
-    private static func validatedWavURL(_ wavPath: String?, fallback: URL) throws -> URL {
-        guard let wavPath, !wavPath.isEmpty else { return fallback }
-        guard !wavPath.hasSuffix("/"), !wavPath.contains("\0") else {
-            throw Self.failure("Invalid dictation audio path.")
-        }
-        let expectedName = MediaRecording.cacheURL.lastPathComponent
-        let rawURL = URL(fileURLWithPath: wavPath).standardizedFileURL
-        let tempDir = FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath()
-        let resolvedParent = rawURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
-        guard rawURL.lastPathComponent == expectedName, resolvedParent.path == tempDir.path else {
-            throw Self.failure("Invalid dictation audio path.")
-        }
-        let candidate = resolvedParent.appendingPathComponent(expectedName)
-        var st = stat()
-        guard lstat(candidate.path, &st) == 0 else {
-            throw Self.failure(
-                errno == ENOENT
-                    ? "No cached dictation recording is available to retry."
-                    : "Invalid dictation audio path.")
-        }
-        guard (st.st_mode & S_IFMT) == S_IFREG else { throw Self.failure("Invalid dictation audio path.") }
-        return candidate
     }
 
     nonisolated static func failure(_ message: String) -> NSError {
@@ -117,7 +77,6 @@ final class Media {
     func startRecording(device: String?, streamChunks: Bool = false) async throws -> (
         streaming: Bool, notice: String?
     ) {
-        guard Self.microphoneConfigured else { throw Self.failure("This build lacks NSMicrophoneUsageDescription.") }
         guard !startingRecording, !stoppingRecording, captureHandle == nil, recording == nil else {
             throw Self.failure("A recording is already active.")
         }
@@ -140,7 +99,6 @@ final class Media {
         }
         guard !transcription.isActive else { throw Self.failure("A transcription is already running.") }
 
-        lastRecordingURL = nil
         let queue = captureQueue
         let samples = sampleQueue
         let started: (handle: CaptureHandle, capture: MediaRecording, notice: String?) =
@@ -183,7 +141,6 @@ final class Media {
         if let handle { await handle.stop(drainSamples: true) }
         guard let capture else { throw Self.failure("No recording is active.") }
         let captured = try capture.finish()
-        lastRecordingURL = captured.url
         var payload: [String: Any] = [
             "wavPath": captured.url.path,
             "durationMs": captured.durationMs,
@@ -193,37 +150,25 @@ final class Media {
         return payload
     }
 
-    func retryAudio() throws -> [String: Any] {
+    /// The last recording, which each new one overwrites, once nothing is recording or being transcribed.
+    private func lastRecording() throws -> URL {
         guard !startingRecording, !stoppingRecording, captureHandle == nil, recording == nil else {
             throw Self.failure("Finish or cancel the active recording first.")
         }
         guard !transcription.isActive else { throw Self.failure("A transcription is already running.") }
-        let url = lastRecordingURL ?? MediaRecording.cacheURL
-        guard FileManager.default.fileExists(atPath: url.path) else {
+        guard FileManager.default.fileExists(atPath: MediaRecording.cacheURL.path) else {
             throw Self.failure("No cached dictation recording is available to retry.")
         }
-        lastRecordingURL = url
-        return ["wavPath": url.path]
+        return MediaRecording.cacheURL
     }
 
     func appleTranscribe(
-        wavPath: String?, language: String?, noiseReduction: Bool, contextualStrings: [String] = []
+        language: String?, noiseReduction: Bool, contextualStrings: [String]
     ) async throws -> [String: Any] {
-        guard !startingRecording, !stoppingRecording, captureHandle == nil, recording == nil else {
-            throw Self.failure("Finish or cancel the active recording first.")
-        }
-        guard !transcription.isActive else { throw Self.failure("A transcription is already running.") }
-        let fallback = lastRecordingURL ?? MediaRecording.cacheURL
-        let url = try Self.validatedWavURL(wavPath, fallback: fallback)
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw Self.failure("No cached dictation recording is available to retry.")
-        }
-        lastRecordingURL = url
-        let result = try await transcription.recognize(
-            url: url, language: language, noiseReduction: noiseReduction, contextualStrings: contextualStrings)
-        var payload: [String: Any] = ["text": result.text]
-        if let warning = result.warning { payload["warning"] = warning }
-        return payload
+        let text = try await transcription.recognize(
+            url: try lastRecording(), language: language, noiseReduction: noiseReduction,
+            contextualStrings: contextualStrings)
+        return ["text": text]
     }
 
     private func detachActive() -> CaptureHandle? {
@@ -237,7 +182,7 @@ final class Media {
     }
 
     /// Cancels any active transcription or in-progress recording synchronously (for WebView dismantle/reload).
-    /// Never deletes a finished `lastRecordingURL` so post-error cleanup (`finally`) preserves the cached clip.
+    /// Never deletes a finished recording, so post-error cleanup (`finally`) preserves the cached clip.
     func cancel() { detachActive()?.stopAsync() }
 
     /// Cancels any active transcription or in-progress recording and waits for teardown (including any in-flight start
@@ -295,20 +240,33 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
         capture.write(sampleBuffer)
     }
 
+    /// A MacBook's own microphone is cut off in hardware while the lid is closed: it opens as ever and gives only silence.
+    private static var lidClosed: Bool {
+        let root = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+        defer { IOObjectRelease(root) }
+        let state = IORegistryEntryCreateCFProperty(root, "AppleClamshellState" as CFString, kCFAllocatorDefault, 0)
+        return state?.takeRetainedValue() as? Bool ?? false
+    }
+
     /// Connected audio inputs in the order to try: `first` (the chosen microphone), the system default, the built-in
     /// microphone (macOS's own pick when the default goes, and the default may lag an unplug), then the rest of
-    /// `Media.microphones()`'s list.
+    /// `Media.microphones()`'s list, another app's virtual ones last. With the lid closed, none built in.
     private static func inputs(first: String?, excluding gone: String? = nil) -> [AVCaptureDevice] {
         let listed = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified
         ).devices
         let builtIn = Int32(bitPattern: kAudioDeviceTransportTypeBuiltIn)
+        let virtual = Int32(bitPattern: kAudioDeviceTransportTypeVirtual)
         let ordered =
             [first.flatMap { AVCaptureDevice(uniqueID: $0) }, AVCaptureDevice.default(for: .audio)]
-            + listed.filter { $0.transportType == builtIn } + listed.filter { $0.transportType != builtIn }
+            + listed.filter { $0.transportType == builtIn }
+            + listed.filter { $0.transportType != builtIn && $0.transportType != virtual }
+            + listed.filter { $0.transportType == virtual }
+        let closed = lidClosed
         var seen: Set<String> = gone.map { [$0] } ?? []
         return ordered.compactMap { $0 }.filter {
-            $0.isConnected && $0.hasMediaType(.audio) && seen.insert($0.uniqueID).inserted
+            $0.isConnected && $0.hasMediaType(.audio) && !(closed && $0.transportType == builtIn)
+                && seen.insert($0.uniqueID).inserted
         }
     }
 
@@ -332,7 +290,11 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
                 firstError = firstError ?? error
             }
         }
-        throw firstError ?? Media.failure("No microphone is available. Connect a microphone or check System Settings.")
+        throw firstError
+            ?? Media.failure(
+                lidClosed
+                    ? "This Mac’s microphone is off while its lid is closed. Open the lid or connect a microphone."
+                    : "No microphone is available. Connect a microphone or check System Settings.")
     }
 
     /// The microphone in use was disconnected: the same session and recording carry on with the system default (else

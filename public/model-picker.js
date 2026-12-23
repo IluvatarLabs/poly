@@ -8,10 +8,10 @@
 // agent's effort is its own thought level, in its own words ("Medium thinking"), picked into `options` under the
 // selector's id (its values are not Poly's effort names).
 // Also provides `@` model mention completions, `/reasoning` & `/fast` helpers, and `createModelControl` for Settings.
-import { poly, settingsForHost, shell } from './core.js';
+import { keepSame, poly, settingsForHost, shell } from './core.js';
 import { agentMark } from './marks.js';
+import { CHOICE_WORD, fullAccessConfirmed, ownPlanPicked } from './final-compose/permissions.js';
 import { makersOf } from './final-settings/provider-catalogue.js';
-import { chosenWord, getCliPermissions, isCliFull, isNativePermissionAgent, modeRow, onCliPermissions, permissionItems } from './final-compose/permissions.js';
 
 // Display labels for reasoning effort levels.
 export const EFFORT_WORD = { none: 'None', minimal: 'Minimal', low: 'Light', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max', ultra: 'Ultra' };
@@ -51,7 +51,7 @@ const RECENT_MS = 2_000;
 // ---- Makers: one naming for every surface (the model menu, its search, Settings' Manage models) -------------------------
 // A maker's slug in a gateway's model ids (OpenRouter's, as OpenCode and Kilo list them without the gateway's
 // "Maker: model" names) in the words OpenRouter itself names that maker, aliases as one: "meta-llama" and "meta" as Meta.
-export const MAKERS = {
+const MAKERS = {
   'ai21': 'AI21', 'aionlabs': 'AionLabs', 'alibaba': 'Alibaba', 'allenai': 'AllenAI', 'amazon': 'Amazon',
   'anthropic': 'Anthropic', 'arcee-ai': 'Arcee AI', 'baidu': 'Baidu', 'bytedance': 'ByteDance',
   'bytedance-seed': 'ByteDance Seed', 'cohere': 'Cohere', 'deepcogito': 'Deep Cogito', 'deepseek': 'DeepSeek',
@@ -67,7 +67,7 @@ export const MAKERS = {
   'thinkingmachines': 'Thinking Machines', 'quiverai': 'QuiverAI', 'paperinstruments': 'Paper Instruments',
 };
 // An unknown slug title-cased ("foo-labs" as "Foo Labs"), never shown raw.
-export const makerName = slug => MAKERS[slug.toLowerCase()] || slug.split(/[-_]/).filter(Boolean).map(word => word[0].toUpperCase() + word.slice(1)).join(' ');
+const makerName = slug => MAKERS[slug.toLowerCase()] || slug.split(/[-_]/).filter(Boolean).map(word => word[0].toUpperCase() + word.slice(1)).join(' ');
 // The maker of a gateway's model: its `family`, else the vendor of a `<gateway>/<vendor>/<model>` id less its alias mark
 // ("~"); named as the gateway names it before its model ("Anthropic: Claude Opus 4.5", `name` being the model's name
 // without its provider before it), else by its slug through `MAKERS`; null for a model of the gateway's own. The gateway's
@@ -85,12 +85,11 @@ export function modelMaker({ id, family, name }, providerId) {
 export function byMaker(members, makerFor) {
   const families = new Map();
   const spelled = new Map();
-  const bare = text => text.toLowerCase().replace(/[^a-z0-9]/g, '');
   for (const row of members) {
     const said = makerFor(row);
-    const known = said ? spelled.get(bare(said)) : null;
+    const known = said ? spelled.get(bareWord(said)) : null;
     const family = known && (known !== known.toLowerCase() || said === said.toLowerCase()) ? known : said;
-    if (said) spelled.set(bare(said), family);
+    if (said) spelled.set(bareWord(said), family);
     if (known && family !== known) { families.set(family, families.get(known)); families.delete(known); }
     if (!families.has(family)) families.set(family, []);
     families.get(family).push(row);
@@ -184,7 +183,7 @@ function readList(key, ask, { refresh = false, after = false, force = false } = 
 // Every picker redraws; listeners elsewhere (headers naming models, Settings' rows) hear `models` once a list changed.
 function tell(key, agent, changed) {
   for (const watch of watchers) watch(key);
-  // The usage popup's and panel's Refresh turn with the lists (`usage.js` `drawRefresh`).
+  // The Usage section's Refresh turns with the lists (`usage.js` `mountSection`).
   shell.emit('lists', key);
   if (changed) shell.emit('models', agent);
 }
@@ -195,11 +194,11 @@ function tell(key, agent, changed) {
  */
 export function refreshLists({ agent = null, connection, usage = true, force = usage } = {}) {
   const asked = [...listAsks].filter(([, ask]) => (!agent || ask.agent === agent) && (connection === undefined || ask.machine === (connection || null)));
-  if (usage) poly.usage?.refreshEverything?.();
+  if (usage) poly.usage.refreshEverything();
   return Promise.all(asked.map(([key, ask]) => readList(key, ask, { refresh: true, force })));
 }
 // Whether a list of `agent` is being read again; any agent's, without one.
-export const listsBusy = (agent = null) => [...listReads.keys()].some(key => !agent || key.endsWith(`:${agent}`));
+const listsBusy = (agent = null) => [...listReads.keys()].some(key => !agent || key.endsWith(`:${agent}`));
 // The window back to the front: the list each picker shows for its chosen agent, where stale (`STALE_MS`).
 const fronts = new Set();
 window.addEventListener('focus', () => {
@@ -231,10 +230,36 @@ function providerFacts(agent, model = null, connection = null) {
 // Full access the first time it is picked on this Mac, in any box (the message box, a side chat, Compare): asked once, as
 // Codex asks before its own, and never again once turned on (`full-access-confirmed`). True where it may go on.
 export async function confirmFull(agentName) {
-  if (poly.store.get('full-access-confirmed', false) === true) return true;
+  if (fullAccessConfirmed(poly.store)) return true;
   const yes = await poly.ui.confirm({ title: 'Turn on Full access?', body: `${agentName} will run every tool and command without asking you first.`, confirm: 'Turn on' });
   if (yes) poly.store.set('full-access-confirmed', true);
   return Boolean(yes);
+}
+// An ACP agent's own modes as a permission menu's rows, the message box's, a side chat's and Settings' alike; Full access
+// under them where it is the agent's launch setting.
+export function acpPermissionItems(own, { sel, agentName, fullModes, launchFull, launchBarred, launchOn, carried = null, pickMode, setLaunchFull, setReadOnly = null, setPlan = null }) {
+  const picked = sel.options?.[own.selector.id] || null;
+  const checked = carried?.over || picked || own.standard;
+  const items = own.choices(picked).filter(item => item.value !== null || !own.standard).map(item => ({
+    label: item.label, detail: item.detail, checked: checked === item.value,
+    run: async () => {
+      if (fullModes.includes(item.value) && item.value !== picked && !(await confirmFull(agentName))) return;
+      pickMode(own, item.value);
+    },
+  }));
+  const barred = sel.approval === 'full' ? launchBarred : null;
+  const back = own.standard && own.standard !== barred ? ` · back on when ${own.word(own.standard)} is picked` : '';
+  const full = launchFull ? [{
+    label: CHOICE_WORD.full,
+    detail: barred ? `Off in ${own.word(barred)} mode${back}` : 'Every tool runs without asking',
+    checked: launchOn, disabled: Boolean(barred),
+    run: async () => { if (!launchOn && !(await confirmFull(agentName))) return; setLaunchFull(own, !launchOn); },
+  }] : [];
+  const on = [
+    ...(carried?.read && setReadOnly ? [{ label: 'Read only', checked: true, run: () => setReadOnly(false) }] : []),
+    ...(carried?.plan && setPlan ? [{ label: 'Plan', checked: true, run: () => setPlan(false) }] : []),
+  ];
+  return [...items, ...(full.length ? ['-', ...full] : []), ...(on.length ? ['-', ...on] : [])];
 }
 // The providers an ACP agent's list holds on a machine (`{ id, name, plan }`, in its order), for the limit row's offers
 // (`composer.js` `referral`); null where its list is not read, could not be read, or is still being read: unknown.
@@ -290,14 +315,14 @@ export function rereadAfterConnect(agent, connection = null, { immediate = false
 }
 // Whether an ask of an agent's list reads it again; told each answer, which ends the re-reading once a refreshed read
 // completes (for synchronous saves) or once the list changes (for asynchronous terminal/OAuth watches).
-export function rereadWanted(agent, connection = null) {
+function rereadWanted(agent, connection = null) {
   const key = `${connection || ''}:${agent}`;
   const entry = rereads.get(key);
   if (!entry) return false;
   if (Date.now() > entry.until) { rereads.delete(key); return false; }
   return true;
 }
-export function rereadAnswered(agent, connection, answer, refreshed = false) {
+function rereadAnswered(agent, connection, answer, refreshed = false) {
   const key = `${connection || ''}:${agent}`;
   const entry = rereads.get(key);
   if (!entry || answer?.pending) return;
@@ -310,31 +335,10 @@ export function rereadAnswered(agent, connection, answer, refreshed = false) {
   if (entry.seen === null) entry.seen = words;
 }
 
-// Puts `fresh` into `parent` in order, keeping in place each child that reads the same as a fresh one (its markup), so
-// that the open menu drawn again as lists answer keeps its unchanged rows' nodes, and with them a press under way
-// (WebKit drops a click whose row was replaced between press and release). Only what differs is removed or inserted;
-// a kept node never moves. A row's markup names all its click acts on (`data-agent`, `data-model`, `data-key`).
-function keepSame(parent, fresh) {
-  const old = [...parent.children];
-  const spare = new Map();
-  old.forEach((node, at) => { const ats = spare.get(node.outerHTML); if (ats) ats.push(at); else spare.set(node.outerHTML, [at]); });
-  let from = 0;
-  const nodes = fresh.map(node => {
-    const ats = spare.get(node.outerHTML);
-    while (ats?.length && ats[0] < from) ats.shift();
-    if (!ats?.length) return node;
-    from = ats.shift() + 1;
-    return old[from - 1];
-  });
-  const kept = new Set(nodes);
-  for (const node of old) if (!kept.has(node)) node.remove();
-  nodes.forEach((node, at) => { if (parent.children[at] !== node) parent.insertBefore(node, parent.children[at] || null); });
-}
-
-// `composer` provides `selection()`, `selectModel`, `setEffort`, `setOption`, `locked()`, `off()` (e.g. disconnected
+// `composer` provides `selection()`, `selectModel`, `setEffort`, `locked()`, `off()` (e.g. disconnected
 // host), `focus()`, `node`, and optionally `setSpeed`. `heading` titles both popovers; `project: false` is used outside
-// a project (Settings); `only` restricts the picker to a single agent; `compare`, the chat box's alone, opens Compare.
-export function createPicker(view, composer, { heading = null, project: inProject = true, only = null, projectId: fixedProjectId = null, compare = null } = {}) {
+// a project (Settings); `only` restricts the picker to a single agent; `compare`, the chat box's alone, offers Compare.
+export function createPicker(view, composer, { heading = null, project: inProject = true, only = null, projectId: fixedProjectId = null, compare = false } = {}) {
   const { poly, make, button, svg, enc } = view;
   // The page's lists (`lists`): what this picker reads and draws, by `keyOf`.
   const catalog = lists;
@@ -441,22 +445,17 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   refreshButton.setAttribute('aria-label', 'Refresh models and providers');
   const head = make('div', 'picker-head');
   head.append(search, refreshButton);
-  // The agent's models in Settings › Agents (its "Edit models…"; `poly.settings.manageModels` where Settings offers it).
+  // The agent's models in Settings › Agents (its "Edit models…").
   const manageRow = button('picker-row picker-foot picker-foot-next', 'Manage models…', () => {
     const agent = listedAgent();
     const connection = view.connection() || null;
     close();
-    Promise.resolve(poly.settings.manageModels ? poly.settings.manageModels(agent, connection) : poly.settings.open('agents'))
-      .catch(error => (view.fail || shell.fail)(error.message));
+    poly.settings.manageModels(agent, connection).catch(error => (view.fail || shell.fail)(error.message));
   });
   manageRow.hidden = true;
-  // Compare agents… in the model menu, where Cursor's "Use Multiple Models" and T3 Code's several-model pick sit: the
-  // chat box's menu only (`compare`), in a project, as `/compare` is offered.
-  const compareRow = button('picker-row picker-foot picker-foot-next', 'Compare agents…', () => { close(); compare(); });
-  compareRow.hidden = true;
   // Compare in the menu itself, as VS Code's Compare Models and Cursor's Use Multiple Models: a switch under the search
   // turns the model rows into ticks, 2–3 of any agents' models (`ticks`), and Send starts the comparison (`composer.js`
-  // `sendCompare`, `compare.js` `startCompare`). Where `compareRow` is, in a menu opened for nothing else.
+  // `sendCompare`, `compare.js` `startCompare`). The chat box's menu only (`compare`), in a project, opened for nothing else.
   const compareSwitch = make('input', 'toggle');
   compareSwitch.type = 'checkbox';
   compareSwitch.setAttribute('role', 'switch');
@@ -465,7 +464,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   compareBar.append(make('span', 'picker-switch-name', 'Compare agents'), compareTag, compareSwitch);
   compareBar.hidden = true;
   const body = make('div', 'picker-body');
-  body.append(title, head, compareBar, status, list, customToggle, custom, providerRow, manageRow, compareRow);
+  body.append(title, head, compareBar, status, list, customToggle, custom, providerRow, manageRow);
   popup.append(rail, body);
   // The agent whose models the menu lists while no search is typed.
   let railAgent = null;
@@ -476,13 +475,8 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // Effort/speed control beside the model button ("High effort ⌄", "Effort ⌄"), with a compact rising-bars icon shown
   // only when narrow composer widths collapse the text label.
   const effortWords = make('span', 'effort-word');
-  const effortGlyph = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  effortGlyph.setAttribute('viewBox', '0 0 24 24');
-  effortGlyph.setAttribute('class', 'icon effort-glyph');
-  effortGlyph.setAttribute('aria-hidden', 'true');
-  const bars = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  bars.setAttribute('d', 'M6 18v-4M12 18v-8M18 18V6');
-  effortGlyph.append(bars);
+  const effortGlyph = svg('effort');
+  effortGlyph.classList.add('effort-glyph');
   const effort = button('composer-chip effort-control', '', () => openEffort());
   effort.setAttribute('aria-haspopup', 'menu');
   effort.append(effortGlyph, effortWords, svg('chevron-down'));
@@ -518,8 +512,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const row = button('picker-row', 'Sign in…', () => {
       const connection = view.connection() || null;
       close();
-      Promise.resolve(poly.settings.signIn ? poly.settings.signIn(agent.id, connection) : poly.settings.open('agents'))
-        .catch(error => (view.fail || shell.fail)(error.message));
+      poly.settings.signIn(agent.id, connection).catch(error => (view.fail || shell.fail)(error.message));
     });
     row.dataset.nav = 'true';
     row.dataset.agent = agent.id;
@@ -651,11 +644,10 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const listed = catalog.get(keyOf(agent))?.models;
     return Boolean(listed) && !listed.some(item => item.provider === provider);
   }
-  // Locate the CLI's marked default model (`value === 'default'` for Claude, `isDefault` for Codex) to derive effort
-  // options when no explicit model is selected.
+  // The model run when none is picked, for its efforts and speeds: the one the CLI's settings name, else the one its list
+  // marks (`value === 'default'` for Claude, `isDefault` for Codex), which it marks whatever its settings name.
   function defaultRow(agent) {
-    // Codex marks the catalog default even when config/read names another model with different reasoning levels.
-    const configured = agent === 'codex' && rowFor(agent, composer.cliDefaults?.(agent)?.defaultModel);
+    const configured = rowFor(agent, composer.cliDefaults?.(agent)?.defaultModel);
     if (configured) return configured;
     const isDefault = row => row.value === 'default' || row.isDefault === true;
     const own = (catalog.get(keyOf(agent))?.models || []).find(isDefault);
@@ -692,23 +684,29 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   }
   // ---- Compare: the switch and its ticks ------------------------------------------------------------------------------
   // Each chat's own ticks (a new chat's by its project), in memory only, as VS Code's and T3 Code's picks are: `{ on,
-  // ticks: [{ agent, model }] }`, `model` '' for an agent's Default row. 2–3, as Compare takes (`src/compare.ts`).
+  // ticks: [{ agent, model }], start?, place? }`, `model` '' for an agent's Default row. 2–3, as Compare takes
+  // (`src/compare.ts`); `start` and `place`, where the comparison starts and runs (`composer.js` `compareOn`, `drawCompare`),
+  // go with the ticks.
   const COMPARE_MOST = 3;
   const compares = new Map();
   const compareKey = () => poly.state.chatId || `new:${poly.state.project?.id || ''}`;
   // The menu's key while it is open (`show`), by which closing it settles the chat it was opened on.
   let openKey = null;
-  // Compare is offered where Compare agents… is: the chat box's menu, in a project, a chat neither archived nor away.
-  const compareOffered = () => Boolean(compare) && !only && Boolean(poly.state.project) && !view.chat()?.archived && !composer.off?.();
+  // Compare is offered in the chat box's menu, in a project, a chat neither archived nor away.
+  const compareOffered = () => compare && !only && Boolean(poly.state.project) && !view.chat()?.archived && !composer.off?.();
   // The switch on for this chat, in a menu opened for nothing else.
   const comparing = () => !purpose && compareOffered() && Boolean(compares.get(compareKey())?.on);
   const ticking = () => isOpen() && comparing();
-  // Its ticks, an agent hidden or gone since dropping its own (VS Code's `retainModels`).
+  // The model a tick runs, by which an agent's Default row and the model it names are one.
+  const runsOn = ({ agent, model }) => { const row = model ? rowFor(agent, model) : defaultRuns(agent); return row ? row.resolvedModel || idOf(row) : model; };
+  // Its ticks, an agent hidden or gone since dropping its own (VS Code's `retainModels`), and of two that run one model
+  // the last ticked alone.
   function ticks() {
     const state = compares.get(compareKey());
     if (!state?.on) return [];
     const shown = new Set(agents().map(agent => agent.id));
-    state.ticks = state.ticks.filter(tick => shown.has(tick.agent));
+    state.ticks = state.ticks.filter((tick, at) => shown.has(tick.agent)
+      && !state.ticks.slice(at + 1).some(other => other.agent === tick.agent && runsOn(other) === runsOn(tick)));
     return state.ticks;
   }
   // The box's own pick as a tick: its row (`selected`).
@@ -721,10 +719,15 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // The switch: on, the box's own pick is the first tick (T3 Code's); off, the ticks go and the box is on its own pick,
   // which ticks never change (VS Code's).
   function setCompare(on) {
-    if (on) compares.set(compareKey(), { on: true, ticks: [ownTick()] });
-    else compares.delete(compareKey());
     highlighted = -1;
+    if (!on) { endCompare(); return; }
+    compares.set(compareKey(), { on: true, ticks: [ownTick()] });
     draw();
+    changedCompare();
+  }
+  function endCompare(key = compareKey()) {
+    if (!compares.delete(key)) return;
+    if (isOpen()) draw();
     changedCompare();
   }
   function toggleTick(agent, model) {
@@ -738,8 +741,26 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     highlight(row, false);
     changedCompare();
   }
-  // The box redrawn as the ticks change: its chip, Send and placeholder (`composer.js` `update`, which updates this).
-  const changedCompare = () => (typeof composer.update === 'function' ? composer.update() : update());
+  // The box redrawn as the ticks change: its chip, Send and placeholder (`composer.js` `update`, which updates this), and
+  // the header's Compare button (`compare.js`).
+  const changedCompare = () => { composer.update(); shell.emit('compare'); };
+  // Compare turned on from outside the menu (`composer.js` `compareOn`): the box's own pick and `agent`'s Settings default
+  // model (none: its Default row) ticked, the box's own alone where there is no other agent; false where Compare is not
+  // offered.
+  function compareWith(agent) {
+    if (purpose || !compareOffered()) return false;
+    const model = settingsForHost(view.connection())?.agentDefaults?.[agent]?.model || '';
+    compares.set(compareKey(), { on: true, ticks: [ownTick(), ...(agent ? [{ agent, model }] : [])] });
+    changedCompare();
+    return true;
+  }
+  // `start` or `place` for this chat's comparison, kept while its switch is on.
+  function keepForCompare(field, value) {
+    const state = compares.get(compareKey());
+    if (!state?.on) return;
+    state[field] = value;
+    changedCompare();
+  }
   // The ticks Send compares, each `{ agent, model, own }` (`own`: the box's own pick): 2–3 while the switch is on; else null.
   function comparePicks() {
     if (!comparing()) return null;
@@ -766,11 +787,16 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       return row ? `Default (${withProvider(agentId, row)})` : 'Default model';
     }
     if (!raw) return 'Default model';
-    const direct = rowFor(agentId, raw);
-    const matched = direct || (catalog.get(keyOf(agentId))?.models || []).find(item =>
-      [item.id, item.model, item.value, item.displayName, item.name].some(v => typeof v === 'string' && v.toLowerCase() === raw.toLowerCase()));
+    const matched = defaultRuns(agentId);
     const shown = matched ? nameOf(matched) : raw;
     return `Default (${shown})`;
+  }
+  // The row of the model Default runs: the one its CLI's settings name, else the one its list marks; null where neither says.
+  function defaultRuns(agentId) {
+    const raw = composer.cliDefaults?.(agentId)?.defaultModel;
+    if (!raw) return defaultRow(agentId);
+    return rowFor(agentId, raw) || (catalog.get(keyOf(agentId))?.models || []).find(item =>
+      [item.id, item.model, item.value, item.displayName, item.name].some(v => typeof v === 'string' && v.toLowerCase() === raw.toLowerCase())) || null;
   }
   function cliDefaultEffort(agentId, modelId) {
     const info = composer.cliDefaults?.(agentId);
@@ -883,8 +909,9 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   }
 
   // ---- Effort levels (Default plus the model's supported levels) -----------------------------------------------------
-  // Falls back to the CLI's default model when no explicit model is chosen (except single-agent `only` controls in
-  // Settings). Retains any saved effort level not in the current list so the user can clear it. `current` is the level
+  // Falls back to the CLI's default model when no explicit model is chosen, in Settings' one-agent controls too (an
+  // agent's default effort needs no model, as its sub-agent default's). Retains any saved effort level not in the current
+  // list so the user can clear it. `current` is the level
   // picked, `word` a level's name and `noun` what the control calls it: Poly's for Claude, Codex and Antigravity; an ACP
   // agent's own, its pick in `options` under its selector's id (`acpEffort`), offered where the control can carry it.
   function levels() {
@@ -897,12 +924,11 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       const hiddenOwn = poly.store.get('hidden-efforts', []);
       const list = own.values.filter(value => value === current || !hiddenOwn.includes(`${selection.agent}:${value}`)).map(value => ({ value, label: own.label(value) }));
       if (current && !own.values.includes(current)) list.push({ value: current, label: own.label(current) });
-      // Off where the control cannot carry an ACP agent's own effort (`createModelControl` without `acpOptions`), and, as
-      // for Claude's and Codex's, in Settings' one-agent control while its "Default model" is chosen.
-      const offered = Boolean(own.id) && list.length > 0 && composer.acpOptions !== false && !(only && !selection.model && !current);
+      // Off where the control cannot carry an ACP agent's own effort (`createModelControl` without `acpOptions`).
+      const offered = Boolean(own.id) && list.length > 0 && composer.acpOptions !== false;
       return { list, standard: own.standard, offered, current, word: own.label, noun: own.name.toLowerCase(), key: own.id };
     }
-    const row = selection.model ? chosenRow() : only ? null : defaultRow(selection.agent);
+    const row = selection.model ? chosenRow() : defaultRow(selection.agent);
     const supported = modelEfforts(row);
     const hidden = poly.store.get('hidden-efforts', []);
     const shown = supported.filter(value => !hidden.includes(value) || value === selection.effort).map(value => ({ value, label: effortWord(value) }));
@@ -918,17 +944,17 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       return own.id && (own.values.length || settingsOf(agent)) ? own.values : null;
     }
     if (!hasModelList(agent)) return null;
-    const row = model ? rowFor(agent, model) : only ? null : defaultRow(agent);
+    const row = model ? rowFor(agent, model) : defaultRow(agent);
     if (!row) return null;
     return modelEfforts(row);
   }
-  // Speed/service tiers supported by the chosen model: Codex `serviceTiers` or Claude `supportsFastMode`. Retains any
-  // saved speed not in the current list so it can be cleared; only a saved speed shows when no model is explicitly chosen.
+  // Speed/service tiers of the model the chat runs, picked or default: Codex `serviceTiers` or Claude `supportsFastMode`.
+  // Retains any saved speed not in the current list so it can be cleared.
   const speedWord = value => String(value).charAt(0).toUpperCase() + String(value).slice(1);
   function speeds() {
     const selection = composer.selection();
     if (typeof composer.setSpeed !== 'function' || isAcp(selection.agent)) return { list: [], offered: false };
-    const row = chosenRow();
+    const row = selection.model ? chosenRow() : defaultRow(selection.agent);
     const tiers = Array.isArray(row?.serviceTiers) ? row.serviceTiers.filter(tier => tier?.id).map(tier => ({ value: tier.id, label: tier.name || tier.id, detail: tier.description || '' }))
       : row?.supportsFastMode ? [{ value: 'fast', label: 'Fast', detail: '' }] : [];
     if (selection.speed && !tiers.some(tier => tier.value === selection.speed)) tiers.push({ value: selection.speed, label: speedWord(selection.speed), detail: '' });
@@ -946,7 +972,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   let partsLoad = null, parts = null;
   function load() {
     return (partsLoad ||= import('./final-compose/picker.js')
-      .then(module => (parts = module.pickerParts({ view, composer, heading, effort, levels, speeds, poly, agents, show, trigger, ordered, rowsOf, rowFor, nameOf, idOf, choose, wordsOf, effortName })))
+      .then(module => (parts = module.pickerParts({ view, composer, heading, effort, levels, speeds, poly, agents, show, trigger, ordered, rowsOf, nameOf, idOf, choose, wordsOf, effortName })))
       .catch(error => { partsLoad = null; throw error; }));
   }
   function openEffort(...args) { load().then(part => part.openEffort(...args), error => view.fail(error)); }
@@ -1274,9 +1300,6 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     // Only where the sheet opens (`pages.js` `manageModels`): the agent's list names a model, or it is OpenCode's own switch.
     // Omitted on paired remote devices where Mac-only agent settings are unavailable.
     manageRow.hidden = isRemoteClient() || !inProject || !poly.state.project || !isGeneric(listedAgent()) || (!OWN_SWITCH.has(listedAgent()) && !listsModels(listedAgent()));
-    compareRow.hidden = !compare || !poly.state.project || Boolean(view.chat()?.archived) || Boolean(composer.off?.());
-    const compareKeyLabel = poly.commands.keyLabel('chat.compare');
-    compareRow.title = compareKeyLabel ? `Run 2–3 agents side by side (${compareKeyLabel})` : 'Run 2–3 agents side by side';
     // The switch: "N of 3" while on; off, with why where there is nothing to compare.
     compareBar.hidden = Boolean(purpose) || !compareOffered();
     if (!compareBar.hidden) {
@@ -1285,7 +1308,8 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       compareSwitch.checked = on;
       compareSwitch.disabled = Boolean(blocked) || composer.locked();
       compareTag.textContent = on ? `${ticks().length} of ${COMPARE_MOST}` : blocked;
-      compareBar.title = blocked || 'Run 2–3 agents side by side';
+      const key = poly.commands.keyLabel('chat.compare');
+      compareBar.title = blocked || `Run 2–3 agents side by side${key ? ` (${key})` : ''}`;
       compareSwitch.setAttribute('aria-label', 'Compare agents');
     }
     list.setAttribute('aria-multiselectable', String(ticking()));
@@ -1355,7 +1379,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     try {
       await composer.selectModel(agent.id, idOf(row) || null);
       // A model picked alone (⌃⌘M, `@`, another menu) ends a comparison set up here, as VS Code's single pick does.
-      if (compares.delete(compareKey())) changedCompare();
+      endCompare();
       const then = purpose?.onChoose;
       close();
       if (then) await then(agent.id); else composer.focus();
@@ -1446,10 +1470,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const key = openKey;
     openKey = null;
     const state = key ? compares.get(key) : null;
-    if (state?.on && state.ticks.length < 2) {
-      compares.delete(key);
-      changedCompare();
-    }
+    if (state?.on && state.ticks.length < 2) endCompare(key);
   });
   // Like core.js's menu, listen on the document: draw() can remove the focused row.
   function onEscape(event) {
@@ -1540,16 +1561,17 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const { list: shown, offered, standard, current, word: wordOf, noun, key: ownKey } = levels();
     const Noun = noun.charAt(0).toUpperCase() + noun.slice(1);
     const fast = speeds();
-    // The box's own effort, for its own pick: hidden while a comparison leaves its agent out (`comparesOwn`).
-    effort.hidden = (!offered && !fast.offered) || (Boolean(picks) && !picks.some(pick => pick.agent === selection.agent));
+    // The box's own effort, for its own pick: hidden while comparing, each compared agent on its Settings defaults.
+    effort.hidden = (!offered && !fast.offered) || Boolean(picks);
     // What the control calls the effort ("effort", an ACP agent's own "thinking"), for the status bar's words.
     if (effort.dataset.noun !== noun) effort.dataset.noun = noun;
     if (!effort.hidden) {
       // Label the chosen effort ("High effort", an ACP agent's in its own words, "Medium thinking"), or "Default (Extra
-      // High)" when using the CLI's configured default; falls back to "Effort" when no CLI default is known.
+      // High)" when using the CLI's configured default; falls back to "Effort" when no CLI default is known, "Default" in a
+      // control outside the chat box (Settings' rows, as their sub-agent default's).
       const level = offered ? (current ? shown.find(item => item.value === current)?.label || wordOf(current) : standard ? `Default (${wordOf(standard)})` : 'Default') : '';
       const speed = selection.speed ? fast.list.find(item => item.value === selection.speed)?.label || speedWord(selection.speed) : offered ? '' : 'Standard';
-      const defaultShown = !current && standard ? `Default (${wordOf(standard)})` : '';
+      const defaultShown = !current ? (standard ? `Default (${wordOf(standard)})` : inProject ? '' : 'Default') : '';
       // An ACP agent's "off" or "none" after its name ("Thinking off"), not before it ("Off thinking").
       const nameFirst = Boolean(ownKey) && /^(off|none)$/i.test(current || '');
       const word = [offered ? (current ? (nameFirst ? `${Noun} ${level.toLowerCase()}` : `${level} ${noun}`) : defaultShown || Noun) : '', speed].filter(Boolean).join(' · ');
@@ -1604,11 +1626,19 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   composer.node.append(popup);
   return {
     trigger, effort, update, close, dispose, remember, recent, stepEffort, cycleEffort, acpMode,
-    // Compare in this menu: its ticks for Send (`comparePicks`), the chat they belong to (`compareKey`), and their end
-    // once a comparison has started (`endCompare`, `compare.js` `createComparison`).
+    // Compare in this menu: whether its switch is on (`comparing`), its ticks for Send (`comparePicks`), the chat they
+    // belong to (`compareKey`); turned off (`endCompare`: the header's Compare and ⌥⌘C again, a comparison started,
+    // `compare.js`) or on (`compareWith`) from elsewhere, and where the comparison starts and runs (`compareStart`,
+    // `comparePlace`).
+    comparing,
     comparePicks,
     compareKey,
-    endCompare: (key = compareKey()) => { if (compares.delete(key)) changedCompare(); },
+    endCompare,
+    compareWith,
+    compareStart: () => compares.get(compareKey())?.start ?? null,
+    setCompareStart: start => keepForCompare('start', start),
+    comparePlace: () => compares.get(compareKey())?.place ?? null,
+    setComparePlace: place => keepForCompare('place', place),
     open: () => show(trigger),
     openFor: (anchor, options) => show(anchor, options),
     // Display name for a model (with its provider before it, "OpenRouter · Claude Sonnet 4.5", unless `bare` is true, a
@@ -1649,7 +1679,6 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     },
     effortKey: (agent, model) => (isGeneric(agent) ? acpEffort(agent, model).id : null),
     fitOptions,
-    optionName,
     names: () => catalog.size,
     // Helpers for `/reasoning` and `/fast` slash commands.
     openEffort: anchor => openEffort(anchor),
@@ -1663,34 +1692,19 @@ export function createPicker(view, composer, { heading = null, project: inProjec
 
 // Reusable model + effort control rendered outside the composer (exposed as `poly.models.control`) for Settings'
 // "New chats start with" and per-agent default model settings. `value` is `{ agent, model, effort, options }` (null means
-// CLI default); when `only` is set, restricts to that agent and hides effort while "Default model" is selected. With
-// `acpOptions`, an ACP agent's own effort is offered, picked into `options` under its selector's id (Settings, Compare and
+// CLI default); when `only` is set, restricts to that agent. With
+// `acpOptions`, an ACP agent's own effort is offered, picked into `options` under its selector's id (Settings and
 // scheduled tasks carry it); without, it is not.
 export function createModelControl(view) {
   const { poly, make, svg } = view;
-  return function control(host, { value, heading = null, onChange, agent: only = null, cliDefaults = null, connection = null, projectId = null, acpOptions = false, modes = false, nativeModes = false, speed = false, full = false, readOnly = false } = {}) {
+  return function control(host, { value, heading = null, onChange, agent: only = null, cliDefaults = null, connection = null, projectId = null, acpOptions = false, modes = false, full = false } = {}) {
     const conn = connection || (projectId ? shell.projectById?.(projectId)?.connection || null : null);
-    const hasSpeed = Boolean(speed);
-    const hasNativeModes = Boolean(modes && nativeModes);
-    let lockedReadOnly = Boolean(readOnly);
-    const resolveCli = typeof cliDefaults === 'function'
-      ? cliDefaults
-      : hasNativeModes
-        ? agent => getCliPermissions(poly, agent, { connection: conn, projectId })
-        : null;
-    const agentsFor = () => {
-      if (projectId && typeof poly.agentsOf === 'function') {
-        const list = poly.agentsOf(projectId);
-        if (Array.isArray(list) && list.length) return list;
-      }
-      if (conn) return poly.state.remoteAgents?.[conn] || [];
-      return poly.state.agents || [];
-    };
+    const resolveCli = typeof cliDefaults === 'function' ? cliDefaults : null;
     const own = {
       ...view,
       chat: () => null,
       connection: () => conn,
-      agents: agentsFor,
+      agents: () => (conn ? poly.state.remoteAgents[conn] : poly.state.agents) || [],
       away: () => {
         if (!conn) return null;
         const status = (poly.state.connections || []).find(item => item.id === conn) || null;
@@ -1706,10 +1720,8 @@ export function createModelControl(view) {
       agent: next?.agent || hostOrder[0] || 'claude',
       model: next?.model ?? null,
       effort: next?.effort ?? null,
-      ...(hasSpeed ? { speed: next?.speed ?? null } : {}),
       ...(next?.options ? { options: { ...next.options } } : {}),
-      ...(hasNativeModes && next?.approval !== undefined ? { approval: next.approval } : full && next?.approval === 'full' ? { approval: 'full' } : {}),
-      ...(hasNativeModes && next?.plan ? { plan: true } : {}),
+      ...(full && next?.approval === 'full' ? { approval: 'full' } : {}),
     });
     const fixed = next => normal(only ? { ...next, agent: only } : next);
     let current = fixed(value);
@@ -1731,13 +1743,13 @@ export function createModelControl(view) {
       // Another agent starts on its own model and effort; another model of the same agent keeps the effort, as in a chat.
       selectModel(agent, model) {
         current = agent === current.agent
-          ? { ...current, model: model || null, ...(only && !model ? { effort: null } : {}) }
-          : { agent, model: model || null, effort: null, ...(hasSpeed ? { speed: null } : {}) };
+          ? { ...current, model: model || null }
+          : { agent, model: model || null, effort: null };
         const allowed = picker.supportedEfforts(current.agent, current.model);
         if (current.effort && Array.isArray(allowed) && !allowed.includes(current.effort)) current.effort = null;
         const key = acpKey();
         const pick = key ? current.options?.[key] : null;
-        if (key && pick && ((only && !model) || (Array.isArray(allowed) && !allowed.includes(pick)))) current = { ...current, options: withPick(key, null) };
+        if (key && pick && Array.isArray(allowed) && !allowed.includes(pick)) current = { ...current, options: withPick(key, null) };
         if (!current.options) delete current.options;
         picker.update();
         return Promise.resolve(onChange?.({ ...current }));
@@ -1749,69 +1761,20 @@ export function createModelControl(view) {
         picker.update();
         return Promise.resolve(onChange?.({ ...current }));
       },
-      ...(hasSpeed ? {
-        setSpeed(nextSpeed) {
-          current = { ...current, speed: nextSpeed || null };
-          picker.update();
-          return Promise.resolve(onChange?.({ ...current }));
-        },
-      } : {}),
-      setOption: () => Promise.resolve(),
       focus: () => picker.trigger.focus(),
     };
     const picker = createPicker(own, self, { heading, project: false, only, projectId });
-    // `modes`: permission/mode chip beside effort. Supports generic ACP agents' own modes (plus launch Full access when
-    // `full` is set), native agents' CLI permission/Plan modes when `nativeModes` is set, and a locked disabled `Read only`
-    // state (`readOnly` / `setReadOnly`) for Shared-folder Compare slots.
+    // `modes`: an ACP agent's own mode chip beside effort (plus launch Full access when `full` is set).
     const modeChip = modes ? make('button', 'composer-chip permissions model-control-mode') : null;
     const infoOf = () => own.agents().find(agent => agent.id === current.agent) || null;
     const fullModes = () => infoOf()?.fullModes || [];
     const launchFull = () => full && own.isAcp(current.agent) && current.agent !== 'antigravity' && infoOf()?.fullLaunch === true;
-    const launchBarred = () => {
-      const kinds = infoOf()?.modes;
-      const picked = current.options?.mode ?? current.options?.modes;
-      return kinds && picked && (picked === kinds.plan || picked === kinds.read) ? picked : null;
-    };
+    const launchBarred = () => ownPlanPicked(infoOf()?.modes, current.options);
     const launchOn = () => launchFull() && current.approval === 'full' && !launchBarred();
     const modeWord = make('span', 'permission-word');
-    let modeChipShape = null;
+    modeChip?.append(svg('approval'), modeWord, svg('chevron-down'));
     function drawModeChip() {
       if (!modeChip) return;
-      if (lockedReadOnly) {
-        modeChip.hidden = false;
-        modeChip.disabled = true;
-        modeChip.classList.add('is-locked');
-        modeChip.classList.remove('full', 'plan');
-        if (modeChipShape !== 'locked') {
-          modeChipShape = 'locked';
-          modeChip.replaceChildren(svg('lock'), modeWord);
-        }
-        if (modeWord.textContent !== 'Read only') modeWord.textContent = 'Read only';
-        modeChip.title = 'Shared folder locks every agent to its read-only mode';
-        modeChip.setAttribute('aria-label', modeChip.title);
-        return;
-      }
-      modeChip.disabled = false;
-      modeChip.classList.remove('is-locked');
-      if (modeChipShape !== 'normal') {
-        modeChipShape = 'normal';
-        modeChip.replaceChildren(svg('approval'), modeWord, svg('chevron-down'));
-      }
-      if (hasNativeModes && isNativePermissionAgent(current.agent)) {
-        const cli = resolveCli ? resolveCli(current.agent) : null;
-        const selForMode = { approval: current.approval || 'cli', plan: Boolean(current.plan) };
-        const chosenRow = modeRow(current.agent, selForMode, cli);
-        const word = chosenWord(current.agent, selForMode, cli);
-        const label = current.agent === 'codex' && selForMode.plan ? `${word} · Plan` : word;
-        const shownFull = chosenRow?.value === 'full' || (!chosenRow && selForMode.approval === 'cli' && isCliFull(cli));
-        modeChip.hidden = false;
-        if (modeWord.textContent !== label) modeWord.textContent = label;
-        modeChip.classList.toggle('full', shownFull);
-        modeChip.classList.toggle('plan', chosenRow?.value === 'plan' || (current.agent === 'codex' && Boolean(selForMode.plan)));
-        modeChip.title = `Permissions: ${label}`;
-        modeChip.setAttribute('aria-label', modeChip.title);
-        return;
-      }
       const mode = acpOptions ? picker.acpMode(current.agent, []) : null;
       modeChip.hidden = !mode;
       modeChip.classList.remove('plan');
@@ -1828,72 +1791,31 @@ export function createModelControl(view) {
       modeChip.type = 'button';
       modeChip.setAttribute('aria-haspopup', 'menu');
       modeChip.addEventListener('click', () => {
-        if (lockedReadOnly) return;
-        if (hasNativeModes && isNativePermissionAgent(current.agent)) {
-          const agent = current.agent;
-          const cli = resolveCli ? resolveCli(agent) : null;
-          const selForMode = { approval: current.approval || 'cli', plan: Boolean(current.plan) };
-          const autoModel = agent === 'claude' ? picker.autoMode(agent, current.model) : null;
-          poly.ui.menu(modeChip, permissionItems(agent, selForMode, {
-            cli,
-            agentName: own.agentName(agent),
-            fullShown: true,
-            autoModel,
-            pick: async patch => {
-              if (patch.approval === 'full' && current.approval !== 'full' && !(await confirmFull(own.agentName(agent)))) return;
-              if (current.agent !== agent) return;
-              const next = { ...current, ...patch };
-              if (!next.plan) delete next.plan;
-              current = next;
-              changed();
-            },
-          }));
-          return;
-        }
         const mode = picker.acpMode(current.agent, []);
         if (!mode) return;
-        const picked = current.options?.[mode.selector.id] || null;
-        const checked = picked || mode.standard;
-        const name = own.agentName(current.agent);
-        const items = mode.choices(picked).filter(item => item.value !== null || !mode.standard).map(item => ({
-          label: item.label, detail: item.detail, checked: item.value === checked,
-          run: async () => {
-            if (fullModes().includes(item.value) && item.value !== picked && !(await confirmFull(name))) return;
-            current = { ...current, options: withPick(mode.selector.id, item.value) };
+        const pick = value => withPick(mode.selector.id, value);
+        poly.ui.menu(modeChip, acpPermissionItems(mode, {
+          sel: current, agentName: own.agentName(current.agent), fullModes: fullModes(),
+          launchFull: launchFull(), launchBarred: launchBarred(), launchOn: launchOn(),
+          pickMode: (_, value) => { current = { ...current, options: pick(value) }; changed(); },
+          setLaunchFull: (_, on) => {
+            current = { ...current, ...(on && launchBarred() ? { options: pick(null) } : {}) };
+            if (on) current.approval = 'full'; else delete current.approval;
             changed();
           },
         }));
-        if (launchFull()) {
-          const barred = current.approval === 'full' ? launchBarred() : null;
-          const back = mode.standard && mode.standard !== barred ? ` · back on when ${mode.word(mode.standard)} is picked` : '';
-          items.push('-', { label: 'Full access', detail: barred ? `Off in ${mode.word(barred)} mode${back}` : 'Every tool runs without asking', checked: launchOn(), disabled: Boolean(barred),
-            run: async () => {
-              if (launchOn()) { current = { ...current }; delete current.approval; changed(); return; }
-              if (!(await confirmFull(name))) return;
-              current = { ...current, approval: 'full', ...(launchBarred() ? { options: withPick(mode.selector.id, null) } : {}) };
-              changed();
-            } });
-        }
-        poly.ui.menu(modeChip, items);
       });
     }
     const update = picker.update;
     picker.update = () => { update(); drawModeChip(); };
-    // Its modes arrive with the agent's list (`lists`) or CLI default-permissions read (`onCliPermissions`).
+    // Its modes arrive with the agent's list (`lists`).
     const offLists = modeChip ? poly.on('lists', drawModeChip) : null;
-    const offCli = hasNativeModes ? onCliPermissions(() => picker.update()) : null;
     node.append(picker.trigger, picker.effort, ...(modeChip ? [modeChip] : []));
     host.append(node);
     picker.update();
     return {
       set(next) { current = fixed(next); picker.update(); },
-      setReadOnly(next) {
-        const flag = Boolean(next);
-        if (flag === lockedReadOnly) return;
-        lockedReadOnly = flag;
-        drawModeChip();
-      },
-      dispose() { offLists?.(); offCli?.(); picker.dispose(); node.remove(); },
+      dispose() { offLists?.(); picker.dispose(); node.remove(); },
     };
   };
 }

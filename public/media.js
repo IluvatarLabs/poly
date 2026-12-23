@@ -1,10 +1,10 @@
 // Unified dictation (recorded in place and inserted at the composer caret with no dialog).
 // Supports local GPU/CPU engines, Apple Speech, cloud BYOK providers, custom commands,
 // streaming live preview, automatic IDE context biasing, and opt-in AI cleanup with instant Skip.
-import { poly, shell } from './core.js';
+import { poly, randomId, shell } from './core.js';
 import {
   mediaCapabilities, resolveDictationTarget, setCleanupSkip, setDictationLevel, setDictationPreview,
-  setDictationState, setDictationTarget, setMediaBusy,
+  setDictationState, setDictationTarget, setMediaBusy, standsBeside,
 } from './final-media/controls.js';
 
 const { el, toast } = poly.ui;
@@ -29,6 +29,9 @@ let finishWhenReady = false;
 let activeCleanupSkip = null;
 let notifiedAppleFallback = false;
 let lastBrowserCapture = null;
+let toldMicrophone = '';
+// Recordings made, the last alone being kept for Retry.
+let takes = 0;
 
 // Active dictation session mode ('auto', 'hold', or 'toggle') and cancellation handle; gesture state lives below.
 let dictationMode = null, cancelDictation = null;
@@ -45,17 +48,14 @@ function modePref() {
 const noiseReduction = () => poly.store.get('media-noise-reduction', false) === true;
 const autoSendEnabled = () => poly.store.get('voice-auto-send', false) === true;
 const microphoneId = () => String(poly.store.get(native() ? 'media-microphone' : 'media-browser-microphone', ''));
-const nextRequestId = () => (typeof crypto?.randomUUID === 'function' ? crypto.randomUUID() : `sp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
 
+// The browser's microphones; the app's are its menu's and Settings' own (`controls.js` `mediaList`).
 export async function chooseMicrophone() {
   let devices;
-  const key = native() ? 'media-microphone' : 'media-browser-microphone';
-  if (native()) devices = await callNative('microphones');
-  else {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    try { devices = (await navigator.mediaDevices.enumerateDevices()).filter(item => item.kind === 'audioinput').map(item => ({ id: item.deviceId, name: item.label })); }
-    finally { stream.getTracks().forEach(track => track.stop()); }
-  }
+  const key = 'media-browser-microphone';
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  try { devices = (await navigator.mediaDevices.enumerateDevices()).filter(item => item.kind === 'audioinput').map(item => ({ id: item.deviceId, name: item.label })); }
+  finally { stream.getTracks().forEach(track => track.stop()); }
   const select = el('select', { class: 'input', 'aria-label': 'Microphone' }, el('option', { value: '' }, 'System default'),
     ...devices.map(item => el('option', { value: String(item.id) }, item.name || String(item.id))));
   select.value = String(poly.store.get(key, ''));
@@ -151,8 +151,7 @@ function concatFloat32(chunks) {
 async function resampleTo16k(float32, inputRate) {
   if (inputRate === TARGET_SAMPLE_RATE || !float32.length) return float32;
   const targetLength = Math.max(1, Math.round((float32.length * TARGET_SAMPLE_RATE) / inputRate));
-  const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-  const offline = new OfflineCtx(1, targetLength, TARGET_SAMPLE_RATE);
+  const offline = new OfflineAudioContext(1, targetLength, TARGET_SAMPLE_RATE);
   const buffer = offline.createBuffer(1, float32.length, inputRate);
   buffer.copyToChannel(float32, 0);
   const src = offline.createBufferSource();
@@ -182,35 +181,43 @@ async function startBrowserRecorder({ deviceId, onLevel, onChunk }) {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } else throw error;
   }
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  // 16 kHz where the browser can take the microphone into such a context; else (Firefox refuses a microphone at another
+  // rate than the device's) the device's rate, resampled to 16 kHz by the browser's own OfflineAudioContext.
+  const open = async options => {
+    const ctx = new AudioContext(options);
+    try {
+      if (!ctx.audioWorklet) throw new Error('Browser audio capture requires AudioWorklet (HTTPS or localhost).');
+      await ctx.resume().catch(() => {});
+      await ctx.audioWorklet.addModule('/final-media/pcm-worklet.js');
+      const source = ctx.createMediaStreamSource(stream);
+      // 'explicit' + 'speakers' mixes every input channel down to mono, as ScriptProcessorNode(…, 1, 1) did.
+      const worklet = new AudioWorkletNode(ctx, 'poly-pcm-capture', {
+        numberOfInputs: 1,
+        numberOfOutputs: 1,
+        channelCount: 1,
+        channelCountMode: 'explicit',
+        channelInterpretation: 'speakers',
+      });
+      return { ctx, source, worklet };
+    } catch (error) {
+      ctx.close().catch(() => {});
+      throw error;
+    }
+  };
   let audioCtx;
   let sourceNode;
   let workletNode;
   try {
-    try { audioCtx = new AudioCtx({ sampleRate: TARGET_SAMPLE_RATE }); }
-    catch { audioCtx = new AudioCtx(); }
-    if (!audioCtx.audioWorklet) {
-      throw new Error('Browser audio capture requires AudioWorklet (HTTPS or localhost).');
-    }
-    await audioCtx.resume().catch(() => {});
-    await audioCtx.audioWorklet.addModule('/final-media/pcm-worklet.js');
-    sourceNode = audioCtx.createMediaStreamSource(stream);
-    // 'explicit' + 'speakers' mixes every input channel down to mono, as ScriptProcessorNode(…, 1, 1) did.
-    workletNode = new AudioWorkletNode(audioCtx, 'poly-pcm-capture', {
-      numberOfInputs: 1,
-      numberOfOutputs: 1,
-      channelCount: 1,
-      channelCountMode: 'explicit',
-      channelInterpretation: 'speakers',
-    });
+    ({ ctx: audioCtx, source: sourceNode, worklet: workletNode } = await open({ sampleRate: TARGET_SAMPLE_RATE })
+      .catch(() => open()));
   } catch (error) {
     stream.getTracks().forEach(track => track.stop());
-    audioCtx?.close().catch(() => {});
     throw error;
   }
 
   const capturedSampleRate = audioCtx.sampleRate;
-  const canStream = Boolean(onChunk && capturedSampleRate === TARGET_SAMPLE_RATE);
+  const exactRate = capturedSampleRate === TARGET_SAMPLE_RATE;
+  const canStream = Boolean(onChunk);
   const silentGain = audioCtx.createGain();
   silentGain.gain.value = 0;
 
@@ -221,11 +228,16 @@ async function startBrowserRecorder({ deviceId, onLevel, onChunk }) {
   let lastLevelAt = 0;
   const startedAt = performance.now();
 
+  // Chunks go out in order; at another rate each is resampled on its own (live preview only, see `exactRate`).
+  let streamed = Promise.resolve();
   const flushStream = () => {
     if (!canStream || !pendingStreamChunks.length) return;
     const combined = concatFloat32(pendingStreamChunks);
     pendingStreamChunks = [];
-    if (combined.length) onChunk(int16ToBase64(float32ToInt16(combined)));
+    streamed = streamed
+      .then(() => resampleTo16k(combined, capturedSampleRate))
+      .then(pcm => { if (pcm.length) onChunk(int16ToBase64(float32ToInt16(pcm))); })
+      .catch(() => {});
   };
   const flushTimer = canStream ? setInterval(flushStream, 180) : 0;
 
@@ -247,6 +259,21 @@ async function startBrowserRecorder({ deviceId, onLevel, onChunk }) {
   sourceNode.connect(workletNode);
   workletNode.connect(silentGain);
   silentGain.connect(audioCtx.destination);
+  // The microphone in use was unplugged: the recording goes on with the system default, as the app's (`Media.swift`, `recover`).
+  const watch = () => stream.getAudioTracks()[0]?.addEventListener('ended', async () => {
+    if (closed) return;
+    try {
+      const next = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (closed) { next.getTracks().forEach(track => track.stop()); return; }
+      sourceNode.disconnect();
+      stream = next;
+      sourceNode = audioCtx.createMediaStreamSource(next);
+      sourceNode.connect(workletNode);
+      watch();
+      toast(`Microphone disconnected — using ${next.getAudioTracks()[0]?.label || 'the system default'}.`);
+    } catch { toast('Microphone disconnected.', { error: true }); }
+  });
+  watch();
 
   const teardown = () => {
     if (closed) return;
@@ -262,10 +289,11 @@ async function startBrowserRecorder({ deviceId, onLevel, onChunk }) {
   };
 
   return {
-    streaming: canStream,
+    exactRate,
     async stop() {
       flushStream();
       teardown();
+      await streamed;
       const combined = concatFloat32(allChunks);
       if (!combined.length) throw new Error('The recording contains no audio.');
       const resampled = await resampleTo16k(combined, capturedSampleRate);
@@ -284,51 +312,21 @@ async function startBrowserRecorder({ deviceId, onLevel, onChunk }) {
 }
 
 // ---- Transcription + Apple Speech delegation + cancellable AI cleanup pipeline ----------------------------------------
-async function runCleanupStep({ text, context, cleanupEnabled, onState, onRegisterSkip }) {
-  const raw = String(text || '');
-  if (!raw.trim()) return { rawText: raw, filteredText: raw, text: '', cleaned: false };
-  const requestId = nextRequestId();
-  if (!cleanupEnabled) {
-    // Still run deterministic filler removal & personal dictionary via backend (fast, no LLM call).
-    const res = await poly.post('/api/speech/cleanup', { requestId, text: raw, skipCleanup: true, context });
-    return {
-      rawText: res?.rawText ?? raw,
-      filteredText: res?.filteredText ?? raw,
-      text: res?.text ?? raw,
-      cleaned: Boolean(res?.cleaned),
-      cleanupError: res?.cleanupError || '',
-      cleanupMs: res?.timings?.cleanupMs || 0,
-    };
-  }
+// The AI cleanup of words already heard; Skip ends it at once with them as they are.
+async function cleanUp({ text, context, onState, onRegisterSkip }) {
   onState?.('cleaning');
-  let skipped = false;
-  let resolveSkip;
-  const skipPromise = new Promise(resolve => { resolveSkip = resolve; });
-  const skip = () => {
-    if (skipped) return;
-    skipped = true;
-    poly.post('/api/speech/cleanup/cancel', { requestId }).catch(() => {});
-    resolveSkip({ rawText: raw, filteredText: raw, text: raw, cleaned: false, skipped: true });
-  };
+  const requestId = randomId();
+  let skip;
+  const skipped = new Promise(resolve => {
+    skip = () => {
+      poly.post('/api/speech/cleanup/cancel', { requestId }).catch(() => {});
+      resolve({ text, skipped: true });
+    };
+  });
   onRegisterSkip?.(skip);
   try {
-    const apiPromise = poly.post('/api/speech/cleanup', { requestId, text: raw, skipFillers: true, context })
-      .then(res => ({
-        rawText: res?.rawText ?? raw,
-        filteredText: res?.filteredText ?? raw,
-        text: res?.text ?? raw,
-        cleaned: Boolean(res?.cleaned),
-        cleanupError: res?.cleanupError || '',
-        cleanupMs: res?.timings?.cleanupMs || 0,
-      }))
-      .catch(error => ({
-        rawText: raw,
-        filteredText: raw,
-        text: raw,
-        cleaned: false,
-        cleanupError: error?.message || 'AI cleanup failed.',
-      }));
-    return await Promise.race([skipPromise, apiPromise]);
+    return await Promise.race([skipped, poly.post('/api/speech/cleanup', { requestId, text, skipFillers: true, context })
+      .catch(error => ({ text, cleanupError: error?.message || 'AI cleanup failed.' }))]);
   } finally {
     onRegisterSkip?.(null);
   }
@@ -367,7 +365,7 @@ async function finishTranscriptionPipeline({
   }
 
   const captureWarning = Boolean(capture?.warning);
-  let warning = res?.warning || capture.warning || '';
+  const warning = res?.warning || capture.warning || '';
   let engine = res?.engine || status?.settings?.engine || 'local';
   const usedFallback = Boolean(res?.usedFallback);
   let timings = { ...(res?.timings || {}) };
@@ -376,99 +374,28 @@ async function finishTranscriptionPipeline({
     if (!native()) throw new Error('Apple Speech is only available in the Poly Mac app.');
     const appleStart = performance.now();
     const appleRes = await callNative('appleTranscribe', {
-      wavPath: capture.wavPath,
       language: lang,
       noiseReduction: noiseReduction(),
       contextualStrings: Array.isArray(res.contextTerms) ? res.contextTerms : [],
     });
     timings.transcribeMs = Math.round(performance.now() - appleStart);
     engine = 'apple';
-    if (appleRes?.warning) warning = appleRes.warning;
-    const appleText = String(appleRes?.text || '');
-    // Run deterministic filler removal + dictionary aliases first (~1 ms) so Skip during AI cleanup still keeps clean text.
-    const filteredStep = await runCleanupStep({
-      text: appleText,
-      context,
-      cleanupEnabled: false,
-      onState,
-      onRegisterSkip,
-    });
-    if (cleanupEnabled && filteredStep.filteredText.trim()) {
-      const cleanedRes = await runCleanupStep({
-        text: filteredStep.filteredText,
-        context,
-        cleanupEnabled: true,
-        onState,
-        onRegisterSkip,
-      });
-      if (cleanedRes.cleanupMs) timings.cleanupMs = cleanedRes.cleanupMs;
-      return {
-        rawText: filteredStep.rawText,
-        filteredText: filteredStep.filteredText,
-        text: cleanedRes.text,
-        engine,
-        usedFallback,
-        cleaned: cleanedRes.cleaned,
-        skipped: Boolean(cleanedRes.skipped),
-        cleanupError: cleanedRes.cleanupError || '',
-        captureWarning,
-        warning,
-        timings,
-        totalMs: Math.round(performance.now() - startedAt),
-      };
-    }
-    return {
-      rawText: filteredStep.rawText,
-      filteredText: filteredStep.filteredText,
-      text: filteredStep.text,
-      engine,
-      usedFallback,
-      cleaned: false,
-      skipped: false,
-      cleanupError: '',
-      captureWarning,
-      warning,
-      timings,
-      totalMs: Math.round(performance.now() - startedAt),
-    };
+    // Fillers and the dictionary first (~1 ms), so that Skip during AI cleanup still keeps clean text.
+    const heard = String(appleRes?.text || '');
+    res = heard.trim() ? await poly.post('/api/speech/cleanup', { text: heard, skipCleanup: true, context }) : { text: '' };
   }
 
-  const baseRaw = String(res?.rawText ?? res?.text ?? '');
-  const baseFiltered = String(res?.filteredText ?? res?.text ?? '');
-  if (cleanupEnabled && baseFiltered.trim()) {
-    const cleanedRes = await runCleanupStep({
-      text: baseFiltered,
-      context,
-      cleanupEnabled: true,
-      onState,
-      onRegisterSkip,
-    });
-    if (cleanedRes.cleanupMs) timings.cleanupMs = cleanedRes.cleanupMs;
-    return {
-      rawText: baseRaw,
-      filteredText: baseFiltered,
-      text: cleanedRes.text,
-      engine,
-      usedFallback,
-      cleaned: cleanedRes.cleaned,
-      skipped: Boolean(cleanedRes.skipped),
-      cleanupError: cleanedRes.cleanupError || '',
-      captureWarning,
-      warning,
-      timings,
-      totalMs: Math.round(performance.now() - startedAt),
-    };
-  }
-
+  const filtered = String(res?.filteredText ?? res?.text ?? '');
+  const done = cleanupEnabled && filtered.trim() ? await cleanUp({ text: filtered, context, onState, onRegisterSkip }) : res;
+  if (done?.timings?.cleanupMs) timings.cleanupMs = done.timings.cleanupMs;
   return {
-    rawText: baseRaw,
-    filteredText: baseFiltered,
-    text: String(res?.text || ''),
+    rawText: String(res?.rawText ?? res?.text ?? ''),
+    text: String(done?.text || ''),
     engine,
     usedFallback,
-    cleaned: Boolean(res?.cleaned),
-    skipped: false,
-    cleanupError: res?.cleanupError || '',
+    cleaned: Boolean(done?.cleaned),
+    skipped: Boolean(done?.skipped),
+    cleanupError: done?.cleanupError || '',
     captureWarning,
     warning,
     timings,
@@ -509,11 +436,23 @@ function checkFirstRunAvailability(status) {
 async function deliverTranscript(transcript, source, { allowAutoSend = true } = {}) {
   const text = (transcript || '').trim();
   if (!text) return false;
-  if (targetMatches(source)) {
-    source.target.insert(text);
+  // Into the box while it holds that chat, else into the chat's saved draft, as T3 Code does (`useEnvironmentSpeechInput.ts`).
+  const main = source.kind === 'main';
+  const key = `draft:${source.chat || `new:${source.project}`}`;
+  if (main ? source.composer.exportDraft().key === key : source.target.live()) {
+    const [here, typing] = [targetMatches(source), document.activeElement];
+    if (main) source.composer.insert(text, false, here); else source.target.insert(text);
+    if (!here && typing?.isConnected) typing.focus();
     if (allowAutoSend && autoSendEnabled() && !document.querySelector('dialog[open]') && targetMatches(source)) {
       source.target.submit?.();
     }
+    return true;
+  }
+  const place = main && (source.chat ? shell.chatSummary(source.chat) : shell.projectById(source.project));
+  if (place) {
+    const kept = String(poly.store.get(key, '') || '');
+    poly.store.set(key, `${kept}${kept && !/\s$/.test(kept) ? ' ' : ''}${text}`);
+    toast(`Dictation added to ${source.chat ? place.title || 'New chat' : 'New chat'}`, { action: 'Open', run: () => (source.chat ? poly.openChat(source.chat, { reveal: true }) : poly.newChat(source.project, { reveal: true })).catch(shell.fail) });
     return true;
   }
   try {
@@ -534,7 +473,7 @@ async function deliverTranscript(transcript, source, { allowAutoSend = true } = 
 
 function showRetryToast(message, source) {
   const canRetry = (native() || Boolean(lastBrowserCapture)) && !NON_RETRYABLE.has(message);
-  if (canRetry) toast(message, { error: true, action: 'Retry', run: () => retryDictation(source) });
+  if (canRetry && source.take === takes) toast(message, { error: true, action: 'Retry', run: () => (source.take === takes ? retryDictation(source) : toast('A newer recording replaced that one.', { error: true })) });
   else toast(message, { error: true });
 }
 
@@ -547,16 +486,13 @@ async function retryDictation(source) {
   if (active || (!native() && !lastBrowserCapture)) return;
   active = true;
   setMediaBusy(true);
-  setDictationTarget(source?.target || null);
+  setDictationTarget(source?.target || null, source);
   setDictationState('transcribing');
   try {
     const status = await poly.get('/api/speech/status');
     const capture = native()
       ? await callNative('retryAudio')
       : lastBrowserCapture;
-    if (!capture || (!capture.wavPath && !capture.pcm16Base64)) {
-      throw new Error('No cached dictation recording is available to retry.');
-    }
     const context = collectContext(source?.target);
     const result = await finishTranscriptionPipeline({
       status,
@@ -594,15 +530,17 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
     && status?.settings?.streaming !== false
     && Boolean(activeModel?.installed && activeModel?.supportsStreaming);
 
+  const take = ++takes;
   let sessionId = null;
   let streamCancelled = false;
   let streamFailed = false;
   let browserPendingChunks = [];
   let chunkChain = Promise.resolve();
+  let sending = false;
 
-  const cancelStream = id => {
+  const cancelStream = async id => {
     if (!id) return;
-    poly.post('/api/speech/stream/cancel', { sessionId: id }).catch(() => {});
+    await poly.post('/api/speech/stream/cancel', { sessionId: id }).catch(() => {});
   };
 
   const enqueueChunk = pcm16Base64 => {
@@ -614,6 +552,7 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
       return;
     }
     const sid = sessionId;
+    sending = true;
     chunkChain = chunkChain.then(() => {
       if (streamCancelled || streamFailed) return;
       return poly.post('/api/speech/stream/chunk', { sessionId: sid, pcm16Base64, sampleRate: 16000 })
@@ -623,7 +562,7 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
           if (text) onPreview?.(text);
         })
         .catch(() => {});
-    });
+    }).finally(() => { sending = false; });
   };
 
   // Start /api/speech/stream/start in parallel with mic capture so cold GGUF Metal load never drops the first words
@@ -663,14 +602,17 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
     if (native()) {
       const recRes = await callNative('record', {
         microphone: microphoneId(),
-        noiseReduction: noiseReduction(),
         streamChunks: wantsStreaming,
       });
-      if (recRes?.notice) toast(recRes.notice);
+      // Which other microphone it uses is told once, not at each recording.
+      if (recRes?.notice && recRes.notice !== toldMicrophone) toast(recRes.notice);
+      toldMicrophone = recRes?.notice || '';
       const tick = () => {
         if (pollingStopped) return;
-        // Poll `level` until `sessionId` is ready so chunks stay buffered in MediaRecording's ring buffer.
-        const useDrain = Boolean(sessionId);
+        // Until `sessionId` is ready, and while the last chunk is still being heard, the sound waits in MediaRecording's
+        // ring buffer (only `level` is read) and goes as one: chunks sent on the clock queued up on a busy Mac, all to be
+        // waited for at the end.
+        const useDrain = Boolean(sessionId) && !sending;
         const intervalMs = useDrain ? 150 : 100;
         const promise = useDrain ? callNative('drainChunks') : callNative('level');
         inFlightPoll = promise.then(res => {
@@ -692,17 +634,6 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
         onLevel,
         onChunk: wantsStreaming ? enqueueChunk : null,
       });
-      if (wantsStreaming && !browserRecorder.streaming) {
-        // Browser refused native 16 kHz capture; cancel live streaming and batch-resample via OfflineAudioContext on stop.
-        streamCancelled = true;
-        browserPendingChunks = [];
-        if (sessionId) {
-          cancelStream(sessionId);
-          sessionId = null;
-        } else if (!streamFailed) {
-          poly.post('/api/speech/stream/cancel', {}).catch(() => {});
-        }
-      }
     }
   } catch (error) {
     streamCancelled = true;
@@ -718,6 +649,7 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
   return {
     status,
     preflight,
+    take,
     async stop(latestContext) {
       if (finished) return null;
       finished = true;
@@ -747,7 +679,14 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
         throw error;
       }
 
-      if (sessionId) {
+      if (sessionId && browserRecorder && !browserRecorder.exactRate) {
+        // Chunks resampled one by one served the live preview; the final text comes from the whole recording, resampled
+        // once (`startBrowserRecorder`), so no chunk edge reaches it.
+        streamCancelled = true;
+        await chunkChain.catch(() => {});
+        await cancelStream(sessionId);
+        sessionId = null;
+      } else if (sessionId) {
         if (native() && capture.pcm16Base64) enqueueChunk(capture.pcm16Base64);
         await chunkChain.catch(() => {});
       } else {
@@ -846,63 +785,86 @@ export async function startTestDictation({ onState, onLevel, onPreview, onRegist
 }
 
 // ---- Composer dictation lifecycle ------------------------------------------------------------------------------------
+// The dictation the mic button shows, and the last one's words on their way to their chat. The microphone is free for the
+// next as soon as the words are recognized: AI cleanup of the last goes on by itself, and each lands in the order spoken.
+let shown = null, landing = Promise.resolve();
 async function dictate(target, mode = 'toggle', gen = null, started = () => {}) {
   if (gen !== null && gen !== generation) return;
   const source = target.origin();
   let session = null;
+  let context = null;
   let finished;
   let stopping = false;
-  let stopError = null;
-  let stopWarning = '';
-  let cleanupNotice = '';
-  let fallbackNotice = false;
+  let freed = false;
   let autoSendSuppressed = false;
   const done = new Promise(resolve => { finished = resolve; });
+  const free = () => { freed = true; finished(); };
+  const show = state => { if (shown === source) setDictationState(state); };
+  const hide = () => {
+    if (shown !== source) return;
+    shown = null;
+    registerComposerSkip(null);
+    setDictationTarget(null);
+    setDictationState('idle');
+  };
 
   const stop = async (keep, { suppressAutoSend = false } = {}) => {
     if (suppressAutoSend) autoSendSuppressed = true;
     if (stopping) return;
     stopping = true;
+    finishDictation = null;
+    cancelDictation = null;
+    if (!keep) {
+      try { await session.abort(); } finally { finished(); }
+      return;
+    }
+    const before = landing;
+    let landed;
+    landing = new Promise(resolve => { landed = resolve; });
     try {
-      if (keep && session) {
-        const result = await session.stop(collectContext(target));
-        if (result) {
-          cleanupNotice = result.cleanupError || '';
-          const isExpectedAppleFallback = Boolean(result.usedFallback && session.preflight?.willFallbackToApple);
-          if (isExpectedAppleFallback && !notifiedAppleFallback) {
-            fallbackNotice = true;
-            notifiedAppleFallback = true;
-          }
-          stopWarning = isExpectedAppleFallback ? '' : (result.warning || '');
-          const allowAutoSend = !result.captureWarning && !result.cleanupError && !result.skipped && !autoSendSuppressed;
-          const delivered = await deliverTranscript(result.text, source, { allowAutoSend });
-          if (!delivered && !stopWarning) toast('No speech was recognized.');
-        }
-      } else if (session) {
-        await session.abort();
+      const result = await session.stop(targetMatches(source) ? collectContext(target) : context);
+      await before;
+      const expectedAppleFallback = Boolean(result.usedFallback && session.preflight?.willFallbackToApple);
+      const warning = expectedAppleFallback ? '' : (result.warning || '');
+      const allowAutoSend = !result.captureWarning && !result.cleanupError && !result.skipped && !autoSendSuppressed;
+      const delivered = await deliverTranscript(result.text, source, { allowAutoSend });
+      if (!delivered && !warning) toast('No speech was recognized.');
+      if (result.cleanupError) toast(`AI cleanup skipped: ${result.cleanupError}`);
+      if (expectedAppleFallback && !notifiedAppleFallback) {
+        notifiedAppleFallback = true;
+        toast(
+          'Transcribed with Apple Speech (no local model installed).',
+          isRemoteClient()
+            ? {}
+            : { action: 'Download local model', run: () => poly.settings.open('voice') },
+        );
       }
+      if (warning) showRetryToast(warning, source);
     } catch (error) {
-      stopError = error;
+      showRetryToast(error?.message || String(error), source);
     } finally {
-      finished();
+      landed();
+      if (freed) hide(); else finished();
     }
   };
 
+  shown = source;
+  registerComposerSkip(null);
   dictationMode = mode;
   dictationStarting = true;
-  setDictationTarget(target);
+  setDictationTarget(target, source);
   setDictationState('starting');
   try {
-    const context = collectContext(target);
+    context = collectContext(target);
     session = await startCaptureSession({
       context,
-      onState: next => setDictationState(next),
-      onLevel: rms => setDictationLevel(rms),
-      onPreview: text => setDictationPreview(text),
-      onRegisterSkip: registerComposerSkip,
+      onState: next => { show(next); if (next === 'cleaning') free(); },
+      onLevel: rms => { if (!stopping) setDictationLevel(rms); },
+      onPreview: text => { if (shown === source) setDictationPreview(text); },
+      onRegisterSkip: skip => { if (shown === source) registerComposerSkip(skip); },
     });
     if (!session) return;
-    requireOrigin(source);
+    source.take = session.take;
     if (gen !== null && gen !== generation) {
       await session.abort();
       return;
@@ -920,30 +882,29 @@ async function dictate(target, mode = 'toggle', gen = null, started = () => {}) 
     finishWhenReady = false;
     dictationMode = null;
     cancelDictation = null;
-    registerComposerSkip(null);
     if (gen !== null && held?.gen === gen) held = null;
     started();
     if (session && !stopping) await session.abort();
-    setDictationTarget(null);
-    setDictationState('idle');
+    if (!freed) hide();
   }
-  if (cleanupNotice) toast(`AI cleanup skipped: ${cleanupNotice}`);
-  if (fallbackNotice) {
-    toast(
-      'Transcribed with Apple Speech (no local model installed).',
-      isRemoteClient()
-        ? {}
-        : { action: 'Download local model', run: () => poly.settings.open('voice') },
-    );
-  }
-  if (stopWarning) showRetryToast(stopWarning, source);
-  if (stopError) showRetryToast(stopError.message, source);
 }
 
+let queued = false;
 function toggleDictation(target = null) {
-  if (finishDictation) return finishDictation();
+  if (finishDictation) {
+    // Another chat's microphone, two side by side: this recording ends, and that chat's starts.
+    const other = target && (target !== shown?.target || standsBeside(shown));
+    finishDictation();
+    if (!other) return true;
+  }
   if (dictationStarting) { finishWhenReady = true; return true; }
-  return mediaCapabilities().dictation ? run(resolved => dictate(resolved, 'toggle'), target) : false;
+  if (queued || !mediaCapabilities().dictation) return queued;
+  // Pressed while the last recording's words are being recognized: it starts right after.
+  queued = true;
+  const go = () => { queued = false; return run(resolved => dictate(resolved, 'toggle'), target); };
+  const result = ending.then(go, go);
+  ending = result.catch(() => {});
+  return result;
 }
 
 function cancelPending() {
@@ -994,29 +955,24 @@ function release() {
       dictationMode = 'toggle';
       return true;
     }
-    // Held (>= 250 ms): finish on release.
+    // Held (>= 250 ms): finish on release; let go before it could start (the last one still being recognized), it never does.
+    if (pendingGeneration !== null && !dictationStarting && !finishDictation) return cancelPending();
     if (dictationStarting) { finishWhenReady = true; return true; }
     return finishDictation ? finishDictation() : true;
   }
   return true;
 }
 
-function requireOrigin(source) {
-  if (!targetMatches(source)) throw new Error('The chat changed while you dictated. Start again in the chat you meant.');
-}
-
 async function run(action, requestedTarget = null) {
   const target = requestedTarget || resolveDictationTarget();
   if (active || !target || !target.available()) return false;
   active = true;
-  setMediaBusy(true);
   try { await action(target); }
   catch (error) {
     if (error?.name !== 'NotAllowedError' && error?.name !== 'AbortError') toast(error?.message || String(error), { error: true });
     else toast('Microphone capture was cancelled or permission was denied.');
   } finally {
     active = false;
-    setMediaBusy(false);
   }
   return true;
 }
@@ -1046,7 +1002,7 @@ export function mount() {
   document.addEventListener('keydown', event => {
     if (event.repeat) return;
     // Esc during AI cleanup skips cleanup immediately and inserts the raw/filler-stripped text.
-    if (event.key === 'Escape' && !event.isComposing && activeCleanupSkip) {
+    if (event.key === 'Escape' && !event.isComposing && activeCleanupSkip && (!shown || targetMatches(shown))) {
       event.preventDefault();
       event.stopImmediatePropagation();
       activeCleanupSkip();

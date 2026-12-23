@@ -3,6 +3,8 @@
 // (`ports/local-workspace-ports-panel.tsx`, `local-port-row.tsx`): each port with its process, a click opening it in
 // the browser (this Mac's alone: Poly forwards no port from another machine). Read as the tab comes into view, again
 // every 10 seconds while it shows, and by Refresh.
+import { keepSame } from './core.js';
+
 export function portsPanel(api, host) {
   const { el, icon } = api.ui;
   const root = el('div', { class: 'wb-ports' });
@@ -17,6 +19,10 @@ export function portsPanel(api, host) {
   let timer = 0;
   const project = () => api.state.project || null;
   const refresh = el('button', { type: 'button', class: 'icon-btn', title: 'Refresh', 'aria-label': 'Refresh', onclick: () => read() }, icon('refresh'));
+  // No time of reading: the list is read again every 10 seconds while it shows, as Orca's ports list keeps none
+  // (`ports/local-workspace-ports-panel.tsx`); a read that fails says so in its place. Its bar is put up once: put up
+  // again at each reading, its Refresh lost a press under way (WebKit drops the click of a button moved mid-press).
+  head.append(el('span', { class: 'spacer' }), refresh);
   async function read() {
     const now = project();
     clearTimeout(timer);
@@ -37,9 +43,6 @@ export function portsPanel(api, host) {
     const now = project();
     refresh.disabled = reading || !now;
     refresh.setAttribute('aria-busy', String(reading));
-    // No time of reading: the list is read again every 10 seconds while it shows, as Orca's ports list keeps none
-    // (`ports/local-workspace-ports-panel.tsx`); a read that fails says so in its place.
-    head.replaceChildren(el('span', { class: 'spacer' }), refresh);
     if (!now) { list.replaceChildren(el('p', { class: 'wb-line' }, 'Add a project to continue.')); return; }
     if (failure) { list.replaceChildren(el('p', { class: 'wb-line' }, failure)); return; }
     if (!answer) { list.replaceChildren(el('p', { class: 'wb-line' }, 'Loading…')); return; }
@@ -58,8 +61,9 @@ export function portsPanel(api, host) {
       local ? icon('external') : null);
       return open;
     });
-    list.replaceChildren(...(rows.length ? rows : [el('p', { class: 'wb-line' }, 'No listening ports in this project')]),
-      ...answer.warnings.map(warning => el('p', { class: 'wb-line', role: 'status' }, warning)));
+    // Each reading draws the list again, keeping the rows that read the same (a row's markup names the page it opens).
+    keepSame(list, [...(rows.length ? rows : [el('p', { class: 'wb-line' }, 'No listening ports in this project')]),
+      ...answer.warnings.map(warning => el('p', { class: 'wb-line', role: 'status' }, warning))]);
   }
   const seen = new IntersectionObserver(entries => {
     shown = entries.some(entry => entry.isIntersecting);

@@ -7,7 +7,7 @@ import {
   PolyError, type Checkpoint, type FileChange, type LogRecord, type RecordBody,
   type RewindAnswer, type RewindPreview, type RewoundFile,
 } from '../contract.ts';
-import { gitIn, refusal, turnTrees } from '../git.ts';
+import { gitIn, gitTurnPatch, refusal, turnTrees } from '../git.ts';
 import type { ClaudeRewindFiles } from '../worker-types.ts';
 import { invalid, isDirectory, isTranscript, type ChatEntry, type Of } from './engine-types.ts';
 import { derive, splitTurnPatch, type Derived } from './log-derive.ts';
@@ -103,7 +103,7 @@ export class RewindService {
     this.conversationWrites.add(cwd);
     try {
       await this.host.writeIn(chatId, async () => {
-        await (await import('../git.ts')).gitTurnPatch(cwd, inside, undo);
+        await gitTurnPatch(cwd, inside, undo);
         this.host.append(entry, { type: 'meta', turnPatch: { ...patch, undone: undo } });
       });
     } finally {
@@ -406,7 +406,6 @@ export class RewindService {
       const back = kept.filter(file => outside.has(file.path));
       const left = await this.putBack(back, dir);
       if (left.length) throw new PolyError('unavailable', `Poly could not put back ${named(left)} after Claude Code's restore.`);
-      const { gitTurnPatch } = await import('../git.ts');
       for (const group of groups) {
         const diff = await this.treeDiff(group.folder, group.target, true, group.files);
         if (!diff.patch) continue;
@@ -541,7 +540,7 @@ export class RewindService {
           const changed = files.filter((file, index) => now[index] !== file.after && now[index] !== before[index]).map(file => file.path);
           if (changed.length) throw new PolyError('unavailable', `${named(changed)} changed since the rewind, so Redo would lose ${changed.length === 1 ? 'that change' : 'those changes'}. Nothing was put back.`);
           await this.unfinished(dir);
-          const left = await this.putBack(files.filter((file, index) => now[index] !== before[index]), dir);
+          const left = await this.putBack(files.filter((_, index) => now[index] !== before[index]), dir);
           if (left.length) {
             throw new PolyError('unavailable', `Poly could not put back ${named(left)}; the rest are back. Redo again once that is fixed: each file as it was is kept in ${dir}.`);
           }
@@ -550,7 +549,7 @@ export class RewindService {
         for (const { folder, tree } of restore.trees) {
           if (!isDirectory(folder)) continue;
           const diff = await this.treeDiff(folder, tree, true);
-          if (diff.patch) await (await import('../git.ts')).gitTurnPatch(folder, diff.patch, false);
+          if (diff.patch) await gitTurnPatch(folder, diff.patch, false);
         }
         this.host.append(entry, { type: 'rewind-undo', rewind });
         if (restore.files) await fsp.rm(path.join(this.keptDir(chatId, rewind), UNFINISHED), { force: true });

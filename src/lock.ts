@@ -21,6 +21,10 @@ const HOLDER = 'engine.json';
 const WAIT = 1000;
 /** Shared buffer for synchronous jittered sleep between retries without spinning the CPU. */
 const PAUSE = new Int32Array(new SharedArrayBuffer(4));
+/** An earlier engine's end (`endStaleHolder`): its silence taken for a Mac gone, and the waits after SIGTERM and SIGKILL. */
+const OWN_MS = 20_000;
+const TERM_MS = 15_000;
+const KILL_MS = 5_000;
 
 /** The lock is held by another process; its words are the refusal's. */
 export class FolderInUse extends Error {
@@ -102,15 +106,7 @@ export function lockDataFolder(
     }
   }
   try {
-    writeHolder(folder, {
-      pid: process.pid,
-      parent: process.ppid,
-      remote,
-      started: new Date().toISOString(),
-      ...(mode ? { mode } : {}),
-      ...(socket ? { socket } : {}),
-      ...(version ? { version } : {}),
-    });
+    writeHolder(folder, { pid: process.pid, parent: process.ppid, remote, started: new Date().toISOString(), mode, socket, version });
   } catch (error) {
     console.error(`Poly could not write ${path.join(folder, HOLDER)}:`, (error as Error).message);
   }
@@ -131,16 +127,7 @@ export function closing(folder: string): void {
   const holder = readHolder(folder);
   if (holder?.pid !== process.pid) return;
   try {
-    writeHolder(folder, {
-      pid: holder.pid,
-      parent: holder.parent,
-      remote: holder.remote,
-      started: holder.started,
-      ...(holder.mode ? { mode: holder.mode } : {}),
-      ...(holder.socket ? { socket: holder.socket } : {}),
-      ...(holder.version ? { version: holder.version } : {}),
-      closing: true,
-    });
+    writeHolder(folder, { ...holder, closing: true });
   } catch { /* It ends all the same. */ }
 }
 
@@ -214,11 +201,11 @@ async function until(done: () => boolean, ms: number): Promise<boolean> {
  * of this account's whose Mac is gone, and if so ends it, as computer use's helper of an ended engine is told to quit
  * before a new one starts (`src/services/cua-stream.ts`, `startHelper`): SIGTERM, which ends it as its input's end does
  * (`server/stdio.ts`, `shutdown`: its turns stopped, its agents ended, the lock let go), then SIGKILL if it has not let
- * go `termMs` later (one that cannot end, as a frozen one); its workers then end their own groups
+ * go `TERM_MS` later (one that cannot end, as a frozen one); its workers then end their own groups
  * (`src/provider-worker.ts`). Its Mac is gone when it is ending (`closing`), or when the parent it started under (the
  * `ssh` session) has gone. Silence alone (no line from its Mac, which writes one every 5 s, `src/remote.ts`, `HEARTBEAT`)
  * says so only for an engine of the same connection (`remote`: this Mac's own, which starts a new one only once it let
- * go of the last), after `ownMs`. Another connection's (another computer's Poly, or another data folder's on this Mac)
+ * go of the last), after `OWN_MS`. Another connection's (another computer's Poly, or another data folder's on this Mac)
  * is never ended while its `ssh` session lives: a request that holds its event loop stops its heartbeat too, so silence
  * cannot tell an engine a Mac is using from one it left, and one whose Mac left with the link still up ends by itself
  * 60 s after its last line (`server/stdio.ts`, `quiet`). A Poly run on that machine itself (no `--remote`: the app's
@@ -227,7 +214,7 @@ async function until(done: () => boolean, ms: number): Promise<boolean> {
  * engine takes the folder first (two connects at once), this one says so and waits no longer. Returns whether the lock
  * is free now, and the words for the log, naming the holder plainly.
  */
-export async function endStaleHolder(folder: string, remote: string, { ownMs = 20_000, termMs = 15_000, killMs = 5_000 } = {}): Promise<{ freed: boolean; words: string }> {
+export async function endStaleHolder(folder: string, remote: string): Promise<{ freed: boolean; words: string }> {
   const busy = `Another Poly is using ${folder}`;
   const written = readHolder(folder);
   let found: { pid: number; command: string; orphaned: boolean; silent: number | null; closing: boolean; own: boolean; persistent: boolean } | null = null;
@@ -260,7 +247,7 @@ export async function endStaleHolder(folder: string, remote: string, { ownMs = 2
     return { freed, words: freed ? `The engine that held ${folder} has let it go; this one takes its place.` : `${busy}, and Poly could not tell which process holds it.` };
   }
   if (!REMOTE.test(found.command)) return { freed: false, words: `${busy}: Poly is running on this machine itself (process ${found.pid}). Quit that Poly to connect from here.` };
-  const stale = found.persistent ? found.closing : (found.closing || found.orphaned || (found.own && found.silent !== null && found.silent > ownMs));
+  const stale = found.persistent ? found.closing : (found.closing || found.orphaned || (found.own && found.silent !== null && found.silent > OWN_MS));
   if (!stale) {
     const ago = found.silent === null ? '' : ` (its last line came ${Math.round(found.silent / 1000)} s ago)`;
     return { freed: false, words: `${busy}: Poly on another computer is connected to it${ago}. This one connects once that one lets go.` };
@@ -278,16 +265,16 @@ export async function endStaleHolder(folder: string, remote: string, { ownMs = 2
   };
   const tookFirst = (pid: number) => ({ freed: false, words: `${busy}: the earlier engine (process ${found!.pid}) ended, and another new engine (process ${pid}) took its place first.` });
   if (!found.closing) signal('SIGTERM');
-  if (await until(() => taker() !== null || free(folder), termMs)) {
+  if (await until(() => taker() !== null || free(folder), TERM_MS)) {
     const other = taker();
     return other === null ? { freed: true, words: `The earlier engine (process ${found.pid}) ended; this one takes its place.` } : tookFirst(other);
   }
   // Still the same engine, not a process that took its pid since.
   const now = await processInfo(found.pid);
   if (now && now.command === found.command) signal('SIGKILL');
-  if (await until(() => taker() !== null || free(folder), killMs)) {
+  if (await until(() => taker() !== null || free(folder), KILL_MS)) {
     const other = taker();
-    return other === null ? { freed: true, words: `The earlier engine (process ${found.pid}) did not end in ${termMs / 1000} s and was stopped; this one takes its place.` } : tookFirst(other);
+    return other === null ? { freed: true, words: `The earlier engine (process ${found.pid}) did not end in ${TERM_MS / 1000} s and was stopped; this one takes its place.` } : tookFirst(other);
   }
   const other = taker();
   if (other !== null) return tookFirst(other);

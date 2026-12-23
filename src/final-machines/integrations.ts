@@ -5,8 +5,10 @@ import path from 'node:path';
 import { CodexClient, codexHomeOf } from '../codex.ts';
 import { findCommand, namedProgram } from '../binaries.ts';
 import { PolyError } from '../contract.ts';
+import { parseJsonc } from '../jsonc-edit.ts';
 import { revealInFileManager } from '../platform/index.ts';
-import { antigravityMcp, claudeMcp, mcp, runWithCodex, type CodexRunner } from './mcp.ts';
+import { shellWord } from '../remote.ts';
+import { antigravityMcp, claudeMcp, mcp, object, safeDir, type CodexRunner } from './mcp.ts';
 import { antigravityPlugins, claudePlugins, plugins } from './plugins.ts';
 import { chatsAction } from './chats.ts';
 import { cuaAction } from './cua.ts';
@@ -16,9 +18,8 @@ import { execFile } from 'node:child_process';
 export interface IntegrationPrograms {
   codex: string | null;
   claude: string | null;
-  antigravity?: string | null;
+  antigravity: string | null;
 }
-export type { CodexRunner };
 
 export interface IntegrationInput {
   kind: 'skills' | 'mcp' | 'plugins' | 'customize' | 'prompts' | 'permissions' | 'provider' | 'subagent-defaults' | 'cua' | 'chats' | 'config';
@@ -107,14 +108,6 @@ export async function integration(client: CodexClient, cwd: string, input: Integ
   return invalid('This integration action is not supported.');
 }
 
-const resolveAntigravity = (given?: string | null): string | null => {
-  if (given !== undefined) return given;
-  const named = namedProgram('antigravity');
-  return (named ? findCommand(named) ?? named : null) || findCommand('agy');
-};
-
-export { runWithCodex };
-
 /**
  * Native integrations sharing the Skills request channel: `customize`, all three CLIs' skills, commands, sub-agents, hooks and
  * instructions (`customize.ts`); `prompts`, Poly's own prompts as they stand, kept as the CLIs' skills (`prompts.ts`);
@@ -122,7 +115,7 @@ export { runWithCodex };
  * (`permissions.ts`); `provider`, the provider Claude Code runs on by its own settings;
  * `subagent-defaults`, native sub-agent model & effort defaults in Claude Code & Codex (`permissions.ts`).
  */
-async function nativeKinds(cwd: string, input: IntegrationInput, programs: IntegrationPrograms, withCodex?: CodexRunner): Promise<unknown> {
+async function nativeKinds(cwd: string, input: IntegrationInput, programs: IntegrationPrograms, withCodex: CodexRunner): Promise<unknown> {
   const { customize } = await import('./customize.ts');
   const { polyPrompts } = await import('./prompts.ts');
   const permissions = await import('./permissions.ts');
@@ -142,33 +135,20 @@ async function nativeKinds(cwd: string, input: IntegrationInput, programs: Integ
   if (input.kind === 'permissions' && input.agent === 'antigravity') {
     return writes ? permissions.writeAntigravityStarting(input.mode ?? null) : permissions.antigravityStarting();
   }
-  const dirExists = (dir: string) => { try { return statSync(dir).isDirectory(); } catch { return false; } };
-  const safeCwd = dirExists(cwd) ? cwd : os.homedir();
+  const safeCwd = safeDir(cwd);
   if (input.kind === 'subagent-defaults') {
-    const payload = input.value && typeof input.value === 'object' && !Array.isArray(input.value)
-      ? input.value as { model?: unknown; effort?: unknown } : {};
-    const rawModel = input.model !== undefined ? input.model : payload.model;
-    const rawEffort = input.effort !== undefined ? input.effort : payload.effort;
-    const clean = (value: unknown, label: string): string | null => {
-      if (value === undefined || value === null || value === '') return null;
-      if (typeof value !== 'string' || value.length > 200 || /[\r\n\0]/.test(value)) return invalid(`Give a valid ${label}.`);
-      return value.trim() || null;
-    };
-    const model = clean(rawModel, 'sub-agent model');
-    const effort = clean(rawEffort, 'sub-agent effort');
+    const next = { model: input.model ?? null, effort: input.effort ?? null };
     if (input.agent === 'claude') {
-      return writes ? permissions.writeClaudeSubagentDefaults({ model, effort }) : permissions.claudeSubagentDefaults();
+      return writes ? permissions.writeClaudeSubagentDefaults(next) : permissions.claudeSubagentDefaults();
     }
     if (input.agent === 'codex') {
-      return runWithCodex(programs.codex, safeCwd, withCodex, client =>
-        writes ? permissions.writeCodexSubagentDefaults(client, { model, effort }) : permissions.codexSubagentDefaults(client, safeCwd));
+      return withCodex(client => (writes ? permissions.writeCodexSubagentDefaults(client, next) : permissions.codexSubagentDefaults(client, safeCwd)));
     }
     return invalid('Choose Claude Code or Codex.');
   }
   if (input.kind === 'permissions') {
     if (input.agent !== 'codex') return invalid('Choose Claude Code, Codex or Antigravity.');
-    return runWithCodex(programs.codex, safeCwd, withCodex, client =>
-      writes ? permissions.writeCodexStarting(client, input.mode ?? null) : permissions.codexStarting(client, dirExists(cwd) ? cwd : null));
+    return withCodex(client => (writes ? permissions.writeCodexStarting(client, input.mode ?? null) : permissions.codexStarting(client, safeCwd === cwd ? cwd : null)));
   }
   // Customize needs the user's actual hooks setting. The shared status reader starts with features.hooks=false.
   const client = programs.codex ? new CodexClient({ bin: programs.codex, cwd: safeCwd, isolated: false }) : null;
@@ -189,38 +169,17 @@ async function nativeKinds(cwd: string, input: IntegrationInput, programs: Integ
 // OpenCode's and Kilo's by their own interactive `mcp add` (in a terminal, `add`), or in their configuration file (`file`).
 const OWN_MCP = new Set(['opencode', 'kilo', 'pi-acp']);
 const ownName = (agent: string): string => (agent === 'opencode' ? 'OpenCode' : agent === 'kilo' ? 'Kilo' : 'Pi');
-/** JSON with comments and trailing commas, as OpenCode's and Kilo's `jsonc-parser` reads their files. */
-function jsonc(text: string): unknown {
-  let out = '';
-  for (let at = 0; at < text.length; at++) {
-    const char = text[at];
-    if (char === '"') {
-      const start = at;
-      for (at++; at < text.length && text[at] !== '"'; at++) if (text[at] === '\\') at++;
-      out += text.slice(start, at + 1);
-    } else if (char === '/' && text[at + 1] === '/') {
-      while (at < text.length && text[at] !== '\n') at++;
-      out += '\n';
-    } else if (char === '/' && text[at + 1] === '*') {
-      at = text.indexOf('*/', at + 2);
-      if (at < 0) break;
-      at++;
-    } else out += char;
-  }
-  return JSON.parse(out.replace(/,(\s*[}\]])/g, '$1'));
-}
 function readOwn(file: string): { data: Record<string, unknown> | null; error: string | null } {
   let text: string;
   try { text = readFileSync(file, 'utf8'); } catch (error) {
     return { data: null, error: (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : `Could not read ${file}: ${(error as Error).message}` };
   }
   try {
-    const value = text.trim() ? jsonc(text) : {};
+    const value = text.trim() ? parseJsonc(text) : {};
     return value && typeof value === 'object' && !Array.isArray(value) ? { data: value as Record<string, unknown>, error: null } : { data: null, error: `${file} does not hold an object.` };
   } catch (error) { return { data: null, error: `Could not parse ${file}: ${(error as Error).message}` }; }
 }
 const isFile = (file: string): boolean => { try { return statSync(file).isFile(); } catch { return false; } };
-const record = (value: unknown): Record<string, unknown> => (value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {});
 /** The configuration files an OpenCode or Kilo reads, in its merge order, each with its level. */
 function ownLayers(agent: string, cwd: string | null): { scope: 'user' | 'project'; file: string }[] {
   const home = agent === 'kilo' ? kiloHome() : opencodeHome();
@@ -236,14 +195,14 @@ interface OwnServer { name: string; config: Record<string, unknown>; editable: b
 function ownServers(agent: string, cwd: string | null): { servers: OwnServer[]; warnings: string[] } {
   const found = new Map<string, OwnServer>();
   const warnings: string[] = [];
-  const names = (value: unknown) => Object.keys(record(value));
+  const names = (value: unknown) => Object.keys(object(value));
   if (agent === 'pi-acp') {
     const files = [{ scope: 'user', file: path.join(piHome(), 'mcp.json') }, ...(cwd ? [{ scope: 'project', file: path.join(cwd, '.pi', 'mcp.json') }] : [])];
     for (const { scope, file } of files) {
       const read = readOwn(file);
       if (read.error) warnings.push(read.error);
-      for (const [name, raw] of Object.entries(record(read.data?.mcpServers))) {
-        const entry = record(raw);
+      for (const [name, raw] of Object.entries(object(read.data?.mcpServers))) {
+        const entry = object(raw);
         const before = found.get(name);
         // A project entry without `command`, `url` or `type` overrides only the global one's `enabled` (its `config.ts`).
         if (before && !entry.command && !entry.url && !entry.type) { if (typeof entry.enabled === 'boolean') before.enabled = entry.enabled; continue; }
@@ -259,8 +218,8 @@ function ownServers(agent: string, cwd: string | null): { servers: OwnServer[]; 
   for (const { scope, file } of ownLayers(agent, cwd)) {
     const read = readOwn(file);
     if (read.error) warnings.push(read.error);
-    for (const [name, raw] of Object.entries(record(read.data?.mcp))) {
-      const entry = record(raw);
+    for (const [name, raw] of Object.entries(object(read.data?.mcp))) {
+      const entry = object(raw);
       const command = Array.isArray(entry.command) ? entry.command.map(String) : [];
       found.set(name, { name, scope, file, editable: false, toggleable: false, enabled: entry.enabled !== false,
         config: entry.type === 'remote' || typeof entry.url === 'string' ? { url: String(entry.url ?? ''), headerNames: names(entry.headers) }
@@ -282,7 +241,7 @@ function ownPlugins(agent: string, cwd: string | null): { marketplaces: { name: 
       const read = readOwn(place.settings);
       if (read.error) warnings.push(read.error);
       for (const item of Array.isArray(read.data?.packages) ? read.data!.packages as unknown[] : []) {
-        const source = typeof item === 'string' ? item : typeof record(item).source === 'string' ? String(record(item).source) : '';
+        const source = typeof item === 'string' ? item : typeof object(item).source === 'string' ? String(object(item).source) : '';
         if (source) named(source, place.scope, place.settings, 'config', 'A package in its settings');
       }
       for (const file of filesIn(place.extensions, name => !name.startsWith('.'))) named(path.basename(file), place.scope, file, 'file', 'An extension in its folder');
@@ -310,8 +269,6 @@ function ownProgram(agent: string): string | null {
   const named = agent === 'pi-acp' ? null : namedProgram(agent);
   return (named ? findCommand(named) ?? named : null) || findCommand(command);
 }
-// A program's path as one word of a shell line (the terminal window runs `add` in the user's shell).
-const shellWord = (word: string) => (/^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replace(/'/g, `'\\''`)}'`);
 function runOwn(bin: string, cwd: string, args: string[]): Promise<{ code: number; out: string }> {
   return new Promise(resolve => {
     execFile(bin, args, { cwd, timeout: 30_000, maxBuffer: 1 << 20, env: { ...process.env, NO_COLOR: '1' } }, (error, stdout, stderr) => {
@@ -338,8 +295,8 @@ async function ownMcp(agent: string, cwd: string, input: IntegrationInput): Prom
   let args: string[];
   if (input.action === 'remove') args = ['mcp', 'remove', name, ...local];
   else if (input.action === 'save') {
-    const value = record(input.value);
-    const pairs = (map: unknown, flag: string) => Object.entries(record(map)).flatMap(([key, said]) => {
+    const value = object(input.value);
+    const pairs = (map: unknown, flag: string) => Object.entries(object(map)).flatMap(([key, said]) => {
       if (!/^[A-Za-z_][\w-]*$/.test(key) || typeof said !== 'string' || /[\r\n\0]/.test(said)) throw new PolyError('invalid', `Give a valid ${flag === '--env' ? 'environment variable' : 'header'} ${key}.`);
       return [flag, `${key}=${said}`];
     });
@@ -358,17 +315,12 @@ async function ownMcp(agent: string, cwd: string, input: IntegrationInput): Prom
   return list();
 }
 
-export async function readIntegration(cwd: string, input: IntegrationInput, programs: IntegrationPrograms, withCodex?: CodexRunner): Promise<unknown> {
+export async function readIntegration(cwd: string, input: IntegrationInput, programs: IntegrationPrograms, withCodex: CodexRunner): Promise<unknown> {
   if (!input || typeof input !== 'object') return invalid('Choose an integration action.');
-  const resolved: IntegrationPrograms = {
-    codex: programs.codex,
-    claude: programs.claude,
-    antigravity: resolveAntigravity(programs.antigravity),
-  };
   if (['customize', 'prompts', 'permissions', 'provider', 'subagent-defaults'].includes(input.kind)) {
-    return nativeKinds(cwd, input, resolved, withCodex);
+    return nativeKinds(cwd, input, programs, withCodex);
   }
-  if (input.kind === 'cua') return cuaAction(cwd, input, resolved, withCodex);
+  if (input.kind === 'cua') return cuaAction(cwd, input, programs, withCodex);
   // An agent's own configuration file, for Settings' Edit config: the first of its own that exists, else the one its docs name.
   if (input.kind === 'config') {
     const file = input.agent ? agentConfigFile(input.agent) : null;
@@ -382,21 +334,21 @@ export async function readIntegration(cwd: string, input: IntegrationInput, prog
     return ownMcp(input.agent, cwd, input);
   }
   // Chat-to-chat messages, per CLI (`chats.ts`).
-  if (input.kind === 'chats') return chatsAction(cwd, input, resolved, withCodex);
+  if (input.kind === 'chats') return chatsAction(cwd, input, programs, withCodex);
   if (!['skills', 'mcp', 'plugins'].includes(input.kind)) {
     return invalid('Choose Skills, MCP servers, Plugins, Customize, Prompts, Permissions, Provider, Sub-agent defaults, or Computer & Browser Use.');
   }
   if (input.agent === 'claude') {
-    if (input.kind === 'mcp') return claudeMcp(resolved.claude, cwd, input);
+    if (input.kind === 'mcp') return claudeMcp(programs.claude, cwd, input);
     // Claude Code's plugins and marketplaces, via its own `claude plugin` commands.
-    if (input.kind === 'plugins') return claudePlugins(resolved.claude, cwd, input);
+    if (input.kind === 'plugins') return claudePlugins(programs.claude, cwd, input);
     return invalid('Claude Code supports MCP servers, plugins, and Customize.');
   }
   if (input.agent === 'antigravity') {
-    if (input.kind === 'mcp') return antigravityMcp(resolved.antigravity ?? null, cwd, input);
-    if (input.kind === 'plugins') return antigravityPlugins(resolved.antigravity ?? null, cwd, input);
+    if (input.kind === 'mcp') return antigravityMcp(programs.antigravity, cwd, input);
+    if (input.kind === 'plugins') return antigravityPlugins(programs.antigravity, cwd, input);
     return invalid('Antigravity supports MCP servers, plugins, and Customize.');
   }
   if (input.agent && input.agent !== 'codex') return invalid('Choose Claude Code, Codex, Antigravity, OpenCode, Kilo or Pi.');
-  return runWithCodex(resolved.codex, cwd, withCodex, client => integration(client, cwd, input));
+  return withCodex(client => integration(client, cwd, input));
 }

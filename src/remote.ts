@@ -54,7 +54,7 @@ import { connectionArgs, type ConnectionOptions } from './final-machines/connect
 import { sshControlSocketSupport } from './platform/index.ts';
 import { CHAIN_LIMIT } from './services/mailbox-service.ts';
 import {
-  PolyError, type Connection, type ConnectionLinger, type ConnectionState, type ConnectionStatus, type EngineEvent, type MailboxSenderMeta,
+  PolyError, type Connection, type ConnectionLinger, type ConnectionState, type ConnectionStatus, type EngineEvent, 
   type RelayReply, type RemoteMailboxRequest, type Remotes, type SettingsPatch,
 } from './contract.ts';
 
@@ -146,6 +146,8 @@ const CONTROL_TIME = 3_000;
 const FIRST_RETRY = 500;
 const LAST_RETRY = 120_000;
 const HELD = 60_000;
+/** How long after a link drops what is asked of the machine waits for it: as long as the page shows it as it was (`public/core.js`, `AWAY_AFTER`). */
+const LINK_WAIT = 60_000;
 const SIGN_IN_RETRIES = [120_000, 300_000, 600_000];
 /** What is kept of a command's output: npm's last 40 lines go behind Details. */
 const KEPT = 256 * 1024;
@@ -261,6 +263,8 @@ interface Machine {
   attempts: number;
   signInAttempts: number;
   readyAt: number;
+  /** When its link last dropped. */
+  droppedAt: number;
   timer: NodeJS.Timeout | null;
   /** Counts each attempt and each end: an attempt, or a process of one, from before the last of them changes nothing. */
   turn: number;
@@ -309,22 +313,20 @@ const NAMING = /^\/api\/(projects|compare|history\/(chats|continue|open)|search|
 import { eachLine } from './final-machines/lines.ts';
 export function openRemotes(options: { dataDir: string; remote: string | null }): Remotes {
   const sshControl = sshControlSocketSupport();
-  const uid = process.geteuid ? process.geteuid() : 0;
-  const sshDir = sshControl.baseDir ? path.join(sshControl.baseDir, `poly-ssh-${uid}`) : null;
+  const uid = process.geteuid!();
+  const sshDir = path.join(sshControl.baseDir, `poly-ssh-${uid}`);
   // Hex, `-` and `%C` only: nothing `ssh` reads as a token or quotes.
-  const controlPath = sshDir ? `${sshDir}/${createHash('sha256').update(path.resolve(options.dataDir)).digest('hex').slice(0, 16)}-%C` : null;
+  const controlPath = `${sshDir}/${createHash('sha256').update(path.resolve(options.dataDir)).digest('hex').slice(0, 16)}-%C`;
   const OPTIONS = [
     '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
-    ...(controlPath ? sshControl.controlOptions(controlPath) : []),
+    ...sshControl.controlOptions(controlPath),
   ];
   // Every `ssh` Poly starts forwards no port, whatever the user's configuration says for that host:
   // OpenSSH's own option clears them. `scp` sets it by itself (`man ssh_config`, ClearAllForwardings), so it is not given there.
   const SSH_OPTIONS = [...OPTIONS, '-o', 'ClearAllForwardings=yes'];
   /** The command the user runs once in a terminal; its connection then serves Poly's next try. */
   const signIn = (conn: Connection) => {
-    const control = controlPath
-      ? ` -o ControlMaster=auto -o ControlPersist=600 -o ControlPath='${controlPath.replace(/'/g, `'\\''`)}'`
-      : '';
+    const control = ` -o ControlMaster=auto -o ControlPersist=600 -o ControlPath='${controlPath.replace(/'/g, `'\\''`)}'`;
     return `ssh -f -N ${connectionArgs(conn).map(word => quote(word)).join(' ')}${control} -o ClearAllForwardings=yes -- ${quote(conn.host)}`;
   };
 
@@ -332,7 +334,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   let order: string[] = [];
   const endings = new Map<string, Promise<void>>();
   // Which machine holds each chat and terminal, kept for the launch as the list's last chats are (`server/routes.ts`,
-  // `lastChats`), a removed connection's too, so that every chat the list shows is placed, after Undo as before.
+  // `lastListed`), a removed connection's too, so that every chat the list shows is placed, after Undo as before.
   const chats = new Map<string, string>();
   const terminals = new Map<string, string>();
   const terminalChats = new Map<string, string>();
@@ -362,12 +364,24 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   const changed = (m: Machine) => emit({ type: 'connection', status: status(m) });
   function set(m: Machine, state: ConnectionState, line: string | null = null, details: string | null = null): void {
     if (m.state === state && m.line === line && m.details === details) return;
+    if (m.state === 'connected' && state === 'reconnecting') m.droppedAt = performance.now();
     m.state = state;
     m.line = line;
     m.details = details;
     changed(m);
   }
   const notConnected = (m: Machine) => new PolyError('unavailable', `${m.conn.name} is not connected.`);
+  /** Resolves once a machine whose link just dropped is Connected again; at once for any other, and at `LINK_WAIT`. */
+  function linked(m: Machine): Promise<void> {
+    const left = m.droppedAt + LINK_WAIT - performance.now();
+    if (m.state !== 'reconnecting' || left <= 0) return Promise.resolve();
+    return new Promise(resolve => {
+      const done = () => { clearTimeout(timer); listeners.delete(look); resolve(); };
+      const look = () => { if (m.state !== 'reconnecting') done(); };
+      const timer = setTimeout(done, left);
+      listeners.add(look);
+    });
+  }
   /** A machine that is Connected, for a copy to or from it; refused as a request to it is refused. */
   function connectedMachine(id: string): Machine {
     const m = machines.get(id);
@@ -378,7 +392,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
 
   function machine(conn: Connection): Machine {
     return {
-      conn: { ...conn }, state: 'off', line: null, details: null, held: false, attempts: 0, signInAttempts: 0, readyAt: 0, timer: null, turn: 0,
+      conn: { ...conn }, state: 'off', line: null, details: null, held: false, attempts: 0, signInAttempts: 0, readyAt: 0, droppedAt: -Infinity, timer: null, turn: 0,
       busy: false, step: null, engine: null, heartbeat: null, pongTimer: null, pending: new Map(), streams: new Map(), next: 0, running: new Set(), mastered: false,
       home: null, transfers: new Set(), bootId: null, lastEventId: 0, linger: null, upgradePending: false,
       settingsSync: Promise.resolve(), settingsApplied: null,
@@ -413,7 +427,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   /** `ssh -O exit` on the machine's control master, once its engine has ended. */
   function exitMaster(m: Machine): Promise<void> {
     const ssh = findCommand('ssh');
-    if (!ssh || !m.mastered || !sshControl.supported) return Promise.resolve();
+    if (!ssh || !m.mastered) return Promise.resolve();
     m.mastered = false;
     return new Promise(resolve => {
       const child = spawn(ssh, [...connectionArgs(m.conn), ...SSH_OPTIONS, '-O', 'exit', '--', m.conn.host], { stdio: 'ignore' });
@@ -465,7 +479,6 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
    * 5) if the master probe fails and a fresh non-multiplexed probe succeeds (same inode), stop the dead master.
    */
   async function retireDeadMaster(m: Machine, ssh: string): Promise<void> {
-    if (!sshControl.supported || !sshDir || !controlPath) return;
     let dirReal: string;
     try { dirReal = fs.realpathSync(sshDir); } catch { return; }
     const resolved = await execSsh(ssh, [...connectionArgs(m.conn), ...SSH_OPTIONS, '-G', '--', m.conn.host], CONTROL_TIME);
@@ -628,12 +641,10 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         return;
       }
       // Made again at each connect: the system may clear `/tmp`, and OpenSSH cannot listen in a folder that is gone.
-      if (sshDir) sshControl.validateDir(sshDir, uid);
+      sshControl.validateDir(sshDir, uid);
       // Retire any dead shared SSH master socket (e.g. after laptop sleep or network switch) before probing.
-      if (sshControl.supported) {
-        await retireDeadMaster(m, ssh);
-        if (stale()) return;
-      }
+      await retireDeadMaster(m, ssh);
+      if (stale()) return;
       // Taken at the first connect, which for a connection kept on is the engine's start: so no Mac with no connection
       // reads its files for it, and the files copied are the ones the version names.
       version ??= engineVersion();
@@ -706,7 +717,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
           `if [ ! -d "${depsDir}/node_modules" ]; then`,
           `  rm -rf "${depsPartial}" && mkdir -p "${depsPartial}"`,
           `  cp "${partial}/package.json" "${partial}/package-lock.json" "${depsPartial}/"`,
-          `  if ! (cd "${depsPartial}" && PATH="${own}/bin:$PATH" npm_config_nodedir="${own}" npm_config_cache="${depsPartial}/.npm" "${own}/bin/npm" ci --omit=dev --no-audit --no-fund); then`,
+          `  if ! (cd "${depsPartial}" && PATH="${own}/bin:$PATH" npm_config_nodedir="${own}" npm_config_cache="${depsPartial}/.npm" "${own}/bin/npm" ci --omit=dev --omit=peer --no-audit --no-fund); then`,
           `    rm -rf "${depsPartial}" "${partial}"; exit 1`,
           '  fi',
           `  rm -rf "${depsPartial}/.npm"`,
@@ -1285,11 +1296,19 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       return warnings;
     },
 
-    request(id: string, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string; remoteClient?: boolean }) {
+    async request(id: string, { waits = false, ...request }: { method: 'GET' | 'POST'; path: string; body?: string; range?: string; remoteClient?: boolean; waits?: boolean }) {
       const m = machines.get(id);
-      if (!m) return Promise.reject(new PolyError('not-found', 'No such connection.'));
-      if (m.state !== 'connected' || !m.engine) return Promise.reject(notConnected(m));
-      return send(m, request);
+      if (!m) throw new PolyError('not-found', 'No such connection.');
+      for (;;) {
+        if (waits) await linked(m);
+        if (m.state !== 'connected' || !m.engine) throw notConnected(m);
+        try {
+          return await send(m, request);
+        } catch (error) {
+          // A read the drop cut off is asked again; what changes something there is not (`refusePending`, `uncertain`).
+          if (!waits || request.method !== 'GET' || (m.state as ConnectionState) !== 'reconnecting') throw error;
+        }
+      }
     },
 
     machineOf({ chat, terminal, group }) {

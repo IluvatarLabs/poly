@@ -46,9 +46,69 @@ const SERVER_STATE = { connected: 'connected', ready: 'connected', 'needs-auth':
 const STATES_SHOWN = [['connected', 'ok', 'connected', 'connected', 3], ['auth', 'warn', 'needs auth', 'need auth', 4], ['failed', 'bad', 'failed', 'failed', 0],
   ['connecting', 'idle', 'connecting', 'connecting', 2], ['starting', 'idle', 'starting', 'starting', 2], ['disabled', 'idle', 'disabled', 'disabled', 1], ['cancelled', 'idle', 'cancelled', 'cancelled', 1]];
 
-// Draws "This chat" into `host` and keeps it up to date. Called once by `sidebar.js`'s mount. `showWorktree()` reports
-// whether the sidebar's worktree line is enabled. Returns `{ redraw(), hide(value) }`.
-export function mount(host, { showWorktree }) {
+// ---- Lower section divider -------------------------------------------------------------------------------------------
+// Horizontal sash separating the chat list from the lower "This chat" card: grows up to 40% of sidebar height by
+// default or to the dragged max-height while keeping at least 120 px for the list above.
+const LOWER_MIN = 60;
+export function lowerDivider(part, body) {
+  // Out of the Tab order, as every divider is (`core.js` `sash`).
+  const handle = el('div', { class: 'divider divider-y lower-divider', role: 'separator', tabIndex: -1, 'aria-orientation': 'horizontal', 'aria-label': 'Resize the lower part' });
+  handle.style.setProperty('top', '-4px');
+  const saved = () => poly.store.get('lower', null) || {};
+  const keepHeight = height => poly.store.set('lower', { ...saved(), height });
+  const apply = height => { if (height === null) part.style.removeProperty('max-height'); else part.style.setProperty('max-height', `${height}px`); };
+  const fit = value => {
+    // The list's 120 px and its heading are the body's least height (`sidebar.css`).
+    const high = Math.max(LOWER_MIN, part.offsetHeight + body.offsetHeight - parseFloat(getComputedStyle(body).minHeight));
+    const height = Math.round(Math.min(high, Math.max(LOWER_MIN, value)));
+    apply(height);
+    return height;
+  };
+  apply(typeof saved().height === 'number' ? saved().height : null);
+  let dragging = null;
+  handle.addEventListener('pointerdown', event => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    dragging = { pointer: event.pointerId, from: event.clientY, size: part.offsetHeight, height: null, before: saved().height ?? null, cover: el('div', { class: 'resize-cover y' }) };
+    document.body.append(dragging.cover);
+    handle.classList.add('dragging');
+    handle.setPointerCapture(event.pointerId);
+  });
+  handle.addEventListener('pointermove', event => {
+    if (!dragging || event.pointerId !== dragging.pointer) return;
+    dragging.height = fit(dragging.size - (event.clientY - dragging.from));
+  });
+  const stop = save => {
+    if (!dragging) return;
+    const { cover, height, before } = dragging;
+    cover.remove();
+    dragging = null;
+    handle.classList.remove('dragging');
+    if (!save) apply(before);
+    else if (height !== null) keepHeight(height);
+  };
+  handle.addEventListener('pointerup', () => stop(true));
+  handle.addEventListener('pointercancel', () => stop(false));
+  // Esc cancels the drag and restores the prior height without bubbling.
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !dragging) return;
+    event.preventDefault();
+    if (handle.hasPointerCapture(dragging.pointer)) handle.releasePointerCapture(dragging.pointer);
+    stop(false);
+  }, true);
+  handle.addEventListener('dblclick', () => { apply(null); keepHeight(null); });
+  handle.addEventListener('keydown', event => {
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    event.preventDefault();
+    const step = (event.shiftKey ? 48 : 16) * (event.key === 'ArrowUp' ? 1 : -1);
+    keepHeight(fit(part.offsetHeight + step));
+  });
+  return handle;
+}
+
+// Draws "This chat" into `host` and keeps it up to date. Called once by `sidebar.js`'s mount. Returns
+// `{ redraw(), hide(value) }`.
+export function mount(host) {
   const saved = poly.store.get('lower', null) || {};
   const folded = { chat: false, ...(saved.folded || {}) };
   const keepFolds = () => poly.store.set('lower', { ...(poly.store.get('lower', null) || {}), folded: { ...folded } });

@@ -8,9 +8,10 @@ import path from 'node:path';
 import { audioNote } from './final-media/input.ts';
 import { PolyError, type Agent, type BriefKind, type BriefPin, type ErrorCategory, type LogRecord, type PlanStep, type FileChange } from './contract.ts';
 import { gitHead, gitIn, workspaceGit } from './git.ts';
+import { boundedText } from './final-conversation/text.ts';
+import { withdrawnOf } from './services/log-derive.ts';
 
 /** The whole prompt, brief and message, stays within this limit. */
-import { boundedText } from './final-conversation/text.ts';
 export const PROMPT_LIMIT = 192_000;
 
 /** The chat's folder as Git shows it: its branch, its head and its uncommitted files. */
@@ -123,9 +124,7 @@ type TurnEnd = Of<'turn-end'>;
  * session too. A chat with no `rewind` is read whole.
  */
 function standing(records: LogRecord[]): LogRecord[] {
-  // Turns of a rewind undone since (`rewind-undo`) are kept.
-  const undone = new Set(records.flatMap(record => (record.type === 'rewind-undo' ? [record.rewind] : [])));
-  const withdrawn = new Set(records.flatMap(record => (record.type === 'rewind' && !(record.by && undone.has(record.by)) ? [record.turn] : [])));
+  const withdrawn = withdrawnOf(records);
   return withdrawn.size ? records.filter(record => !withdrawn.has((record as { turn?: unknown }).turn as string)) : records;
 }
 
@@ -251,7 +250,7 @@ function ending(end: TurnEnd | undefined): string {
 interface Words { names: (agent: Agent) => string; attachments: string; parent?: string }
 
 function speaker(record: Message, words: Words): string {
-  // Another Poly chat's message names that chat by its id too, as the line its agent first read did (`mailboxDeliver`), so
+  // Another Poly chat's message names that chat by its id too, as the line its agent first read did (`mailbox-service.ts` `deliver`), so
   // two chats of one name stay two, and an answer can reach the one that sent it.
   if (record.role === 'user') {
     if (!record.from) return record.steer ? 'User, while the agent worked' : 'User';
@@ -381,7 +380,7 @@ function unfinishedTask(records: LogRecord[], from: number, words: Words): strin
 }
 
 /** Bounded byte budget for Switch Brief pinned excerpts so pins never crowd out recent turns or the live prompt. */
-export const PIN_BUDGET = 16_000;
+const PIN_BUDGET = 16_000;
 const PIN_ITEM_MAX = 2_000;
 
 const PIN_LEAD = 'Excerpts the user pinned from this conversation to preserve across the handoff:';
@@ -421,7 +420,7 @@ export const pinFits = (pins: BriefPin[]): boolean[] => pinLines(pins).fits;
 
 function pinnedContext(pins: BriefPin[]): string {
   const { entries, fits } = pinLines(pins);
-  const kept = entries.filter((entry, index): entry is string => fits[index]);
+  const kept = entries.filter((_, index): _ is string => fits[index]);
   if (!kept.length) return '';
   const dropped = entries.filter(entry => entry !== null).length - kept.length;
   return part('pinned-context', [PIN_LEAD, ...kept, ...(dropped ? [droppedLine(dropped)] : [])].join('\n'));

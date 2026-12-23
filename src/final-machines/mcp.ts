@@ -1,14 +1,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFile, type ExecFileException } from 'node:child_process';
 import { withBinaryPath } from '../binaries.ts';
-import { CodexClient } from '../codex.ts';
+import type { CodexClient } from '../codex.ts';
 import { PolyError } from '../contract.ts';
 import type { IntegrationInput } from './integrations.ts';
 
 type ObjectValue = Record<string, unknown>;
-const object = (value: unknown): ObjectValue => value && typeof value === 'object' && !Array.isArray(value) ? value as ObjectValue : {};
+/** A value as the object it is, else an empty one. */
+export const object = (value: unknown): ObjectValue => value && typeof value === 'object' && !Array.isArray(value) ? value as ObjectValue : {};
 export interface McpServerRow {
   name: string;
   config: ObjectValue;
@@ -17,24 +18,8 @@ export interface McpServerRow {
   enabled?: boolean;
   toggleable?: boolean;
 }
-export type CodexRunner = <T>(cwd: string, fn: (client: CodexClient) => Promise<T>) => Promise<T | null>;
-
-export async function runWithCodex<T>(
-  bin: string | null,
-  cwd: string,
-  withCodex: CodexRunner | undefined,
-  fn: (client: CodexClient) => Promise<T>,
-): Promise<T> {
-  if (!bin) throw new PolyError('not-installed', 'Codex is not installed.');
-  if (withCodex) {
-    const wrapped = await withCodex(cwd, async client => ({ value: await fn(client) }));
-    if (wrapped === null) throw new PolyError('not-installed', 'Codex is not installed.');
-    return wrapped.value;
-  }
-  const client = new CodexClient({ bin, cwd, isolated: true });
-  try { await client.initialize(); return await fn(client); }
-  finally { client.close(); }
-}
+/** A call through the reader's pooled Codex app-server (`importer.ts` `withCodex`), refused where Codex is not installed. */
+export type CodexRunner = <T>(call: (client: CodexClient) => Promise<T>) => Promise<T>;
 
 export type NativeConfig = { config: ObjectValue; layers?: { name: { type: string; file?: string; profile?: string | null }; version: string; config: ObjectValue }[] };
 export const readConfig = (client: CodexClient, cwd: string) => client.request<NativeConfig>('config/read', { cwd, includeLayers: true });
@@ -77,28 +62,42 @@ export async function mcp(client: CodexClient, cwd: string, input: IntegrationIn
   return mcp(client, cwd, { ...input, action: 'list' });
 }
 
+/** Whether a CLI's list of servers, or Codex's `mcp_servers` table, holds `name` switched on. */
+export const serverOn = (servers: { name: string; enabled?: boolean | null }[], name: string): boolean => servers.some(server => server.name === name && server.enabled !== false);
+export const codexServerOn = (table: unknown, name: string): boolean => Object.hasOwn(object(table), name) && object(object(table)[name]).enabled !== false;
+
 // ---- Shared helpers for Claude Code & Antigravity MCP CRUD ----------------------------------------------------------
 
-const safeDir = (cwd: string): string => {
+/** `cwd` where it is a folder, else the home folder: where a CLI's own command runs (`runCli`, `cua.ts`). */
+export const safeDir = (cwd: string): string => {
   try { return fs.statSync(cwd).isDirectory() ? cwd : os.homedir(); } catch { return os.homedir(); }
 };
 const projectDir = (cwd: string): string | null => (path.resolve(cwd) === path.resolve(os.homedir()) ? null : cwd);
 
-function runCli(bin: string, cwd: string, args: string[], timeoutMs = 30_000): Promise<{ status: number; stdout: string; stderr: string }> {
+/**
+ * A CLI's own command (`plugins.ts` too) in `safeDir(cwd)`, with the environment Poly starts every CLI with: its exit
+ * status and what it printed. Status -1 where it did not run, was ended at `timeoutMs` or printed more than 64 MiB;
+ * where it did not run or printed too much, Node's reason stands in `stderr`.
+ */
+export function runCli(bin: string, cwd: string, args: string[], timeoutMs = 30_000): Promise<{ status: number; stdout: string; stderr: string }> {
   return new Promise(resolve => {
-    const child = spawn(bin, args, {
-      cwd: safeDir(cwd),
-      env: withBinaryPath(bin, { ...process.env }),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      shell: false,
+    const child = execFile(bin, args, {
+      cwd: safeDir(cwd), env: withBinaryPath(bin, { ...process.env }), timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024,
+    }, (error, stdout, stderr) => {
+      const { code, signal } = (error ?? {}) as ExecFileException;
+      resolve({ status: !error ? 0 : typeof code === 'number' ? code : -1, stdout, stderr: error && typeof code !== 'number' && !signal ? error.message : stderr });
     });
-    let stdout = '', stderr = '';
-    child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    const timer = setTimeout(() => child.kill('SIGTERM'), timeoutMs);
-    child.on('error', error => { clearTimeout(timer); resolve({ status: -1, stdout, stderr: error.message }); });
-    child.on('close', code => { clearTimeout(timer); resolve({ status: code ?? -1, stdout, stderr }); });
+    child.stdin?.end();
   });
+}
+type Ran = Awaited<ReturnType<typeof runCli>>;
+/** The error for a command that failed: the CLI's own words, else `otherwise`. */
+export const cliError = (ran: Ran, otherwise: string): PolyError => new PolyError('unavailable', (ran.stderr || ran.stdout).trim().slice(-2000) || otherwise);
+/** `runCli`, refused with `cliError` where the command failed. */
+export async function mustRunCli(bin: string, cwd: string, args: string[], otherwise: string, timeoutMs?: number): Promise<Ran> {
+  const ran = await runCli(bin, cwd, args, timeoutMs);
+  if (ran.status !== 0) throw cliError(ran, otherwise);
+  return ran;
 }
 
 function validServerName(value: unknown): string {
@@ -229,13 +228,7 @@ export function readClaudeMcpServers(cwd: string): { servers: McpServerRow[]; wa
 
 export async function claudeMcp(bin: string | null, cwd: string, input: IntegrationInput): Promise<unknown> {
   if (!bin) throw new PolyError('not-installed', 'Claude Code is not installed.');
-  if (input.action === 'list') {
-    const read = readClaudeMcpServers(cwd);
-    return {
-      servers: read.servers,
-      warnings: read.warnings,
-    };
-  }
+  if (input.action === 'list') return readClaudeMcpServers(cwd);
   if (input.action === 'toggle') {
     throw new PolyError('invalid', 'Claude Code MCP servers are added or removed rather than toggled.');
   }
@@ -262,18 +255,13 @@ export async function claudeMcp(bin: string | null, cwd: string, input: Integrat
         }
       }
     }
-    if (ran.status !== 0) {
-      throw new PolyError('unavailable', (ran.stderr || ran.stdout).trim().slice(-2000) || 'Claude Code could not save the MCP server.');
-    }
-    return claudeMcp(bin, cwd, { ...input, action: 'list' });
+    if (ran.status !== 0) throw cliError(ran, 'Claude Code could not save the MCP server.');
+    return readClaudeMcpServers(cwd);
   }
   if (input.action === 'remove') {
     const scopeArgs = input.scope && ['user', 'project', 'local'].includes(input.scope) ? ['--scope', input.scope] : [];
-    const ran = await runCli(bin, cwd, ['mcp', 'remove', ...scopeArgs, name]);
-    if (ran.status !== 0) {
-      throw new PolyError('unavailable', (ran.stderr || ran.stdout).trim().slice(-2000) || 'Claude Code could not remove the MCP server.');
-    }
-    return claudeMcp(bin, cwd, { ...input, action: 'list' });
+    await mustRunCli(bin, cwd, ['mcp', 'remove', ...scopeArgs, name], 'Claude Code could not remove the MCP server.');
+    return readClaudeMcpServers(cwd);
   }
   throw new PolyError('invalid', 'Choose Save or Remove.');
 }
@@ -299,13 +287,7 @@ export function readAntigravityMcpServers(): { servers: McpServerRow[]; warnings
 
 export async function antigravityMcp(bin: string | null, cwd: string, input: IntegrationInput): Promise<unknown> {
   if (!bin) throw new PolyError('not-installed', 'Antigravity is not installed.');
-  if (input.action === 'list') {
-    const read = readAntigravityMcpServers();
-    return {
-      servers: read.servers,
-      warnings: read.warnings,
-    };
-  }
+  if (input.action === 'list') return readAntigravityMcpServers();
   const name = validServerName(input.name);
   if (input.action === 'save') {
     const spec = parseServerSpec(input.value);
@@ -313,26 +295,17 @@ export async function antigravityMcp(bin: string | null, cwd: string, input: Int
     const args = spec.transport === 'stdio'
       ? ['mcp', 'add', '--type', 'stdio', ...Object.entries(spec.env).flatMap(([k, v]) => ['--env', `${k}=${v}`]), name, '--', spec.command, ...spec.args]
       : ['mcp', 'add', '--type', 'http', ...Object.entries(spec.headers).flatMap(([k, v]) => ['--header', `${k}: ${v}`]), name, spec.url];
-    const ran = await runCli(bin, cwd, args);
-    if (ran.status !== 0) {
-      throw new PolyError('unavailable', (ran.stderr || ran.stdout).trim().slice(-2000) || 'Antigravity could not save the MCP server.');
-    }
-    return antigravityMcp(bin, cwd, { ...input, action: 'list' });
+    await mustRunCli(bin, cwd, args, 'Antigravity could not save the MCP server.');
+    return readAntigravityMcpServers();
   }
   if (input.action === 'toggle') {
     if (typeof input.enabled !== 'boolean') throw new PolyError('invalid', 'Choose Enable or Disable.');
-    const ran = await runCli(bin, cwd, ['mcp', input.enabled ? 'enable' : 'disable', name]);
-    if (ran.status !== 0) {
-      throw new PolyError('unavailable', (ran.stderr || ran.stdout).trim().slice(-2000) || 'Antigravity could not update the MCP server.');
-    }
-    return antigravityMcp(bin, cwd, { ...input, action: 'list' });
+    await mustRunCli(bin, cwd, ['mcp', input.enabled ? 'enable' : 'disable', name], 'Antigravity could not update the MCP server.');
+    return readAntigravityMcpServers();
   }
   if (input.action === 'remove') {
-    const ran = await runCli(bin, cwd, ['mcp', 'remove', name]);
-    if (ran.status !== 0) {
-      throw new PolyError('unavailable', (ran.stderr || ran.stdout).trim().slice(-2000) || 'Antigravity could not remove the MCP server.');
-    }
-    return antigravityMcp(bin, cwd, { ...input, action: 'list' });
+    await mustRunCli(bin, cwd, ['mcp', 'remove', name], 'Antigravity could not remove the MCP server.');
+    return readAntigravityMcpServers();
   }
   throw new PolyError('invalid', 'Choose Save, Enable, Disable, or Remove.');
 }

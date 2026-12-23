@@ -165,7 +165,7 @@ const turnsWord = n => `${n} ${n === 1 ? 'turn' : 'turns'}`;
  * Deterministic O(N) causal index over ALL loaded turns AND full-chat `ConversationNavigation` rows so hover/click
  * linking connects turns across the entire session (even turns outside the bounded DOM window or not yet paged in).
  */
-export function buildCausalIndex(view, entries, records, navRows) {
+function buildCausalIndex(view, entries, records, navRows) {
   const seqToTurn = new Map();
   for (const rec of records || []) {
     if (rec.turn && Number.isSafeInteger(rec.seq)) seqToTurn.set(rec.seq, rec.turn);
@@ -260,7 +260,6 @@ export function buildCausalIndex(view, entries, records, navRows) {
   }
 
   // Register repeated identical tool calls within a turn (2+ identical calls in one turn).
-  const retryStepIds = new Set();
   const retryCounts = new Map();
   for (const [turnCallKey, list] of turnCalls.entries()) {
     if (list.length < 2) continue;
@@ -270,14 +269,13 @@ export function buildCausalIndex(view, entries, records, navRows) {
     const command = String(shown?.cmd || shown?.detail || sample.title || sample.kind).split('\n')[0].slice(0, 120);
     retryCounts.set(turnCallKey, list.length);
     for (const { turnId, step } of list) {
-      retryStepIds.add(step.id);
       register('retry', sig, command, turnId, 'retry', { stepIds: [step.id], command });
       // Every repeated call at once, for the header's retries count.
       register('retry', 'all', 'Retries', turnId, 'retry', { stepIds: [step.id] });
     }
   }
 
-  return { entities, retryStepIds, retryCounts, seqToTurn };
+  return { entities, retryCounts, seqToTurn };
 }
 
 const RETRY_ALL = 'retry:all';
@@ -391,7 +389,6 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
   const focusNote = make('span', 'related-note');
   const showAll = button('link-btn related-note-action', 'Show all', () => setFilter('all'));
   showAll.title = 'Show every turn, keeping these marked';
-  const focusFill = make('span', 'related-fill');
   const focusControls = make('span', 'related-controls');
   const focusCount = make('span', 'find-count');
   const iconButton = (name, title, label, run) => {
@@ -417,8 +414,8 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     stepDown.title = nextKey ? `Next turn ${nextKey}` : 'Next turn';
   };
   drawKeyTitles();
-  const offKeys = poly.on?.('keys', drawKeyTitles);
-  focusBar.append(focusLead, focusName, focusWhat, focusNote, showAll, focusFill, focusControls);
+  poly.on('keys', drawKeyTitles);
+  focusBar.append(focusLead, focusName, focusWhat, focusNote, showAll, focusControls);
   // Return and ⇧Return step, as in the find bar, except on the bar's own action buttons.
   focusBar.addEventListener('keydown', event => {
     if (event.key !== 'Enter' || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
@@ -965,7 +962,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     const card = await onRevealTurn?.(targetTurn);
     if (card && card.isConnected && currentFocus?.locked && currentFocus.id === focusId && lockCurrent === targetTurn) {
       applyCausal(currentFocus);
-      card.scrollIntoView({ block: 'start', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+      card.scrollIntoView({ block: 'start', behavior: document.documentElement.hasAttribute('data-reduce-motion') ? 'instant' : 'smooth' });
     }
     return true;
   }
@@ -1021,7 +1018,6 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     focusNote.hidden = !filtered;
     showAll.hidden = !filtered;
     if (filtered) setText(focusNote, `${hidden.length} hidden by the ${FILTER_NAMES[activeFilter] || activeFilter} filter`);
-    focusFill.hidden = true;
     // No count and no arrows where nothing is related (a note that quoted no turn) or the filter shows none.
     const steps = shown.length > 0;
     focusCount.hidden = !steps;
@@ -1087,9 +1083,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
       const tid = card.dataset.turn;
       const role = hasSet && tid !== focus.subject ? focus.turns.get(tid) || null : null;
       const dim = hasSet && !role && tid !== focus.subject;
-      card.classList.toggle('is-causal-hit', Boolean(role));
       card.classList.toggle('is-causal-dim', dim);
-      if (role) card.dataset.causalRole = role; else delete card.dataset.causalRole;
       markCard(card, role, Boolean(focus?.locked && tid === lockCurrent));
     }
     if (beforeTop !== null && anchor.isConnected) {
@@ -1112,7 +1106,6 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
   function stepDetailRow(step, turn) {
     const shown = view.stepView?.(step) || { verb: step.title || step.kind, detail: '', output: step.output || '' };
     if (shown.skip) return null;
-    const isRetry = Boolean(currentIndex?.retryStepIds.has(step.id));
     const sig = callSignature(step);
     const retryCount = sig && turn?.id ? currentIndex?.retryCounts.get(`${turn.id}\0${sig}`) || 0 : 0;
     const isFailed = step.status === 'failed';
@@ -1120,7 +1113,6 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     box.dataset.stepId = step.id;
     if (Number.isSafeInteger(step.seq)) {
       box.dataset.seq = String(step.seq);
-      box.dataset.pinRole = 'step';
     }
     const tone = VERB_TONE[shown.verb] || (step.kind === 'agent' ? 'agent' : '');
     if (tone) box.dataset.tone = tone;
@@ -1149,7 +1141,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
       main.append(detail);
     }
     row.append(main);
-    if (isRetry && retryCount >= 2) {
+    if (retryCount) {
       const retryChip = button('trace-chip', '', null);
       retryChip.dataset.kind = 'retry';
       retryChip.append(make('span', 'trace-chip-name', `Retry ×${retryCount}`));
@@ -1162,7 +1154,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
       const errBadge = button('trace-chip', '', null);
       errBadge.dataset.kind = 'error';
       errBadge.append(make('span', 'trace-chip-name', Number.isInteger(step.exitCode) ? `exit ${step.exitCode}` : 'failed'));
-      errBadge.title = `Error: ${errSig}\nClick to highlight matching failures`;
+      errBadge.title = `Error: ${errSig}`;
       if (errSig) bindChip(errBadge, `error:${errSig}`);
       row.append(errBadge);
     }
@@ -1221,7 +1213,6 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     const words = String(message.from?.text ?? message.text ?? '');
     if (!words.trim()) return null;
     const box = make('div', 'trace-note');
-    box.dataset.pinRole = 'user';
     if (Number.isSafeInteger(message.seq)) box.dataset.seq = String(message.seq);
     if (message.id) box.dataset.traceNote = message.id;
     const label = message.steer ? 'Added while working' : message.from ? `From ${message.from.name}` : '';
@@ -1237,7 +1228,6 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     const text = String(reply.text || '');
     if (!text.trim()) return null;
     const repBox = make('div', 'trace-reply message-reply');
-    repBox.dataset.pinRole = 'assistant';
     if (Number.isSafeInteger(reply.seq)) repBox.dataset.seq = String(reply.seq);
     const repHead = make('div', 'trace-reply-head');
     repHead.append(make('span', '', `${view.agentName(reply.agent || turn.agent)} reply`));
@@ -1441,7 +1431,6 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     if (turn.prompt && (turn.prompt.text || turn.prompt.from?.text)) {
       const promptText = turn.prompt.from?.text ?? turn.prompt.text;
       const pBox = make('div', `trace-prompt${expandedPrompts.has(turn.id) ? ' is-expanded' : ''}`);
-      pBox.dataset.pinRole = 'user';
       if (Number.isSafeInteger(turn.prompt.seq)) pBox.dataset.seq = String(turn.prompt.seq);
       const pBody = make('div', 'message-text markdown');
       view.markdown(pBody, promptText);
@@ -1464,7 +1453,6 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
         const r = allReasoning[idx];
         const rKey = r.id || `${turn.id}:r:${idx}`;
         const rBox = make('div', 'trace-reasoning');
-        rBox.dataset.pinRole = 'step';
         if (Number.isSafeInteger(r.seq)) rBox.dataset.seq = String(r.seq);
         if (r.isLive && r.id) rBox.dataset.liveStep = r.id;
         const rHead = make('div', 'trace-reasoning-head');
@@ -1518,14 +1506,12 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     }
     for (const [key, role] of fileRoles.entries()) {
       const id = `file:${key}`;
-      if (seenChip.has(id)) continue;
-      seenChip.add(id);
       const entity = currentIndex?.entities.get(id);
       const turnsHit = entity?.turns.size || 1;
       const chip = button('trace-chip', '', null);
       chip.dataset.kind = 'file';
       chip.dataset.role = role;
-      chip.title = `${role === 'write' ? 'Edited' : 'Read'} ${key}${turnsHit > 1 ? ` · touched in ${turnsHit} turns` : ''}\nHover to preview · Click to lock`;
+      chip.title = `${role === 'write' ? 'Edited' : 'Read'} ${key}${turnsHit > 1 ? ` · touched in ${turnsHit} turns` : ''}`;
       chip.append(
         make('span', 'trace-chip-tag-badge', role === 'write' ? 'E' : 'R'),
         make('span', 'trace-chip-name', key.split('/').slice(-2).join('/')),
@@ -1544,7 +1530,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
         const chip = button('trace-chip', '', null);
         chip.dataset.kind = 'agent';
         chip.append(make('span', 'trace-chip-tag-badge', 'SUB'), make('span', 'trace-chip-name', label));
-        chip.title = `Sub-agent: ${label}\nClick to lock focus`;
+        chip.title = `Sub-agent: ${label}`;
         bindChip(chip, id);
         chips.append(chip);
       }
@@ -1682,7 +1668,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     lastLiveStreamSig = streamSig;
     const wasAtBottom = liveStream.scrollHeight - liveStream.scrollTop - liveStream.clientHeight < 28;
     liveStream.replaceChildren();
-    if (mode === 'md') view.markdown(liveStream, payload, false, true);
+    if (mode === 'md') view.markdown(liveStream, payload, true);
     else liveStream.append(make('p', 'trace-live-stream-empty', payload));
     if (wasAtBottom) liveStream.scrollTop = liveStream.scrollHeight;
   }
@@ -1794,7 +1780,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
           if (!body) { allPatched = false; break; }
           const text = String(r.output || '').trim();
           body.replaceChildren();
-          if (text) view.markdown(body, text, false, true);
+          if (text) view.markdown(body, text, true);
           else body.textContent = 'Streaming reasoning…';
         }
       }
@@ -1965,25 +1951,6 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     syncPinHighlights();
   }
 
-  function dispose() {
-    clearTimeout(liveTimer);
-    clearProgrammaticScroll();
-    offKeys?.();
-    pinViews.delete(pinRanges);
-    selectionBar?.remove();
-    selectionBar = null;
-    selectionShown = null;
-    document.removeEventListener('selectionchange', onSelectionChange);
-    document.removeEventListener('pointerdown', onPress, true);
-    document.removeEventListener('wheel', onUserScrollIntent, true);
-    document.removeEventListener('touchmove', onUserScrollIntent, true);
-    document.removeEventListener('scroll', onScroll, true);
-    window.removeEventListener('keydown', onSelectionKey, true);
-    window.removeEventListener('resize', hideSelectionBar);
-    root.remove();
-    syncPinHighlights();
-  }
-
   return {
     node: root,
     render,
@@ -2003,6 +1970,5 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     syncPins,
     stepRelated,
     selectionActions,
-    dispose,
   };
 }

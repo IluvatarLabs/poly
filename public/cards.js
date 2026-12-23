@@ -3,6 +3,7 @@
 // last reply (until the user's next message, answered via a normal send). Each card renders the request's `title`,
 // `description`, and `choices` under a heading naming the asking agent with its logo mark.
 import { subagentName } from './final-frame/agents.js';
+import { poly } from './core.js';
 import { taskNative } from './notify.js';
 const RECOMMENDED = /\s*\(recommended\)\s*$/i;
 
@@ -11,6 +12,14 @@ export function hooksApproved(connection, selected, sender = null) {
   for (const target of document.querySelectorAll('.cards')) {
     if (target !== sender) target.dispatchEvent(new CustomEvent('hooks-approved', { detail: { connection, selected } }));
   }
+}
+// Markdown to a file the person names in the app's save panel, or a browser download; false where they cancelled.
+export async function saveMarkdown(text, name = 'plan.md', title = '') {
+  if (poly.app.native) return taskNative('savePlan', { text, name, title });
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
+  Object.assign(document.createElement('a'), { href: url, download: name }).click();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  return true;
 }
 const needsApproval = hook => hook.enabled && !hook.isManaged && ['untrusted', 'modified'].includes(hook.trustStatus);
 const approvalFailed = run => /^(failed|error|blocked)$/.test(run?.status) && /hook approval required/i.test(run.output || '');
@@ -168,19 +177,7 @@ export function createCards(view) {
         host.append(body);
       } });
       poly.panels.right.open(panelId);
-    }), tool('Download plan', 'download', async () => {
-      try {
-        if (poly.app.native) await taskNative('savePlan', { text });
-        else {
-          const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
-          const link = make('a');
-          link.href = url;
-          link.download = 'plan.md';
-          link.click();
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-        }
-      } catch (error) { view.fail(error); }
-    }));
+    }), tool('Download plan', 'download', () => saveMarkdown(text).catch(view.fail)));
     return actions;
   }
 

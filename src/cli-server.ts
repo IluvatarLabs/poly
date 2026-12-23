@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { text } from 'node:stream/consumers';
 import { killProcessTree } from './platform/index.ts';
 
 /** How a CLI's own HTTP server is started and asked: OpenCode 2.x, OpenCode 1.x, Kilo. */
@@ -67,34 +68,22 @@ export async function withServer<T>(kind: ServerKind, bin: string, env: NodeJS.P
     });
     const authorization = `Basic ${Buffer.from(`${kind.user}:${password}`).toString('base64')}`;
     // Localhost HTTP via `node:http` (not global `fetch`), avoiding undici's WASM parser and its ~15 MB native RSS cost.
-    const request = (url: string, method: 'GET' | 'POST' | 'DELETE', headers: Record<string, string | number>, payload: Buffer | null) =>
+    const request = (url: string, method: 'GET' | 'POST' | 'DELETE', headers: Record<string, string>, payload: string | undefined) =>
       new Promise<{ status: number; text: string }>((resolve, reject) => {
-        let done = false;
-        const fail = (error: Error) => { if (!done) { done = true; reject(error); } };
         const req = http.request(url, { method, headers, signal: AbortSignal.timeout(20_000), agent: false }, res => {
-          const chunks: Buffer[] = [];
-          res.on('data', (chunk: Buffer) => chunks.push(chunk));
-          res.on('error', fail);
-          res.on('end', () => {
-            if (done) return;
-            done = true;
-            resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8') });
-          });
-          res.on('close', () => {
-            if (!done) fail(new Error('The server closed the connection before answering.'));
-          });
+          text(res).then(said => resolve({ status: res.statusCode ?? 0, text: said }),
+            () => reject(new Error('The server closed the connection before it had answered.')));
         });
-        req.on('error', fail);
-        if (payload) req.write(payload);
-        req.end();
+        req.on('error', reject);
+        req.end(payload);
       });
     // A refusal says its status and the server's own `message` where it gives one; nothing else of an answer is said.
     const get = async (route: string, method: 'GET' | 'POST' | 'DELETE' = 'GET', body?: unknown): Promise<unknown> => {
-      const payload = body === undefined ? null : Buffer.from(JSON.stringify(body), 'utf8');
+      const payload = body === undefined ? undefined : JSON.stringify(body);
       const answer = await request(
         `${address}${route}${route.includes('?') ? '&' : '?'}${kind.directory(folder)}`,
         method,
-        { authorization, accept: 'application/json', ...(payload ? { 'content-type': 'application/json', 'content-length': payload.length } : {}) },
+        { authorization, accept: 'application/json', ...(payload ? { 'content-type': 'application/json' } : {}) },
         payload,
       );
       const parse = () => { try { return JSON.parse(answer.text); } catch { return null; } };

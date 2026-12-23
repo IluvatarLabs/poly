@@ -10,7 +10,7 @@ Every chat keeps its own pane layout, restored automatically when you switch bac
 - **Navigate tabs & views:** step through tabs with `⇧⌘[` / `⇧⌘]` (`⌃⇧Tab` / `⌃Tab`), open a new tab with `⌘T` (or a pane's `+` button), reopen a closed tab with `⇧⌘T`, close the active tab with `⌘W`, and close other tabs with `⌥⌘W`.
 - **Layout modes & window reload:** toggle the sidebar (`⌘B`), cycle workspace layouts (`⇧⌘B`), toggle Full View / maximize the active pane (`⇧⌘F`), or switch focus between the main chat and open tabs (`⌥⌘B`). Use **View › Reload Window** (or `⌘K` → `Reload Window`) to reload the window safely after prompting for any unsaved file edits.
 - **Context menus:** right-click tabs, toolbar menus, or terminals for quick actions — including **Split right**, **Split down**, **Keep open**, **Rename tab**, **Pin tab**, **Pin to sidebar**, or close other/right/all tabs.
-- **Chat width & jump rail:** choose **Standard**, **Wide**, or **Full** chat width globally in **Settings › Appearance › Chat content width** (or override per chat from the chat tab menu). A message jump rail along the left edge of long chats can be toggled in **Settings › Appearance › Show message jump rail**.
+- **Chat width & jump rail:** choose **Standard**, **Wide**, or **Full** chat width globally in **Settings › Appearance › Chat width** (or override per chat from the chat tab menu). A message jump rail along the left edge of long chats can be toggled in **Settings › Appearance › Message jump rail**.
 - **Status bar:** toggle visibility via **View › Toggle Status Bar**, or switch between **Full**, **Minimal**, and individual items (*Machine*, *Git branch & changes*, *Activity*, *Ports*, *Terminals*, *Sub-agents*, *Model & permissions*, *Context*, *Usage*) in **Settings › Appearance › Status bar**.
 
 ## Integrated terminals
@@ -18,7 +18,7 @@ Every chat keeps its own pane layout, restored automatically when you switch bac
 - **Open and split:** press `` ⌃` `` (**View › Terminal**) or `⌘J` (**View › Toggle Terminals**) to toggle terminals, `` ⌃⇧` `` (**File › New Terminal**) for a new shell, or **File › Split Terminal** to split side by side.
 - **Find & send to chat:** press `⌘F` inside a terminal to search output, and press `⇧⌘L` (**Add to Message**) to drop selected terminal output into the chat composer.
 - **Open CLI directly:** run `Open CLI in Terminal` from `⌘K` to launch the active chat's CLI session in a terminal.
-- **Terminal settings:** configure **Integrated terminal shell** (*Login shell* or a specific shell binary), **Where terminals open** (*Last placement*, *Bottom*, *Right*), font family and size, line height, cursor style and blinking, scrollback buffer (`1,000`–`100,000` lines), **Option as Meta**, **Copy on select**, and **Allow TUI clipboard writes (OSC 52)** under **Settings › Terminal**.
+- **Terminal settings:** configure **Shell** (*Login shell* or a specific shell binary), **Where terminals open** (*Last placement*, *Bottom*, *Right*), font family and size, line height, cursor style and blinking, scrollback buffer (`1,000`–`100,000` lines), **Option as Meta**, **Copy on select**, and **Allow TUI clipboard writes (OSC 52)** under **Settings › Terminal**.
 
 ## Files, editor, and browser tabs
 
@@ -51,7 +51,7 @@ Run multiple chats on the same repository without branch conflicts by starting a
 - Choose the starting branch (or carry uncommitted local changes from your current checkout), or switch a chat's worktree (**Switch worktree…**) back and forth between the local checkout and a worktree — on both local repositories and connected remote SSH hosts.
 - Ignored files matched by `.worktreeinclude` (such as local `.env` files) are copied into new worktrees automatically.
 - **Project environments:** configure a **Setup script**, **Cleanup script**, and quick **Actions** per project (saved in `.codex/poly-environment.json` in the repository). If a setup script fails, Poly lets you open a chat to diagnose and fix it.
-- **Worktree lifecycle & safety:** under **Settings › Git & Worktrees**, set **Worktree root** (defaults to `~/.poly/worktrees`), toggle **Always fetch upstream before creating worktrees**, **Ask before deleting worktrees**, **Automatically delete old worktrees**, and **Worktrees to keep**, or manage existing checkouts under **Managed worktrees**. Before removing any worktree, Poly saves a Git recovery snapshot (`refs/poly/snapshots/<chat id>`) so you can restore its commits and uncommitted changes, and moves the folder to the Trash.
+- **Worktree lifecycle & safety:** under **Settings › Git & Worktrees**, set **Worktree root** (defaults to `~/.poly/worktrees`), toggle **Fetch before creating worktrees**, **Ask before deleting worktrees**, **Auto-delete old worktrees**, and **Worktrees to keep**, or manage existing checkouts under **Managed worktrees**. Before removing any worktree, Poly saves a Git recovery snapshot (`refs/poly/snapshots/<chat id>`) so you can restore its commits and uncommitted changes, and moves the folder to the Trash.
 
 ## Sidebar filter, Ports, Activity, Scheduled tasks, and Dictation
 

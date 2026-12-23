@@ -1,8 +1,9 @@
-// Customize (skills, commands, sub-agents, hooks and instructions across Claude, Codex, Antigravity, OpenCode, Kilo and Pi):
-// mounts both inline inside Settings › Extensions › Customize (`mountCustomizePanel`) and as a quick page (`openCustomize`).
+// Settings › Extensions › Customize: skills, commands, sub-agents, hooks and instructions of Claude, Codex, Antigravity,
+// OpenCode, Kilo and Pi.
 import { poly, shell } from '../core.js';
 import { agentMark } from '../marks.js';
 import { hooksApproved } from '../cards.js';
+import { button } from '../settings.js';
 
 const { el, icon } = poly.ui;
 const TABS = [
@@ -22,12 +23,8 @@ const agentChipsShown = () => [['', 'All'], ['claude', 'Claude'], ['codex', 'Cod
 // What each agent keeps a file of, which New makes where it looks (`customize.ts` `placeFor`).
 const MAKES = { skill: ['claude', 'codex', 'antigravity', 'opencode', 'kilo', 'pi-acp'], command: ['claude', 'opencode', 'kilo', 'pi-acp'],
   agent: ['claude', 'codex', 'antigravity', 'opencode', 'kilo'], hook: ['claude', 'codex', 'antigravity'], instructions: ['claude', 'codex', 'antigravity', 'opencode', 'kilo', 'pi-acp'] };
-const button = (label, run, attrs = {}) => el('button', { type: 'button', class: 'btn', ...attrs, onclick: run }, label);
-const boxed = node => el('span', { class: 'select-box' }, node, icon('chevron-down'));
+export const boxed = node => el('span', { class: 'select-box' }, node, icon('chevron-down'));
 
-/**
- * Reusable 3-harness Customize panel for Settings › Extensions › Customize (and standalone Customize).
- */
 export function buildCustomizePanel({ initialTab = 'skills', onClose = null } = {}) {
   let activeTab = TABS.some(([key]) => key === initialTab) ? initialTab : 'skills';
   let selectedAgent = '';
@@ -197,16 +194,9 @@ export function buildCustomizePanel({ initialTab = 'skills', onClose = null } = 
   search.addEventListener('input', draw);
   const node = el('div', { class: 'settings-integration-panel' }, kindTabs, body);
   draw();
-  return {
-    node,
-    read,
-    setTab(next) {
-      if (TABS.some(([key]) => key === next)) { activeTab = next; draw(); }
-    },
-  };
+  return { node, read };
 }
 
-// Standalone Customize entry point (e.g. sidebar Customize button) routes directly into Settings › Extensions › Customize.
 export function openCustomize(which = 'skills') {
   poly.settings.open('customize', typeof which === 'string' && TABS.some(([k]) => k === which) ? `customize:${which}` : null);
 }

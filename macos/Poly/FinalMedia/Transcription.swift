@@ -60,8 +60,8 @@ final class MediaTranscription {
     /// Apple's offline neural `AUSoundIsolation` first and passing custom dictionary/project terms via
     /// `AnalysisContext`. Cancelling via `cancel()` stops both stages cleanly.
     func recognize(
-        url: URL, language: String?, noiseReduction: Bool, contextualStrings: [String] = []
-    ) async throws -> (text: String, warning: String?) {
+        url: URL, language: String?, noiseReduction: Bool, contextualStrings: [String]
+    ) async throws -> String {
         guard requestID == nil else { throw Media.failure("A transcription is already running.") }
         let id = UUID()
         requestID = id
@@ -96,7 +96,7 @@ final class MediaTranscription {
         do {
             let text = try await job.value
             guard requestID == id else { throw Media.failure("Dictation was cancelled.") }
-            return (text, nil)
+            return text
         } catch is CancellationError {
             throw Media.failure("Dictation was cancelled.")
         } catch {
@@ -201,7 +201,7 @@ final class MediaTranscription {
             do {
                 if !contextualStrings.isEmpty {
                     let context = AnalysisContext()
-                    context.contextualStrings[.general] = Array(contextualStrings.prefix(100))
+                    context.contextualStrings[.general] = contextualStrings
                     try? await analyzer.setContext(context)
                     try Task.checkCancellation()
                 }

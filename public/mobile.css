@@ -896,7 +896,6 @@
 .shell.phone-ui :where(.conversation) .question-own {
   font-size: var(--text-lg);
 }
-.shell.phone-ui :where(.composer-place) .composer-hint,
 .shell.phone-ui :where(.composer-place) .usage-figure {
   display: none;
 }

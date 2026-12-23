@@ -1,8 +1,5 @@
-// Settings: a full-window view with its own navigation list, "Back to app", and search. Pages in order: General,
-// Agents, Appearance, Terminal, Notifications, Keyboard shortcuts, Worktrees, Connections. Each row has a title, at
-// most one short line of description, and its control on the right; a failed save displays its error on the row and
-// reverts the control. The engine persists `settings.json` (`POST /api/settings`) and connections (`/api/connections`);
-// UI preferences live in local storage. No row edits a CLI's own settings or signs anyone in.
+// What the page needs of Settings from its start: the themes' names, `prefer`, the prompts, the Mac app's calls and the
+// browser tab. Its pages (`final-settings/pages.js`) load the first time it opens.
 import { poly, shell } from './core.js';
 import { mount as mountMedia } from './final-media/controls.js';
 
@@ -185,11 +182,6 @@ poly.on('chat-changed', data => {
 // Customize view for CLI skills, commands, sub-agents, hooks, and instructions, opened from the sidebar and loaded lazily.
 poly.commands.register('customize.open', { title: 'Customize', run: tab => Promise.all([import('./final-settings/customize.js'), sheet()])
   .then(([module]) => module.openCustomize(tab)).catch(shell.fail) });
-// The context window indicator is always shown; clear any stale `context-usage` preference from older builds.
-poly.store.set('context-usage', undefined);
-// Human-readable sizes matching the file tabs (`files.js` `size`), used by the storage dialog.
-const size = value => (value === null ? 'Unavailable' : value >= 1073741824 ? `${(value / 1073741824).toFixed(1)} GB` : value >= 1048576 ? `${(value / 1048576).toFixed(1)} MB` : value >= 1024 ? `${Math.round(value / 1024)} KB` : `${value} B`);
-export { button as frameButton, size as frameSize };
 document.addEventListener('poly-appearance-error', event => tell(event.detail));
 export const macNative = Boolean(window.webkit?.messageHandlers?.mac);
 export function mac(action, fields = {}) {
@@ -240,10 +232,10 @@ export function splitOpens() {
   const saved = poly.store.get('split-opens', 'terminal');
   return splitChoices().some(([id]) => id === saved) ? saved : 'terminal';
 }
-// A chat on screen whose browser tabs were open opens them again where they stood; until one exists, nothing loads.
+// A chat in the panes whose browser tabs were open opens them again where they stood; until one exists, nothing loads.
 function restoreBrowser() {
-  const key = poly.state.chatId ? `chat:${poly.state.chatId}` : poly.state.project ? `project:${poly.state.project.id}` : null;
-  if (!browserNative || browserModule || !key || !(poly.store.get(`browser.tabs.${key}`, []) || []).length) return;
+  const kept = ({ own }) => (poly.store.get(`browser.tabs.${own.chatId ? `chat:${own.chatId}` : `project:${own.project?.id}`}`, []) || []).length;
+  if (!browserNative || browserModule || !shell.chatTabs.all().some(kept)) return;
   loadBrowser().then(module => module.restore()).catch(shell.fail);
 }
 shell.ready.then(restoreBrowser).catch(shell.fail);

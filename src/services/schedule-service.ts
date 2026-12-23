@@ -2,6 +2,7 @@
 // run recovery, and archiving/unarchiving held schedules on chat metadata.
 import path from 'node:path';
 import type { Agent, ChatSummary, LogRecord, SendInput } from '../contract.ts';
+import { polyPrompts } from '../final-machines/prompts.ts';
 import { harnessAcp } from '../providers.ts';
 import { Schedules, scheduledResult, type ScheduleInput, type ScheduledTask } from '../schedules.ts';
 import type { Turn } from '../turn.ts';
@@ -49,7 +50,7 @@ export class ScheduleService {
         if (chat.archived) throw invalid('Unarchive the scheduled chat before running it.');
         if (!task.chatId) host.updateChat(chat.id, { title: task.name });
         const sent = await host.deliver(chat.id, {
-          text: await this.scheduledText(task), requestId: run.id, agent: task.agent, model: task.model, effort: task.effort,
+          text: this.scheduledText(task), requestId: run.id, agent: task.agent, model: task.model, effort: task.effort,
           ...(task.options ? { options: { ...task.options } } : {}), ...(task.approval ? { approval: task.approval } : {}),
         }, { wait: true });
         const end = host.facts(host.entry(chat.id)).findLast(record => record.type === 'turn-end' && record.turn === sent.turn);
@@ -127,13 +128,9 @@ export class ScheduleService {
    * Scheduled task updates prompt (Settings › Prompts), as the user's own command where the task's agent has its skill
    * (`/poly-scheduled` leading the message for Claude Code; `$poly-scheduled` after the prompt for Codex), else its words.
    */
-  private async scheduledText(task: ScheduledTask): Promise<string> {
+  private scheduledText(task: ScheduledTask): string {
     if (task.notifications !== 'important') return task.prompt;
-    const prompts = await import(new URL('../final-machines/prompts.ts', import.meta.url).href).catch(() => null) as {
-      polyPrompts?: () => ({ id: string; on: boolean; text: string } & Partial<Record<'claude' | 'codex', boolean>>)[];
-    } | null;
-    let own: ({ id: string; on: boolean; text: string } & Partial<Record<'claude' | 'codex', boolean>>) | undefined;
-    try { own = prompts?.polyPrompts?.().find(prompt => prompt.id === 'scheduled'); } catch { own = undefined; }
+    const own = polyPrompts().find(prompt => prompt.id === 'scheduled');
     if (!own?.on) return task.prompt;
     if (task.agent === 'claude' && own.claude) return `/poly-scheduled ${task.prompt}`;
     if (task.agent === 'codex' && own.codex) return `${task.prompt}\n\n$poly-scheduled`;

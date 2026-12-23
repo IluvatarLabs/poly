@@ -34,7 +34,7 @@ body:
     attributes:
       label: How did you install Poly?
       options:
-        - Prebuilt Mac app (GitHub Release / Homebrew)
+        - Prebuilt Mac app (GitHub Release)
         - Built from source (Xcode)
         - Browser backup (npm start)
     validations:

@@ -31,7 +31,7 @@
 .settings-page .settings-midpath { display: inline-flex; max-width: 100%; min-width: 0; vertical-align: bottom; white-space: nowrap; }
 .settings-page .settings-midpath > span:first-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .settings-page .settings-midpath > span:last-child { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
-.settings-page .settings-models { display: inline-flex; align-items: center; gap: var(--space-1); min-width: 0; }
+.settings-page .settings-models { display: inline-flex; align-items: center; gap: var(--space-1); }
 
 /* Numeric pixel inputs, counts, and the code font name field. */
 .settings-page .settings-number { display: inline-flex; align-items: center; gap: var(--space-1); color: var(--fg-muted); font-size: var(--text-sm); }
@@ -95,7 +95,6 @@
 .shortcut-stage-status.warn { color: var(--warning, var(--accent)); }
 .shortcut-stage-status.error { color: var(--danger); }
 .shortcut-current { display: flex; align-items: center; gap: var(--space-2); margin: var(--space-2) 0 0; }
-.shortcut-recorder-actions { display: inline-flex; align-items: center; gap: var(--space-2); }
 
 /* Connections: the host after the name, and Details in mono, selectable. */
 .settings-page .settings-host { margin-left: var(--space-2); color: var(--fg-muted); font-weight: var(--weight); }
@@ -178,6 +177,11 @@
 .settings-page .setting-control .model-control > :is(.picker-trigger, .composer-chip) { border: 1px solid transparent; background: color-mix(in srgb, var(--fg) 14%, transparent); }
 .settings-page .setting-control .model-control > :is(.picker-trigger, .composer-chip):hover:enabled,
 .settings-page .setting-control .model-control > :is(.picker-trigger, .composer-chip)[aria-expanded="true"] { background: color-mix(in srgb, var(--fg) 20%, transparent); }
+/* A long model name gives way with an ellipsis (its full words in the tooltip); the effort beside it stays whole, in the row. */
+.settings-page .settings-models, .settings-page .setting-control .model-control { max-width: 100%; min-width: 0; }
+.settings-page .setting-control .model-control > .picker-trigger { min-width: 0; overflow: hidden; }
+.settings-page .setting-control .model-control > .composer-chip { flex: none; }
+.settings-page .setting-control .model-control .picker-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 
 /* SSH hosts: the bar over the list; a host's colour dot, name and address; its state as a dot and a word. */
 .settings-page .settings-hosts-bar .spacer { flex: 1; }
@@ -205,8 +209,6 @@
 .settings-page .settings-customize-name:hover .setting-name { text-decoration: underline; }
 .settings-page .setting-hint.settings-path { display: block; max-width: 100%; }
 .settings-page .side-key.settings-count { opacity: 1; font-size: var(--text-xs); }
-/* A dialog's own toolbar: a choice and its small buttons on one line. */
-.settings-dialog .dialog-toolbar { display: flex; align-items: center; gap: var(--space-2); margin-bottom: var(--space-2); }
 /* The ports' table, as a reply's table is drawn (`chat.css`, `.md-table`): left-aligned cells, lines between rows. */
 .settings-dialog table { width: 100%; border-collapse: collapse; font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
 .settings-dialog :is(th, td) { padding: var(--space-1) var(--space-2); border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
@@ -224,7 +226,7 @@
 .settings-dialog .provider-keys { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
 .settings-dialog .provider-keys > .field { min-width: 0; }
 .settings-dialog .provider-keys > .setting-hint, .settings-dialog .provider-keys > .setting-error { margin: 0; }
-.settings-dialog .provider-key-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin: 0; padding: 0; list-style: none; }
+.settings-dialog .provider-key-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; margin: 0; list-style: none; }
 .settings-dialog .provider-key { display: flex; align-items: center; gap: var(--space-2); min-height: 32px; padding: 0 var(--space-1) 0 var(--space-2); border-radius: var(--radius); color: var(--fg); font-size: var(--text-sm); }
 .settings-dialog .provider-key:hover, .settings-dialog .provider-key:focus-within { background: var(--hover); }
 .settings-dialog .provider-key[draggable="true"] { cursor: grab; }
@@ -372,7 +374,7 @@
 /* "Add a provider…": a search field over the agent's own providers, each one line with how it connects. */
 .settings-provider-search { width: 100%; }
 .settings-provider-list { max-height: 320px; margin: var(--space-2) 0 0; padding: 0; overflow: auto; list-style: none; }
-.settings-provider-list button { display: flex; width: 100%; align-items: baseline; justify-content: space-between; gap: var(--space-3); padding: var(--space-2); border: 0; border-radius: var(--radius); background: none; color: var(--fg); font: inherit; text-align: left; cursor: pointer; }
+.settings-provider-list button { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-2); border: 0; border-radius: var(--radius); background: none; color: var(--fg); font: inherit; text-align: left; cursor: pointer; }
 .settings-provider-list button:hover, .settings-provider-list button:focus-visible { background: var(--hover); }
 .settings-provider-list .setting-hint { flex: none; }
 .settings-provider-dialog .dialog-actions .btn-primary { display: none; }
@@ -382,8 +384,7 @@
 .settings-provider-groups .settings-provider-list { max-height: none; margin: 0; overflow: visible; }
 .settings-provider-sub { margin: var(--space-3) 0 var(--space-1); padding: 0 var(--space-2); color: var(--fg-muted); font-size: var(--text-sm); }
 .settings-provider-sub:first-child { margin-top: 0; }
-.settings-provider-list button, .settings-provider-list .settings-provider-static { align-items: center; }
-.settings-provider-list .settings-provider-static { display: flex; justify-content: space-between; gap: var(--space-3); padding: var(--space-2); color: var(--fg); }
+.settings-provider-list .settings-provider-static { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: var(--space-2); color: var(--fg); }
 .settings-provider-label { display: flex; flex-direction: column; min-width: 0; }
 .settings-provider-title { display: inline-flex; align-items: center; }
 .settings-provider-line { color: var(--fg-muted); font-size: var(--text-sm); }
@@ -406,7 +407,6 @@
 .settings-model-row.indent { padding-left: 32px; }
 .settings-model-row .pick-text { flex: 1; min-width: 0; }
 .settings-model-row .pick-name { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-@media (prefers-reduced-motion: reduce) { .settings-models-maker .icon { transition: none; } }
 
 /* Remote Access settings: status badges, port input, QR pairing panel, selectable mono code & URLs, paired devices. */
 .settings-page .ra-row-title { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); }
@@ -448,7 +448,6 @@
 .settings-page .voice-model-head { display: inline-flex; align-items: center; flex-wrap: wrap; gap: var(--space-1); min-width: 0; }
 .settings-page .voice-model-name { color: var(--fg-strong); font-size: var(--text-base); font-weight: var(--weight-medium); line-height: 20px; }
 .settings-page .voice-model-meta { color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; font-variant-numeric: tabular-nums; }
-.settings-page .voice-model-desc { color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; }
 .settings-page .voice-model-actions { display: inline-flex; align-items: center; gap: var(--space-2); flex: none; }
 
 .settings-page .voice-progress-wrap { min-width: 210px; }

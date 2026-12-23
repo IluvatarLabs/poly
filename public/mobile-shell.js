@@ -506,7 +506,7 @@ export function mount() {
   function sortByWaitingAsc(a, b) {
     const ta = Date.parse(a.chat.waitingSince || a.chat.updatedAt || '') || 0;
     const tb = Date.parse(b.chat.waitingSince || b.chat.updatedAt || '') || 0;
-    return tb - ta;
+    return ta - tb;
   }
 
   async function openInboxChat(chatId) {

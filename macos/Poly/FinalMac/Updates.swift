@@ -29,7 +29,7 @@ final class Updates {
     /// Timestamp of the last completed update check cycle (or Sparkle's stored last check date on launch).
     private(set) var lastCheckedAt: Date?
     /// Invoked whenever `pendingUpdate`, `lastError`, or `lastCheckedAt` changes so the window bridge can update UI.
-    @ObservationIgnored var onPendingUpdate: ((PendingUpdate?) -> Void)?
+    @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored private var watch: NSKeyValueObservation?
     @ObservationIgnored private var delegate: UpdaterDelegate?
     @ObservationIgnored private var immediateInstall: (() -> Void)?
@@ -81,7 +81,7 @@ final class Updates {
     fileprivate func clearError() {
         guard lastError != nil else { return }
         lastError = nil
-        onPendingUpdate?(pendingUpdate)
+        onChange?()
     }
 
     fileprivate func setPending(_ pending: PendingUpdate?, install: (() -> Void)?) {
@@ -89,37 +89,23 @@ final class Updates {
         let changed = pendingUpdate != pending || lastError != nil
         pendingUpdate = pending
         lastError = nil
-        if changed {
-            onPendingUpdate?(pending)
-        }
+        if changed { onChange?() }
     }
 
     fileprivate func didFinishCycle(error: (any Error)?) {
         // If a stalled automatic update cycle ends, its immediate install block is no longer backed by a live driver.
         immediateInstall = nil
         lastCheckedAt = Date()
-        guard let error else {
-            lastError = nil
-            onPendingUpdate?(pendingUpdate)
-            return
-        }
-        let nsError = error as NSError
-        let isSparkle = nsError.domain == SUSparkleErrorDomain
-        let nonFailureCodes: Set<Int> = [
-            Int(SUError.noUpdateError.rawValue),
-            Int(SUError.installationCanceledError.rawValue),
-            Int(SUError.installationAuthorizeLaterError.rawValue),
-        ]
-        if isSparkle, nonFailureCodes.contains(nsError.code) {
-            lastError = nil
-            onPendingUpdate?(pendingUpdate)
-            return
-        }
-        lastError = error.localizedDescription
-        if pendingUpdate != nil {
+        let quiet = [SUError.noUpdateError, .installationCanceledError, .installationAuthorizeLaterError]
+        if let error = error as NSError?,
+            error.domain != SUSparkleErrorDomain || !quiet.contains(where: { Int($0.rawValue) == error.code })
+        {
+            lastError = error.localizedDescription
             pendingUpdate = nil
+        } else {
+            lastError = nil
         }
-        onPendingUpdate?(pendingUpdate)
+        onChange?()
     }
 
     /// Bridges Sparkle's Objective-C delegate callbacks to `Updates` on the main actor.

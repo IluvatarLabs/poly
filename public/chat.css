@@ -57,7 +57,6 @@
   box-shadow: var(--shadow-lg); font-size: var(--text-sm); line-height: 20px; pointer-events: none;
   transition: opacity var(--basic) var(--enter);
 }
-.rail-card[hidden] { display: none; }
 @starting-style { .rail-card { opacity: 0; } }
 .rail-card-text, .rail-card-reply { margin: 0; display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .rail-card-text { -webkit-line-clamp: 2; font-weight: var(--weight-medium); }
@@ -86,10 +85,12 @@
   & .link-btn { height: auto; padding: 0; border: 0; background: none; color: var(--link); font-size: var(--text-sm); }
 
   /* ---- The column and the log ---- */
-  & .chat-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: clip; padding: 16px 24px 24px; scrollbar-gutter: stable both-edges; }
-  /* Room for the message rail (`createRail`, `rail-room`): the text 44 px from the pane's edge on both sides, the pinned
-     message's copy with it, where the column would otherwise come nearer (Full width, a narrow window). */
-  &.rail-room > .chat-scroll, &.rail-room .pin-bar { padding-left: 44px; padding-right: 44px; }
+  /* The page keeps the text in sight in place itself (`conversation.js` `holdSight`); two doing it moved it twice. */
+  & .chat-scroll { --pin-bar: calc(var(--reading-line) + 32px); flex: 1; min-height: 0; overflow-y: auto; overflow-x: clip; overflow-anchor: none; scroll-padding-top: var(--pin-bar); padding: 16px 24px 24px; scrollbar-gutter: stable both-edges; }
+  /* Page Down and Space leave the pinned message's height in sight; a message jumped to that begins its turn has none over it. */
+  & .chat-scroll .message { scroll-margin-top: calc(-1 * var(--pin-bar)); }
+  /* Room for the message rail (`createRail`, `rail-room`): the text 44 px from the pane's edge on both sides, where the column would otherwise come nearer (Full width, a narrow window). */
+  &.rail-room > .chat-scroll { padding-left: 44px; padding-right: 44px; }
   /* Keep the composer's horizontal padding aligned with the conversation text whether or not the rail is visible. */
   &.rail-room ~ .composer-place { max-width: calc(var(--chat-outer-width, calc(768px + 48px)) + 40px); }
   &.rail-room ~ .composer-place .composer { padding-left: 44px; padding-right: 44px; }
@@ -155,10 +156,11 @@
     content: ''; display: inline-block; width: .5em; height: 1em; margin-left: 2px; vertical-align: -.15em; background: var(--accent);
     animation: chat-blink 1s steps(2, start) infinite;
   }
-  /* Sticky pinned-message bar over the top of the scroll area: page background to 8 px below the bubble copy, then a
-     12 px fade. Its zero-height holder sticks 16 px down at the scroll area's top padding so the bar spans the top cleanly. */
-  & .pin-holder { flex: none; }
-  & .pin-bar { position: relative; padding: 8px 24px; background: var(--bg); color: var(--fg-strong); font-size: var(--text-reading); line-height: var(--reading-line); -webkit-user-select: none; user-select: none; }
+  /* Pinned-message bar over the top of the scroll area, taking no room in it (`conversation.js` `pinHolder`): page
+     background to 8 px below the bubble copy, then a fade. Its zero-height holder sticks at the area's 16 px of top
+     padding, over the text's own width. */
+  & .pin-holder { position: sticky; top: 0; z-index: 3; height: 0; }
+  & .pin-bar { position: absolute; inset: -16px 0 auto; visibility: hidden; padding: 8px 0; box-shadow: calc(-1 * var(--space-1)) 0 var(--bg); background: var(--bg); color: var(--fg-strong); font-size: var(--text-reading); line-height: var(--reading-line); -webkit-user-select: none; user-select: none; }
   & .pin-bar.shown { visibility: visible; }
   & .pin-bar-column { display: flex; justify-content: flex-end; max-width: var(--chat-width, 768px); margin: 0 auto; }
   & .pin-bar-column > .message-bubble { max-width: 85%; }
@@ -271,6 +273,8 @@
   & .turn.turn-live > .turn-fold:not([open])::details-content { display: none; }
   & .turn.turn-live > .turn-fold > summary { position: sticky; top: calc(-1 * var(--space-4)); z-index: 2; width: 100%; min-height: calc(28px + var(--space-4)); padding-top: var(--space-4); margin-top: calc(-1 * var(--space-4)); background: var(--bg); box-shadow: calc(-1 * var(--space-1)) 0 var(--bg); }
   & .turn.turn-live > .turn-fold .message, & .turn.turn-live > .turn-fold ~ .message, & .turn.turn-live > .turn-fold ~ * .message { scroll-margin-top: calc(28px + var(--space-4)); }
+  /* A note jumped to inside a turn lands below the turn's pinned message, which shows there (`scroll-padding-top`). */
+  & .turn-fold .message { scroll-margin-top: 0; }
   /* A turn's summary line with nothing to fold (just started, or reply-only) is static text and does not open. */
   & .turn-fold.empty > summary { pointer-events: none; }
   & .turn-fold.empty > summary .icon { display: none; }
@@ -470,7 +474,6 @@
   & .question-section > summary:hover { color: var(--fg); }
   & .question-section-body { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding-bottom: 4px; font-size: var(--text-sm); line-height: 20px; }
   & .question-validation { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: var(--radius-md); background: color-mix(in srgb, var(--danger) 10%, transparent); color: var(--danger); font-size: var(--text-sm); line-height: 20px; }
-  & .question-validation[hidden] { display: none; }
   & .question-validation-msg { flex: 1 1 auto; min-width: 0; }
   & .question-hint { margin: 0; font-size: var(--text-sm); color: var(--fg-muted); }
   /* Question tabs and options, as today's (`questions.css:34-50`). */
@@ -517,7 +520,7 @@
   & .step-tasks { margin: 2px 0 6px 22px; padding: 0; }
   /* "Full access is on" banner directly above the composer at full box width: semibold title, muted body (wrapping out
      of sight when tight), actions and ×, on the same borderless raised surface as `.chat-plan` with 12 px text inset
-     and 4 px button inset. The restore bar is its own card (`composer.js` `ensureMissingBarStyle`); "Trust this folder?"
+     and 4 px button inset. The restore bar is its own card (`.missing-folder-card`); "Trust this folder?"
      sits inside the box (below); Local/Worktree uses `.segmented` below the box on the left. */
   & .access-bar .notice { padding: 0 var(--space-1) 0 var(--space-3); border: 0; border-radius: var(--radius-xl); background: var(--surface-raised, var(--bg-raised)); }
   /* "Trust this folder?" sits flush at the top edge inside the composer box without a nested frame. */
@@ -525,11 +528,24 @@
   & .notice-titled { display: flex; flex-wrap: wrap; column-gap: 8px; height: 20px; line-height: 20px; }
   & .notice-title { flex: none; white-space: nowrap; font-weight: var(--weight-bold); }
   & :is(.worktree-bar, .trust-bar, .access-bar) { container-type: inline-size; }
+  /* A missing folder's card, on `--warning-bg` over the raised surface; a failed check, on the surface alone, where the
+     error's ink keeps its contrast in every theme. */
+  & .missing-folder-card { display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: var(--radius-xl); background: linear-gradient(var(--warning-bg), var(--warning-bg)), var(--surface-raised); color: var(--fg); font-size: var(--text-sm); line-height: 1.45;
+    &.is-error { background: var(--surface-raised); & .missing-folder-title { color: var(--danger); } }
+  }
+  & .missing-folder-row { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 10px 14px; }
+  & .missing-folder-copy { flex: 1 1 280px; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+  & .missing-folder-title { font-size: var(--text-base); font-weight: var(--weight-bold); color: var(--fg-strong); line-height: 1.3; }
+  & .missing-folder-path { align-self: flex-start; max-width: 100%; padding: 2px 7px; border-radius: var(--radius-sm); background: var(--code-inline-bg); color: var(--fg-strong); font-family: var(--mono); font-size: var(--text-sm); line-height: 1.4; overflow-wrap: anywhere; }
+  & .missing-folder-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: none; padding-top: 2px; }
   & .notice-body { flex: none; color: var(--fg-muted); }
   & .notice-error .notice-body { color: inherit; }
   /* Footer row beneath the composer: project chip (with ellipsised name), Local/Worktree segmented toggle, branch chip,
      or hand-off control in an existing chat. */
   & .composer-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 4px; padding-left: 4px; }
+  /* Comparing from an earlier message (`composer.js` `fromChip`): its chip just above the box, its left edge with the
+     footer's chips. */
+  & .compare-from-row { display: flex; padding-left: 4px; }
   & .branch-word { max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
   /* Remote Control indicator in the footer while active: phone icon in `--link`. */
   & .remote-chip { color: var(--fg); }
@@ -580,8 +596,11 @@
   & .composer-bar.wrap .composer-controls > :first-child { margin-left: calc(-1 * var(--space-1)); }
   & .composer-bar.wrap .composer-actions { margin-left: auto; }
   /* A chat just switched to, its own selection not read yet (`composer.js` `unsettled`): its model, effort and mode
-     controls keep their room, blank, so that no other chat's settings or the new chat's defaults show for it. */
-  & .composer-bar [data-unsettled] { visibility: hidden; }
+     controls stand as they were, out of use, so that they do not blink at every switch to a chat on another machine; a
+     read that takes over a second blanks them, so that no other chat's settings stay for it. */
+  & .composer-bar [data-unsettled] { opacity: 1; pointer-events: none; animation: unsettled 0s 1s forwards !important; }
+  /* What is out of use for the moment a send or a read takes does not blink: it dims once it has been so a second. */
+  & :is(.composer-bar, .composer-footer) button:disabled:not(.round-btn) { transition: opacity 0s 1s !important; }
   /* The last step: the model's name cut with an ellipsis, its control taking what its row leaves. */
   & .composer-bar.squeeze .composer-controls > .picker-trigger { flex: 1 1 0; min-width: 50px; max-width: max-content; overflow: hidden; }
   & .composer-bar.squeeze .picker-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -633,7 +652,6 @@
   /* When the active turn's permission mode differs from the selected default, or when Full access is selected, highlight
      the permission control in warning colour (`composer.js` `update`). */
   & .permission-now { white-space: nowrap; }
-  & .permission-now[hidden] { display: none; }
   & .permissions:is(.differs, .full) > .icon:first-child, & .permissions:is(.differs, .full) .permission-word { color: var(--warning); }
   & .effort-glyph { display: none; }
   & .composer-bar.drop-effort .effort-glyph { display: block; }
@@ -641,7 +659,7 @@
      secondary ink, shifting to warning at <= 25 % left and danger at <= 10 %; hides first when narrow (`fitBar`,
      `drop-context`). */
   & .context-ring { display: grid; place-items: center; flex: none; width: 28px; height: 28px; border-radius: 9999px; color: var(--fg-muted); }
-  & .context-ring[hidden], & .composer-bar.drop-context .context-ring { display: none; }
+  & .composer-bar.drop-context .context-ring { display: none; }
   & .context-ring[data-level="low"] { color: var(--warn); }
   & .context-ring[data-level="critical"] { color: var(--danger); }
   & .context-ring:hover { background: var(--hover); }
@@ -725,7 +743,6 @@
   & .picker-body > * { flex: none; }
   & .picker-body > .picker-list { flex: 1 1 auto; min-height: 0; }
   & .picker-rail { display: flex; flex-direction: column; gap: 4px; width: 44px; padding: 4px; overflow-y: auto; border-right: 1px solid var(--border); background: color-mix(in srgb, var(--fg) 4%, transparent); }
-  & .picker-rail[hidden] { display: none; }
   & .picker-rail-agent { position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 1; padding: 0; border: 0; border-radius: var(--radius-md); background: none; color: var(--fg); }
   & .picker-rail-agent:is(:hover, :focus-visible) { background: var(--hover); outline: none; }
   & .picker-rail-agent[aria-pressed="true"] { background: var(--list-active); }
@@ -764,7 +781,6 @@
   & .picker-refresh { flex: none; width: 28px; height: 28px; color: var(--fg-muted); }
   /* Compare's switch under the search (`model-picker.js` `compareBar`): its name, "2 of 3", the switch; a hairline under. */
   & .picker-switch { display: flex; align-items: center; gap: 8px; min-height: 32px; margin-top: 4px; padding: 0 8px; border-bottom: 1px solid var(--border); color: var(--fg); font-size: var(--text-sm); cursor: default; }
-  & .picker-switch[hidden] { display: none; }
   & .picker-switch-name { flex: 1 1 auto; min-width: 0; }
   & .picker-switch-tag { color: var(--fg-muted); white-space: nowrap; }
   /* Inside an agent's list (OpenCode's dialog): "Recent" and each provider's name, its plan marked; a gateway's makers
@@ -870,6 +886,7 @@
 @keyframes chat-spin { to { rotate: 360deg; } }
 @keyframes chat-shine-window { from { transform: translateX(-75%); } to { transform: translateX(300%); } }
 @keyframes chat-shine-words { from { transform: translateX(75%); } to { transform: translateX(-300%); } }
+@keyframes unsettled { to { visibility: hidden; } }
 @keyframes chat-arrive { from { opacity: 0; } }
 @keyframes chat-blink { 50% { opacity: 0; } }
 @keyframes chat-rise { from { opacity: 0; translate: 0 4px; } to { opacity: 1; translate: 0 0; } }
@@ -917,16 +934,10 @@
 .usage-detail-meta-value[data-level="critical"] { color: var(--danger); font-weight: var(--weight-bold); }
 .usage-detail-time { color: var(--fg-muted); font-size: var(--text-xs); line-height: 16px; font-variant-numeric: tabular-nums; }
 .usage-detail-actions {
-  display: flex; align-items: center; gap: 6px; flex: none; padding: 8px 12px; border-top: 1px solid var(--border);
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; padding: 8px 12px; border-top: 1px solid var(--border);
   background: color-mix(in srgb, var(--fg) 3%, transparent);
 }
 .usage-detail-btn { height: 28px; padding: 0 10px; font-size: var(--text-sm); }
-.usage-detail-link {
-  margin-left: auto; height: 28px; padding: 0 6px; border: 0; border-radius: var(--radius-md); background: transparent;
-  color: var(--fg-muted); font-size: var(--text-sm); cursor: pointer; transition: background var(--basic) ease, color var(--basic) ease;
-}
-.usage-detail-link:hover { background: var(--hover); color: var(--fg-strong); }
-.usage-detail-link:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 
 :where(.usage-popover, .usage-foot) {
   & .usage-list { display: flex; flex-direction: column; gap: 10px; line-height: 20px; }
@@ -953,12 +964,6 @@
   }
   & .usage-agent-badge.is-warn { background: color-mix(in srgb, var(--warn) 16%, transparent); color: var(--warn); }
   & .usage-agent-badge.is-danger { background: color-mix(in srgb, var(--danger) 16%, transparent); color: var(--danger); }
-  & .usage-agent-sub {
-    display: block; width: 100%; padding-left: 23px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-    color: var(--fg-muted); font-size: var(--text-sm); line-height: 17px;
-  }
-  & .usage-agent-sub.is-warn { color: var(--warn); }
-  & .usage-agent-sub.is-danger { color: var(--danger); }
   & .usage-windows { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
   & .usage-window { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
   & .usage-window-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; min-width: 0; line-height: 18px; }
@@ -1010,7 +1015,6 @@
   --shell: #fd5db1;
   & .composer-box.shell-mode, & .composer-box.shell-mode:focus-within { border-color: var(--shell); box-shadow: 0 0 0 1px var(--shell), var(--shadow-sm); }
   & .prompt-search { display: flex; flex-direction: column; max-height: 300px; padding: 0; overflow: hidden; }
-  & .prompt-search[hidden] { display: none; }
   & .prompt-search-head { flex: none; display: flex; align-items: center; gap: var(--space-2); height: 40px; padding: 0 var(--space-1) 0 var(--space-3); border-bottom: 1px solid var(--border); }
   & .prompt-search-field { flex: 1; min-width: 0; height: 28px; padding: 0; border: 0; outline: none; background: none; color: var(--fg); font: inherit; font-size: var(--text-sm); }
   & .prompt-search-field::placeholder { color: var(--fg-muted); }
@@ -1033,11 +1037,11 @@
   .shell:not(.native) :where(.conversation) .chat-scroll { padding: 12px 12px 16px; }
   .shell:not(.native) :where(.composer-place) .composer { padding: 0 12px 12px; }
   .shell:not(.native) :where(.composer-place) .usage-figure { display: none; }
-  .shell:not(.native) :where(.conversation, .composer-place) :is(.card-actions .btn, .approval-actions .btn, .limit-actions .btn, .card-choice, .question-option) { min-height: 44px; }
+  .shell:not(.native) :where(.conversation, .composer-place) :is(.card-actions .btn, .limit-actions .btn, .card-choice, .question-option) { min-height: 44px; }
   .shell:not(.native) :where(.composer-place) .round-btn { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
 }
 @media (pointer: coarse) {
-  .shell:not(.native) :where(.conversation, .composer-place) :is(.card-actions .btn, .approval-actions .btn, .limit-actions .btn, .card-choice, .question-option) { min-height: 44px; }
+  .shell:not(.native) :where(.conversation, .composer-place) :is(.card-actions .btn, .limit-actions .btn, .card-choice, .question-option) { min-height: 44px; }
   .shell:not(.native) :where(.composer-place) .round-btn { min-width: 44px; min-height: 44px; width: 44px; height: 44px; }
 }
 @media (max-width: 600px) and (pointer: coarse) {

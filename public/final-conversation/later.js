@@ -3,7 +3,7 @@
 // diagnostics, a turn's hook stats, the project menu of the empty chat's line, the work of Copy Chat as Markdown, Copy
 // Last Code Block and Auto-fix. Each body but the hook stats' and the image tab's is the one `conversation.js` had.
 import { poly, shell } from '../core.js';
-import { taskNative } from '../notify.js';
+import { saveMarkdown } from '../cards.js';
 import { connectionMark, connectionOf, folderWords, localMark, machineName, machineState, newProject, newStandaloneChat, notConnected, openFolder, projectMark } from '../projects.js';
 import { copyImage, createImageStage, registerZoomTarget } from '../workbench.js';
 
@@ -31,7 +31,7 @@ const DIAGNOSIS = {
 // and user-visible message), timestamp, agent session, turn id, and "Copy diagnostic details". Everything comes from
 // the recorded turn end; nothing is queried from external services.
 export function diagnosticsNode(view, turn, chat) {
-const { make, button } = view;
+  const { make, button } = view;
   const error = turn.end.error;
   const [category, summary, step, handoffCategory = category] = DIAGNOSIS[error.diagnosis] || DIAGNOSIS.unknown;
   const at = String(turn.end.at || '').replace('T', ' ').replace(/(?:\.\d+)?Z$/, '');
@@ -225,17 +225,8 @@ function formatStepRecord(step, stepView) {
   const files = shown.files?.length ? ` ${shown.files.map(file => `\`${file.path}\``).join(', ')}` : '';
   return `> **${shown.verb || 'Step'}**${shown.detail ? ` ${shown.detail}` : files}${shown.state ? ` (${shown.state})` : ''}`;
 }
-function formatAnswerRecord(record) {
-  const parts = [];
-  if (typeof record.choice === 'string' && record.choice) parts.push(record.choice);
-  if (typeof record.note === 'string' && record.note.trim()) parts.push(record.note.trim());
-  if (Array.isArray(record.answers)) {
-    const flat = record.answers.flat().filter(Boolean).join(', ');
-    if (flat) parts.push(flat);
-  }
-  if (!parts.length && typeof record.allow === 'boolean') parts.push(record.allow ? 'Allowed' : 'Denied');
-  return parts.length ? `> **Response:** ${parts.join(' — ')}` : null;
-}
+// What the agent asked and what the person answered, an approval's note with it.
+const formatAnswerRecord = ({ asked, answered }) => `Asked ${asked} → ${answered}`.replace(/^/gm, '> ');
 function formatConversationMarkdown(view, id, records, turnsOf, { full = false, stepView = null } = {}) {
   const targetChat = id === view.poly.state.chatId ? view.chat() : null;
   const entries = turnsOf(records, targetChat);
@@ -254,10 +245,7 @@ function formatConversationMarkdown(view, id, records, turnsOf, { full = false, 
       else if (record.type === 'step') {
         const formatted = formatStepRecord(record, stepView);
         if (formatted) blocks.push(formatted);
-      } else if (record.type === 'answer') {
-        const formatted = formatAnswerRecord(record);
-        if (formatted) blocks.push(formatted);
-      }
+      } else if (record.type === 'answer') blocks.push(formatAnswerRecord(record));
     }
   }
   return blocks.join('\n\n');
@@ -285,29 +273,12 @@ export async function copyMarkdown(view, id, turnsOf, options = {}) {
 }
 
 export async function downloadMarkdown(view, id, turnsOf, options = {}) {
-  const { poly } = view;
   const full = Boolean(options.full);
   try {
     const records = await fetchConversationRecords(view, id);
     const text = formatConversationMarkdown(view, id, records, turnsOf, options);
-    const filename = markdownFileName(view, id, full);
-    if (poly.app.native && window.webkit?.messageHandlers?.taskServices) {
-      const saved = await taskNative('savePlan', {
-        text,
-        name: filename,
-        title: full ? 'Download Full Transcript' : 'Download Chat as Markdown',
-      });
-      if (!saved) return false;
-      view.announce(full ? 'Saved full transcript as Markdown' : 'Saved conversation as Markdown');
-      return true;
-    }
-    const url = URL.createObjectURL(new Blob([text], { type: 'text/markdown;charset=utf-8' }));
-    const link = view.make('a');
-    link.href = url;
-    link.download = filename;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(url), 60_000);
-    view.announce(full ? 'Downloaded full transcript as Markdown' : 'Downloaded conversation as Markdown');
+    if (!(await saveMarkdown(text, markdownFileName(view, id, full), full ? 'Download Full Transcript' : 'Download Chat as Markdown'))) return false;
+    view.announce(full ? 'Saved full transcript as Markdown' : 'Saved conversation as Markdown');
     return true;
   } catch (error) { view.fail(error); return false; }
 }
@@ -360,7 +331,7 @@ document.addEventListener('keydown', event => {
 }, true);
 document.addEventListener('pointerdown', event => {
   if (!openProjectPicker?.popup?.isConnected) return;
-  if (openProjectPicker.popup.contains(event.target) || openProjectPicker.anchor?.contains?.(event.target)) return;
+  if (openProjectPicker.popup.contains(event.target) || openProjectPicker.anchor.contains(event.target)) return;
   openProjectPicker.popup.hidePopover();
 }, true);
 
@@ -462,14 +433,12 @@ export function chooseProject(view, anchor) {
   };
 
   function sizeAndPlace() {
-    if (anchor instanceof Element) {
-      const at = anchor.getBoundingClientRect();
-      const below = innerHeight - at.bottom - 12;
-      const above = at.top - 12;
-      const space = below >= 240 || below >= above ? below : above;
-      const chrome = searchWrap.offsetHeight + foot.offsetHeight + 12;
-      list.style.maxHeight = `${Math.max(120, Math.min(340, space - chrome))}px`;
-    }
+    const at = anchor.getBoundingClientRect();
+    const below = innerHeight - at.bottom - 12;
+    const above = at.top - 12;
+    const space = below >= 240 || below >= above ? below : above;
+    const chrome = searchWrap.offsetHeight + foot.offsetHeight + 12;
+    list.style.maxHeight = `${Math.max(120, Math.min(340, space - chrome))}px`;
     place(popup, anchor);
   }
 
@@ -641,10 +610,8 @@ export function chooseProject(view, anchor) {
 
   popup.addEventListener('toggle', event => {
     if (event.newState !== 'closed') return;
-    if (anchor instanceof Element) anchor.setAttribute('aria-expanded', 'false');
-    if (anchor instanceof Element && (popup.contains(document.activeElement) || document.activeElement === document.body)) {
-      anchor.focus({ preventScroll: true });
-    }
+    anchor.setAttribute('aria-expanded', 'false');
+    if (popup.contains(document.activeElement) || document.activeElement === document.body) anchor.focus({ preventScroll: true });
     popup.remove();
     if (openProjectPicker?.popup === popup) openProjectPicker = null;
   });
@@ -652,14 +619,10 @@ export function chooseProject(view, anchor) {
   drawList();
   drawFooter();
   popup.append(searchWrap, list, foot);
-
-  const from = anchor instanceof Element ? anchor : anchor?.target instanceof Element ? anchor.target : null;
-  let modal = null;
-  try { modal = from?.closest('dialog:modal') || null; } catch { modal = from?.closest('dialog[open]') || null; }
-  (modal || document.body).append(popup);
+  document.body.append(popup);
   popup.showPopover();
   openProjectPicker = { popup, anchor };
-  if (anchor instanceof Element) anchor.setAttribute('aria-expanded', 'true');
+  anchor.setAttribute('aria-expanded', 'true');
   sizeAndPlace();
   const currentRow = rows.find(entry => entry.project.id === current);
   if (currentRow) currentRow.button.scrollIntoView({ block: 'nearest' });

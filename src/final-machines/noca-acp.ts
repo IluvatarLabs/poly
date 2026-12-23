@@ -12,6 +12,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { withBinaryPath } from '../binaries.ts';
+import { eachLine } from './lines.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -903,21 +904,14 @@ export function startNocaAcpServer(cfg: AdapterConfig): void {
     }
   };
 
-  let buffer = '';
-  process.stdin.setEncoding('utf8');
-  process.stdin.on('data', (chunk: string) => {
-    buffer += chunk;
-    if (Buffer.byteLength(buffer, 'utf8') > MAX_LINE_BYTES) {
-      process.stderr.write('noca-acp: incoming JSON-RPC frame exceeded size limit.\n');
-      process.exit(1);
-    }
-    for (;;) {
-      const nl = buffer.indexOf('\n');
-      if (nl < 0) break;
-      const line = buffer.slice(0, nl);
-      buffer = buffer.slice(nl + 1);
-      handleLine(line);
-    }
+  eachLine(process.stdin, handleLine, {
+    limit: {
+      bytes: MAX_LINE_BYTES,
+      over: () => {
+        process.stderr.write('noca-acp: incoming JSON-RPC frame exceeded size limit.\n');
+        process.exit(1);
+      },
+    },
   });
   process.stdin.on('end', shutdownAll);
   process.on('SIGTERM', shutdownAll);

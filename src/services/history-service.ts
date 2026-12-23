@@ -438,7 +438,7 @@ export class HistoryService {
     return folder === null ? resume : `cd ${quoted(folder)} && ${resume}`;
   }
 
-  historyResumeCommand(session: { agent: HistoryAgent; id: string; folder: string }): { command: string } {
+  private historyResumeCommand(session: { agent: HistoryAgent; id: string; folder: string }): { command: string } {
     if (!session.agent || !this.canResumeInTerminal(session.agent) || !session.id || !session.folder) {
       throw invalid(session.agent && !this.canResumeInTerminal(session.agent)
         ? `${this.host.name(session.agent)} has no command-line resume command.`

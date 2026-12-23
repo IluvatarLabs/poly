@@ -235,10 +235,7 @@ const PROJECT_EMOJI_RE = /(?:\p{Extended_Pictographic}|\p{Regional_Indicator}{2}
 export function isValidProjectEmoji(value) {
   if (!value) return true;
   if (/[<>&\x00-\x1f\x7f]/.test(value) || value.length > 32) return false;
-  if (typeof Intl?.Segmenter === 'function') {
-    const segments = [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(value)];
-    if (segments.length !== 1) return false;
-  }
+  if ([...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(value)].length !== 1) return false;
   return PROJECT_EMOJI_RE.test(value);
 }
 

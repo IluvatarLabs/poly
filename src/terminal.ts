@@ -9,6 +9,7 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import type * as Pty from 'node-pty';
 import { PolyError, type EngineEvent, type TerminalInfo, type TerminalProgramStatus, type TerminalWait, type Terminals } from './contract.ts';
 import { readJson, writeJson } from './log.ts';
@@ -122,8 +123,6 @@ export function feedOsc(parser: OscParser, data: string, onOsc: (code: string, b
         if (ch === ']') {
           parser.state = 'code';
           parser.code = '';
-          parser.body = '';
-          parser.bodyBytes = 0;
         } else if (ch !== '\x1b') {
           parser.state = 'ground';
         }
@@ -150,13 +149,8 @@ export function feedOsc(parser: OscParser, data: string, onOsc: (code: string, b
         break;
       case 'body': {
         if (ch === '\x07') {
-          const code = parser.code;
-          const body = parser.body;
           parser.state = 'ground';
-          parser.code = '';
-          parser.body = '';
-          parser.bodyBytes = 0;
-          onOsc(code, body);
+          onOsc(parser.code, parser.body);
           break;
         }
         if (ch === '\x1b') {
@@ -165,9 +159,6 @@ export function feedOsc(parser: OscParser, data: string, onOsc: (code: string, b
         }
         if (ch === '\x18' || ch === '\x1a') {
           parser.state = 'ground';
-          parser.code = '';
-          parser.body = '';
-          parser.bodyBytes = 0;
           break;
         }
         // Scan ahead to the next control byte to avoid per-character string concatenation on long bodies.
@@ -181,8 +172,6 @@ export function feedOsc(parser: OscParser, data: string, onOsc: (code: string, b
         i = end;
         parser.bodyBytes += Buffer.byteLength(slice);
         if (parser.bodyBytes > 4096) {
-          parser.body = '';
-          parser.bodyBytes = 0;
           parser.state = 'skip';
         } else {
           parser.body += slice;
@@ -191,28 +180,15 @@ export function feedOsc(parser: OscParser, data: string, onOsc: (code: string, b
       }
       case 'body-esc':
         if (ch === '\\') {
-          const code = parser.code;
-          const body = parser.body;
           parser.state = 'ground';
-          parser.code = '';
-          parser.body = '';
-          parser.bodyBytes = 0;
-          onOsc(code, body);
+          onOsc(parser.code, parser.body);
         } else if (ch === ']') {
           parser.state = 'code';
           parser.code = '';
-          parser.body = '';
-          parser.bodyBytes = 0;
         } else if (ch === '\x1b') {
           parser.state = 'esc';
-          parser.code = '';
-          parser.body = '';
-          parser.bodyBytes = 0;
         } else {
           parser.state = 'ground';
-          parser.code = '';
-          parser.body = '';
-          parser.bodyBytes = 0;
         }
         break;
       case 'skip':
@@ -234,8 +210,6 @@ export function feedOsc(parser: OscParser, data: string, onOsc: (code: string, b
         } else if (ch === ']') {
           parser.state = 'code';
           parser.code = '';
-          parser.body = '';
-          parser.bodyBytes = 0;
         } else if (ch === '\x1b') {
           parser.state = 'esc';
         } else {
@@ -429,33 +403,27 @@ interface Shell {
   chosen: string | null; script: boolean;
 }
 
+/** How a new shell is opened: `command` typed into it, or `script` run by Bash in its place; `shell`, the one the user chose. */
+interface NewShell { cols: number; rows: number; command?: string; script?: string; env?: Record<string, string>; title?: string; shell?: string }
+
 let loaded: typeof Pty | null = null;
-// node-pty loads when a first terminal opens. On POSIX, npm installs its helper without the execute bit, and no shell
-// starts without it, so it is set here. Windows ConPTY uses its native DLL/agent directly without `spawn-helper`.
+// node-pty loads when a first terminal opens. npm installs its helper without the execute bit, and no shell starts
+// without it, so it is set here.
 export function ptys(): typeof Pty {
   if (!loaded) {
-    if (process.platform !== 'win32') {
-      const helper = path.join(path.dirname(require.resolve('node-pty/package.json')), 'prebuilds', `${process.platform}-${process.arch}`, 'spawn-helper');
-      try {
-        fs.accessSync(helper, fs.constants.X_OK);
-      } catch {
-        try { fs.chmodSync(helper, 0o755); } catch { /* A missing helper fails at the start, in node-pty's own words. */ }
-      }
+    const helper = path.join(path.dirname(require.resolve('node-pty/package.json')), 'prebuilds', `${process.platform}-${process.arch}`, 'spawn-helper');
+    try {
+      fs.accessSync(helper, fs.constants.X_OK);
+    } catch {
+      try { fs.chmodSync(helper, 0o755); } catch { /* A missing helper fails at the start, in node-pty's own words. */ }
     }
     loaded = require('node-pty') as typeof Pty;
   }
   return loaded;
 }
 
-// The user's login shell, from the environment the engine was given.
-function loginShell(): string {
-  return defaultLoginShell();
-}
-
 // The system's registered shells, never an arbitrary executable from a page request.
-export function terminalShells(): string[] {
-  return registeredShells();
-}
+export { registeredShells as terminalShells };
 
 export async function openEditorCommand(script: string, app: string): Promise<void> {
   try {
@@ -468,10 +436,6 @@ export async function openEditorCommand(script: string, app: string): Promise<vo
     throw error;
   }
 }
-
-// Every process a shell started, found before the shell ends, since its children are then adopted by launchd/init.
-const descendants = (root: number): Promise<number[]> => childProcesses(root);
-const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
 class ShellTerminals implements Terminals {
   private shells = new Map<string, Shell>();
@@ -530,21 +494,12 @@ class ShellTerminals implements Terminals {
 
   waitingFor(chatId: string): TerminalWait | null {
     const live = [...this.shells.values()].filter(shell => shell.chat === chatId && shell.exited === null);
-    for (const target of ['blocked', 'error'] as const) {
+    for (const state of ['blocked', 'error'] as const) {
       for (const shell of live) {
-        for (const [key, record] of shell.records) {
-          if (record.state !== target) continue;
-          const oscApp = this.recordApp(shell, key) || this.recordApp(shell, '');
-          const app = (oscApp ? (resolveAgentAlias(oscApp) ?? oscApp) : null) ?? this.foregroundApp(shell);
-          const rawDetail = record.msg || record.title || '';
-          const detail = rawDetail ? rawDetail.replace(OSC_HIDDEN, '').trim() || null : null;
-          return {
-            id: shell.id,
-            kind: target === 'error' ? 'error' : (record.kind ?? 'blocked'),
-            app,
-            detail,
-          };
-        }
+        const found = [...shell.records].find(([, record]) => record.state === state);
+        if (!found) continue;
+        const { app, detail } = this.said(shell, ...found);
+        return { id: shell.id, kind: state === 'error' ? 'error' : (found[1].kind ?? 'blocked'), app: app ?? this.foregroundApp(shell), detail };
       }
     }
     return null;
@@ -562,7 +517,7 @@ class ShellTerminals implements Terminals {
           if (!startFolder) continue;
           const lastFolder = this.existingDir(tab.lastCwd);
           const folder = lastFolder ?? startFolder;
-          const program = tab.shell && terminalShells().includes(tab.shell) ? tab.shell : loginShell();
+          const program = tab.shell && registeredShells().includes(tab.shell) ? tab.shell : defaultLoginShell();
           const shell = this.makeShell({
             id: tab.id,
             chat: chatId,
@@ -601,22 +556,30 @@ class ShellTerminals implements Terminals {
     return this.view(shell);
   }
 
-  open(chatId: string, { cwd, cols, rows, command, script, env, title, shell: chosen }: { cwd: string; cols: number; rows: number; command?: string; script?: string; env?: Record<string, string>; title?: string; shell?: string }): TerminalInfo {
-    if (this.closing) throw new PolyError('unavailable', 'Poly is stopping.');
+  open(chatId: string, { cwd, ...how }: { cwd: string } & NewShell): TerminalInfo {
     if (typeof chatId !== 'string' || !chatId) throw new PolyError('invalid', 'Name the chat the terminal is for.');
-    if (command !== undefined && typeof command !== 'string') throw new PolyError('invalid', 'A command is text.');
-    if (script !== undefined && (typeof script !== 'string' || !script.trim())) throw new PolyError('invalid', 'A script is text.');
-    if (chosen !== undefined && (typeof chosen !== 'string' || (chosen !== '' && !terminalShells().includes(chosen)))) throw new PolyError('invalid', 'Choose an installed shell on this machine.');
     this.check(chatId);
     let folder: string;
     try { folder = fs.realpathSync(cwd); } catch { throw new PolyError('unavailable', `There is no folder at ${cwd}.`); }
     if (!fs.statSync(folder).isDirectory()) throw new PolyError('unavailable', `${cwd} is not a folder.`);
+    return this.opened(chatId, folder, this.title(chatId), how);
+  }
+
+  openHost(how: Omit<NewShell, 'script' | 'env'>): TerminalInfo {
+    return this.opened('', this.existingDir(os.homedir()) ?? os.homedir(), 'Sign in', how);
+  }
+
+  private opened(chat: string, folder: string, name: string, { cols, rows, command, script, env, title, shell: chosen }: NewShell): TerminalInfo {
+    if (this.closing) throw new PolyError('unavailable', 'Poly is stopping.');
+    if (command !== undefined && typeof command !== 'string') throw new PolyError('invalid', 'A command is text.');
+    if (script !== undefined && (typeof script !== 'string' || !script.trim())) throw new PolyError('invalid', 'A script is text.');
+    if (chosen !== undefined && (typeof chosen !== 'string' || (chosen !== '' && !registeredShells().includes(chosen)))) throw new PolyError('invalid', 'Choose an installed shell on this machine.');
     // A setup script runs via Bash with `set -xeo pipefail`, matching the Codex app and Orca's Setup runner.
-    const program = script === undefined ? chosen || loginShell() : 'bash';
+    const program = script === undefined ? chosen || defaultLoginShell() : 'bash';
     const shell = this.makeShell({
       id: randomUUID(),
-      chat: chatId,
-      title: title?.trim() || this.title(chatId),
+      chat,
+      title: title?.trim() || name,
       cwd: folder,
       lastCwd: folder,
       ...this.size(cols, rows),
@@ -629,38 +592,10 @@ class ShellTerminals implements Terminals {
     // A shell that cannot start throws, and no tab is kept for it.
     this.start(shell);
     this.shells.set(shell.id, shell);
-    this.keep();
+    if (chat) this.keep();
     // A project's action is typed into the shell as the user would type it, so the shell stays when it ends.
     if (command) shell.pty?.write(`${command}\r`);
-    this.changed(chatId);
-    return this.view(shell);
-  }
-
-  openHost({ cols, rows, command, title, shell: chosen }: { cols: number; rows: number; command?: string; title?: string; shell?: string }): TerminalInfo {
-    if (this.closing) throw new PolyError('unavailable', 'Poly is stopping.');
-    if (command !== undefined && typeof command !== 'string') throw new PolyError('invalid', 'A command is text.');
-    if (chosen !== undefined && (typeof chosen !== 'string' || (chosen !== '' && !terminalShells().includes(chosen)))) throw new PolyError('invalid', 'Choose an installed shell on this machine.');
-    let folder: string;
-    const home = os.homedir();
-    try { folder = fs.realpathSync(home); } catch { folder = home; }
-    const program = chosen || loginShell();
-    const shell = this.makeShell({
-      id: randomUUID(),
-      chat: '',
-      title: title?.trim() || 'Sign in',
-      cwd: folder,
-      lastCwd: folder,
-      ...this.size(cols, rows),
-      program,
-      args: loginShellArgs(program),
-      env: {},
-      chosen: chosen ? chosen : null,
-      script: false,
-    });
-    this.start(shell);
-    this.shells.set(shell.id, shell);
-    if (command) shell.pty?.write(`${command}\r`);
-    this.changed('');
+    this.changed(chat);
     return this.view(shell);
   }
 
@@ -796,12 +731,9 @@ class ShellTerminals implements Terminals {
     await Promise.all([...this.ending.keys()]);
   }
 
-  on(listener: (event: Extract<EngineEvent, { type: 'terminal' | 'terminals' }>) => void): () => void;
-  on(listener: (event: TerminalEvent) => void): () => void;
-  on(listener: ((event: Extract<EngineEvent, { type: 'terminal' | 'terminals' }>) => void) | ((event: TerminalEvent) => void)): () => void {
-    const wrapped = listener as (event: TerminalEvent) => void;
-    this.listeners.add(wrapped);
-    return () => { this.listeners.delete(wrapped); };
+  on(listener: (event: TerminalEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
   }
 
   private makeShell(init: Pick<Shell, 'id' | 'chat' | 'title' | 'cwd' | 'lastCwd' | 'cols' | 'rows' | 'program' | 'args' | 'env' | 'chosen' | 'script'>): Shell {
@@ -908,17 +840,14 @@ class ShellTerminals implements Terminals {
     const first = (state: OscRecord['state']) => entries.find(([, record]) => record.state === state);
     const lead = first('blocked') || first('working') || first('done') || first('error') || first('idle');
     if (!lead) return null;
-    const [key, record] = lead;
-    const oscApp = this.recordApp(shell, key) || this.recordApp(shell, '');
-    const app = oscApp ? (resolveAgentAlias(oscApp) ?? oscApp) : null;
-    const rawDetail = record.msg || record.title || '';
-    const detail = rawDetail ? rawDetail.replace(OSC_HIDDEN, '').trim() || null : null;
-    return {
-      state: record.state,
-      kind: record.state === 'blocked' ? (record.kind ?? null) : null,
-      app,
-      detail,
-    };
+    const [, record] = lead;
+    return { state: record.state, kind: record.state === 'blocked' ? (record.kind ?? null) : null, ...this.said(shell, ...lead) };
+  }
+
+  /** What a program's record says it is, as a known agent's id where it is one, and its words. */
+  private said(shell: Shell, key: string, record: OscRecord): { app: string | null; detail: string | null } {
+    const app = this.recordApp(shell, key) || this.recordApp(shell, '');
+    return { app: resolveAgentAlias(app) ?? app, detail: (record.msg || record.title || '').replace(OSC_HIDDEN, '').trim() || null };
   }
 
   private handleOsc(shell: Shell, code: string, body: string): void {
@@ -1126,7 +1055,7 @@ class ShellTerminals implements Terminals {
       shell.psCmd = null;
       return direct;
     }
-    const base = running.trim().toLowerCase().replace(/^-/, '').replace(/\.exe$/, '');
+    const base = running.trim().toLowerCase().replace(/^-/, '');
     if (!INTERPRETERS.has(base)) {
       shell.psApp = null;
       shell.psCmd = running;
@@ -1199,12 +1128,12 @@ class ShellTerminals implements Terminals {
     shell.fgTimer = null;
     const pty = shell.pty;
     if (!pty || shell.exited !== null) return;
-    const started = await descendants(pty.pid);
-    if (process.platform === 'win32') pty.kill();
-    else pty.kill('SIGHUP');
+    // Found before the shell ends, since its children are then adopted by launchd or init.
+    const started = await childProcesses(pty.pid);
+    pty.kill('SIGHUP');
     for (const pid of started) killProcessGroup(pid, 'SIGTERM');
     const ended = await Promise.race([shell.done.then(() => true), wait(STOP_GRACE_MS).then(() => false)]);
-    const left = ended ? [] : await descendants(pty.pid);
+    const left = ended ? [] : await childProcesses(pty.pid);
     if (!ended) killProcessGroup(pty.pid, 'SIGKILL');
     for (const pid of new Set([...started, ...left])) killProcessGroup(pid, 'SIGKILL');
     await Promise.race([shell.done, wait(STOP_GRACE_MS)]);

@@ -1,7 +1,9 @@
 // Settings' Storage dialog, loaded on first use from `settings.js`, whose helpers it takes by name.
 import { poly, shell } from '../core.js';
-import { frameButton as button, frameSize as size } from '../settings.js';
+import { formatSize } from '../final-files/folder-helpers.js';
+import { button } from '../settings.js';
 const { el } = poly.ui;
+const size = bytes => formatSize(bytes) || 'Unavailable';
 
 export async function showStorage() {
   const host = el('div', { class: 'dialog-scroll', 'aria-live': 'polite' });

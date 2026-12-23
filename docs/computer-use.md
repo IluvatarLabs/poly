@@ -19,7 +19,7 @@ Native macOS desktop Computer Use requires the Mac app (`Poly.app`); it is not a
 macOS lists the two permissions under different entries: **Accessibility** belongs to the helper app (**PolyCUA**), while **Screen Recording** belongs to the host app (**Poly**):
 
 1. In **Settings › General › Computer & Browser Use**, turn on **Poly Native macOS CUA** for your chosen agent(s).
-2. Under **macOS permissions & live viewer**, click **Open Settings** on each card to open the matching macOS **System Settings › Privacy & Security** pane:
+2. Under **Permissions & live viewer**, click **Open Settings** on each card to open the matching macOS **System Settings › Privacy & Security** pane:
    - In **Accessibility**, turn on **PolyCUA**.
    - In **Screen Recording**, turn on **Poly** (takes effect within seconds without restarting Poly).
 3. Verify both permissions show **Granted** (or click the refresh button to re-check).
@@ -39,7 +39,7 @@ While a session is active, the viewer displays the live state (**Active**, **Pau
 Poly's computer-use helper enforces a built-in deny-list and refuses to inspect or send input to:
 
 - **Poly and PolyCUA themselves** — an agent can never read Poly's window, approve its own prompts, or override your kill switch.
-- **Credential managers & system security apps** — Keychain Access, Apple Passwords, 1Password, Bitwarden, KeePassXC, Dashlane, LastPass, Proton Pass, System Settings / System Preferences, and macOS authentication or authorization prompts.
+- **Credential managers & system security apps** — Keychain Access, Apple Passwords, 1Password, Bitwarden, KeePassXC, Dashlane, LastPass, NordPass, Proton Pass, System Settings / System Preferences, and macOS authentication or authorization prompts.
 - **Terminal password prompts** — Apple Terminal and iTerm2 whenever macOS Secure Input is active or a `password:`, `passphrase`, `sudo`, Keychain, Touch ID, PIN, or authentication prompt is visible.
 
 ## Browser automation & companion presets

@@ -7,12 +7,13 @@ import {
   PolyError, type ChatSummary, type FolderListing, type Project, type ProjectAction, type ProjectAppearance,
   type ProjectPorts, type RecordBody, type StorageReport, type Terminals,
 } from '../contract.ts';
-import type { Environment, listEnvironments } from '../final-projects/environments.ts';
+import { checkEnvironment, listEnvironments, readEnvironment, saveEnvironment, selectEnvironment, type Environment } from '../final-projects/environments.ts';
+import { measured } from '../final-frame/storage.ts';
 import { ownGit, refusal, type GitResult } from '../git.ts';
 import { readJson, writeJson } from '../log.ts';
 import { projectPorts } from '../ports.ts';
 import { refusedPaths } from '../../server/explorer.ts';
-import * as worktreeModule from '../worktree.ts';
+import { holderFinder, treeOf } from '../worktree.ts';
 import {
   foldersOf, invalid, isDirectory, nearness, primaryOf, projectId, running, storedId,
   type ChatEntry, type Meta, type Proc, type Run, type StoredProject,
@@ -135,23 +136,16 @@ export class ProjectService {
   }
 
   holderFor(folder: string, real: string | null = null): StoredProject | undefined {
-    const exact = this.holderOf(folder) ?? (real ? this.holderOf(real) : undefined);
-    if (exact) return exact;
-    const resolve = (worktreeModule as unknown as { holderFolder?: (folder: string, folders: readonly string[]) => string | null }).holderFolder;
-    if (!resolve) return undefined;
-    const held = [...this.holding.keys()];
-    const found = resolve(folder, held) ?? (real && real !== folder ? resolve(real, held) : null);
-    return found ? this.holding.get(found) : undefined;
+    return this.holderResolver()(folder, real);
   }
 
   /** `holderFor` for one listing of many sessions (History): the projects' folders resolved once, and each folder's
    *  answer kept for the listing, so no project folder is resolved again per session. The same answers as `holderFor`. */
   holderResolver(): (folder: string, real?: string | null) => StoredProject | undefined {
-    const finder = (worktreeModule as unknown as { holderFinder?: (folders: readonly string[]) => (folder: string) => string | null }).holderFinder;
-    const find = finder ? finder([...this.holding.keys()]) : null;
+    let find: ReturnType<typeof holderFinder> | null = null;
     const answers = new Map<string, string | null>();
     const resolve = (folder: string): string | null => {
-      if (!find) return null;
+      find ??= holderFinder([...this.holding.keys()]);
       let found = answers.get(folder);
       if (found === undefined) { found = find(folder); answers.set(folder, found); }
       return found;
@@ -262,7 +256,7 @@ export class ProjectService {
     const real = this.folderAt(folder);
     const named = this.namedBy(real);
     if (named && foldersOf(named).includes(real)) return this.toProject(named, this.projectList.indexOf(named));
-    const tree = (worktreeModule as unknown as { treeOf?: (folder: string) => { main: string; linked: boolean } | null }).treeOf?.(real);
+    const tree = treeOf(real);
     const mainHolder = !named && tree?.linked ? this.holderFor(real) : undefined;
     if (mainHolder) return this.toProject(mainHolder, this.projectList.indexOf(mainHolder));
     if (named) {
@@ -459,11 +453,10 @@ export class ProjectService {
     return this.toProject(next, this.projectList.indexOf(next));
   }
 
-  async moveChatProject(chatId: string, target: string | null, options?: string[] | { folders?: string[]; mode?: 'keep-folder' | 'switch-folder' }): Promise<{ chat?: ChatSummary; folders?: string[] }> {
+  async moveChatProject(chatId: string, target: string | null, options?: { folders?: string[]; mode?: 'keep-folder' | 'switch-folder' }): Promise<{ chat?: ChatSummary; folders?: string[] }> {
     return this.host.writeIn(chatId, async () => {
       const entry = this.host.entry(chatId);
-      const folders = Array.isArray(options) ? options : options?.folders;
-      const mode = Array.isArray(options) ? 'keep-folder' : (options?.mode ?? 'keep-folder');
+      const { folders, mode = 'keep-folder' } = options ?? {};
       if (mode !== 'keep-folder' && mode !== 'switch-folder') throw invalid('Choose whether to keep this chat’s folder or switch to the project’s folder.');
       const idle = [...this.host.procs].filter(item => item.chat === chatId && !item.run);
       const remote = Boolean(entry.meta.remote?.on) && idle.some(proc => proc.agent === 'claude' && !proc.exiting);
@@ -540,26 +533,24 @@ export class ProjectService {
 
   async projectEnvironments(id: string, key?: string): Promise<ReturnType<typeof listEnvironments>> {
     const project = this.project(id);
-    const env = await import('../final-projects/environments.ts');
     if (key !== undefined) {
-      const selected = env.selectEnvironment(primaryOf(project), key);
+      const selected = selectEnvironment(primaryOf(project), key);
       this.updateProject(id, { setup: selected.setup, actions: selected.actions });
     }
-    return env.listEnvironments(primaryOf(project));
+    return listEnvironments(primaryOf(project));
   }
 
   async projectEnvironment(id: string, value?: unknown): Promise<Environment> {
     const project = this.project(id);
     if (project.connection) throw invalid('Use the project’s own machine.');
-    const env = await import('../final-projects/environments.ts');
     if (value !== undefined) {
-      const checked = env.checkEnvironment(value);
+      const checked = checkEnvironment(value);
       checkActions(checked.actions);
-      const saved = env.saveEnvironment(primaryOf(project), value);
+      const saved = saveEnvironment(primaryOf(project), value);
       this.updateProject(id, { setup: saved.setup, actions: saved.actions });
       return saved;
     }
-    return env.readEnvironment(primaryOf(project)) ?? { name: 'Default', setup: project.setup ?? '', cleanup: '', actions: project.actions ?? [] };
+    return readEnvironment(primaryOf(project)) ?? { name: 'Default', setup: project.setup ?? '', cleanup: '', actions: project.actions ?? [] };
   }
 
   projectPorts(id: string): Promise<ProjectPorts> {
@@ -595,7 +586,6 @@ export class ProjectService {
   }
 
   async storageUsage(): Promise<StorageReport> {
-    const { measured } = await import('../final-frame/storage.ts');
     const folders: StorageReport['folders'] = [];
     let rootBytes = 0;
     for (const name of await fs.promises.readdir(this.host.root)) {

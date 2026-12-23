@@ -22,61 +22,39 @@ enum Diagnostics {
         let url: URL
     }
 
-    /// Non-sensitive environment summary and pre-filled GitHub issue URL for `Help › Report a Problem…`.
-    /// Never includes logs, paths, usernames, hostnames, or chats.
-    static func problemReport() -> ProblemReport {
+    /// The build and the Mac it runs on, as a report's two first lines.
+    private static var environment: [String] {
         let info = Bundle.main.infoDictionary ?? [:]
         let version = info["CFBundleShortVersionString"] as? String ?? "unknown"
         let build = info["CFBundleVersion"] as? String ?? "unknown"
         let flavor = EngineLaunch.bundled != nil ? "release (bundled Node)" : "source build"
-        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
-        let arch: String = {
-            #if arch(arm64)
-                return "arm64"
-            #elseif arch(x86_64)
-                return "x86_64"
-            #else
-                return "unknown"
-            #endif
-        }()
-        let body = [
-            "## Environment",
+        #if arch(arm64)
+            let arch = "arm64"
+        #else
+            let arch = "x86_64"
+        #endif
+        return [
             "- Poly: \(version) (\(build)) — \(flavor)",
-            "- macOS: \(osVersion) (\(arch))",
-            "",
-            "## What happened",
-            "",
-            "",
-            "## Steps to reproduce",
-            "1. ",
-            "",
-            "## Expected behavior",
-            "",
-        ].joined(separator: "\n")
+            "- macOS: \(ProcessInfo.processInfo.operatingSystemVersionString) (\(arch))",
+        ]
+    }
+
+    /// Non-sensitive environment summary and pre-filled GitHub issue URL for `Help › Report a Problem…`.
+    /// Never includes logs, paths, usernames, hostnames, or chats.
+    static func problemReport() -> ProblemReport {
+        let body =
+            (["## Environment"] + environment + [
+                "", "## What happened", "", "", "## Steps to reproduce", "1. ", "", "## Expected behavior", "",
+            ]).joined(separator: "\n")
         var components = URLComponents(string: "https://github.com/IluvatarLabs/poly/issues/new")!
         components.queryItems = [
             URLQueryItem(name: "title", value: ""),
             URLQueryItem(name: "body", value: body),
         ]
-        let fallback = URL(string: "https://github.com/IluvatarLabs/poly/issues/new")!
-        return ProblemReport(body: body, url: components.url ?? fallback)
+        return ProblemReport(body: body, url: components.url!)
     }
 
     static func build(engine: Engine) async -> String {
-        let info = Bundle.main.infoDictionary ?? [:]
-        let version = info["CFBundleShortVersionString"] as? String ?? "unknown"
-        let build = info["CFBundleVersion"] as? String ?? "unknown"
-        let flavor = EngineLaunch.bundled != nil ? "release (bundled Node)" : "source build"
-        let osVersion = ProcessInfo.processInfo.operatingSystemVersionString
-        let arch: String = {
-            #if arch(arm64)
-                return "arm64"
-            #elseif arch(x86_64)
-                return "x86_64"
-            #else
-                return "unknown"
-            #endif
-        }()
         let engineState: String =
             switch engine.state {
             case .starting: "starting"
@@ -89,21 +67,10 @@ enum Diagnostics {
         let rawTail = await Task.detached { Self.readLogTail(logFile, lines: tailLines) }.value
         let redactedTail = rawTail.isEmpty ? "(no engine log found)" : Self.redact(rawTail)
 
-        var output: [String] = [
-            "Poly Diagnostics (redacted)",
-            "- Poly: \(version) (\(build)) — \(flavor)",
-            "- macOS: \(osVersion) (\(arch))",
-            "- Engine: \(engineState)",
-            "",
-            "Installed CLIs:",
-        ]
-        output.append(contentsOf: cliLines)
-        output.append("")
-        output.append("Engine log (last \(tailLines) lines, redacted):")
-        output.append("```text")
-        output.append(redactedTail)
-        output.append("```")
-        return output.joined(separator: "\n")
+        return
+            (["Poly Diagnostics (redacted)"] + environment + ["- Engine: \(engineState)", "", "Installed CLIs:"]
+            + cliLines + ["", "Engine log (last \(tailLines) lines, redacted):", "```text", redactedTail, "```"])
+            .joined(separator: "\n")
     }
 
     private static func installedCliLines(engine: Engine) async -> [String] {

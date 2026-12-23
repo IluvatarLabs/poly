@@ -1,8 +1,10 @@
 // Files implementation: the right-panel Files tab and middle file tabs, loaded lazily by `files.js` on first use.
 import { createEditor, EDITOR_LANGUAGES, languageFor, lineDiff } from '../editor.js';
 import { within, otherFolders, fileIcon, autoSaveOn, UNTITLED_STORE, untitledKey, reloading } from '../files.js';
-import { shell, poly as page } from '../core.js';
+import { keepSame, shell, poly as page } from '../core.js';
+import { copyText } from '../projects.js';
 import { copyImage, createImageStage } from '../workbench.js';
+import { folderTitle, svgDataUrl, zoomText } from './folder-helpers.js';
 
 let jsonTreeModule = null;
 const loadJsonTree = () => (jsonTreeModule ||= import('./json-tree.js').catch(error => { jsonTreeModule = null; throw error; }));
@@ -16,8 +18,10 @@ const JSONL = /\.(?:jsonl|ndjson)$/i;
 const PDF = /\.pdf$/i;
 const HTML = /\.html?$/i;
 const MEDIA = /\.(?:mp3|wav|ogg|oga|ogv|mp4|m4v|m4a|mov|webm)$/i;
-// Markdown, SVG, CSV/TSV, and JSON/JSONL files support dual-mode preview/source views (`view`).
 const MARKDOWN = /\.(?:md|markdown|mdx)$/i;
+// The files drawn as well as edited (`view`): what each is, and its drawn view's name.
+const DRAWN = [[MARKDOWN, 'Markdown', 'Preview'], [SVG, 'SVG', 'Preview'], [CSV, 'Table', 'Table'], [JSON_FILE, 'JSON', 'Tree'], [HTML, 'HTML', 'Preview']];
+const drawnAs = path => { const found = DRAWN.find(([kind]) => kind.test(path)); return found ? { kind: found[1], name: found[2] } : null; };
 const CSV_AUTO_BYTES = 2 * 1024 * 1024;
 const CSV_MAX_ROWS = 5000;
 const JSON_MAX_BYTES = 2 * 1024 * 1024;
@@ -34,14 +38,6 @@ const unsaved = new Map();
 const untitledKept = new Map();
 const mountedPanes = new Set();
 export const hasKept = key => Boolean(key && untitledKept.has(key));
-
-// Encode SVG XML text safely as a base64 data: URL for <img> rendering (CSP & XSS safe; scripts cannot execute in <img>).
-function svgDataUrl(text) {
-  const bytes = new TextEncoder().encode(String(text || ''));
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return `data:image/svg+xml;base64,${btoa(binary)}`;
-}
 
 // RFC-4180 CSV/TSV parser supporting quoted fields, escaped `""`, embedded delimiters/newlines, and CRLF/LF endings.
 // Caps retained data rows at `maxRows` (+ 1 header row) so huge tables never freeze the UI.
@@ -91,7 +87,6 @@ const extensionOf = path => {
   const dot = name.lastIndexOf('.');
   return dot > 0 ? name.slice(dot + 1) : '';
 };
-const languageExt = id => EDITOR_LANGUAGES.find(item => item.id === id)?.ext || 'txt';
 // Delay before auto-saving after the last keystroke (matches VS Code's `files.autoSaveDelay` default).
 const SAVE_AFTER = 1000;
 // Changed filenames take the colour matching their Git status letter in Changes (`review.js` `STATE`).
@@ -172,6 +167,7 @@ export function files(poly, kit, seen) {
   // A place is a file or folder of the chat's folder (`folder` null), of another folder of the project, or of a CLI's own
   // folder (`folder`, its path).
   const refOf = place => (place.folder ? `${place.folder}/${place.path}` : place.path);
+  const tabId = place => `file:${(place.scope || kit.scope())?.key}|${refOf(place)}`;
   const listKey = (folder, path) => `${folder || ''}\n${path}`;
   const parentOf = path => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
   // Files outside project and CLI folders are addressed by full path (absolute or `~/`), accepted by all Files endpoints
@@ -212,14 +208,17 @@ export function files(poly, kit, seen) {
   // The CLIs' own folders on the chat's machine (`/api/files/cli-folders`), read for each chat on screen and again on
   // Refresh: the tree lists them after the project's, and a path in one opens as a path of the project does.
   let cli = { key: null, folders: [], loading: false, error: null };
+  // The machine and folder a chat works in, which its tree and these are kept by from one chat there to the next.
+  const placeOf = scope => (scope ? `${poly.state.project?.connection || ''}\n${trim(shell.chatSummary(poly.state.chatId)?.checkout?.folder || scope.folder)}` : null);
   async function readCli() {
     const scope = kit.scope(), key = scope?.key || null;
     if (poly.state.remoteSession?.remote === true) {
       cli = { key, folders: [], loading: false, error: null };
       return;
     }
-    // The chat's last reading stands while it is read again, so that Refresh does not take its rows away meanwhile.
-    const reading = cli = { key, folders: cli.key === key ? cli.folders : [], loading: Boolean(scope), error: null };
+    // The folder's last reading stands while it is read again, so that Refresh or another chat does not take its rows away.
+    const place = placeOf(scope);
+    const reading = cli = { key, place, folders: cli.place === place ? cli.folders : [], loading: Boolean(scope), error: null };
     if (!scope) return;
     try { reading.folders = await poly.get(kit.api('/api/files/cli-folders', {}, scope)); } catch (error) { reading.folders = []; reading.error = error.message; }
     reading.loading = false;
@@ -284,8 +283,7 @@ export function files(poly, kit, seen) {
   const canOpenTerminalAt = scope => connectionFor(scope) === (poly.state.project?.connection || null);
   const chosenApp = () => String(poly.store.get('open-files-in', '') || '');
   // `POST /api/open` for a path in its folder: specific editor (`-a`), default app, Finder, or remote SSH editor URL
-  // built by the engine (e.g., Zed / VS Code).
-  // Places opened for a specific chat (such as a History session's tab via `chatId`) keep that chat's scope and machine.
+  // built by the engine (e.g., Zed / VS Code), in its place's own chat and machine.
   const openWith = (target, place, app = '') => poly.post(kit.api('/api/open', { folder: place.folder || undefined }, place.scope), { target, path: place.path, ...(app ? { app } : {}) });
   // "Open in {app}" or "Open in default app"; on remote machines only Zed and VS Code support remote window URLs
   // (`remoteEditorAddress`), and other editors appear disabled with a tooltip.
@@ -367,15 +365,13 @@ export function files(poly, kit, seen) {
       poly.ui.toast('Open in default browser is only available for files on this Mac.');
       return;
     }
-    const doc = 'editor' in place ? place : open.find(item => (scope?.foreign
-      ? item.foreign && item.scope?.key === scope.key && item.path === place.path
-      : !item.foreign && item.ref === refOf(place)));
+    const doc = open.find(item => item.id === tabId({ ...place, scope }));
     if (where === 'tab' && !poly.browser?.available) {
       if (doc?.editor) {
         poly.tabs.front(doc.id);
         view(doc, 'preview', { explicit: true });
       } else {
-        openFileForPlace(place, { view: 'preview' });
+        openPlace({ ...place, scope }, { view: 'preview' });
       }
       return;
     }
@@ -421,17 +417,6 @@ export function files(poly, kit, seen) {
       }
     } catch (error) { shell.fail(error); }
   }
-  function openFileForPlace(place, opts = {}) {
-    if (place.scope?.foreign) {
-      return openFile(place.path, {
-        folder: place.scope.folder || undefined,
-        chatId: place.scope.param[1],
-        connection: place.scope.connection || null,
-        ...opts,
-      });
-    }
-    return openFile(place.path, { folder: place.folder || undefined, ...opts });
-  }
   function openTerminalAt(dir, scope = null) {
     if (!canOpenTerminalAt(scope)) {
       const targetName = remoteNameFor(scope) || 'this Mac';
@@ -444,71 +429,36 @@ export function files(poly, kit, seen) {
     const activeFolder = kit.scope()?.folder || '';
     poly.workbench.terminal(activeFolder && clean === activeFolder ? {} : { folder: clean });
   }
-  // Direct one-click view actions for dual-mode files (HTML, Markdown, SVG, CSV/TSV, JSON/JSONL), local and remote.
-  function viewActions(place, { inTab = false, doc = null } = {}) {
-    const target = place.path;
-    if (HTML.test(target)) {
-      if (inTab) {
-        if (!poly.browser?.available && doc?.view === 'preview') {
-          return [{ label: 'Edit source', key: '⇧⌘V', run: () => { if (doc?.editor) { poly.tabs.front(doc.id); view(doc, 'source', { explicit: true }); doc.editor.focus(); } else openFileForPlace(place, { view: 'source' }); } }];
-        }
-        return [{ label: 'View as HTML', key: '⇧⌘V', run: () => openHtml(doc || place, 'tab') }];
-      }
-      return [
-        { label: 'View as HTML', run: () => openHtml(place, 'tab') },
-        { label: 'Edit source', run: () => openFileForPlace(place, { view: 'source' }) },
-      ];
+  // Shows a file's drawn view or its text, the text taking the keys.
+  function showView(doc, next) {
+    if (MARKDOWN.test(doc.path)) chooseMarkdownView(next);
+    if (!doc.editor) { doc.view = next; return; }
+    view(doc, next, { explicit: true });
+    if (next !== 'preview') doc.editor.focus();
+  }
+  const sourceButton = (doc, className) => button('View source', className, () => showView(doc, 'source'));
+  // One-click views of a file that is drawn as well as edited: in its own tab (`doc`) the other view, elsewhere each it
+  // opens in.
+  function viewActions(place, doc = null) {
+    const drawn = drawnAs(place.path);
+    if (!drawn) return [];
+    const html = drawn.kind === 'HTML';
+    if (doc) {
+      const next = doc.view === 'preview' ? 'source' : 'preview';
+      if (html && next === 'preview') return [{ label: 'View as HTML', key: '⇧⌘V', run: () => openHtml(doc, 'tab') }];
+      return [{ label: next === 'source' ? 'Edit source' : `View ${drawn.name}`, key: '⇧⌘V', run: () => {
+        poly.tabs.front(doc.id);
+        showView(doc, next);
+        if (next === 'preview') doc.jsonWrap?.focus({ preventScroll: true });
+      } }];
     }
-    if (MARKDOWN.test(target)) {
-      if (inTab) {
-        if (doc?.view === 'preview') {
-          return [{ label: 'Edit source', key: '⇧⌘V', run: () => { chooseMarkdownView('source'); if (doc?.editor) { poly.tabs.front(doc.id); view(doc, 'source', { explicit: true }); doc.editor.focus(); } else openFileForPlace(place, { view: 'source' }); } }];
-        }
-        return [{ label: 'View Preview', key: '⇧⌘V', run: () => { chooseMarkdownView('preview'); if (doc?.editor) { poly.tabs.front(doc.id); view(doc, 'preview', { explicit: true }); } else openFileForPlace(place, { view: 'preview' }); } }];
-      }
-      return [
-        { label: 'Open as Preview', run: () => openFileForPlace(place, { view: 'preview' }) },
-        { label: 'Open as Live', run: () => openFileForPlace(place, { view: 'live' }) },
-        { label: 'Edit source', run: () => openFileForPlace(place, { view: 'source' }) },
-      ];
-    }
-    if (SVG.test(target)) {
-      if (inTab) {
-        if (doc?.view === 'preview') {
-          return [{ label: 'Edit source', key: '⇧⌘V', run: () => { if (doc?.editor) { poly.tabs.front(doc.id); view(doc, 'source', { explicit: true }); doc.editor.focus(); } else openFileForPlace(place, { view: 'source' }); } }];
-        }
-        return [{ label: 'View Preview', key: '⇧⌘V', run: () => { if (doc?.editor) { poly.tabs.front(doc.id); view(doc, 'preview', { explicit: true }); } else openFileForPlace(place, { view: 'preview' }); } }];
-      }
-      return [
-        { label: 'Open as Preview', run: () => openFileForPlace(place, { view: 'preview' }) },
-        { label: 'Edit source', run: () => openFileForPlace(place, { view: 'source' }) },
-      ];
-    }
-    if (CSV.test(target)) {
-      if (inTab) {
-        if (doc?.view === 'preview') {
-          return [{ label: 'Edit source', key: '⇧⌘V', run: () => { if (doc?.editor) { poly.tabs.front(doc.id); view(doc, 'source', { explicit: true }); doc.editor.focus(); } else openFileForPlace(place, { view: 'source' }); } }];
-        }
-        return [{ label: 'View Table', key: '⇧⌘V', run: () => { if (doc?.editor) { poly.tabs.front(doc.id); view(doc, 'preview', { explicit: true }); } else openFileForPlace(place, { view: 'preview' }); } }];
-      }
-      return [
-        { label: 'Open as Table', run: () => openFileForPlace(place, { view: 'preview' }) },
-        { label: 'Edit source', run: () => openFileForPlace(place, { view: 'source' }) },
-      ];
-    }
-    if (JSON_FILE.test(target)) {
-      if (inTab) {
-        if (doc?.view === 'preview') {
-          return [{ label: 'Edit source', key: '⇧⌘V', run: () => { if (doc?.editor) { poly.tabs.front(doc.id); view(doc, 'source', { explicit: true }); doc.editor.focus(); } else openFileForPlace(place, { view: 'source' }); } }];
-        }
-        return [{ label: 'View Tree', key: '⇧⌘V', run: () => { if (doc?.editor) { poly.tabs.front(doc.id); view(doc, 'preview', { explicit: true }); doc.jsonWrap?.focus({ preventScroll: true }); } else openFileForPlace(place, { view: 'preview' }); } }];
-      }
-      return [
-        { label: 'Open as Tree', run: () => openFileForPlace(place, { view: 'preview' }) },
-        { label: 'Edit source', run: () => openFileForPlace(place, { view: 'source' }) },
-      ];
-    }
-    return [];
+    const at = place.scope ? place : { ...place, scope: kit.scope() };
+    const opens = (label, shown) => ({ label, run: () => openPlace(at, { view: shown }) });
+    return [
+      html ? { label: 'View as HTML', run: () => openHtml(at, 'tab') } : opens(`Open as ${drawn.name}`, 'preview'),
+      ...(drawn.kind === 'Markdown' ? [opens('Open as Live', 'live')] : []),
+      opens('Edit source', 'source'),
+    ];
   }
   // Remote machine path string as it appears on that host.
   const pathOf = place => (place.folder
@@ -518,17 +468,17 @@ export function files(poly, kit, seen) {
       : (place.scope?.foreign && place.scope.folder)
         ? (place.path ? `${place.scope.folder}/${place.path}` : place.scope.folder)
         : kit.absolute(place.path));
-  const copyPath = place => navigator.clipboard.writeText(pathOf(place)).then(() => poly.ui.toast('Copied'), shell.fail);
+  const copyPath = place => copyText(pathOf(place));
   // File/folder context menu: direct view actions, Open with, Reveal in Finder (`open -R`), Copy path, and (in the tree)
   // Browse in tab, Open terminal here, New file, New folder, and Rename. Reveal in Finder is disabled for remote files.
-  function entryMenu(place, entry = null, { inTab = false, doc = null, skipViews = false } = {}) {
+  function entryMenu(place, entry = null, { skipViews = false } = {}) {
     const name = remoteNameFor(place.scope);
     const file = !entry || entry.kind === 'file';
     // Grouped cleanly: open/reveal actions first, then copy actions.
     const opening = [
       // Folders in the tree can open directly in a middle Folder Browser tab or terminal.
       ...(!file ? [{ label: 'Browse in tab', run: () => openFolder(pathOf(place), { mode: 'tab' }) }] : []),
-      ...(file && !skipViews ? viewActions(place, { inTab, doc }) : []),
+      ...(file && !skipViews ? viewActions(place) : []),
       openWithItem(place),
       name ? { label: 'Reveal in Finder', disabled: true, title: `On ${name}` } : { label: 'Reveal in Finder', run: () => openWith('finder', place).catch(shell.fail) },
       ...(!file ? [canOpenTerminalAt(place.scope)
@@ -550,24 +500,7 @@ export function files(poly, kit, seen) {
     } });
     // Download a remote file or folder to this Mac's Downloads folder (`remotes.download` via `scp`).
     if (name) opening.push({ label: 'Download', run: () => download(place) });
-    const copying = [
-      // Copy path submenu (relative, absolute, filename); files outside the project copy their full path directly.
-      outside(place) ? { label: 'Copy path', run: () => copyPath(place) } : { label: 'Copy path', items: [
-        { label: 'Absolute path', run: () => copyPath(place) },
-        { label: 'Relative to project', run: () => navigator.clipboard.writeText(place.path).catch(shell.fail) },
-        { label: 'Relative to repo', run: async () => {
-          try { const answer = await poly.get(kit.api('/api/files/repository-path', { path: place.path, folder: place.folder }, place.scope)); await navigator.clipboard.writeText(answer.path); } catch (error) { shell.fail(error); }
-        } },
-      ] },
-    ];
-    if (file) copying.push({ label: 'Copy file contents', run: async () => {
-      try {
-        const doc = open.find(doc => !doc.untitled && doc.path === place.path && doc.folder === place.folder && (!place.scope || doc.scope === place.scope));
-        const text = doc?.editor ? doc.editor.text() : await (await readFile(kit.api('/api/files/read', { path: place.path, folder: place.folder }, place.scope))).text();
-        await navigator.clipboard.writeText(text);
-      } catch (error) { shell.fail(error); }
-    } });
-    const items = [...opening, '-', ...copying];
+    const items = [...opening, '-', ...copyItems(place, file)];
     // A CLI's single file (its `CLAUDE.md`, `settings.json` …) stands alone: nothing is made, copied or removed beside it.
     if (entry && !(entry.top && entry.kind === 'file')) {
       const parent = entry.kind === 'directory' ? entry.path : parentOf(entry.path);
@@ -583,6 +516,22 @@ export function files(poly, kit, seen) {
         { label: 'Move to Trash', key: '⌘⌫', danger: true, run: () => trash(place, entry) });
     }
     return items;
+  }
+  // The menus' copies: a path (a file outside the project by its whole one alone) and a file's text.
+  function copyItems(place, file) {
+    return [
+      outside(place) ? { label: 'Copy path', run: () => copyPath(place) } : { label: 'Copy path', items: [
+        { label: 'Absolute path', run: () => copyPath(place) },
+        { label: 'Relative to project', run: () => copyText(place.path) },
+        { label: 'Relative to repo', run: () => poly.get(kit.api('/api/files/repository-path', { path: place.path, folder: place.folder }, place.scope)).then(answer => copyText(answer.path), shell.fail) },
+      ] },
+      ...(file ? [{ label: 'Copy file contents', run: async () => {
+        try {
+          const doc = open.find(item => item.id === tabId(place));
+          copyText(doc?.editor ? doc.editor.text() : await (await readFile(kit.api('/api/files/read', { path: place.path, folder: place.folder }, place.scope))).text());
+        } catch (error) { shell.fail(error); }
+      } }] : []),
+    ];
   }
   // ---- File operations: Copy, Paste, Duplicate, Move to Trash, Download, drag-move, and Finder drops --------------------
   // What Copy took: its place on its machine, pasted by its whole path into a folder of the tree (`/api/files/import`,
@@ -616,23 +565,35 @@ export function files(poly, kit, seen) {
       changedIn(place.folder, parentOf(entry.path));
     } catch (error) { shell.fail(error); }
   }
+  // The chat's open files at a place or below it.
+  const openUnder = ({ folder, path, scope }) => open.filter(doc => !doc.untitled && doc.scope.key === (scope || kit.scope())?.key && doc.folder === folder && (doc.path === path || doc.path.startsWith(`${path}/`)));
+  // Files' tabs taken out, with what they hold.
+  function closeDocs(docs) {
+    for (const doc of docs) { doc.leaving = true; poly.tabs.close(doc.id, { forget: true }); drop(doc); }
+    open = open.filter(doc => !docs.includes(doc));
+    saveTabs();
+  }
   // Orca's Delete (`FileExplorer.tsx`, `useFileDeletion`): to the Trash at once, no question, as VS Code's Move to Trash
-  // asks none that Finder can put back; where no Trash takes it, Orca's question for deleting it for good.
+  // asks none that Finder can put back; where no Trash takes it, Orca's question for deleting it for good, once for all
+  // that are `left`. Answers whether it went.
+  async function trashPlace(place, name, how = { left: 1, permanent: false }) {
+    const moving = openUnder(place);
+    // The project it was asked in: the window may go to another chat while the question stands.
+    const url = kit.api('/api/files/trash', { folder: place.folder || undefined }, place.scope);
+    const send = permanent => poly.post(url, { path: place.path, permanent });
+    const answer = await send(how.permanent);
+    if (!answer.trashed) {
+      const ok = await poly.ui.confirm({ title: `Couldn’t move “${name}” to the Trash. Delete ${how.left > 1 ? `these ${how.left} items` : 'it'} permanently?`, body: [answer.reason, 'This cannot be undone.'].filter(Boolean).join(' '), confirm: 'Delete', danger: true });
+      if (!ok) return false;
+      how.permanent = how.left > 1;
+      await send(true);
+    }
+    closeDocs(moving);
+    if (copied && copied.folder === place.folder && (copied.path === place.path || copied.path.startsWith(`${place.path}/`))) copied = null;
+    return true;
+  }
   async function trash(place, entry) {
-    const moving = open.filter(doc => !doc.untitled && doc.folder === place.folder && (doc.path === place.path || doc.path.startsWith(`${place.path}/`)));
-    const where = kit.api('/api/files/trash', { folder: place.folder || undefined });
-    try {
-      let answer = await poly.post(where, { path: place.path });
-      if (!answer?.trashed) {
-        const ok = await poly.ui.confirm({ title: `Couldn’t move “${entry.name}” to the Trash. Delete it permanently?`, body: [answer?.reason, 'This cannot be undone.'].filter(Boolean).join(' '), confirm: 'Delete', danger: true });
-        if (!ok) return;
-        answer = await poly.post(where, { path: place.path, permanent: true });
-      }
-      for (const doc of moving) { doc.leaving = true; poly.tabs.close(doc.id, { forget: true }); open = open.filter(item => item !== doc); drop(doc); }
-      if (moving.length) saveTabs();
-      if (copied && copied.folder === place.folder && (copied.path === place.path || copied.path.startsWith(`${place.path}/`))) copied = null;
-      changedIn(place.folder, parentOf(entry.path));
-    } catch (error) { shell.fail(error); }
+    try { if (await trashPlace(place, entry.name)) changedIn(place.folder, parentOf(entry.path)); } catch (error) { shell.fail(error); }
   }
   async function download(place) {
     try {
@@ -647,14 +608,14 @@ export function files(poly, kit, seen) {
     const to = dir ? `${dir}/${name}` : name;
     if (from.folder !== folder) { await bringIn(folder, dir, [pathOf(from)]); return; }
     if (to === from.path || dir === from.path || dir.startsWith(`${from.path}/`)) return;
-    const moving = open.filter(doc => !doc.untitled && doc.folder === folder && (doc.path === from.path || doc.path.startsWith(`${from.path}/`)));
+    const moving = openUnder(from);
     try {
       for (const doc of moving) if (doc.timer || doc.dirty) await save(doc);
       await poly.post(kit.api('/api/files/rename', { folder: folder || undefined }), { path: from.path, to });
       follow(moving, from.path, to);
       tree.open.add(listKey(folder, dir));
       tree.lists = new Map();
-        render();
+      render();
     } catch (error) { shell.fail(error); }
   }
   // Where a drag over the tree lands: the folder under the pointer, a file's folder, or the top of the chat's folder.
@@ -880,6 +841,10 @@ export function files(poly, kit, seen) {
     body.replaceChildren(list);
   }
   let tree = { key: null, open: new Set(), lists: new Map() };
+  // The tree on screen, its rows kept where they read the same as each drawing's (`render`).
+  const treeList = make('div', 'wb-tree');
+  treeList.setAttribute('role', 'tree');
+  treeList.setAttribute('aria-label', 'Files');
   let found = null;
   let visible = false;
   let editing = null;            // active inline name input for New file, New folder, or Rename
@@ -901,9 +866,14 @@ export function files(poly, kit, seen) {
   }).observe(root);
 
   function shown() {
-    const key = kit.scope()?.key || null;
+    const scope = kit.scope();
+    const key = scope?.key || null;
+    let again = false;
     if (tree.key !== key) {
-      tree = { key, open: new Set(), lists: new Map() };
+      // Another chat in the same folder: the tree stands as it is while it is read again (`refresh`).
+      const place = placeOf(scope);
+      again = place !== null && tree.place === place && tree.lists.size > 0;
+      tree = again ? { ...tree, key } : { key, place, open: new Set(), lists: new Map() };
       found = null;
       editing = null;
       field.value = '';
@@ -912,6 +882,7 @@ export function files(poly, kit, seen) {
       drawIn();
     } else if (drawnHeld === heldWords()) return;
     render();
+    if (again && drawnHeld === null) refresh();
   }
   const line = (text, depth = 0) => {
     const node = make('p', 'wb-line', text);
@@ -921,7 +892,7 @@ export function files(poly, kit, seen) {
   // Spin Refresh while directory listings or search requests are in flight (`aria-busy`, styles.css); declared as a
   // hoisted function because the panel may render immediately when mounted above.
   function busy() {
-    refreshButton.setAttribute('aria-busy', String(showingFound() ? found.loading : cli.loading || [...tree.lists.values()].some(listing => listing.loading)));
+    refreshButton.setAttribute('aria-busy', String(showingFound() ? found.loading : cli.loading || Boolean(rereading) || [...tree.lists.values()].some(listing => listing.loading)));
   }
   function render() {
     const held = heldWords();
@@ -941,9 +912,8 @@ export function files(poly, kit, seen) {
     const scope = kit.scope();
     if (!scope) { body.replaceChildren(line('Add a project to continue.')); busy(); return; }
     drawing = true;
-    const list = make('div', 'wb-tree');
-    list.setAttribute('role', 'tree');
-    list.setAttribute('aria-label', 'Files');
+    // The rows drawn afresh here, then put into the tree on screen (`treeList`) keeping those that read the same.
+    const list = make('div');
     entries(list, null, '', 0);
     // Secondary project folders rendered as top-level tree roots.
     for (const other of otherFolders(poly, scope.folder)) {
@@ -986,9 +956,13 @@ export function files(poly, kit, seen) {
       }
     }
     const focused = body.contains(document.activeElement) ? document.activeElement.dataset?.key : undefined;
-    body.replaceChildren(list);
+    // The tree drawn again keeps each row that reads the same, and with it a press under way (WebKit drops a click whose
+    // row was replaced mid-press). A row's markup names all its click acts on: its key (folder and path), kind, depth,
+    // open or shut; Load more reads its listing's place when pressed.
+    keepSame(treeList, [...list.children]);
+    if (body.firstChild !== treeList || body.childNodes.length > 1) body.replaceChildren(treeList);
     if (editing?.node.isConnected) editing.input.focus();
-    else if (focused !== undefined) list.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus();
+    else if (focused !== undefined) treeList.querySelector(`[data-key="${CSS.escape(focused)}"]`)?.focus();
     drawing = false;
     busy();
   }
@@ -1014,7 +988,7 @@ export function files(poly, kit, seen) {
       if (entry.kind === 'directory' && tree.open.has(listKey(folder, entry.path))) entries(list, folder, entry.path, depth + 1);
     }
     if (listing.next !== null) {
-      const more = button('Load more…', 'wb-more', () => { more.disabled = true; load(folder, path, listing.next); });
+      const more = button('Load more…', 'wb-more', event => { event.currentTarget.disabled = true; load(folder, path, tree.lists.get(key)?.next || 0); });
       more.style.setProperty('--depth', String(depth));
       list.append(more);
     }
@@ -1107,7 +1081,7 @@ export function files(poly, kit, seen) {
     // Single click opens a preview tab in the pane; double-clicking or editing promotes it to a persistent tab.
     node.addEventListener('click', () => openFile(entry.path, { folder, preview: true }));
     node.addEventListener('dblclick', () => {
-      if (isRedirectViewer(entry.path, Boolean(machine()))) return;
+      if (sentTo(entry.path, Boolean(machine()))) return;
       openFile(entry.path, { folder });
     });
     return node;
@@ -1118,13 +1092,33 @@ export function files(poly, kit, seen) {
     event.preventDefault();
     poly.ui.menu(event, [{ label: 'New file', run: () => edit('file', null, '') }, { label: 'New folder', run: () => edit('folder', null, '') }]);
   });
-  // Refresh expanded tree folders after an agent or user may have modified files on disk.
+  // Refresh expanded tree folders after an agent or user may have modified files on disk: each folder shown is read
+  // again while the tree stands as it was, then the tree is drawn once with what came back (never "Loading…" between,
+  // nor a row taken away from under a press). A folder not shown is read when next opened.
+  let rereading = null;
   function refresh() {
     if (mode === 'names' && filteringTree()) { filterTree(); return; }
     if (showingFound()) { find(); return; }
-    tree.lists = new Map();
     readCli();
-    render();
+    const key = tree.key;
+    const asked = new Map(tree.lists);
+    const shown = [...asked.keys()].filter(at => at === listKey(null, '') || tree.open.has(at));
+    const run = rereading = Promise.all(shown.map(async at => {
+      const folder = at.slice(0, at.indexOf('\n')) || null, path = at.slice(at.indexOf('\n') + 1);
+      try {
+        const page = await poly.get(kit.api('/api/files', { path, folder: folder || undefined }));
+        return [at, { entries: page.entries, next: page.nextOffset, error: null, loading: false, promise: null }];
+      } catch (error) { return [at, { entries: [], next: null, error: error.message, loading: false, promise: null }]; }
+    }));
+    busy();
+    run.then(read => {
+      if (rereading !== run) return;
+      rereading = null;
+      if (key !== tree.key) { busy(); return; }
+      // Folders listed anew while these were read (a file trashed, made or moved there) keep that later listing.
+      tree.lists = new Map([...read.filter(([at]) => tree.lists.get(at) === asked.get(at)), ...[...tree.lists].filter(([at, listing]) => listing !== asked.get(at))]);
+      render();
+    });
   }
   // Apply Git status colours from Changes' latest reading (`review.js`).
   const onGit = ({ folder, repo }) => {
@@ -1192,7 +1186,7 @@ export function files(poly, kit, seen) {
     try {
       if (edited.kind === 'rename') {
         // What a renamed file's tab holds is saved first, at its old name.
-        const moving = open.filter(doc => !doc.untitled && doc.folder === edited.folder && (doc.path === edited.entry.path || doc.path.startsWith(`${edited.entry.path}/`)));
+        const moving = openUnder({ folder: edited.folder, path: edited.entry.path });
         for (const doc of moving) if (doc.timer || doc.dirty) await save(doc);
         await poly.post(where, { path: edited.entry.path, to: target });
         follow(moving, edited.entry.path, target);
@@ -1225,7 +1219,7 @@ export function files(poly, kit, seen) {
       const oldPath = doc.path;
       doc.path = to + doc.path.slice(from.length);
       doc.ref = refOf(doc);
-      doc.id = `file:${doc.scope.key}|${doc.ref}`;
+      doc.id = tabId(doc);
       doc.key = `${doc.scope.key}|${doc.ref}`;
       if (doc.facts) doc.facts.title = doc.path;
       if (extensionOf(oldPath) !== extensionOf(doc.path)) {
@@ -1234,7 +1228,6 @@ export function files(poly, kit, seen) {
           clearDualView(doc);
           doc.view = undefined;
           doc.editor.setPath(doc.path);
-          syncHeader(doc);
           syncFooter(doc);
         }
       } else if (doc.editor) {
@@ -1379,20 +1372,8 @@ export function files(poly, kit, seen) {
     if (!paths && !whole) { quickList.replaceChildren(line('Loading…')); return; }
     if (paths?.error && !whole) { quickList.replaceChildren(line(paths.error)); return; }
     picks = whole ? [whole] : [];
-    if (whole || !paths || paths.error) {
-      at = 0;
-      quickList.replaceChildren(...picks.map((pick, index) => {
-        const option = button(null, 'wb-row wb-pick', () => choose(index));
-        option.setAttribute('role', 'option');
-        option.setAttribute('aria-selected', String(index === at));
-        option.append(fileIcon(pick.path.split('/').pop()), make('span', 'wb-name', `Open ${pick.path}`));
-        option.title = pick.path;
-        return option;
-      }));
-      return;
-    }
     // The engine's order, the best first, the chat's folder before the project's others.
-    for (const group of paths.groups) {
+    if (!whole) for (const group of paths.groups) {
       for (const path of group.list) {
         if (picks.length >= QUICK_MATCHES) break;
         picks.push({ folder: group.folder, name: group.name, path });
@@ -1406,7 +1387,9 @@ export function files(poly, kit, seen) {
       option.setAttribute('role', 'option');
       option.setAttribute('aria-selected', String(index === at));
       // A file of another folder is named with its folder.
-      option.append(fileIcon(pick.path.slice(slash + 1)), make('span', 'wb-name', pick.path.slice(slash + 1)), make('span', 'wb-dir', pick.folder ? [pick.name, dir].filter(Boolean).join(' · ') : dir));
+      const file = pick.path.slice(slash + 1);
+      option.append(fileIcon(file), ...(pick.whole ? [make('span', 'wb-name', `Open ${pick.path}`)]
+        : [make('span', 'wb-name', file), make('span', 'wb-dir', pick.folder ? [pick.name, dir].filter(Boolean).join(' · ') : dir)]));
       option.title = refOf(pick);
       return option;
     }));
@@ -1464,13 +1447,15 @@ export function files(poly, kit, seen) {
   // nothing stale comes back, and it counts as unsaved at close and at Quit until a write holds.
   const backupsDue = new Set();
   let backupTimer = null;
+  // An untitled document's text and picked language in the storage; whether it holds them.
+  function keepUntitled(key, text, language) {
+    const held = poly.store.set(key, language ? { text, language } : text);
+    if (!held) poly.store.set(key, undefined);
+    return held;
+  }
   function backUp(doc) {
     backupsDue.delete(doc);
-    const key = untitledKey(doc.scope.key, doc.untitled);
-    const text = untitledText(doc);
-    const stored = doc.language ? { text, language: doc.language } : text;
-    doc.held = poly.store.set(key, stored);
-    if (!doc.held) poly.store.set(key, undefined);
+    doc.held = keepUntitled(untitledKey(doc.scope.key, doc.untitled), untitledText(doc), doc.language);
   }
   const forgetUntitled = (doc, chat = doc.scope.key) => { backupsDue.delete(doc); poly.store.set(untitledKey(chat, doc.untitled), undefined); };
   function backUpSoon(doc) {
@@ -1498,12 +1483,7 @@ export function files(poly, kit, seen) {
     if (!ownsShared()) return names;
     for (const [chat, items] of untitledKept) {
       for (const item of items) {
-        if (!item.held) {
-          const key = untitledKey(chat, item.name);
-          const stored = item.language ? { text: item.text, language: item.language } : item.text;
-          item.held = poly.store.set(key, stored);
-          if (!item.held) poly.store.set(key, undefined);
-        }
+        if (!item.held) item.held = keepUntitled(untitledKey(chat, item.name), item.text, item.language);
         if (item.text && !item.held) names.push(item.name);
       }
     }
@@ -1529,16 +1509,17 @@ export function files(poly, kit, seen) {
     const canonical = CANONICAL_EXT[ext];
     return canonical && Object.hasOwn(map, canonical) ? map[canonical] : undefined;
   };
-  const isRedirectViewer = (filePath, remote = false) => {
+  // Where a file type's chosen viewer (Settings, "File viewers by type") takes it out of Files: "external:<app>", the
+  // default browser ("default") or a browser tab ("tab"); null where Files shows it.
+  const sentTo = (filePath, remote) => {
     const handler = viewerFor(filePath);
-    if (typeof handler !== 'string') return false;
-    if (handler.startsWith('external:')) return true;
-    if (!HTML.test(filePath)) return false;
-    if (handler === 'browser') return Boolean(poly.browser?.available);
-    if (handler === 'browser-external') return !remote || Boolean(poly.browser?.available);
-    return false;
+    if (handler?.startsWith('external:')) return handler;
+    if (!HTML.test(filePath) || (handler !== 'browser' && handler !== 'browser-external')) return null;
+    if (handler === 'browser-external' && !remote) return 'default';
+    return poly.browser?.available ? 'tab' : null;
   };
-  function preferredView(filePath, handler, remote = false) {
+  // The view a file's chosen viewer opens it in; undefined for its own.
+  function preferredView(filePath, handler, remote) {
     if (MARKDOWN.test(filePath) && ['source', 'preview', 'live', 'split'].includes(handler)) return handler;
     if ((SVG.test(filePath) || CSV.test(filePath)) && ['source', 'preview'].includes(handler)) return handler;
     if (JSON_FILE.test(filePath) && ['source', 'preview', 'tree'].includes(handler)) return handler === 'tree' ? 'preview' : handler;
@@ -1547,7 +1528,7 @@ export function files(poly, kit, seen) {
   }
   let lastExternal = { key: '', at: 0 };
   function openExternal(place, app) {
-    const key = `${place.scope?.key || current || ''}|${refOf(place)}|${app}`;
+    const key = `${tabId(place)}|${app}`;
     const now = Date.now();
     if (lastExternal.key === key && now - lastExternal.at < 400) return;
     lastExternal = { key, at: now };
@@ -1566,11 +1547,10 @@ export function files(poly, kit, seen) {
     // tab is taken out only after its `dispose` is awaited), and a tab of the same file with the same id would be taken
     // for the old one and go with it.
     const ref = refOf(place);
-    const preferred = viewerFor(place.path);
     return {
-      id: `file:${scope.key}|${ref}`, path: place.path, folder: place.folder, ref, scope, key: `${scope.key}|${ref}`,
-      view: preferredView(place.path, preferred, Boolean(remoteNameFor(scope))), language: null, el: null, head: null, body: null, bar: null, foot: null,
-      zoom: 100, zoomBtn: null, zoomFit: null, zoomControl: null, imageEl: null, svgStage: null, svgZoom: null, svgImg: null, csvWrap: null, csvMeta: null,
+      id: tabId({ ...place, scope }), path: place.path, folder: place.folder, ref, scope, foreign: Boolean(scope.foreign), key: `${scope.key}|${ref}`,
+      view: preferredView(place.path, viewerFor(place.path), Boolean(remoteNameFor(scope))), language: null, el: null, head: null, body: null, bar: null, foot: null,
+      zoom: 100, zoomBtn: null, zoomFit: null, zoomControl: null, svgStage: null, svgZoom: null, svgImg: null, csvWrap: null, csvMeta: null,
       jsonWrap: null, jsonMeta: null, jsonCleanup: null, htmlFrame: null, pdfWrap: null, segButtons: null, editor: null, mtime: null, saved: null, bytes: null, dirty: false, conflict: false,
       timer: null, saving: null, again: false, line: null, leaving: false, filled: false,
     };
@@ -1583,7 +1563,7 @@ export function files(poly, kit, seen) {
   const untitledId = (scope, name) => `untitled:${scope.key}|${name}`;
   function untitledDoc(name, scope, text = '', language = '') {
     const id = untitledId(scope, name);
-    return { ...docFor({ folder: null, path: name }, scope), id, key: id, ref: null, untitled: name, language: typeof language === 'string' ? language : '', initial: text, dirty: Boolean(text) };
+    return { ...docFor({ folder: null, path: name }, scope), id, key: id, ref: null, untitled: name, language, initial: text, dirty: Boolean(text) };
   }
   const idIn = (doc, scope) => (doc.untitled ? untitledId(scope, doc.untitled) : docFor(doc, scope).id);
   const untitledText = doc => (doc.editor ? doc.editor.text() : doc.initial || '');
@@ -1633,53 +1613,60 @@ export function files(poly, kit, seen) {
     // Tab context menu (and pane ⋯ while active): direct view toggle first (View as HTML / Edit source / etc.), then
     // editor options (Save, Auto save, Word wrap, Git blame), then Open with, Reveal in Finder, Copy path, etc.
     menu: () => (doc.untitled ? Promise.resolve(doc.options?.() || []) : menuReady(doc).then(() => {
-      const views = viewActions(doc, { inTab: true, doc });
+      const views = viewActions(doc, doc);
       const opts = doc.options?.() || [];
-      return [...views, ...(views.length ? ['-'] : []), ...opts, ...entryMenu(doc, null, { inTab: true, doc, skipViews: true })];
+      return [...views, ...(views.length ? ['-'] : []), ...opts, ...entryMenu(doc, null, { skipViews: true })];
     })),
     // ⇧⌘T reopens the closed file freshly loaded (preserving Markdown view mode) and returns its tab id; a closed
     // untitled document reopens as a fresh empty untitled tab.
     reopen: () => (doc.untitled ? newFile()
-      : openFile(doc.path, doc.foreign ? { folder: doc.scope.folder, chatId: doc.scope.param[1], connection: doc.scope.connection || null, view: doc.view } : { folder: doc.folder, view: doc.view })),
+      : openFile(doc.path, { folder: doc.foreign ? doc.scope.folder : doc.folder, ...chatOf(doc), view: doc.view })),
   });
+  // The chat a tab of another chat's file or folder is of, as `openFile` and `openFolder` take it.
+  const chatOf = item => (item.foreign ? { chatId: item.scope.param[1], connection: item.scope.connection } : {});
+  // The scope a path is read in: the chat's on screen or, for another chat's file or folder (a History session tab's),
+  // that chat's own, whose every request carries its `?chatId=`, so that the engine answers in its folder on its machine
+  // (`machineFor`). Its tabs are not kept with the chat on screen's (`saveTabs`) and go as another chat comes (`setScope`).
+  function scopeFor(folder, chatId, connection) {
+    const here = kit.scope();
+    if (!chatId || chatId === here?.param?.[1]) return here;
+    const root = trim(folder);
+    return { key: `chat:${chatId}`, param: ['chatId', chatId], folder: root, name: kit.base(root) || '', foreign: true, connection: connectionOfChat(chatId, connection) };
+  }
+  // The file a path names in `scope`, read against `folder` where it is relative; null where it is no file Poly opens.
+  function placeIn(scope, input, folder = null) {
+    if (scope.key === kit.scope()?.key) { const place = locate(input, folder); return place && { ...place, scope }; }
+    let value = normalize(input);
+    if (value && !isAbsolute(value) && scope.folder) value = `${scope.folder}/${value}`;
+    value = isAbsolute(value) ? resolveDots(value) || '' : '';
+    return cleanAbsolute(value) ? { folder: null, path: (scope.folder && within(scope.folder, value)) || value, scope } : null;
+  }
   /**
    * Opens a file in a middle tab, optionally jumping to `line`, targeting `pane`, opening Markdown in `view`, or using
    * the pane's preview slot (`preview`). `input` may be relative to `folder`, relative to the chat's folder, or a full
-   * path anywhere on disk. Returns the tab's id.
+   * path anywhere on disk; `chatId` names the chat it is of where that is not the one on screen. Returns the tab's id.
    */
-  function openFile(input, { line: lineAt, pane, beside, folder, view: shownAs, preview = false, chatId = null, connection = null } = {}) {
-    // A file belonging to a specific chat (such as a History session tab's chat and folder) opens in that chat's scope
-    // and machine regardless of which project is currently active.
-    if (typeof chatId === 'string' && chatId && chatId !== kit.scope()?.param?.[1]) return openForChat(input, { line: lineAt, pane, beside, folder, view: shownAs, preview, chatId, connection });
-    const place = locate(input, folder || null);
-    if (!place) {
-      if (normalize(input).endsWith('/') && cleanDirPath(input, folder || null)) return openFolder(input, { mode: 'auto', pane, folder, chatId, connection });
-      poly.ui.toast(`${String(input || '').trim() || 'This path'} is not a file Poly can open`);
-      return;
+  function openFile(input, { folder = null, chatId = null, connection = null, ...how } = {}) {
+    const scope = scopeFor(folder, chatId, connection);
+    if (!scope) return undefined;
+    const place = placeIn(scope, input, folder);
+    if (place) return openPlace(place, how);
+    if (normalize(input).endsWith('/')) return openFolder(input, { pane: how.pane, folder, chatId, connection });
+    poly.ui.toast(`${String(input || '').trim() || 'This path'} is not a file Poly can open`);
+    return undefined;
+  }
+  function openPlace(place, { line: lineAt, pane, beside, view: shownAs, preview = false } = {}) {
+    const { scope } = place;
+    const out = lineAt || shownAs ? null : sentTo(place.path, Boolean(remoteNameFor(scope)));
+    if (out) {
+      if (out.startsWith('external:')) openExternal(place, out.slice(9)); else openHtml(place, out);
+      return undefined;
     }
-    const scope = kit.scope();
-    if (!scope) return;
-    if (JSON_FILE.test(place.path) && shownAs === 'tree') shownAs = 'preview';
-    const handler = viewerFor(place.path);
-    const remote = Boolean(machine());
-    if (!lineAt && !shownAs) {
-      if (typeof handler === 'string' && handler.startsWith('external:')) { openExternal(place, handler.slice(9)); return; }
-      if (HTML.test(place.path) && handler === 'browser') {
-        if (poly.browser?.available) { openHtml({ ...place, scope }, 'tab'); return; }
-        shownAs = 'preview';
-      } else if (HTML.test(place.path) && handler === 'browser-external') {
-        if (!remote) { openHtml({ ...place, scope }, 'default'); return; }
-        if (poly.browser?.available) { openHtml({ ...place, scope }, 'tab'); return; }
-        shownAs = 'preview';
-      }
-    }
-    if (current !== scope.key) setScope();
-    const ref = refOf(place);
-    let doc = open.find(item => !item.foreign && !item.untitled && item.ref === ref);
+    if (!scope.foreign && current !== scope.key) setScope();
+    let doc = open.find(item => item.id === tabId(place));
     if (!doc) {
       doc = docFor(place, scope);
-      const wanted = shownAs || preferredView(place.path, handler, remote);
-      if (wanted) doc.view = wanted;
+      if (shownAs) doc.view = shownAs;
       open.push(doc);
       saveTabs();
     } else if (shownAs && doc.view !== shownAs) {
@@ -1698,7 +1685,7 @@ export function files(poly, kit, seen) {
     const scope = kit.scope();
     const place = scope && current === scope.key ? locate(input, null) : null;
     if (!place) return null;
-    if (isRedirectViewer(place.path, Boolean(machine()))) return null;
+    if (sentTo(place.path, Boolean(machine()))) return null;
     return open.find(item => !item.foreign && !item.untitled && item.ref === refOf(place))?.id ?? null;
   }
   function goTo(doc, lineAt) {
@@ -1708,56 +1695,6 @@ export function files(poly, kit, seen) {
       if (doc.view && doc.view !== 'source') view(doc, 'source');
       doc.editor.goto(number);
     } else doc.line = number;
-  }
-  // The file by its whole path, read against `folder` where it is relative, every request with `?chatId=` of that chat:
-  // the engine resolves it in that chat's folder on that chat's machine (`/api/files/*`, `machineFor`). Its tab is not
-  // kept with the chat on screen's tabs (`saveTabs`) and goes with them when another chat comes on screen (`setScope`).
-  // A file of a chat of its own by its whole path, read against `folder` where it is relative, with that chat's scope; null
-  // where it is no file Poly opens.
-  function chatPlace(input, folder, chatId, connection = null) {
-    const root = trim(folder || '');
-    const conn = connectionOfChat(chatId, connection);
-    const scope = { key: `chat:${chatId}`, param: ['chatId', chatId], folder: root, name: kit.base(root) || '', foreign: true, connection: conn };
-    let value = normalize(input);
-    if (value && !isAbsolute(value)) value = root ? `${root}/${value.replace(/^\.\//, '')}` : '';
-    value = value ? resolveDots(value) || '' : '';
-    return cleanAbsolute(value) ? { scope, value } : null;
-  }
-  function openForChat(input, { line: lineAt, pane, beside, folder, view: shownAs, preview, chatId, connection = null }) {
-    const found = chatPlace(input, folder, chatId, connection);
-    if (!found) { poly.ui.toast(`${String(input || '').trim() || 'This path'} is not a file Poly can open`); return null; }
-    const { scope, value } = found;
-    const docPath = (scope.folder && within(scope.folder, value)) || value;
-    if (JSON_FILE.test(docPath) && shownAs === 'tree') shownAs = 'preview';
-    const handler = viewerFor(docPath);
-    const remote = Boolean(remoteNameFor(scope));
-    if (!lineAt && !shownAs) {
-      if (typeof handler === 'string' && handler.startsWith('external:')) { openExternal({ folder: null, path: docPath, scope }, handler.slice(9)); return null; }
-      if (HTML.test(docPath) && handler === 'browser') {
-        if (poly.browser?.available) { openHtml({ folder: null, path: docPath, scope }, 'tab'); return null; }
-        shownAs = 'preview';
-      } else if (HTML.test(docPath) && handler === 'browser-external') {
-        if (!remote) { openHtml({ folder: null, path: docPath, scope }, 'default'); return null; }
-        if (poly.browser?.available) { openHtml({ folder: null, path: docPath, scope }, 'tab'); return null; }
-        shownAs = 'preview';
-      }
-    }
-    const id = `file:${scope.key}|${docPath}`;
-    let doc = open.find(item => item.id === id);
-    if (!doc) {
-      doc = docFor({ folder: null, path: docPath }, scope);
-      doc.foreign = true;
-      const wanted = shownAs || preferredView(docPath, handler, remote);
-      if (wanted) doc.view = wanted;
-      open.push(doc);
-    } else if (shownAs && doc.view !== shownAs) {
-      if (doc.editor) view(doc, shownAs, { explicit: true });
-      else doc.view = shownAs;
-    }
-    goTo(doc, lineAt);
-    touch(doc);
-    poly.tabs.open({ ...tabOf(doc), pane, ...(beside ? { beside } : {}), ...(preview ? { preview: true } : {}) });
-    return doc.id;
   }
   function elementFor(doc) {
     if (doc.el) return doc.el;
@@ -1818,7 +1755,6 @@ export function files(poly, kit, seen) {
       doc.head.hidden = true;
       const image = make('img', 'wb-image');
       image.alt = kit.base(doc.path);
-      doc.imageEl = image;
       doc.options = () => [
         { label: 'Copy image', disabled: !doc.zoomControl?.state().loaded, run: async () => { try { await copyImage(image); poly.ui.toast('Copied image'); } catch (error) { shell.fail(error); } } },
         '-',
@@ -1827,17 +1763,10 @@ export function files(poly, kit, seen) {
       // Fetch once and inspect status first: server refusals display verbatim (offering Open Anyway past the size limit),
       // and undecodable images show an inline error. Rendered via `data:` URL permitted by CSP (`img-src 'self' data: blob:`).
       image.addEventListener('error', () => {
-        if (doc.leaving) return;
-        doc.zoomControl?.dispose?.();
-        doc.zoomControl = null;
-        doc.imageEl = null;
-        doc.options = null;
-        syncZoomBadge(doc);
-        placeholder(doc, 'This image can’t be shown');
+        if (!doc.leaving) placeholder(doc, 'This image can’t be shown');
       });
       doc.body.replaceChildren(image);
       doc.body.classList.add('wb-doc-picture');
-      doc.zoomControl?.dispose?.();
       doc.zoomControl = createImageStage(doc.body, image, { onChange: () => syncZoomBadge(doc) });
       doc.foot.replaceChildren(doc.facts, doc.zoomBox);
       syncZoomBadge(doc);
@@ -1931,18 +1860,8 @@ export function files(poly, kit, seen) {
           await poly.get(kit.api('/api/files', { path: doc.path, folder: doc.folder || undefined }, doc.scope));
           if (doc.leaving) return;
           const paneId = poly.tabs.list().find(tab => tab.id === doc.id)?.pane;
-          doc.leaving = true;
-          poly.tabs.close(doc.id, { forget: true });
-          open = open.filter(item => item !== doc);
-          saveTabs();
-          drop(doc);
-          await openFolder(whole, {
-            mode: 'auto',
-            pane: paneId,
-            folder: doc.foreign ? (doc.scope.folder || null) : (doc.folder || null),
-            chatId: doc.foreign ? doc.scope.param[1] : null,
-            connection: doc.foreign ? (doc.scope.connection || null) : null,
-          });
+          closeDocs([doc]);
+          await openFolder(whole, { pane: paneId, folder: doc.foreign ? doc.scope.folder : doc.folder, ...chatOf(doc) });
           return;
         } catch { /* Not a listable directory; show original read error below. */ }
       }
@@ -1961,7 +1880,7 @@ export function files(poly, kit, seen) {
     doc.readOnly = readOnlyOf(file);
     doc.bom = file.bom;
     try {
-      doc.editor = await createEditor(doc.body, { text: kept ? kept.text : file.text, path: doc.path, nonce: poly.nonce, wrap: poly.store.get('file-word-wrap', false), readOnly: Boolean(doc.readOnly), largeBytes: (poly.state.settings?.largeFileMb ?? 100) * 1024 * 1024, onChange: () => edited(doc), onSave: () => save(doc), onSaveAs: () => saveAs(doc), onMention: range => addSelection(doc, range) });
+      doc.editor = await editorFor(doc, { text: kept ? kept.text : file.text, path: doc.path, readOnly: Boolean(doc.readOnly) });
     } catch (error) {
       placeholder(doc, `The editor could not load: ${error.message}`);
       return;
@@ -1976,6 +1895,10 @@ export function files(poly, kit, seen) {
     dress(doc);
     if (doc.line) { doc.editor.goto(doc.line); doc.line = null; }
   }
+  const editorFor = (doc, of) => createEditor(doc.body, {
+    ...of, nonce: poly.nonce, wrap: poly.store.get('file-word-wrap', false), largeBytes: (poly.state.settings?.largeFileMb ?? 100) * 1024 * 1024,
+    onChange: () => edited(doc), onSave: () => save(doc), onSaveAs: () => saveAs(doc), onMention: range => addSelection(doc, range),
+  });
   // An untitled document's editor: its text (none, or what it held while its chat was off screen), plain text (or picked
   // syntax mode) until it is saved under a name; no read and no folder needed, so it opens in a chat whose worktree is not
   // there too. One New File just made takes the keys, as VS Code's new untitled editor does.
@@ -1983,7 +1906,7 @@ export function files(poly, kit, seen) {
     doc.filled = true;
     doc.body.replaceChildren();
     try {
-      doc.editor = await createEditor(doc.body, { text: doc.initial || '', path: doc.language || '', nonce: poly.nonce, wrap: poly.store.get('file-word-wrap', false), largeBytes: (poly.state.settings?.largeFileMb ?? 100) * 1024 * 1024, onChange: () => edited(doc), onSave: () => save(doc), onSaveAs: () => saveAs(doc), onMention: range => addSelection(doc, range) });
+      doc.editor = await editorFor(doc, { text: doc.initial, path: doc.language });
     } catch (error) {
       placeholder(doc, `The editor could not load: ${error.message}`);
       return;
@@ -2000,22 +1923,12 @@ export function files(poly, kit, seen) {
       }
     }
   }
-  function currentLanguage(doc) {
-    if (doc.untitled) return languageFor(doc.language || '');
-    if (typeof doc.language === 'string') return languageFor(doc.language);
-    return languageFor(doc.path);
-  }
+  const currentLanguage = doc => languageFor(doc.language ?? doc.path);
   function buildLangButton(doc) {
-    const active = currentLanguage(doc);
-    const langLabel = make('span', null, active.label);
+    const langLabel = make('span', null, currentLanguage(doc).label);
     const langButton = button(null, 'wb-link wb-lang-btn', () => {
       const now = currentLanguage(doc);
-      const detected = doc.untitled ? null : languageFor(doc.path);
-      const choices = [...EDITOR_LANGUAGES];
-      if (detected && detected.id && !choices.some(item => item.id === detected.id)) {
-        choices.splice(1, 0, { id: detected.id, label: detected.label, ext: detected.id });
-      }
-      poly.ui.menu(langButton, choices.map(item => ({
+      poly.ui.menu(langButton, EDITOR_LANGUAGES.map(item => ({
         label: item.label,
         checked: now.id === item.id,
         run: () => {
@@ -2035,13 +1948,14 @@ export function files(poly, kit, seen) {
     doc.langButton = langButton;
     return langButton;
   }
+  // A large file's coloring, wrapping and folding, off as it opens (`dress`).
+  function turnOn(doc) {
+    doc.editor?.features();
+    doc.unnotice?.();
+    doc.unnotice = null;
+    if (doc.langButton) { doc.langButton.disabled = false; doc.langButton.title = 'Syntax mode'; }
+  }
   function optionsFor(doc) {
-    const turnOn = () => {
-      doc.editor?.features();
-      doc.unnotice?.();
-      doc.unnotice = null;
-      if (doc.langButton) { doc.langButton.disabled = false; doc.langButton.title = 'Syntax mode'; }
-    };
     const wrapItem = {
       label: 'Word wrap', checked: poly.store.get('file-word-wrap', false),
       disabled: Boolean(doc.editor?.large()), title: doc.editor?.large() ? 'Off for this large file' : null,
@@ -2071,15 +1985,11 @@ export function files(poly, kit, seen) {
       // Claude's file pane keeps its Auto save in the pane's ⋮ menu; here the file's own menu, beside Word wrap.
       { label: 'Auto save', checked: autoSaveOn(poly), run: () => poly.commands.run('files.auto-save') },
       wrapItem,
-      ...(doc.editor?.large() ? [{ label: 'Turn on coloring and wrapping', run: turnOn }] : []),
+      ...(doc.editor?.large() ? [{ label: 'Turn on coloring and wrapping', run: () => turnOn(doc) }] : []),
       { label: doc.blame ? 'Hide Git blame' : 'Show Git blame', disabled: Boolean(doc.blaming), run: () => toggleBlame(doc) },
       selectionItem,
       '-',
     ];
-  }
-  function isDualMode(doc) {
-    if (!doc || doc.untitled) return false;
-    return MARKDOWN.test(doc.path) || SVG.test(doc.path) || CSV.test(doc.path) || JSON_FILE.test(doc.path) || HTML.test(doc.path);
   }
   function clearDualView(doc) {
     doc.editor?.preview(null);
@@ -2106,7 +2016,6 @@ export function files(poly, kit, seen) {
     doc.body?.classList.remove('wb-preview-editing', 'wb-previewing');
   }
   function pictureZoomOf(doc) {
-    if (!doc) return null;
     if (IMAGE.test(doc.path) && doc.zoomControl) return doc.zoomControl;
     if (SVG.test(doc.path) && doc.view === 'preview' && doc.svgZoom) return doc.svgZoom;
     return null;
@@ -2116,7 +2025,7 @@ export function files(poly, kit, seen) {
   function zoomOf(doc) {
     const picture = pictureZoomOf(doc);
     if (picture) return { picture };
-    if ((PDF.test(doc.path) && doc.pdfWrap) || doc.editor) return { pct: doc.zoom ?? 100, min: DOC_ZOOM_MIN, max: DOC_ZOOM_MAX };
+    if ((PDF.test(doc.path) && doc.pdfWrap) || doc.editor) return { pct: doc.zoom, min: DOC_ZOOM_MIN, max: DOC_ZOOM_MAX };
     return null;
   }
   // The foot's zoom control as the document stands: shown wherever it zooms, its level, − and + dimmed at the ends,
@@ -2149,189 +2058,86 @@ export function files(poly, kit, seen) {
     doc.zoomIn.disabled = pct >= now.max;
   }
   function applyTextZoom(doc) {
-    if (!doc?.body) return;
-    const pct = doc.zoom ?? 100;
-    if (pct === 100) {
-      doc.body.classList.remove('wb-doc-zoomed');
-      for (const prop of ['--doc-zoom', '--code-size', '--text-sm', '--text-base', '--text-lg', '--text-heading', '--text-h1', '--text-h2', '--text-h3', '--text-doc-body', '--text-doc-h1', '--text-doc-h2']) {
-        doc.body.style.removeProperty(prop);
-      }
-    } else {
-      const scale = pct / 100;
-      const rootStyle = getComputedStyle(document.documentElement);
-      const baseCode = parseFloat(rootStyle.getPropertyValue('--code-size')) || 13;
-      const baseSm = parseFloat(rootStyle.getPropertyValue('--text-sm')) || 13;
-      const baseText = parseFloat(rootStyle.getPropertyValue('--text-base')) || 14;
-      const baseLg = parseFloat(rootStyle.getPropertyValue('--text-lg')) || 16;
-      const baseHeading = parseFloat(rootStyle.getPropertyValue('--text-heading')) || 18;
-      doc.body.classList.add('wb-doc-zoomed');
-      doc.body.style.setProperty('--doc-zoom', String(scale));
-      doc.body.style.setProperty('--code-size', `${+(baseCode * scale).toFixed(2)}px`);
-      doc.body.style.setProperty('--text-sm', `${+(baseSm * scale).toFixed(2)}px`);
-      doc.body.style.setProperty('--text-base', `${+(baseText * scale).toFixed(2)}px`);
-      doc.body.style.setProperty('--text-lg', `${+(baseLg * scale).toFixed(2)}px`);
-      doc.body.style.setProperty('--text-heading', `${+(baseHeading * scale).toFixed(2)}px`);
-      // The drawn page's headings (`files.css`), from the sizes the page has now (`styles.css`, Appearance's font size).
-      for (const name of ['--text-h1', '--text-h2', '--text-h3']) {
-        const base = parseFloat(rootStyle.getPropertyValue(name));
-        if (base) doc.body.style.setProperty(name, `${+(base * scale).toFixed(2)}px`);
-      }
-      doc.body.style.setProperty('--text-doc-body', `${+(13 * scale).toFixed(2)}px`);
-      doc.body.style.setProperty('--text-doc-h1', `${+(18 * scale).toFixed(2)}px`);
-      doc.body.style.setProperty('--text-doc-h2', `${+(16 * scale).toFixed(2)}px`);
-    }
-    doc.editor?.remeasure?.();
+    zoomText(doc.body, doc.zoom, ['--code-size', '--text-sm', '--text-base', '--text-lg', '--text-heading', '--text-h1', '--text-h2', '--text-h3']);
+    doc.editor?.remeasure();
     syncZoomBadge(doc);
   }
   function applyPdfZoom(doc) {
-    if (!doc?.pdfWrap) return;
-    const pct = doc.zoom ?? 100;
-    if (pct === 100) {
-      doc.pdfWrap.style.removeProperty('width');
-      doc.pdfWrap.style.removeProperty('min-width');
-    } else {
-      doc.pdfWrap.style.width = `${pct}%`;
-      if (pct > 100) doc.pdfWrap.style.minWidth = `${pct}%`;
-      else doc.pdfWrap.style.removeProperty('min-width');
-    }
+    doc.pdfWrap.style.width = doc.zoom === 100 ? '' : `${doc.zoom}%`;
+    doc.pdfWrap.style.minWidth = doc.zoom > 100 ? `${doc.zoom}%` : '';
     syncZoomBadge(doc);
   }
   function zoomDocTarget(doc, step) {
-    if (!doc) return false;
     const picture = pictureZoomOf(doc);
     if (picture) return picture.step(step);
-    if (PDF.test(doc.path) && doc.pdfWrap) {
-      doc.zoom = step === 0 ? 100 : Math.min(DOC_ZOOM_MAX, Math.max(DOC_ZOOM_MIN, (doc.zoom ?? 100) + (step > 0 ? DOC_ZOOM_STEP : -DOC_ZOOM_STEP)));
-      applyPdfZoom(doc);
-      return true;
-    }
-    if (doc.editor) {
-      doc.zoom = step === 0 ? 100 : Math.min(DOC_ZOOM_MAX, Math.max(DOC_ZOOM_MIN, (doc.zoom ?? 100) + (step > 0 ? DOC_ZOOM_STEP : -DOC_ZOOM_STEP)));
-      applyTextZoom(doc);
-      return true;
-    }
-    return false;
+    if (!zoomOf(doc)) return false;
+    doc.zoom = step === 0 ? 100 : Math.min(DOC_ZOOM_MAX, Math.max(DOC_ZOOM_MIN, doc.zoom + DOC_ZOOM_STEP * Math.sign(step)));
+    if (doc.editor) applyTextZoom(doc); else applyPdfZoom(doc);
+    return true;
   }
   function syncHeader(doc) {
     if (!doc.head) return;
     doc.segButtons = null;
-    if (!isDualMode(doc)) {
+    const drawn = doc.untitled ? null : drawnAs(doc.path);
+    if (!drawn) {
       doc.head.hidden = true;
       doc.head.replaceChildren();
       return;
     }
+    const { kind, name } = drawn;
     const rawCrumb = doc.folder ? doc.ref : doc.path;
     const compactCrumb = rawCrumb.replace(/^\/(?:Users|home)\/[^/]+(?=\/|$)/, '~');
     const crumb = make('span', 'wb-doc-crumb', `\u200e${compactCrumb}\u200e`);
     crumb.title = pathOf(doc);
     const actions = make('div', 'wb-doc-actions');
-    const makeSeg = (label, items, onPick) => {
+    if (kind === 'HTML' && poly.browser?.available) {
+      const openBtn = button(null, 'btn wb-head-btn', () => openHtml(doc, 'tab'));
+      openBtn.title = 'View as HTML (⇧⌘V)';
+      openBtn.append(kit.icon('globe'), make('span', null, 'View as HTML'));
+      actions.append(openBtn);
+    } else {
+      // Markdown's: the drawn page, the text drawn as it is edited (Obsidian's Live Preview, Orca's Rich Editor), the text
+      // beside the page, the text alone.
+      const views = kind === 'Markdown' ? [
+        ['preview', 'Preview', 'Preview (⇧⌘V)'],
+        ['live', 'Live', 'Live preview: edit with the Markdown drawn'],
+        ['split', 'Split', 'Side by side'],
+        ['source', 'Source', 'Source'],
+      ] : [['preview', name, `${name} (⇧⌘V)`], ['source', 'Source', 'Source (⇧⌘V)']];
       const seg = make('div', 'segmented wb-doc-seg');
       seg.setAttribute('role', 'group');
-      seg.setAttribute('aria-label', label);
-      const map = new Map();
-      for (const [modeId, text, tip] of items) {
-        const btn = button(text, '', () => onPick(modeId));
-        if (tip) btn.title = tip;
-        btn.setAttribute('aria-pressed', String(doc.view === modeId));
-        seg.append(btn);
-        map.set(modeId, btn);
-      }
-      doc.segButtons = map;
-      return seg;
-    };
-    if (MARKDOWN.test(doc.path)) {
-      actions.append(
-        // The drawn page, the text drawn as it is edited (Obsidian's Live Preview, Orca's Rich Editor), the text beside
-        // the page, the text alone.
-        makeSeg('Markdown view', [
-          ['preview', 'Preview', 'Preview (⇧⌘V)'],
-          ['live', 'Live', 'Live preview: edit with the Markdown drawn'],
-          ['split', 'Split', 'Side by side'],
-          ['source', 'Source', 'Source'],
-        ], next => {
-          chooseMarkdownView(next);
-          view(doc, next, { explicit: true });
-          if (next !== 'preview') doc.editor?.focus();
-        }),
-        iconButton('copy', 'Copy Markdown', () => navigator.clipboard.writeText(doc.editor?.text() || '').then(() => poly.ui.toast('Copied'), shell.fail)),
-      );
-    } else if (SVG.test(doc.path)) {
-      actions.append(
-        makeSeg('SVG view', [
-          ['preview', 'Preview', 'Preview (⇧⌘V)'],
-          ['source', 'Source', 'Source (⇧⌘V)'],
-        ], next => {
-          view(doc, next, { explicit: true });
-          if (next === 'source') doc.editor?.focus();
-        }),
-        iconButton('copy', 'Copy SVG', () => navigator.clipboard.writeText(doc.editor?.text() || '').then(() => poly.ui.toast('Copied'), shell.fail)),
-      );
-    } else if (CSV.test(doc.path)) {
-      actions.append(
-        makeSeg('Table view', [
-          ['preview', 'Table', 'Table (⇧⌘V)'],
-          ['source', 'Source', 'Source (⇧⌘V)'],
-        ], next => {
-          view(doc, next, { explicit: true });
-          if (next === 'source') doc.editor?.focus();
-        }),
-      );
-    } else if (JSON_FILE.test(doc.path)) {
-      actions.append(
-        makeSeg('JSON view', [
-          ['preview', 'Tree', 'Tree (⇧⌘V)'],
-          ['source', 'Source', 'Source (⇧⌘V)'],
-        ], next => {
-          view(doc, next, { explicit: true });
-          if (next === 'source') doc.editor?.focus();
-          else doc.jsonWrap?.focus({ preventScroll: true });
-        }),
-      );
-    } else if (HTML.test(doc.path)) {
-      const isRemote = Boolean(remoteNameFor(doc.scope));
-      if (poly.browser?.available) {
-        const openBtn = button(null, 'btn wb-head-btn', () => openHtml(doc, 'tab'));
-        openBtn.title = 'View as HTML (⇧⌘V)';
-        openBtn.append(kit.icon('globe'), make('span', null, 'View as HTML'));
-        actions.append(openBtn);
-        if (!isRemote) {
-          actions.append(iconButton('external', 'Open in default browser', () => openHtml(doc, 'default')));
-        }
-      } else {
-        actions.append(
-          makeSeg('HTML view', [
-            ['preview', 'Preview', 'Preview (⇧⌘V)'],
-            ['source', 'Source', 'Source (⇧⌘V)'],
-          ], next => {
-            view(doc, next, { explicit: true });
-            if (next === 'source') doc.editor?.focus();
-          }),
-        );
-        if (!isRemote) {
-          actions.append(iconButton('external', 'Open in default browser', () => openHtml(doc, 'default')));
-        }
-      }
+      seg.setAttribute('aria-label', `${kind} view`);
+      doc.segButtons = new Map(views.map(([mode, text, tip]) => {
+        const btn = button(text, '', () => {
+          showView(doc, mode);
+          if (mode === 'preview') doc.jsonWrap?.focus({ preventScroll: true });
+        });
+        btn.title = tip;
+        btn.setAttribute('aria-pressed', String(doc.view === mode));
+        return [mode, btn];
+      }));
+      seg.append(...doc.segButtons.values());
+      actions.append(seg);
     }
+    if (kind === 'Markdown' || kind === 'SVG') actions.append(iconButton('copy', `Copy ${kind}`, () => copyText(doc.editor?.text() || '')));
+    if (kind === 'HTML' && !remoteNameFor(doc.scope)) actions.append(iconButton('external', 'Open in default browser', () => openHtml(doc, 'default')));
     doc.head.hidden = false;
     doc.head.replaceChildren(crumb, actions);
   }
-  function syncFooter(doc, { markdownInitial, initialView } = {}) {
+  function syncFooter(doc, startView) {
     if (!doc.foot || !doc.editor) return;
     doc.langButton = null;
     doc.facts.title = doc.untitled ? '' : doc.path;
     doc.foot.hidden = false;
     doc.foot.replaceChildren(doc.facts);
+    syncHeader(doc);
     if (doc.untitled) {
-      syncHeader(doc);
       const saveButton = button('Save…', 'wb-link', () => { void saveAs(doc); });
       saveButton.title = 'Save file (⌘S)';
       doc.foot.append(buildLangButton(doc), saveButton, doc.zoomBox);
       syncZoomBadge(doc);
       return;
     }
-    syncHeader(doc);
-    const startView = initialView ?? markdownInitial;
     if (MARKDOWN.test(doc.path)) {
       view(doc, startView ?? (doc.line || doc.editor.large() ? 'source' : doc.view || markdownView));
     } else if (SVG.test(doc.path)) {
@@ -2362,14 +2168,8 @@ export function files(poly, kit, seen) {
     // them on (`largeFileOptimizations.ts`: "… have been turned off for this large file in order to reduce memory usage and
     // avoid freezing or crashing.", "Forcefully Enable Features"), here for this tab. The notice goes with its tab, and
     // with any change of chat; the file's ⋯ keeps the way to turn them on (`doc.options`).
-    const turnOn = () => {
-      doc.editor?.features();
-      doc.unnotice?.();
-      doc.unnotice = null;
-      if (doc.langButton) { doc.langButton.disabled = false; doc.langButton.title = 'Syntax mode'; }
-    };
     if (doc.editor.large()) doc.unnotice = poly.ui.toast(`${kit.base(doc.path)}: coloring, wrapping and folding are off for this large file, to keep Poly from freezing.`, {
-      action: 'Turn on', run: turnOn,
+      action: 'Turn on', run: () => turnOn(doc),
     });
     doc.options = () => optionsFor(doc);
     syncFooter(doc);
@@ -2497,7 +2297,7 @@ export function files(poly, kit, seen) {
         facts(doc);
         const notice = make('div', 'wb-placeholder');
         notice.append(make('p', 'wb-placeholder-words', 'This SVG can’t be previewed — check its XML syntax.'),
-          button('View source', 'btn', () => { view(doc, 'source', { explicit: true }); doc.editor?.focus(); }));
+          sourceButton(doc, 'btn'));
         doc.svgStage.replaceChildren(notice);
       });
       doc.svgImg = img;
@@ -2533,7 +2333,7 @@ export function files(poly, kit, seen) {
       const frag = document.createDocumentFragment();
       if (parsed.truncated) {
         const note = make('div', 'wb-csv-note', `Showing the first ${CSV_MAX_ROWS.toLocaleString()} rows.`);
-        note.append(button('View source', 'wb-link', () => { view(doc, 'source', { explicit: true }); doc.editor?.focus(); }));
+        note.append(sourceButton(doc, 'wb-link'));
         frag.append(note);
       }
       const table = make('table', 'wb-csv-table');
@@ -2578,7 +2378,7 @@ export function files(poly, kit, seen) {
       const notice = make('div', 'wb-placeholder');
       notice.append(
         make('p', 'wb-placeholder-words', 'This file is too large for Tree view.'),
-        button('View source', 'btn', () => { view(doc, 'source', { explicit: true }); doc.editor?.focus(); }),
+        sourceButton(doc, 'btn'),
       );
       doc.jsonWrap.replaceChildren(notice);
       if (!doc.jsonWrap.isConnected) doc.body.append(doc.jsonWrap);
@@ -2593,7 +2393,7 @@ export function files(poly, kit, seen) {
       const currentRaw = doc.editor.text();
       const result = renderJsonTree(doc.jsonWrap, currentRaw, {
         jsonl: JSONL.test(doc.path),
-        onSource: () => { view(doc, 'source', { explicit: true }); doc.editor?.focus(); },
+        onSource: () => showView(doc, 'source'),
         toast: msg => poly.ui.toast(msg),
         onError: shell.fail,
       });
@@ -2644,9 +2444,6 @@ export function files(poly, kit, seen) {
       // The line at the top goes with the switch, from the text to the page and back (VS Code's preview and editor keep
       // each other's line in sight, `scroll-sync.ts`).
       const top = was === mode ? null : was === 'preview' ? previewLineAt(doc) : doc.editor?.topLine();
-      doc.svgStage?.remove();
-      doc.csvWrap?.remove();
-      doc.jsonWrap?.remove();
       doc.view = mode;
       if (mode !== 'preview') { doc.editView = mode; doc.find?.close(false); }
       doc.body.classList.toggle('wb-previewing', mode === 'preview');
@@ -2680,7 +2477,7 @@ export function files(poly, kit, seen) {
         showBar(doc);
       }
     } else if (JSON_FILE.test(doc.path)) {
-      const next = mode === 'preview' || mode === 'tree' ? 'preview' : 'source';
+      const next = mode === 'preview' ? 'preview' : 'source';
       doc.view = next;
       doc.body.classList.toggle('wb-previewing', next === 'preview');
       if (next === 'preview') drawJson(doc);
@@ -2723,7 +2520,7 @@ export function files(poly, kit, seen) {
           await import('../final-conversation/marked.min.js');
           const { renderMarkdown } = await markdownRenderer();
           const drawn = renderMarkdown(`[link](${target})`, { cwd });
-          const link = drawn.querySelector('.md-link') || await new Promise(resolve => new MutationObserver((records, watch) => {
+          const link = drawn.querySelector('.md-link') || await new Promise(resolve => new MutationObserver((_, watch) => {
             const found = drawn.querySelector('.md-link');
             if (found) { watch.disconnect(); resolve(found); }
           }).observe(drawn, { childList: true, subtree: true }));
@@ -2822,12 +2619,14 @@ export function files(poly, kit, seen) {
     } };
   }
   const missing = error => error?.status === 404 || /ENOENT|no such file/i.test(error?.message || '');
-  // Centered notice in a file tab body (non-text, oversized, memory/decode/load errors), clearing any image zoom classes.
+  // Centered notice in a file tab body (non-text, oversized, memory/decode/load errors). What it says could not be shown
+  // does not zoom: the image's zoom and the foot's control go with it.
   function placeholder(doc, text, ...controls) {
-    doc.zoomControl?.dispose?.();
+    doc.zoomControl?.dispose();
     doc.zoomControl = null;
-    doc.imageEl = null;
+    doc.pdfWrap = null;
     doc.options = null;
+    syncZoomBadge(doc);
     doc.body.classList.remove('wb-doc-picture', 'wb-image-zoomed', 'wb-image-pannable', 'wb-dragging');
     const place = make('div', 'wb-placeholder');
     place.append(make('p', 'wb-placeholder-words', text), ...controls);
@@ -2835,46 +2634,27 @@ export function files(poly, kit, seen) {
   }
   function failed(doc, error) {
     if (missing(error)) { gone(doc); return; }
-    // What could not be shown does not zoom: the foot's control goes with it.
-    doc.zoomControl?.dispose?.();
-    doc.zoomControl = null;
-    doc.imageEl = null;
-    doc.options = null;
-    doc.pdfWrap = null;
-    syncZoomBadge(doc);
-    // Browser memory failure fallback: offer opening the file in the system default app.
-    if (error?.memory) {
-      const item = openIn(doc, '');
-      const control = button(item.label, 'btn', () => item.run?.());
+    const opener = item => {
+      const control = button(item.label, 'btn', () => item.run());
       control.disabled = Boolean(item.disabled);
       if (item.title) control.title = item.title;
-      placeholder(doc, error.message, control);
-      return;
-    }
+      return control;
+    };
+    // Browser memory failure fallback: offer opening the file in the system default app.
+    if (error?.memory) { placeholder(doc, error.message, opener(openIn(doc, ''))); return; }
     // Above the large-file confirmation limit, prompt with "Open Anyway" to load regardless of size.
     if (error?.status === 413 && !doc.anyway) {
       const anyway = button('Open Anyway', 'btn', () => { doc.anyway = true; doc.filled = false; fill(doc); });
       placeholder(doc, error.message, anyway);
       return;
     }
-    if (error?.status === 415) {
-      const item = openIn(doc);
-      const control = button(item.label, 'btn', () => item.run?.());
-      control.disabled = Boolean(item.disabled);
-      if (item.title) control.title = item.title;
-      placeholder(doc, PDF.test(doc.path) ? 'This PDF can’t be shown.' : 'This file is not text.', control);
-      return;
-    }
+    if (error?.status === 415) { placeholder(doc, PDF.test(doc.path) ? 'This PDF can’t be shown.' : 'This file is not text.', opener(openIn(doc))); return; }
     placeholder(doc, error.message);
   }
   // Show a concise notice when a linked file no longer exists instead of raw system error text.
   function gone(doc) {
     poly.ui.toast(`${doc.path} no longer exists`);
-    doc.leaving = true;
-    poly.tabs.close(doc.id, { forget: true });
-    open = open.filter(item => item !== doc);
-    saveTabs();
-    drop(doc);
+    closeDocs([doc]);
   }
   // Detect non-LF line endings (`CRLF` or `CR`) matching `editor.js`'s line-ending preservation rule; null for LF.
   const lineEnding = text => (typeof text === 'string' && text.includes('\r\n') ? 'CRLF' : typeof text === 'string' && text.includes('\r') ? 'CR' : null);
@@ -3151,19 +2931,25 @@ export function files(poly, kit, seen) {
     else if (doc.view === 'preview' && JSON_FILE.test(doc.path)) { drawJson(doc); facts(doc); }
     else if (doc.view === 'preview' && HTML.test(doc.path) && !poly.browser?.available) drawHtml(doc);
   }
+  // A file as it was just read, put in its editor and its drawn view.
+  function takeDisk(doc, file, text) {
+    doc.editor.replace(text);
+    hideBlame(doc);
+    Object.assign(doc, { mtime: file.mtime, hash: file.hash, saved: text, bytes: file.size, readOnly: readOnlyOf(file), bom: file.bom });
+    doc.editor.readOnly(doc.readOnly);
+    facts(doc);
+    refreshDualView(doc);
+  }
   async function reload(doc) {
     try {
       const file = await readFile(query(doc, '/api/files/read'));
       const text = await file.text();
       clearTimeout(doc.timer);
-      doc.editor?.replace(text);
-      hideBlame(doc);
-      Object.assign(doc, { mtime: file.mtime, hash: file.hash, saved: text, bytes: file.size, dirty: false, conflict: false, edits: false, readOnly: readOnlyOf(file), bom: file.bom });
-      doc.editor?.readOnly(doc.readOnly);
+      if (!doc.editor) return;
+      Object.assign(doc, { dirty: false, conflict: false, edits: false });
+      takeDisk(doc, file, text);
       markTab(doc);
       showBar(doc);
-      facts(doc);
-      refreshDualView(doc);
     } catch (error) {
       if (missing(error)) gone(doc); else shell.fail(error);
     }
@@ -3180,13 +2966,7 @@ export function files(poly, kit, seen) {
       if (same(doc, file)) { doc.mtime = file.mtime; return; }
       if (doc.dirty || doc.timer) { conflict(doc); return; }
       const text = await file.text();
-      if (!doc.editor) return;
-      doc.editor.replace(text);
-      hideBlame(doc);
-      Object.assign(doc, { mtime: file.mtime, hash: file.hash, saved: text, bytes: file.size, readOnly: readOnlyOf(file), bom: file.bom });
-      doc.editor.readOnly(doc.readOnly);
-      facts(doc);
-      refreshDualView(doc);
+      if (doc.editor) takeDisk(doc, file, text);
     } catch (error) {
       if (missing(error)) gone(doc);
     } finally {
@@ -3196,13 +2976,11 @@ export function files(poly, kit, seen) {
   }
   function drop(doc) {
     doc.unnotice?.();
-    doc.unfollow?.();
     clearTimeout(doc.timer);
     clearTimeout(doc.previewTimer);
     clearDualView(doc);
-    doc.zoomControl?.dispose?.();
+    doc.zoomControl?.dispose();
     doc.zoomControl = null;
-    doc.imageEl = null;
     doc.pdfWrap = null;
     doc.editor?.destroy();
     doc.editor = null;
@@ -3257,45 +3035,11 @@ export function files(poly, kit, seen) {
     return doc && poly.tabs.isShown(doc.id) && (doc.editor || doc.untitled) ? doc : null;
   }
   function locateForSave(raw, scope, folder = null) {
-    let value = normalize(raw);
-    if (!value || value.endsWith('/')) return null;
-    const sameScope = scope.key === kit.scope()?.key;
-    if (isAbsolute(value)) {
-      value = resolveDots(value) || '';
-      if (!cleanAbsolute(value)) return null;
-      if (sameScope) {
-        if (value.startsWith('/')) {
-          const other = otherPlace(value) || cliPlace(value);
-          if (other) return other;
-          const rel = kit.relative(value);
-          if (rel) return { folder: null, path: rel };
-        }
-        return { folder: null, path: value };
-      }
-      const rel = scope.folder ? within(scope.folder, value) : null;
-      return { folder: null, path: rel || value };
-    }
-    const base = trim(folder || scope.folder || '');
-    if (!base) return sameScope ? locate(value) : null;
-    const full = resolveDots(`${base}/${value}`);
-    if (!full || !cleanAbsolute(full)) return null;
-    if (sameScope) {
-      const other = otherPlace(full) || cliPlace(full);
-      if (other) return other;
-      const rel = kit.relative(full);
-      if (rel) return { folder: null, path: rel };
-      return { folder: null, path: full };
-    }
-    const rel = scope.folder ? within(scope.folder, full) : null;
-    return { folder: null, path: rel || full };
+    const value = normalize(raw), base = trim(folder || scope.folder);
+    return !value || value.endsWith('/') ? null : placeIn(scope, isAbsolute(value) || !base ? value : `${base}/${value}`);
   }
-  const dirOf = value => {
-    const slash = value.lastIndexOf('/');
-    if (slash < 0) return '';
-    return slash === 0 ? '/' : value.slice(0, slash);
-  };
   async function entryKind(scope, target) {
-    const dir = dirOf(target.path);
+    const dir = parentDir(target.path);
     const wanted = kit.base(target.path);
     const fold = value => (shell.isMac && !remoteNameFor(scope) ? value.toLowerCase() : value);
     const targetName = fold(wanted);
@@ -3335,11 +3079,11 @@ export function files(poly, kit, seen) {
     const first = untitledText(doc).split(/\r\n?|\n/, 1)[0].replace(/\u202E/g, '').trim().replace(/\s+/g, ' ');
     const words = Array.from(first).slice(0, 40).join('').replace(/[\s.]+$/, '');
     const name = /[\p{L}\p{N}]/u.test(words) && !/[/\\]/.test(words) ? words : doc.untitled;
-    return /\.[^.\s]+$/.test(name) ? name : `${name}.${languageExt(doc.language || '')}`;
+    return /\.[^.\s]+$/.test(name) ? name : `${name}.${doc.language || 'txt'}`;
   }
   function startFolderFor(doc) {
     if (doc.untitled) return doc.scope.folder || '';
-    if (outside(doc)) return doc.path.startsWith('/') ? dirOf(doc.path) : (doc.scope.folder || '');
+    if (outside(doc)) return doc.path.startsWith('/') ? parentDir(doc.path) : (doc.scope.folder || '');
     const base = trim(doc.folder || doc.scope.folder || '');
     const sub = parentOf(doc.path);
     return base && sub ? `${base}/${sub}` : base;
@@ -3453,12 +3197,18 @@ export function files(poly, kit, seen) {
   // text and undo intact, clears any active Git blame overlay, updates language/Markdown preview/footer/Files tree, and
   // cleans up hot-exit untitled storage if it was untitled. Where another open tab already holds the destination path,
   // that duplicate tab closes cleanly so this editor becomes the single tab for that file.
+  function madeIn(place) {
+    tree.lists.delete(listKey(place.folder, parentOf(place.path)));
+    if (visible && mode === 'names' && filteringTree()) filterTree();
+    else if (visible || (tree.key && tree.key === kit.scope()?.key)) render();
+    kit.emit('saved', place.path);
+  }
   async function becomeFile(doc, place, { mtime, hash, text, bytes }, { closing = false } = {}) {
     const oldId = doc.id;
     const oldKey = doc.key;
     const wasUntitled = Boolean(doc.untitled);
     const nextRef = refOf(place);
-    const nextId = `file:${doc.scope.key}|${nextRef}`;
+    const nextId = tabId({ ...place, scope: doc.scope });
     const nextKey = `${doc.scope.key}|${nextRef}`;
     const duplicate = open.find(item => item !== doc && item.id === nextId);
     if (duplicate && closing) {
@@ -3481,12 +3231,7 @@ export function files(poly, kit, seen) {
       }
       unsaved.delete(oldKey);
       Object.assign(doc, { untitled: null, dirty: false, conflict: false, failure: null });
-      tree.lists.delete(listKey(place.folder, parentOf(place.path)));
-      if (visible) {
-        if (mode === 'names' && filteringTree()) filterTree();
-        else render();
-      } else if (tree.key && tree.key === kit.scope()?.key) render();
-      kit.emit('saved', place.path);
+      madeIn(place);
       return;
     }
     if (duplicate) {
@@ -3512,7 +3257,7 @@ export function files(poly, kit, seen) {
     if (doc.editor) {
       doc.editor.readOnly(false);
       clearDualView(doc);
-      if (!isDualMode(doc)) doc.view = undefined;
+      if (!drawnAs(doc.path)) doc.view = undefined;
       doc.editor.setPath(doc.path);
     }
     const { title, tooltip } = tabOf(doc);
@@ -3533,17 +3278,12 @@ export function files(poly, kit, seen) {
     }
     if (!closing) poly.tabs.keep?.(doc.id);
     if (doc.foot && doc.editor) {
-      syncFooter(doc, { initialView: wasUntitled && !doc.view ? 'source' : undefined });
+      syncFooter(doc, wasUntitled && !doc.view ? 'source' : undefined);
     }
     showBar(doc);
     facts(doc);
     saveTabs();
-    tree.lists.delete(listKey(place.folder, parentOf(place.path)));
-    if (visible) {
-      if (mode === 'names' && filteringTree()) filterTree();
-      else render();
-    } else if (tree.key && tree.key === kit.scope()?.key) render();
-    kit.emit('saved', doc.path);
+    madeIn(place);
     if (!closing && doc.editor) doc.editor.focus();
   }
   // Edits not yet saved and not about to be (a large file's, or any with Auto save off, or kept from another chat, or an
@@ -3574,10 +3314,6 @@ export function files(poly, kit, seen) {
     taken.add(id);
     return id;
   }
-  const folderLabel = absPath => {
-    const clean = absPath === '/' || absPath === '~' ? absPath : trim(absPath);
-    return clean === '/' || clean === '~' ? clean : clean.split('/').pop() || clean || 'Folder';
-  };
   let folderTabModule = null;
   let folderOpsInstance = null;
   const loadFolderTab = () => (folderTabModule ||= Promise.all([import('./folder-tab.js'), import('./folder-ops.js')])
@@ -3603,34 +3339,23 @@ export function files(poly, kit, seen) {
     return null;
   }
 
-  function locateFolder(input, folder = null, chatId = null, connection = null) {
-    const activeScope = kit.scope();
-    const foreign = typeof chatId === 'string' && chatId && chatId !== activeScope?.param?.[1];
-    const scope = foreign
-      ? { key: `chat:${chatId}`, param: ['chatId', chatId], folder: trim(folder || ''), name: kit.base(folder || '') || '', foreign: true, connection: connectionOfChat(chatId, connection) }
-      : activeScope;
-    if (!scope) return null;
-    const abs = cleanDirPath(input, folder || scope.folder);
-    if (!abs) return null;
-    if (!foreign && abs.startsWith('/')) {
-      const ownRoot = trim(scope.folder);
-      if (ownRoot && (abs === ownRoot || within(ownRoot, abs))) {
-        return { inTree: true, folder: null, rel: abs === ownRoot ? '' : within(ownRoot, abs), abs, scope, foreign: false, cli: false };
-      }
-      for (const other of otherFolders(poly, ownRoot)) {
-        const rootPath = trim(other.path);
-        if (rootPath && (abs === rootPath || within(rootPath, abs))) {
-          return { inTree: true, folder: rootPath, rel: abs === rootPath ? '' : within(rootPath, abs), abs, scope, foreign: false, cli: false };
-        }
-      }
-      for (const cliRoot of cliRoots()) {
-        const rootPath = trim(cliRoot);
-        if (rootPath && (abs === rootPath || within(rootPath, abs))) {
-          return { inTree: true, folder: cliRoot, rel: abs === rootPath ? '' : within(rootPath, abs), abs, scope, foreign: false, cli: true };
-        }
-      }
+  // The tree's folder that holds a whole path (the chat's own, `folder` null; another of the project's; a CLI's), and the
+  // path in it; null where none does.
+  function inTree(abs, scope) {
+    if (scope.foreign || !abs.startsWith('/')) return null;
+    const own = trim(scope.folder);
+    for (const [folder, path] of [[null, own], ...otherFolders(poly, own).map(item => [trim(item.path), item.path]), ...cliRoots().map(root => [root, root])]) {
+      const root = trim(path);
+      if (root && (abs === root || within(root, abs))) return { folder, path: abs === root ? '' : within(root, abs) };
     }
-    return { inTree: false, folder: null, rel: null, abs, scope, foreign, cli: false };
+    return null;
+  }
+  function locateFolder(input, folder = null, chatId = null, connection = null) {
+    const scope = scopeFor(folder, chatId, connection);
+    const abs = scope && cleanDirPath(input, folder || scope.folder);
+    if (!abs) return null;
+    const held = inTree(abs, scope);
+    return { inTree: Boolean(held), folder: held?.folder ?? null, rel: held?.path ?? null, abs, scope };
   }
 
   async function ensureTreeEntry(folder, parentRel, childRel) {
@@ -3674,13 +3399,13 @@ export function files(poly, kit, seen) {
       const parentRel = chain[chain.length - 2];
       targetEntry = tree.lists.get(listKey(resolved.folder, parentRel))?.entries?.find(item => item.path === resolved.rel) || null;
       if (targetEntry?.kind === 'file' && fallbackToFile) {
-        return openFile(resolved.folder ? resolved.rel : resolved.abs, { pane, folder: resolved.folder, ...(resolved.foreign ? { chatId: resolved.scope.param[1], connection: resolved.scope.connection || null } : {}) });
+        return openFile(resolved.folder ? resolved.rel : resolved.abs, { pane, folder: resolved.folder });
       }
     }
     panel().open('files');
     if (mode !== 'names') switchTo('names', false);
     if (filtered || treeFilter.value) { filtered = null; filtering += 1; treeFilter.value = ''; }
-    if (resolved.cli && poly.store.get('files.agent-folders-open', false) !== true) {
+    if (cliRoots().includes(resolved.folder) && poly.store.get('files.agent-folders-open', false) !== true) {
       poly.store.set('files.agent-folders-open', true);
     }
     if (resolved.folder) tree.open.add(listKey(resolved.folder, ''));
@@ -3712,22 +3437,18 @@ export function files(poly, kit, seen) {
     entry.el = null;
   }
 
-  function getFolderOps(createFolderOps) {
-    return (folderOpsInstance ||= createFolderOps({
-      poly, kit, trim, within, otherFolders, cliRoots, outside, listKey, parentDir,
-      getTree: () => tree, isVisible: () => visible, showingFound, render, getFolderTabs: () => folderTabs,
-      getOpen: () => open, setOpen: next => { open = next; }, drop, save, follow, saveTabs,
-      getCopied: () => copied, setCopied: next => { copied = next; }, copyEntry, pathOf, connectionFor, remoteNameFor,
-      canOpenTerminalAt, openTerminalAt, openFile, openFolder, locateFolder, locate, chatPlace, refOf, viewerFor, HTML,
-      menuReady, viewActions, openWithItem, openWith, copyPath, readFile, say: shell.fail,
-    }));
-  }
+  const folderOps = createFolderOps => (folderOpsInstance ||= createFolderOps({
+    poly, kit, inTree, outside, listKey, parentDir, tabId, openUnder, trashPlace, copyItems,
+    getTree: () => tree, isVisible: () => visible, showingFound, render, getFolderTabs: () => folderTabs, getOpen: () => open,
+    save, follow, getCopied: () => copied, copyEntry, connectionFor, remoteNameFor, canOpenTerminalAt, openTerminalAt,
+    openFile, openFolder, scopeFor, placeIn, sentTo, viewerFor, menuReady, viewActions, openWithItem, openWith,
+  }));
 
   function folderTabSpec(entry) {
     return {
       id: entry.id,
       kind: 'file',
-      title: folderLabel(entry.path),
+      title: folderTitle(entry.path),
       tooltip: entry.path,
       mount: host => {
         const shellBox = make('div', 'wb-doc wb-folder-tab');
@@ -3738,22 +3459,21 @@ export function files(poly, kit, seen) {
         host.addEventListener('pointerdown', () => touch(entry), true);
         loadFolderTab().then(({ createFolderTab, createFolderOps }) => {
           if (entry.leaving || !shellBox.isConnected) return;
-          const ops = getFolderOps(createFolderOps);
+          const ops = folderOps(createFolderOps);
           const hostName = remoteNameFor(entry.scope);
           const isRemote = Boolean(hostName);
-          const foreignArgs = () => (entry.foreign ? { chatId: entry.scope.param[1], connection: entry.scope.connection || null } : {});
           const ctrl = createFolderTab({
-            poly, kit, scopeOf: () => entry.scope, path: entry.path, isRemote, hostName,
+            poly, kit, scopeOf: () => entry.scope, path: entry.path, hostName,
             canOpenTerminal: canOpenTerminalAt(entry.scope),
             projectRoots: () => (!entry.foreign && Array.isArray(poly.state.project?.folders)
-              ? poly.state.project.folders.filter(folder => folder.available !== false).map(folder => ({ name: folder.name || folderLabel(folder.path), path: trim(folder.path) }))
+              ? poly.state.project.folders.filter(folder => folder.available !== false).map(folder => ({ name: folder.name || folderTitle(folder.path), path: trim(folder.path) }))
               : []),
             onNavigate: nextPath => {
               entry.path = nextPath;
               const taken = new Set(folderTabs.filter(other => other !== entry).map(other => other.id));
               const wantedId = nextFolderId(entry.scope, nextPath, taken);
               if (wantedId !== entry.id && poly.tabs.rename(entry.id, wantedId)) entry.id = wantedId;
-              poly.tabs.update(entry.id, { title: folderLabel(nextPath), tooltip: nextPath });
+              poly.tabs.update(entry.id, { title: folderTitle(nextPath), tooltip: nextPath });
               saveTabs();
             },
             onNotDirectory: filePath => {
@@ -3764,14 +3484,13 @@ export function files(poly, kit, seen) {
               folderTabs = folderTabs.filter(item => item !== entry);
               dropFolder(entry);
               saveTabs();
-              openFile(filePath, { pane: paneId, ...foreignArgs() });
+              openFile(filePath, { pane: paneId, ...chatOf(entry) });
             },
-            openFile: (filePath, opts = {}) => openFile(filePath, { ...opts, ...foreignArgs() }),
-            previewFile: filePath => ops.previewFile(entry, filePath, isRemote, foreignArgs()),
+            openFile: (filePath, opts = {}) => openFile(filePath, { ...opts, ...chatOf(entry) }),
+            previewFile: filePath => ops.previewFile(entry, filePath, isRemote, chatOf(entry)),
             closePreview: tabId => ops.closePreview(entry, tabId),
-            canPromote: filePath => !isRedirectViewer(filePath, isRemote),
-            fileMenu: (item, helpers) => ops.entryMenu(entry, item, helpers, foreignArgs()),
-            folderMenu: (item, helpers) => ops.entryMenu(entry, item, helpers, foreignArgs()),
+            canPromote: filePath => !sentTo(filePath, isRemote),
+            entryMenu: (item, helpers) => ops.entryMenu(entry, item, helpers, chatOf(entry)),
             revealInFinder: dirPath => openWith('finder', { folder: null, path: dirPath, scope: entry.scope }).catch(shell.fail),
             openTerminal: dirPath => openTerminalAt(dirPath, entry.scope),
             createEntry: (kind, targetDir, name) => ops.createEntry(entry, kind, targetDir, name),
@@ -3806,20 +3525,20 @@ export function files(poly, kit, seen) {
         queueMicrotask(saveTabs);
         return true;
       },
-      menu: () => folderMenu(entry.ctrl?.path() || entry.path, { ...(entry.foreign ? { chatId: entry.scope.param[1], connection: entry.scope.connection || null } : {}), inTab: true }),
-      reopen: () => openFolder(entry.ctrl?.path() || entry.path, { mode: 'tab', ...(entry.foreign ? { chatId: entry.scope.param[1], connection: entry.scope.connection || null } : {}) }),
+      menu: () => folderMenu(entry.ctrl?.path() || entry.path, { ...chatOf(entry), inTab: true }),
+      reopen: () => openFolder(entry.ctrl?.path() || entry.path, { mode: 'tab', ...chatOf(entry) }),
     };
   }
 
-  function openFolderTab(absPath, { pane = undefined, scope = kit.scope(), foreign = false, front = true, fresh = false } = {}) {
-    if (!scope) return null;
+  function openFolderTab(absPath, scope, { pane, fresh }) {
+    const foreign = Boolean(scope.foreign);
     if (!foreign && current !== scope.key) setScope();
     if (!fresh) {
       const existing = folderTabs.find(item => item.foreign === foreign && item.scope.key === scope.key && (item.ctrl?.path() || item.path) === absPath);
       if (existing) {
         touch(existing);
-        poly.tabs.open({ ...folderTabSpec(existing), pane, front });
-        if (front) existing.ctrl?.refresh();
+        poly.tabs.open({ ...folderTabSpec(existing), pane });
+        existing.ctrl?.refresh();
         return existing.id;
       }
     }
@@ -3828,17 +3547,15 @@ export function files(poly, kit, seen) {
     touch(entry);
     folderTabs.push(entry);
     if (!foreign) saveTabs();
-    poly.tabs.open({ ...folderTabSpec(entry), pane, front });
+    poly.tabs.open({ ...folderTabSpec(entry), pane });
     return entry.id;
   }
 
   async function openFolder(input, { mode: openMode = 'auto', pane, folder = null, chatId = null, connection = null, fresh = false } = {}) {
     const resolved = locateFolder(input, folder, chatId, connection);
     if (!resolved) { poly.ui.toast(`${String(input || '').trim() || 'This path'} is not a folder Poly can open`); return null; }
-    if (openMode === 'tree' || (openMode === 'auto' && resolved.inTree)) {
-      if (resolved.inTree) return revealInTree(resolved, { fallbackToFile: openMode === 'auto', pane });
-    }
-    return openFolderTab(resolved.abs, { pane, scope: resolved.scope, foreign: resolved.foreign, front: true, fresh });
+    if (resolved.inTree && openMode !== 'tab') return revealInTree(resolved, { fallbackToFile: openMode === 'auto', pane });
+    return openFolderTab(resolved.abs, resolved.scope, { pane, fresh });
   }
 
   function folderMenu(input, { folder = null, chatId = null, connection = null, inTab = false } = {}) {
@@ -3860,7 +3577,7 @@ export function files(poly, kit, seen) {
         ? { label: 'Open terminal here', run: () => openTerminalAt(resolved.abs, resolved.scope) }
         : { label: 'Open terminal here', disabled: true, title: `On ${remoteName || 'another host'}` },
       '-',
-      { label: 'Copy path', run: () => navigator.clipboard.writeText(resolved.abs).then(() => poly.ui.toast('Copied'), shell.fail) },
+      { label: 'Copy path', run: () => copyText(resolved.abs) },
     ];
     return Promise.resolve(items);
   }
@@ -3870,35 +3587,14 @@ export function files(poly, kit, seen) {
     const focused = open.find(item => item.editor && item.el?.contains(document.activeElement));
     const doc = focusedOnly ? focused : (focused || activeDoc());
     if (!doc || doc.untitled || !poly.tabs.isShown(doc.id)) return false;
-    // A Markdown file: the drawn page, or back from it to the view it is edited in, as VS Code's
+    if (!drawnAs(doc.path)) return false;
+    if (HTML.test(doc.path) && poly.browser?.available) { openHtml(doc, 'tab'); return true; }
+    // The drawn view, or back from it to the text: a Markdown file's to the view it is edited in, as VS Code's
     // `markdown.togglePreview` goes between a file's preview and its editor (Source unless Live or Split was chosen).
-    if (MARKDOWN.test(doc.path)) {
-      const next = doc.view === 'preview' ? editViewOf(doc) : 'preview';
-      chooseMarkdownView(next);
-      view(doc, next, { explicit: true });
-      if (next !== 'preview') doc.editor?.focus();
-      else if (focused === doc) doc.preview?.focus({ preventScroll: true });
-      return true;
-    }
-    if (SVG.test(doc.path) || CSV.test(doc.path) || JSON_FILE.test(doc.path)) {
-      const next = doc.view === 'preview' ? 'source' : 'preview';
-      view(doc, next, { explicit: true });
-      if (next === 'source') doc.editor?.focus();
-      else if (SVG.test(doc.path) && focused === doc) doc.svgStage?.focus({ preventScroll: true });
-      else if (JSON_FILE.test(doc.path) && focused === doc) doc.jsonWrap?.focus({ preventScroll: true });
-      return true;
-    }
-    if (HTML.test(doc.path)) {
-      if (poly.browser?.available) {
-        openHtml(doc, 'tab');
-      } else {
-        const next = doc.view === 'preview' ? 'source' : 'preview';
-        view(doc, next, { explicit: true });
-        if (next === 'source') doc.editor?.focus();
-      }
-      return true;
-    }
-    return false;
+    const next = doc.view !== 'preview' ? 'preview' : MARKDOWN.test(doc.path) ? editViewOf(doc) : 'source';
+    showView(doc, next);
+    if (next === 'preview' && focused === doc) (doc.svgStage || doc.jsonWrap || doc.preview)?.focus({ preventScroll: true });
+    return true;
   }
 
   // A click on a document's or Folder Browser's tab uses it (`touch`), as a click inside it does.
@@ -4069,20 +3765,13 @@ export function files(poly, kit, seen) {
   // standard file menu. `input`, `folder`, and `chatId` match `openFile` (History session tabs pass their chat so actions
   // target that session's folder and machine). Returns a promise of menu items, or null if not an openable file.
   function fileMenu(input, { line: lineAt, folder, chatId = null, connection = null } = {}) {
-    let place;
-    if (typeof chatId === 'string' && chatId && chatId !== kit.scope()?.param?.[1]) {
-      const found = chatPlace(input, folder, chatId, connection);
-      place = found ? { folder: null, path: found.value, scope: found.scope } : null;
-    } else {
-      const here = locate(input, folder || null);
-      place = here && kit.scope() ? { ...here, scope: kit.scope() } : null;
-    }
+    const scope = scopeFor(folder, chatId, connection);
+    const place = scope && placeIn(scope, input, folder);
     if (!place) return null;
+    // Another chat's file is named by its whole path.
+    if (scope.foreign) place.path = pathOf(place);
     return menuReady(place).then(() => {
-      const handler = viewerFor(place.path);
-      const isExternalViewer = typeof handler === 'string' && handler.startsWith('external:');
-      const hasViews = viewActions(place).length > 0;
-      const openItem = lineAt || !hasViews || isExternalViewer
+      const openItem = lineAt || !drawnAs(place.path) || viewerFor(place.path)?.startsWith('external:')
         ? [{ label: 'Open', run: () => openFile(input, { line: lineAt, folder, chatId, connection }) }]
         : [];
       return [...openItem, ...entryMenu(place)];

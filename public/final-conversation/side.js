@@ -17,20 +17,20 @@
 // Open in SITREP). Direct messaging uses each CLI's native path: Codex messages the sub-agent thread directly (`POST
 // …/subagents/:sub/message`), while Claude Code continues from the transcript in its own session (`POST
 // …/subagents/:sub/session`, `src/engine.ts` `subagentSession`), queuing messages sent while active.
-import { baseName as coreBaseName, isGenericAcp as coreIsGenericAcp, poly as rootPoly, randomId, shell, takeTail, trimChatRecords } from '../core.js';
+import { baseName as coreBaseName, isGenericAcp as coreIsGenericAcp, keepSame, poly as rootPoly, randomId, shell, takeTail, trimChatRecords } from '../core.js';
 import { createCards } from '../cards.js';
 import {
-  acpPermissionItems, autoResizeInput, computeModelSelectPatch, createContextRing, createIntake, createOnChip, createRichBinding, createTaskList, cycleAgentMode, fitBar, followUpMode, followUpRows, renderAcpSelectors, sendsBy, settingsDefaultsFor, wentBack, whereTreeItems,
+  autoResizeInput, computeModelSelectPatch, createContextRing, createIntake, createOnChip, createRichBinding, createTaskList, cycleAgentMode, fitBar, followUpMode, followUpRows, readAsUrl, renderAcpSelectors, sendsBy, settingsDefaultsFor, wentBack, whereTreeItems,
 } from '../composer.js';
 import {
   chosenWord, getCliPermissions, isCliFull, isNativePermissionAgent, modeRow, onCliPermissions, ownPlanPicked, permissionItems,
 } from '../final-compose/permissions.js';
 import {
-  anchorInLog, anchorScrollOffset, bindScrollNav, chatViews, copySelection, createRail, createScrollSettler, createSteps, createTurns, pageView, placeIn, sendsNow, stickToEnd, transcriptAnchor,
+  anchorInLog, anchorScrollOffset, bindScrollNav, chatViews, copySelection, createRail, createScrollSettler, createSteps, createTurns, holdSight, pageView, placeIn, sendsNow, stickToEnd, transcriptAnchor,
 } from '../conversation.js';
 import { subagentName } from '../final-frame/agents.js';
 import { registerDictationTarget } from '../final-media/controls.js';
-import { confirmFull, createPicker, optionName } from '../model-picker.js';
+import { acpPermissionItems, confirmFull, createPicker } from '../model-picker.js';
 
 const barePath = value => String(value || '').replace(/\/+$/, '');
 const baseNameOf = value => { const clean = barePath(value); return clean ? coreBaseName(clean) : ''; };
@@ -158,12 +158,6 @@ export async function openSideIn(view, { send = null, images = [], take = null, 
 // The images of a queued message, kept by the engine in the chat `chatId`, as their bytes, each with the name it had: so
 // they go to a side chat as a pasted image goes from its box (`composer.js` `createIntake`, `upload`), kept again there.
 async function imagesIn(view, chatId, images) {
-  const readAsUrl = blob => new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(blob);
-  });
   return Promise.all(images.map(async ({ file, name }) => {
     const blob = await (await view.poly.raw(`${view.chatPath(chatId, 'images')}/${view.enc(file)}`)).blob();
     return { name: name || 'image', type: blob.type, url: await readAsUrl(blob) };
@@ -255,6 +249,21 @@ export function focusSideConversation(view) {
 }
 
 // ---- What every agent-session tab is made of ---------------------------------------------------------------------------
+
+// "Open in terminal": the CLI's own command that resumes the session (the engine's `resume-command`, `ask`'s answer), run
+// in a terminal tab of the chat (`options`: what it opens with), or copied where `here` is false, the session's machine
+// not the chat's.
+async function resumeInTerminal(poly, ask, { here = true, options = () => ({}) } = {}) {
+  if (poly.state.remoteSession?.remote === true) { poly.ui.toast('Open in terminal is only available in Poly on your Mac.'); return; }
+  try {
+    const answer = await ask();
+    const command = String(answer?.terminalCommand || answer?.command || '').trim();
+    if (!command) throw new Error('Nothing to resume yet');
+    if (here) { await poly.workbench.terminal({ command, ...options(answer) }); return; }
+    await navigator.clipboard.writeText(command);
+    poly.ui.toast('Resume command copied.');
+  } catch (error) { shell.fail(error); }
+}
 
 // A view over the page's own, with its own fields (defined, since the page's `poly.state` is a getter).
 const over = (base, fields) => Object.create(base, Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, { value, writable: true, enumerable: true }])));
@@ -357,7 +366,8 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     return node ? anchorScrollOffset(scroller, node, place) : place?.top ? 0 : endOffset();
   };
   let holding = false;
-  const settler = createScrollSettler(scroller, { onState: run => { putting = Boolean(run); } });
+  const sight = holdSight(scroller, column, () => { previousTop = scroller.scrollTop; });
+  const settler = createScrollSettler(scroller, { onScroll: sight.read, onState: run => { putting = Boolean(run); } });
   const settle = () => settler.settle(target);
   function putBack() { holding = true; settle(); }
   const navigated = () => { if (seeking) cancelRead(); holding = false; settler.cancel(); };
@@ -666,16 +676,13 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     permissions.setAttribute('aria-haspopup', 'menu');
     const planMode = createOnChip(view, 'plan-mode', 'list', 'Plan', 'Plan mode: turn off', () => saveSelection({ plan: false }));
     const fit = () => fitBar(bar, controls);
-    const barObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(fit) : null;
-    barObserver?.observe(bar);
-    barObserver?.observe(actions);
+    const barObserver = new ResizeObserver(fit);
+    barObserver.observe(bar);
+    barObserver.observe(actions);
     const offModelsFit = poly.on('models', () => { drawPerms(); requestAnimationFrame(fit); });
-    const fullModesOf = id => {
-      const listed = view.agents?.().find(item => item.id === id)?.fullModes;
-      return Array.isArray(listed) ? listed : [];
-    };
-    const infoFor = id => view.agents?.().find(item => item.id === id) || null;
-    const isGenericAcp = id => coreIsGenericAcp(id, view.agents?.());
+    const infoFor = id => view.agents().find(item => item.id === id) || null;
+    const fullModesOf = id => infoFor(id)?.fullModes || [];
+    const isGenericAcp = id => coreIsGenericAcp(id, view.agents());
     const launchFull = () => isGenericAcp(sel.agent) && infoFor(sel.agent)?.fullLaunch === true;
     const launchBarred = () => (launchFull() ? ownPlanPicked(infoFor(sel.agent)?.modes, sel.options) : null);
     const launchOn = () => launchFull() && sel.approval === 'full' && sel.access !== 'read' && !sel.plan && !launchBarred();
@@ -684,7 +691,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     const selectors = make('span', 'composer-selectors');
     const drawSelectors = () => renderAcpSelectors(selectors, {
       view, poly, picker, agent: sel.agent, options: sel.options, liveSelectors: liveSelectors(),
-      disabled: () => pending, optionName, onPick: (id, value) => saveSelection({ options: { ...(sel.options || {}), [id]: value } }),
+      disabled: () => pending, onPick: (id, value) => saveSelection({ options: { ...(sel.options || {}), [id]: value } }),
     });
     drawPerms = () => {
       drawSelectors();
@@ -717,7 +724,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
       planMode.hidden = !native || !sel.plan || sel.agent !== 'codex';
       requestAnimationFrame(fit);
     };
-    destroyBarObserver = () => { barObserver?.disconnect(); if (typeof offModelsFit === 'function') offModelsFit(); };
+    destroyBarObserver = () => { barObserver.disconnect(); offModelsFit(); };
     const saveSelection = async patch => {
       const prev = { ...sel, options: { ...(sel.options || {}) } };
       sel = { ...sel, ...patch };
@@ -796,11 +803,9 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
         return saveSelection({ effort: effort ?? null });
       },
       setSpeed: speed => saveSelection({ speed: speed ?? null }),
-      setOption: (id, value) => saveSelection({ options: { ...(sel.options || {}), [id]: value ?? null } }),
       focus: () => (rich || input).focus(),
     };
-    const pickerView = typeof view.windowsFor === 'function' ? view : over(view, { windowsFor: () => [] });
-    picker = createPicker(pickerView, pickerComposer, { only: onlyAgent, project: inProject });
+    picker = createPicker(view, pickerComposer, { only: onlyAgent, project: inProject });
     controls.append(picker.trigger, picker.effort, selectors, permissions, planMode);
     cycleMode = () => {
       if (pending) return false;
@@ -843,13 +848,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
   const act = name => item => {
     acts.load ||= import('../final-compose/dialogs.js').then(module => module.composerDialogs({
       view, poly, make, onFollowUp: (row, run) => onQueue(row.id, run), followUpPath: rowPath, focus: () => (rich || input).focus(),
-      keptImages: (chatId, list, names) => (Array.isArray(list) ? list : []).map((file, at) => ({
-        name: names?.[at] || 'image', type: '', path: '', url: poly.url(`${view.chatPath(chatId, 'images')}/${view.enc(file)}`), file, saved: Promise.resolve(file), savedFor: chatId,
-      })),
-      backInto: (chatId, texts, items = []) => {
-        setText([...texts, input.value].filter(Boolean).join('\n\n'));
-        if (items.length) { attachments = [...items, ...attachments]; intake.drawAttachments(); drawAction(); }
-      },
+      backInto: (chatId, texts, items) => giveBack(texts.join('\n\n'), items),
       setKept: () => {}, keptOf: () => [],
     }));
     acts.load.then(parts => parts[name](item), error => { acts.load = null; say(error.message); });
@@ -990,6 +989,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     const name = view.agentName(session()?.turn?.agent || sel.agent);
     poly.ui.toast(outcome === 'given' ? `Already given to ${name}, whose turn goes on.` : `Already sent. ${name} has finished.`);
   }
+  let unanswered = null;
   async function submit(queueing = queues()) {
     if (pending) return;
     if (Boolean(onStop) && running() && !hasMessage()) { onStop(); return; }
@@ -998,7 +998,11 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     const items = attachments;
     pending = true;
     let end = null;
-    const now = flight = { requestId: randomId(), cancellable: false, posted: null, cancelling: false, gone: new Promise(resolve => { end = resolve; }), changed: () => { drawAction(); redraw(); } };
+    // The same message pressed again after its answer was lost goes under the id it had, so the engine sends it once.
+    const key = JSON.stringify([text, items.map(item => item.text ?? item.path ?? item.url)]);
+    const id = unanswered?.key === key ? unanswered.id : randomId();
+    unanswered = null;
+    const now = flight = { requestId: id, cancellable: false, posted: null, cancelling: false, gone: new Promise(resolve => { end = resolve; }), changed: () => { drawAction(); redraw(); } };
     now.end = () => end(GONE);
     // As the main box sends (`composer.js` `send`, `takeOff`): the words leave the box at once and stand at the
     // conversation's end as "Sending…", with Cancel, until the engine takes them (`showing`, drawn by `sessionLog`); refused
@@ -1030,7 +1034,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
       }
     } catch (error) {
       if (shown) giveBack(text, items);
-      if (error?.code !== 'cancelled') say(error.message);
+      if (error?.code !== 'cancelled') { unanswered = { key, id }; say(error.message); }
     } finally {
       if (flight === now) flight = null;
       if (showing === shown && (!shown?.taken || shown.turnless)) showing = null;
@@ -1130,7 +1134,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     owns: target => place.contains(target),
     hasFocus: () => place.contains(document.activeElement),
     blur: () => { (rich?.dom || input).blur?.(); },
-    destroy() { unregisterDictation(); if (typeof offPrefs === 'function') offPrefs(); if (typeof offCliPerms === 'function') offCliPerms(); destroyBarObserver?.(); picker?.dispose(); richBinding.destroy(); },
+    destroy() { unregisterDictation(); offPrefs(); offCliPerms?.(); destroyBarObserver?.(); picker?.dispose(); richBinding.destroy(); },
   };
 }
 
@@ -1201,24 +1205,8 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   const box = make('div', 'agent-session side-conversation-tab');
   const agentLabelOf = () => displayAgent(view, currentAgent);
   const canOpenInTerminal = () => resumesIn(view, currentAgent) && (!parent || asked);
-  async function openInTerminal() {
-    if (poly.state.remoteSession?.remote === true) {
-      poly.ui.toast('Open in terminal is only available in Poly on your Mac.');
-      return;
-    }
-    try {
-      const answer = await poly.post(view.chatPath(id, 'resume-command'), {});
-      const command = String(answer?.terminalCommand || answer?.command || '').trim();
-      if (!command) throw new Error('Nothing to resume yet');
-      const sameHost = poly.state.project && (poly.state.project.connection || null) === (view.connection?.() || null);
-      if (sameHost && poly.workbench?.terminal) {
-        await poly.workbench.terminal({ command });
-      } else {
-        await navigator.clipboard.writeText(command);
-        poly.ui.toast('Resume command copied.');
-      }
-    } catch (error) { shell.fail(error); }
-  }
+  const openInTerminal = () => resumeInTerminal(poly, () => poly.post(view.chatPath(id, 'resume-command'), {}),
+    { here: Boolean(poly.workbench && poly.state.project) && (poly.state.project.connection || null) === (view.connection() || null) });
   // Place the side chat's footer (worktree/folder switcher, "Side chat of …" parent link, and actions) beneath the
   // composer, aligned with the main chat's Local/branch footer so side-by-side composers line up at the same height.
   // History sessions keep their header above the conversation.
@@ -1402,14 +1390,11 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       open.setAttribute('aria-label', 'Open in terminal');
       tools.append(open);
     }
-    // The pins chip keeps its place while the rest is drawn anew (WebKit loses a click on a button moved mid-press).
+    // Drawn again at each of its chat's updates: what reads the same stays in the page, the folder chip and the pins chip
+    // too, never moved (WebKit loses a click whose button was replaced or moved mid-press). Each button's click reads
+    // what it acts on when pressed.
     const chip = pins?.node?.parentNode === head ? pins.node : null;
-    if (!chip) head.replaceChildren(...[whereNode, who, context, tools].filter(Boolean));
-    else {
-      for (const child of [...head.childNodes]) if (child !== chip) child.remove();
-      chip.before(...[whereNode, who, context].filter(Boolean));
-      chip.after(tools);
-    }
+    keepSame(head, [whereNode, who, context, chip, tools].filter(Boolean));
     drawPins();
   }
   // Pins for agent switch: its main chat's, which its note carries (`final-compose/pins.js`, loaded once it has any).
@@ -1425,7 +1410,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       pins = mountPinsChip(sideView, {
         chat: () => chat,
         place: node => head.insertBefore(node, head.querySelector(':scope > .session-tools')),
-        jump: pin => (pin.parent && typeof view.revealMessage === 'function' ? () => view.revealMessage(parent, pin.recordSeq, pin.quote.slice(0, 60)) : null),
+        jump: pin => (pin.parent ? () => view.revealMessage(parent, pin.recordSeq, pin.quote.slice(0, 60)) : null),
         brief: false,
       });
       pins.update();
@@ -1443,10 +1428,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   let summary = initial;
   let liveRunning = initial?.status === 'running';
   let wasRunning = liveRunning;
-  const queued = () => {
-    const now = summaryOf(poly, id) || (summary?.id === id ? summary : null);
-    return Array.isArray(now?.queued) ? now.queued : [];
-  };
+  const queued = () => currentSummary()?.queued || [];
   let composer = null;
   const conversation = sessionLog(sideView, {
     steps, cards, placeKey: () => `scroll:${id}`,
@@ -1768,7 +1750,7 @@ function asLog(records, { sub, agent, model = null, effort = null, startedAt = n
 // The sub-agent's tab body (`background.js` `openItem`, with what it keeps for every item's tab in `context`: its follow
 // timer and its reads on each `chat` event of the chat, `tabs`, `follow`; Stop, `stopTask`).
 export function mountSubagent(context, host) {
-  const { view, task, id: tabId, chatId, nameOf, stopped, stopTask, tabs, opened, follow, STATE_WORD } = context;
+  const { view, task, id: tabId, chatId, stopped, stopTask, tabs, opened, follow, STATE_WORD } = context;
   const { poly, make, button, enc } = view;
   let activeId = task.id;
   let last = task;
@@ -1890,28 +1872,10 @@ export function mountSubagent(context, host) {
   host.classList.add('item-host');
   host.append(element);
 
-  // "Open in terminal": the CLI's own command that resumes the sub-agent's own session (the engine's `resume-command`),
-  // run in a terminal tab of the chat, as Orca's "Continue in terminal" (`SortableTabContextMenu.tsx`); Codex,
-  // Antigravity, OpenCode, and Kilo have resumable child sessions (a Claude Code sub-agent has none, 409).
-  async function openInTerminal() {
-    if (poly.state.remoteSession?.remote === true) {
-      poly.ui.toast('Open in terminal is only available in Poly on your Mac.');
-      return;
-    }
-    try {
-      const answer = await poly.get(`${view.chatPath(chatId, 'subagents')}/${enc(activeId)}/resume-command`);
-      const command = String(answer?.terminalCommand || answer?.command || '').trim();
-      if (!command) throw new Error('Nothing to resume yet');
-      const cwd = String(answer.cwd || '').replace(/\/+$/, '');
-      const own = String(view.chat()?.cwd || '').replace(/\/+$/, '');
-      if (poly.workbench?.terminal) {
-        await poly.workbench.terminal({ command, ...(cwd && cwd !== own ? { folder: cwd } : {}) });
-      } else {
-        await navigator.clipboard.writeText(command);
-        poly.ui.toast('Resume command copied.');
-      }
-    } catch (error) { shell.fail(error); }
-  }
+  // As Orca's "Continue in terminal" (`SortableTabContextMenu.tsx`); Codex, Antigravity, OpenCode, and Kilo have resumable
+  // child sessions (a Claude Code sub-agent has none, 409).
+  const openInTerminal = () => resumeInTerminal(poly, () => poly.get(`${view.chatPath(chatId, 'subagents')}/${enc(activeId)}/resume-command`),
+    { options: ({ cwd }) => (cwd && barePath(cwd) !== barePath(view.chat()?.cwd) ? { folder: barePath(cwd) } : {}) });
   async function openAsChatTab() {
     const now = current();
     const agent = agentOf(now);
@@ -1949,7 +1913,7 @@ export function mountSubagent(context, host) {
     const isCli = String(now?.id || activeId || '').startsWith('cli:');
     const takes = !isCli && (agent === 'claude' || ((agent === 'codex' || agent === 'antigravity') && now.canMessage === true));
     const tools = make('span', 'session-tools');
-    if (live() && now.stoppable) tools.append(button('btn btn-small', stopped.has(now.id) ? 'Stopping…' : 'Stop', () => stopTask(now)));
+    if (live() && now.stoppable) tools.append(button('btn btn-small', stopped.has(now.id) ? 'Stopping…' : 'Stop', () => stopTask(current())));
     if (hasRealSessionId(agent, now) && ((agent === 'opencode' || agent === 'kilo') || (agent === 'codex' && !takes)) && !live() && (now.cwd || view.chat()?.cwd)) {
       tools.append(button('btn btn-small', 'Open as chat tab', () => { openAsChatTab(); }));
     }
@@ -1958,8 +1922,10 @@ export function mountSubagent(context, host) {
     }
     // Link to this session in SITREP when the Agents panel discovered one, opening in the user's browser.
     const page = poly.agents?.sitrepFor?.(now.id) || null;
-    if (page) tools.append(button('btn btn-small', 'Open in SITREP', () => poly.open('browser', { url: page }).catch(shell.fail)));
-    head.replaceChildren(who, stateWord, of, tools);
+    if (page) tools.append(button('btn btn-small', 'Open in SITREP', () => poly.open('browser', { url: poly.agents?.sitrepFor?.(current().id) || page }).catch(shell.fail)));
+    // Drawn again at each of its chat's updates: what reads the same stays in the page (WebKit loses a click whose button
+    // was replaced mid-press); each button reads what it acts on when pressed (`current`).
+    keepSame(head, [who, stateWord, of, tools]);
     if (takes && !composer) {
       composer = sessionBox(subView, {
         placeholder: `Message ${name}`, label: `Message ${name}`, agent,
@@ -2137,5 +2103,5 @@ export function mountSubagent(context, host) {
   };
   tabs.set(tabId, { chatId, read, live, drawHead });
   read();
-  return () => { closed = true; for (const off of offs) if (typeof off === 'function') off(); tabs.delete(tabId); opened.delete(tabId); conversation.dispose(); composer?.destroy(); void nameOf; };
+  return () => { closed = true; for (const off of offs) off(); tabs.delete(tabId); opened.delete(tabId); conversation.dispose(); composer?.destroy(); };
 }

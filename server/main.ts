@@ -40,7 +40,7 @@ async function main(): Promise<void> {
 
   // The port is bound before the engine opens, so a second start on the same port stops before it touches a log.
   try {
-    await polyServer.listen(port, '127.0.0.1');
+    await polyServer.listen();
   } catch (error) {
     console.error(`Could not start: ${(error as Error).message}`);
     process.exitCode = 1;

@@ -17,12 +17,8 @@ import { promisify } from 'node:util';
 import { PolyError, type FindOptions } from '../src/contract.ts';
 import { gitExecutable } from '../src/binaries.ts';
 import { webImageMime as imageMime } from '../src/final-files/images.ts';
-import { keepGit } from '../src/git.ts';
-import {
-  isCaseInsensitivePathPlatform,
-  moveToTrash as platformMoveToTrash,
-  supportsRecursiveWatch,
-} from '../src/platform/index.ts';
+import { ISOLATED, keepGit, SAFE_MAGIC } from '../src/git.ts';
+import { freeName, moveToTrash as platformMoveToTrash } from '../src/platform/index.ts';
 
 // A media file's type, by its first 16 bytes and its extension.
 function mediaType(bytes: Buffer, relative: string): string {
@@ -220,7 +216,7 @@ export function cliFolders(): CliFolder[] {
  * run, and compared case-insensitively on macOS.
  */
 let stores: string[] | null = null;
-const folded = (value: string): string => (isCaseInsensitivePathPlatform() ? value.toLowerCase() : value);
+const folded = (value: string): string => (process.platform === 'darwin' ? value.toLowerCase() : value);
 function sessionStores(): string[] {
   if (!stores) {
     const named = [path.join(claudeHome(), 'projects'), path.join(codexHome(), 'sessions'), path.join(codexHome(), 'archived_sessions'),
@@ -274,8 +270,7 @@ export const EXCLUDED = [...UNSEARCHED].flatMap(name => [`:(exclude,glob)**/${na
 // `largeFileMb` (default 100 MB, configurable 1..1,024 MB). A text file is edited and saved whatever its size; the editor
 // turns its costly features off past the same threshold (`public/editor.js`). Text, images, PDFs and media alike.
 const CONFIRM_LOCAL = 1024 * 1024 * 1024;
-const CONFIRM_REMOTE = 100 * 1024 * 1024;
-/** `anyway`: the person said "Open Anyway"; `remote`: the read is for a Mac from another machine; `confirmBytes`: optional remote byte threshold override clamped to `[1, CONFIRM_LOCAL]`; `confine`: restrict strictly within `folder.path`. */
+/** `anyway`: the person said "Open Anyway"; `confirmBytes`: the threshold of a read for a Mac from another machine; `confine`: restrict strictly within `folder.path`. */
 export interface ConfineOptions { confine?: boolean }
 export type ListSort = 'name' | 'mtime' | 'size' | 'kind';
 export type ListOrder = 'asc' | 'desc';
@@ -286,17 +281,9 @@ export interface ListOptions extends ConfineOptions {
   hidden?: boolean;
   q?: string;
 }
-export interface OpenOptions extends ConfineOptions { anyway?: boolean; remote?: boolean; confirmBytes?: number }
+export interface OpenOptions extends ConfineOptions { anyway?: boolean; confirmBytes?: number }
 export interface AssetOptions extends OpenOptions { root?: string }
-export const confirmAbove = (options: OpenOptions = {}): number => (
-  options.anyway
-    ? Infinity
-    : options.remote
-      ? (typeof options.confirmBytes === 'number' && Number.isFinite(options.confirmBytes)
-          ? Math.min(CONFIRM_LOCAL, Math.max(1, Math.floor(options.confirmBytes)))
-          : CONFIRM_REMOTE)
-      : CONFIRM_LOCAL
-);
+export const confirmAbove = (options: OpenOptions = {}): number => (options.anyway ? Infinity : options.confirmBytes ?? CONFIRM_LOCAL);
 // VS Code's `ByteSize.formatSize`.
 const sizeWords = (size: number): string => {
   const unit = ['KB', 'MB', 'GB', 'TB'].reduce<[number, string]>((found, name, at) => (size >= 1024 ** (at + 1) ? [1024 ** (at + 1), name] : found), [1, 'B']);
@@ -749,7 +736,8 @@ async function indexOf(folder: ExplorerFolder, confine = false): Promise<FileInd
     const made: FileIndex = { entries: [], ignored: new Set(), truncated: false, builtAt: 0, dirty: true, building: null, watcher: null, idle: null };
     index = made;
     indexes.set(key, made);
-    if (supportsRecursiveWatch()) {
+    // Elsewhere Node watches each folder below apart, which exhausts Linux's inotify watches.
+    if (process.platform === 'darwin') {
       try {
         // A change to anything the walk lists marks the index; one to what it leaves out does not.
         made.watcher = fs.watch(base, { recursive: true, persistent: false }, (_event, name) => {
@@ -1147,18 +1135,6 @@ const execFileAsync = promisify(execFile);
 
 // ---- Move to Trash, copy, duplicate, and files dropped in from Finder, as Orca's and VS Code's explorers do --------------
 
-/** The first free name for `name` in `dir`: itself where it is free (unless `copy`), else "name copy.ext", then "name copy
- *  2.ext", as Finder and VS Code (`explorer.incrementalNaming` "simple") name a copy; a folder keeps no extension. */
-function freeName(dir: string, name: string, copy: boolean, folder: boolean): string {
-  const free = (candidate: string) => { try { fs.lstatSync(path.join(dir, candidate)); return false; } catch { return true; } };
-  if (!copy && free(name)) return name;
-  const extension = folder ? '' : path.extname(name);
-  const stem = extension ? name.slice(0, -extension.length) : name;
-  for (let count = 1; ; count++) {
-    const candidate = `${stem} copy${count > 1 ? ` ${count}` : ''}${extension}`;
-    if (free(candidate)) return candidate;
-  }
-}
 // A folder copied into itself would never end.
 const inside = (child: string, parent: string): boolean => child === parent || child.startsWith(`${parent}${path.sep}`);
 /** The path a copy answers with: as the request named its folder (relative), or absolute where it named an absolute one. */
@@ -1218,7 +1194,7 @@ export async function importEntries(folder: ExplorerFolder, paths: string[], to 
 
 /**
  * Move to Trash, as every IDE's Delete does (Orca `FileExplorer.tsx`, VS Code "Move to Trash"): delegates to
- * `src/platform/index.ts` (`trash` on macOS, XDG Trash / `gio` on Linux, Recycle Bin on Windows). `{ trashed: false, reason }`
+ * `src/platform/index.ts` (`trash` on macOS, XDG Trash / `gio` on Linux). `{ trashed: false, reason }`
  * where no Trash takes it (another disk, no Trash there), and the page asks, as Orca asks, "Couldn't move '{name}' to the
  * Trash. Delete it permanently?"; with `permanent`, it is deleted for good (Orca's `deletePath({ permanent: true })`).
  * A link goes itself, not what it leads to. The folder itself is refused.
@@ -1243,15 +1219,13 @@ export async function trashEntry(folder: ExplorerFolder, relative: string, perma
  * stays recoverable from the Trash as deleted files are on macOS.
  */
 export function moveToTrash(target: string): Promise<{ trashed: boolean; reason?: string }> {
-  return platformMoveToTrash(target, { trackChild: keepGit });
+  return platformMoveToTrash(target, keepGit);
 }
 
 // A read of Git, kept to the folder as `src/git.ts` keeps Review's: no hooks, fsmonitor, system or global config.
 async function readGit(cwd: string, args: string[], { timeout = 5000, maxBuffer = 1024 * 1024 } = {}) {
-  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_PAGER: 'cat' };
-  const command = ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args];
   try {
-    const call = execFileAsync(gitExecutable(), command, { cwd, env, timeout, maxBuffer, encoding: 'utf8' });
+    const call = execFileAsync(gitExecutable(), [...SAFE_MAGIC, ...args], { cwd, env: { ...process.env, ...ISOLATED }, timeout, maxBuffer, encoding: 'utf8' });
     // Ended with the engine, as every Git process it starts is (`endGit`).
     keepGit(call.child);
     const { stdout } = await call;

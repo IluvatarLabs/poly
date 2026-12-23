@@ -1,7 +1,7 @@
 // Lazy-loaded data and row rendering for the @, /, $, #, and ! completion popovers: `composer.js` owns the list state
 // and container and loads this module on first use.
-import { shell } from '../core.js';
-import { baseName, bare } from '../composer.js';
+import { baseName } from '../core.js';
+import { bare } from '../composer.js';
 
 export function mentionParts({ view, textBeforeCaret, selection, poly, mention, closeMention, drawMention, missing, mentionList, make, input, enc, commandsFor, commandsKey, button, chooseMention, subagentMentions, picker, appCommands }) {
   // ---- Unified caret completion list: @ mentions, / commands, $ skills, # / ! issue & PR references ---------------

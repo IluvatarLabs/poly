@@ -4,26 +4,31 @@
 // functions, a pooled idle-reaped `codex app-server` (`withCodex`), and Antigravity's read-only SQLite summary DB and
 // transcripts. Sessions are deleted or archived only through their CLI's own API, at the user's request.
 // This module runs in a warm, idle-reaped multiplexed child of the engine (`CALLS`, at the end).
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
-import { antigravityTranscriptPath, deleteAcpSession, forkAcpSession, listAcpSessions, onAcpFacts, readAcpSession, readAntigravityTranscript } from './acp.ts';
+import { antigravityTranscriptPath, readAntigravityTranscript } from './acp-antigravity.ts';
+import { deleteAcpSession, forkAcpSession, listAcpSessions, onAcpFacts, readAcpSession } from './acp.ts';
 import { findCommand, resolveBinary, NATIVE_NAMES as NAMES } from './binaries.ts';
-import { CodexClient, forkThread } from './codex.ts';
-import { cleanClaudeEnv } from './providers.ts';
-import { PolyError, type Agent, type CliSession, type ErrorCode, type FileChange, type ImportSources, type StepKind } from './contract.ts';
-import type { CodexMemories, CodexMemoriesInput, FolderTrust, Plugin } from './contract.ts';
+import { CodexClient, codexConfigUserAgent, forkThread } from './codex.ts';
+import { askClaude } from './providers.ts';
+import { PolyError, type Agent, type CliSession, type ErrorCode, type ImportSources } from './contract.ts';
+import type { CodexMemories, CodexMemoriesInput, FolderTrust, NativeConfigAction, NativeConfigLayer, NativeConfigResult, NativeModelProvider, Plugin } from './contract.ts';
 // Captures `POLY_CUA_APP` for `/api/integrations` (`cua.ts`) and immediately deletes it from `process.env` before this
 // reader child spawns any CLI, Codex app-server, ACP agent, or SDK subprocess.
 import './final-machines/cua-mcp.ts';
-import type { IntegrationInput } from './final-machines/integrations.ts';
+import { subagentTranscript } from './final-conversation/claude-subagent.ts';
+import { readIntegration, type IntegrationInput, type IntegrationPrograms } from './final-machines/integrations.ts';
+import { askedFields, chosen, codexProviderNames, filled, makerListFile, makerListText, matchAddress, withoutKey } from './final-machines/provider-catalogue.ts';
+import { openExternal } from './platform/index.ts';
 import { isLinkedWorktreeAsync, readHead, treeName, treeOf } from './worktree.ts';
 import { claudeHome, codexHome, refusedPaths } from '../server/explorer.ts';
 import { recordStamp } from './log.ts';
-import { claudeRecords, claudeText, codexRecords, threadItems, type CodexItem, type SessionRecord } from './session-records.ts';
+import { claudeDirOf, claudeName, claudeRecords, claudeText, claudeTranscript, codexRecords, threadItems, type CodexItem, type SessionRecord } from './session-records.ts';
 import { damaged, SessionIndex, type FileRow, type IndexedSession, type IndexRow, type ListPage, type ListQuery } from './session-index.ts';
 import { heldIn, searchIn, syncChatLogs, type ChatLog, type SearchedLog } from './chat-logs.ts';
 export type { SessionRecord } from './session-records.ts';
@@ -35,7 +40,7 @@ export interface AcpLaunch { bin: string; args: string[] }
 // every History open without permanently hiding newly configured ones.
 const ACP_FAIL_CACHE_MS = 60_000;
 const acpUnsupportedList = new Set<string>();
-const acpFailedList = new Map<string, { until: number; error: Error | null }>();
+const acpFailedList = new Map<string, { until: number; error: Error }>();
 const acpCacheKey = (agent: Agent, acp: AcpLaunch) => `${agent}\0${acp.bin}\0${acp.args.join('\0')}`;
 
 // Fork a native Claude, Codex, or ACP session in place. A Codex thread is forked by an app-server of its own, not the
@@ -180,11 +185,11 @@ async function closeCodexPoolAsync(timeoutMs = 1500): Promise<void> {
 }
 
 /**
- * A call through the reader worker's pooled isolated `codex app-server`; null where Codex is not installed, which a
- * terminal without Codex would show too. It runs no turn, so it starts isolated, as Poly's probes do (`src/providers.ts`).
+ * A call through the reader worker's pooled isolated `codex app-server`, refused where Codex is not installed. It runs no
+ * turn, so it starts isolated, as Poly's probes do (`src/providers.ts`).
  */
-async function withCodex<T>(_cwd: string, call: (client: CodexClient) => Promise<T>, bin = resolveBinary('codex')): Promise<T | null> {
-  if (!bin) return null;
+async function withCodex<T>(call: (client: CodexClient) => Promise<T>, bin: string | null = resolveBinary('codex')): Promise<T> {
+  if (!bin) throw notInstalled('codex');
   return useCodex(bin, call);
 }
 
@@ -193,19 +198,7 @@ async function withCodex<T>(_cwd: string, call: (client: CodexClient) => Promise
  * scan only where that lists nothing or fails (`tui/src/resume_picker.rs:645-649`, `:1863-1864` at `rust-v0.167.0`).
  */
 async function codexThreads(client: CodexClient, filter: Record<string, unknown>, archived = false): Promise<CodexThread[]> {
-  const read = async (stateDbOnly: boolean) => {
-    const found: CodexThread[] = [];
-    let cursor: string | null | undefined;
-    do {
-      const page = await client.request<{ data: CodexThread[]; nextCursor?: string | null }>('thread/list', {
-        ...filter, limit: 100, sortKey: 'updated_at', archived,
-        ...(stateDbOnly ? { useStateDbOnly: true } : {}), ...(cursor ? { cursor } : {}),
-      });
-      found.push(...page.data);
-      cursor = page.nextCursor;
-    } while (cursor);
-    return found;
-  };
+  const read = (stateDbOnly: boolean) => client.list<CodexThread>('thread/list', { ...filter, sortKey: 'updated_at', archived, ...(stateDbOnly ? { useStateDbOnly: true } : {}) });
   const fromDb = await read(true).catch(() => []);
   return fromDb.length ? fromDb : read(false);
 }
@@ -271,16 +264,7 @@ export async function importSources(from?: 'codex' | 'recent', dataDir?: string)
     }
   };
   const projectsOf = async (): Promise<ImportSources['codexProjects']> => {
-    const projects = await attempt('codex', () => withCodex(os.homedir(), async client => {
-      const found: { id?: string; name: string; roots: { path: string }[] }[] = [];
-      let cursor: string | null | undefined;
-      do {
-        const page = await client.request<{ data: typeof found; nextCursor?: string | null }>('project/list', { limit: 100, ...(cursor ? { cursor } : {}) });
-        found.push(...page.data);
-        cursor = page.nextCursor;
-      } while (cursor);
-      return found;
-    }));
+    const projects = await attempt('codex', () => withCodex(client => client.list<{ id?: string; name: string; roots: { path: string }[] }>('project/list')));
     // Preserve every Codex project by its id and root order (first root as primary), keeping missing roots in `missing`
     // rather than dropping them.
     return Promise.all((projects ?? []).filter(project => Array.isArray(project.roots) && project.roots.length).map(async project => {
@@ -296,7 +280,7 @@ export async function importSources(from?: 'codex' | 'recent', dataDir?: string)
         return (await import('@anthropic-ai/claude-agent-sdk')).listSessions({ includeProgrammatic: false });
       }),
       // The kinds of session and every provider, as `codex resume` lists them (`tui/src/resume_picker.rs:624`).
-      attempt('codex', () => withCodex(os.homedir(), client => codexThreads(client, { modelProviders: [] }))),
+      attempt('codex', () => withCodex(client => codexThreads(client, { modelProviders: [] }))),
     ]);
     const now = Date.now();
     const ran = new Map<string, { sessions: number; last: number }>();
@@ -345,16 +329,6 @@ export async function importSources(from?: 'codex' | 'recent', dataDir?: string)
 /** What started a session, shown as its label and used for filtering: Claude Code terminal or programmatic (`-p`, Agent
  *  SDK, Poly), and Codex terminal, IDE, `codex exec`, Codex app, sub-agent, or other. */
 export type SessionKind = 'terminal' | 'script' | 'exec' | 'app' | 'ide' | 'subagent' | 'other';
-
-/** Where Claude Code keeps a session's transcript, `<home>/projects/<folder>/<id>.jsonl`, the folder named as Claude Code
- *  names it (every character but a letter or digit made `-`, a name over 200 cut with its hash after it, `sdk.mjs` `ju`):
- *  the folder found by its name, a long one by the start of it; null where none is there. Nothing in it is opened. */
-function claudeLog(folder: string, id: string, folders: string[] | null): string | null {
-  const name = folder.replace(/[^a-zA-Z0-9]/g, '-');
-  const root = path.join(claudeHome(), 'projects');
-  const dir = name.length <= 200 ? name : (folders ?? []).find(entry => entry.startsWith(`${name.slice(0, 200)}-`));
-  return dir ? path.join(root, dir, `${id}.jsonl`) : null;
-}
 
 // What Claude's own listing reads of a transcript (`sdk.mjs` `Gi`, `En`): its first 64 KiB, and its last 64 KiB.
 const CLAUDE_HEAD = 65_536;
@@ -523,36 +497,6 @@ async function claudeFirstCwd(file: string): Promise<string | null> {
   }
 }
 
-/** Whether `dir`, a folder of Claude's projects folder, is the one Claude Code names for `folder` (`claudeLog`). */
-function claudeDirOf(folder: string, dir: string): boolean {
-  const name = folder.replace(/[^a-zA-Z0-9]/g, '-');
-  return name.length <= 200 ? dir === name : dir.startsWith(`${name.slice(0, 200)}-`);
-}
-
-/**
- * Every transcript in Claude's projects folder by its session ID (`<projects>/<dir>/<id>.jsonl`, where Claude's listing
- * finds them, `sdk.mjs` `Bve`, `cg`), with the names in that folder (for `claudeLog`). History's listing and the lookup of
- * one session's transcript (`claudeTranscript`) both find transcripts by this.
- */
-async function claudeFiles(root: string): Promise<{ names: string[] | null; files: Map<string, string[]> }> {
-  const files = new Map<string, string[]>();
-  const entries = await fs.promises.readdir(root, { withFileTypes: true }).catch(() => null);
-  if (!entries) return { names: null, files };
-  const dirs = entries.filter(entry => entry.isDirectory()).map(entry => entry.name);
-  for (let at = 0; at < dirs.length; at += 64) {
-    await Promise.all(dirs.slice(at, at + 64).map(async dir => {
-      for (const name of await fs.promises.readdir(path.join(root, dir)).catch(() => [] as string[])) {
-        const id = name.endsWith('.jsonl') ? name.slice(0, -6) : '';
-        if (!CLAUDE_ID.test(id)) continue;
-        const list = files.get(id);
-        if (list) list.push(path.join(root, dir, name));
-        else files.set(id, [path.join(root, dir, name)]);
-      }
-    }));
-  }
-  return { names: entries.map(entry => entry.name), files };
-}
-
 /** Maps a Codex thread's `SessionSource` and `originator` ("Codex Desktop") to a `SessionKind`. */
 function codexKind(thread: CodexThread): SessionKind {
   const source = thread.source;
@@ -630,39 +574,20 @@ async function listSessionsOf(agent: Agent, options: { fresh?: boolean; acp?: Ac
     const acp = options.acp;
     if (!acp?.bin) return [];
     const key = acpCacheKey(agent, acp);
-    if (!options.fresh) {
-      if (acpUnsupportedList.has(key)) return [];
-      const cachedFailure = acpFailedList.get(key);
-      if (cachedFailure) {
-        if (Date.now() < cachedFailure.until) {
-          if (cachedFailure.error) throw cachedFailure.error;
-          return [];
-        }
-        acpFailedList.delete(key);
-      }
-    }
+    if (options.fresh) { acpUnsupportedList.delete(key); acpFailedList.delete(key); }
+    if (acpUnsupportedList.has(key)) return [];
+    const failed = acpFailedList.get(key);
+    if (failed && Date.now() < failed.until) throw failed.error;
     let listed: Awaited<ReturnType<typeof listAcpSessions>>;
     try {
       listed = await listAcpSessions(agent, acp.bin, acp.args);
-    } catch (error) {
-      const failureError = error instanceof Error ? error : new Error(String(error));
-      acpFailedList.set(key, { until: Date.now() + ACP_FAIL_CACHE_MS, error: failureError });
-      throw failureError;
-    }
-    if (!listed.supported) {
       // One that did not start or answer is a failed reading (History says so and keeps its rows), never an empty list.
-      if (listed.initFailed) {
-        acpUnsupportedList.delete(key);
-        const failureError = new Error('It did not start, or did not answer within 10 seconds.');
-        acpFailedList.set(key, { until: Date.now() + ACP_FAIL_CACHE_MS, error: failureError });
-        throw failureError;
-      }
-      acpFailedList.delete(key);
-      acpUnsupportedList.add(key);
-      return [];
+      if (!listed.supported && listed.initFailed) throw new Error('It did not start, or did not answer within 10 seconds.');
+    } catch (error) {
+      acpFailedList.set(key, { until: Date.now() + ACP_FAIL_CACHE_MS, error: error as Error });
+      throw error;
     }
-    acpUnsupportedList.delete(key);
-    acpFailedList.delete(key);
+    if (!listed.supported) { acpUnsupportedList.add(key); return []; }
     const mapped = listed.sessions
       .filter(session => placed(session.folder))
       .map((session): IndexedSession => ({
@@ -855,7 +780,7 @@ async function claudeFile(sdk: typeof import('@anthropic-ai/claude-agent-sdk'), 
   let real: string | null = null;
   if (cwd && path.isAbsolute(cwd)) { try { real = fs.realpathSync(cwd); } catch { real = cwd; } }
   const dirName = path.basename(path.dirname(file));
-  const filed = real !== null && real.replace(/[^a-zA-Z0-9]/g, '-') === dirName;
+  const filed = real !== null && claudeName(real) === dirName;
   let info = filed ? await sdk.getSessionInfo(id, { dir: cwd! }).catch(() => undefined) : undefined;
   info ??= await sdk.getSessionInfo(id).catch(() => undefined);
   if (!info) return { ...none, ...known, size: read.size };
@@ -995,6 +920,7 @@ function codexRow(thread: CodexThread, archived: boolean, rollout: { file: strin
 async function syncCodex(index: SessionIndex, fresh: boolean, heavy: () => void): Promise<void> {
   // Read whole on Refresh and until a whole reading has finished once (not while Codex simply has no sessions); a first
   // reading says so before its `stat` pass.
+  if (!resolveBinary('codex')) return;
   const whole = fresh || !readOnce(index, 'codex');
   if (whole) heavy();
   const seen = await codexStamps();
@@ -1033,7 +959,7 @@ async function syncCodex(index: SessionIndex, fresh: boolean, heavy: () => void)
       }
     });
   };
-  const read = await withCodex(os.homedir(), async client => {
+  await withCodex(async client => {
     // Live and archived threads at once, as Codex keeps them apart.
     await Promise.all([false, true].map(async archived => {
       if (!whole && !wantedArchived.has(archived)) return;
@@ -1061,9 +987,7 @@ async function syncCodex(index: SessionIndex, fresh: boolean, heavy: () => void)
       }
     }));
     await write();
-    return true;
   });
-  if (!read) return;
   index.tx(() => {
     if (whole) index.removeExcept('codex', listed);
     for (const { file, id } of removed) {
@@ -1363,22 +1287,9 @@ async function renameClaudeSession(id: string, title: string, folder: string): P
  * with the answer.
  */
 async function claudeRewindFiles(bin: string, folder: string, session: string, checkpoint: string, dryRun: boolean): Promise<import('@anthropic-ai/claude-agent-sdk').RewindFilesResult> {
-  const { query } = await import('@anthropic-ai/claude-agent-sdk');
-  const controller = new AbortController();
-  const silent = (async function* () {
-    await new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }));
-  })() as AsyncIterable<never>;
-  const stream = query({ prompt: silent, options: {
-    cwd: folder, pathToClaudeCodeExecutable: bin, resume: session, enableFileCheckpointing: true,
-    settingSources: ['user', 'project', 'local'], settings: { disableAllHooks: true }, settingsDelivery: 'argv', mcpServers: {}, strictMcpConfig: true,
-    env: cleanClaudeEnv(), abortController: controller,
-  } });
-  try {
-    return await stream.rewindFiles(checkpoint, { dryRun });
-  } finally {
-    controller.abort();
-    stream.close();
-  }
+  return askClaude(bin, folder, claude => claude.rewindFiles(checkpoint, { dryRun }), null, {
+    resume: session, enableFileCheckpointing: true, settingSources: ['user', 'project', 'local'],
+  });
 }
 
 /**
@@ -1412,8 +1323,7 @@ async function deleteCliSession(agent: Agent, id: string, folder: string, bin?: 
     return;
   }
   if (agent !== 'codex') throw new PolyError('invalid', `Poly cannot delete sessions for "${agent}". Delete them from that CLI directly.`);
-  const done = await withCodex(os.homedir(), client => client.request('thread/delete', { threadId: id }));
-  if (done === null) throw notInstalled('codex');
+  await withCodex(client => client.request('thread/delete', { threadId: id }));
 }
 
 /**
@@ -1428,22 +1338,13 @@ async function archiveCliSession(agent: Agent, id: string, archived: boolean): P
     return;
   }
   if (agent !== 'codex') throw new PolyError('invalid', `${agent} has no archive for its sessions.`);
-  const done = await withCodex(os.homedir(), client => client.request(archived ? 'thread/archive' : 'thread/unarchive', { threadId: id }));
-  if (done === null) throw notInstalled('codex');
+  await withCodex(client => client.request(archived ? 'thread/archive' : 'thread/unarchive', { threadId: id }));
 }
 
-
-import { execFile } from 'node:child_process';
-import { codexConfigUserAgent } from './codex.ts';
-import type { NativeConfigAction, NativeConfigLayer, NativeConfigResult, NativeModelProvider } from './contract.ts';
-import { askedFields, chosen, codexProviderNames, filled, makerListFile, makerListText, matchAddress, withoutKey } from './final-machines/provider-catalogue.ts';
-import { openExternal } from './platform/index.ts';
 interface ConfigRead {
   config: Record<string, unknown>;
   layers?: { name: { type: string; file?: string; dotCodexFolder?: string; profile?: string | null }; version: string; config: Record<string, unknown>; disabledReason?: string }[];
 }
-// Return only settings this page manages, never arbitrary config or credentials.
-const CONFIG_KEYS = ['web_search', 'model_reasoning_summary', 'model_verbosity'];
 const BUILTIN_PROVIDERS = ['openai', 'amazon-bedrock', 'amazon-bedrock-runtime', 'gcp', 'ollama', 'lmstudio'];
 function providerList(config: Record<string, unknown>, builtins = false): NativeModelProvider[] {
   const configured = config.model_providers && typeof config.model_providers === 'object' ? config.model_providers as Record<string, Record<string, unknown>> : {};
@@ -1503,7 +1404,7 @@ function makerEdits(action: NonNullable<NativeConfigAction['provider']>, data: C
  */
 async function codexKey(id: string, listed: string[], key: string, bin?: string | null): Promise<boolean> {
   try {
-    const done = await withCodex(os.homedir(), async client => {
+    return await withCodex(async client => {
       const data = await client.request<ConfigRead>('config/read', { includeLayers: true });
       const layer = data.layers?.find(item => item.name.type === 'user' && item.name.file);
       const tables = (layer?.config.model_providers && typeof layer.config.model_providers === 'object' ? layer.config.model_providers : {}) as Record<string, Record<string, unknown> | null>;
@@ -1515,9 +1416,7 @@ async function codexKey(id: string, listed: string[], key: string, bin?: string 
         filePath: layer.name.file, expectedVersion: layer.version, reloadUserConfig: false,
       });
       return true;
-    }, bin || resolveBinary('codex'));
-    if (done === null) throw notInstalled('codex');
-    return done;
+    }, bin || undefined);
   } catch (error) {
     throw [...listed, key].reduce<unknown>((clean, each) => withoutKey(clean, each), error);
   }
@@ -1581,7 +1480,7 @@ const configValues = (value: Record<string, unknown>) => ({ ...(publicConfig(val
     ? { 'features.default_mode_request_user_input': (value.features as Record<string, unknown>).default_mode_request_user_input } : {}) });
 async function nativeConfig(cwd: string, action?: NativeConfigAction, bin?: string | null): Promise<NativeConfigResult> {
   const { readProjectConfig, writeProjectConfig, projectConfigKeys } = await import('./final-settings/project-config.ts');
-  const result = await withCodex(cwd, async client => {
+  return withCodex(async client => {
     const read = () => client.request<ConfigRead>('config/read', { includeLayers: true, cwd });
     const data = await read();
     const requirements = await client.request<{ requirements: { allowed_web_search_modes?: string[] | null } | null }>('configRequirements/read', {});
@@ -1592,14 +1491,8 @@ async function nativeConfig(cwd: string, action?: NativeConfigAction, bin?: stri
       model_reasoning_summary: knownSchema ? ['auto', 'concise', 'detailed', 'none'] : [],
       model_verbosity: knownSchema ? ['low', 'medium', 'high'] : [],
     };
-    let cursor: string | undefined;
-    let requestUserInput: boolean | undefined;
-    do {
-      const features = await client.request<{ data: { name: string; enabled: boolean; stage: string }[]; nextCursor?: string | null }>('experimentalFeature/list', { limit: 100, ...(cursor ? { cursor } : {}) });
-      const feature = features.data.find(item => item.name === 'default_mode_request_user_input' && item.stage !== 'removed');
-      if (feature) requestUserInput = feature.enabled;
-      cursor = features.nextCursor || undefined;
-    } while (cursor);
+    const requestUserInput = (await client.list<{ name: string; enabled: boolean; stage: string }>('experimentalFeature/list'))
+      .find(item => item.name === 'default_mode_request_user_input' && item.stage !== 'removed')?.enabled;
     const layers = await Promise.all((data.layers || []).map(async layer => {
       const kind = layer.name.type;
       const file = layer.name.file || (kind === 'project' && layer.name.dotCodexFolder ? path.join(layer.name.dotCodexFolder, 'config.toml') : null);
@@ -1634,7 +1527,7 @@ async function nativeConfig(cwd: string, action?: NativeConfigAction, bin?: stri
     }) : given;
     for (const edit of action.provider || action.custom ? [] : edits) {
       if (edit.keyPath === 'features.default_mode_request_user_input' && requestUserInput !== undefined && typeof edit.value === 'boolean') continue;
-      if (!CONFIG_KEYS.includes(edit.keyPath)) throw new Error('Unsupported configuration setting.');
+      if (!projectConfigKeys.includes(edit.keyPath)) throw new Error('Unsupported configuration setting.');
       if (!supported[edit.keyPath]?.includes(String(edit.value))) throw new Error('This setting value is not supported by this installation.');
     }
     type Saved = { status: string; version: string; filePath: string; overriddenMetadata?: { message: string } | null };
@@ -1673,8 +1566,6 @@ async function nativeConfig(cwd: string, action?: NativeConfigAction, bin?: stri
       providers: providerList(after.layers?.find(item => JSON.stringify(item.name) === layer.id)?.config || {}) } : row),
       saved: { status: saved.status, filePath: saved.filePath, message: saved.overriddenMetadata?.message || null } };
   }, bin);
-  if (!result) throw notInstalled('codex');
-  return result;
 }
 
 /**
@@ -1696,8 +1587,7 @@ export async function readSession(
     return { title: info?.summary || null, messages: messagesOf(records), records };
   }
   if (agent === 'codex') {
-    const read = await withCodex(folderPath, client => threadItems<CodexThread>(client, id));
-    if (!read) throw new PolyError('not-installed', 'Codex\'s CLI was not found. Install it, or set POLY_CODEX_BIN to its path.');
+    const read = await withCodex(client => threadItems<CodexThread>(client, id));
     const records = await codexRecords(read.items, folderPath);
     return { title: read.thread.name || null, messages: messagesOf(records), records };
   }
@@ -1707,26 +1597,6 @@ export async function readSession(
   }
   if (!acp?.bin) throw new PolyError('not-installed', `${agent} was not found. Install it, or set its program in Settings › Agents.`);
   return readAcpSession(agent, acp.bin, acp.args, id, folderPath);
-}
-
-/**
- * Where Claude Code keeps a session's transcript: the project folder named for the folder the session began in, which
- * need not be the chat's folder now (the chat follows its session to another working tree and back, `engine.ts`
- * `follow`), while Claude Code resumes the session from any folder (CLI 2.1.340, run on 2026-12-09). The SDK's reader
- * looks only under
- * the folder it is given and the roots of that repository's worktrees, and gives no message at all for a session it does
- * not find there (`getSessionMessages`: "empty array if session not found"; SDK 0.3.318 `ws`): a session begun in a
- * subfolder of another worktree read 0 messages from the repository's or that worktree's root, and all 5 from its own
- * folder or with no folder. So the file is looked for under the chat's folder first,
- * else among every project folder's transcripts (`claudeFiles`), as the reader does when given no folder (`dir` null).
- */
-async function claudeTranscript(id: string, folderPath: string): Promise<{ file: string | null; dir: string | null }> {
-  const root = path.join(claudeHome(), 'projects');
-  const there = async (file: string | null) => Boolean(file) && (await fs.promises.stat(file!).then(stat => stat.isFile(), () => false));
-  const long = folderPath.replace(/[^a-zA-Z0-9]/g, '-').length > 200;
-  const own = claudeLog(folderPath, id, long ? await fs.promises.readdir(root).catch(() => null) : null);
-  if (await there(own)) return { file: own, dir: folderPath };
-  return { file: (await claudeFiles(root)).files.get(id)?.[0] ?? null, dir: null };
 }
 
 /**
@@ -1756,11 +1626,10 @@ export async function ownRecord(agent: 'claude' | 'codex', id: string, folderPat
   // Capture the thread's rollout file size and mtime after metadata and before items, as with Claude's transcript above.
   let file: string | null = null;
   let stamp: string | null = null;
-  const read = await withCodex(folderPath, client => threadItems<CodexThread>(client, id, async thread => {
+  const read = await withCodex(client => threadItems<CodexThread>(client, id, async thread => {
     stamp = await recordStamp(thread.path ?? null);
     file = stamp ? thread.path ?? null : null;
   }));
-  if (!read) throw new PolyError('not-installed', 'Codex\'s CLI was not found. Install it, or set POLY_CODEX_BIN to its path.');
   const messages = read.items.flatMap(({ item }): { role: 'user' | 'assistant'; text: string; images: number; shell?: true }[] => {
     if (item.type === 'userMessage') {
       const text = (item.content ?? []).filter(input => input?.type === 'text' && typeof input.text === 'string').map(input => input.text as string).join('\n');
@@ -1780,8 +1649,9 @@ export async function ownRecord(agent: 'claude' | 'codex', id: string, folderPat
  */
 async function codexPlugins(folder: string): Promise<Plugin[]> {
   type Summary = { id?: unknown; name?: unknown; installed?: unknown; enabled?: unknown; availability?: unknown };
-  const read = await withCodex(os.homedir(), client => client.request<{ marketplaces?: { plugins?: Summary[] }[] }>('plugin/installed', { cwds: [folder] }));
-  return (read?.marketplaces ?? []).flatMap(marketplace => marketplace?.plugins ?? [])
+  if (!resolveBinary('codex')) return [];
+  const read = await withCodex(client => client.request<{ marketplaces?: { plugins?: Summary[] }[] }>('plugin/installed', { cwds: [folder] }));
+  return (read.marketplaces ?? []).flatMap(marketplace => marketplace?.plugins ?? [])
     .filter(plugin => plugin?.installed === true && plugin.enabled === true && plugin.availability !== 'DISABLED_BY_ADMIN'
       && typeof plugin.id === 'string' && typeof plugin.name === 'string')
     .map(plugin => ({ id: plugin.id as string, name: plugin.name as string }));
@@ -1903,23 +1773,9 @@ async function writeTrust(client: CodexClient, cwd: string): Promise<FolderTrust
   return readTrust(client, cwd);
 }
 
-/** Runs a trust lookup or update through the pooled isolated Codex app-server. */
-async function withTrust(folder: string, call: (client: CodexClient, folder: string) => Promise<FolderTrust>): Promise<FolderTrust> {
-  const answer = await withCodex(os.homedir(), client => call(client, folder));
-  if (answer === null) throw notInstalled('codex');
-  return answer;
-}
-
 /** Codex's `/memories` for `cwd`, read as `CodexMemories` says. */
 async function readMemories(client: CodexClient, cwd: string): Promise<CodexMemories> {
-  let enabled = false;
-  let cursor: string | undefined;
-  do {
-    const page = await client.request<{ data: { name: string; enabled: boolean }[]; nextCursor?: string | null }>('experimentalFeature/list', { limit: 100, ...(cursor ? { cursor } : {}) });
-    const feature = page.data.find(item => item.name === 'memories');
-    if (feature) enabled = feature.enabled === true;
-    cursor = page.nextCursor || undefined;
-  } while (cursor);
+  const enabled = (await client.list<{ name: string; enabled: boolean }>('experimentalFeature/list')).find(item => item.name === 'memories')?.enabled === true;
   const read = await client.request<{ config?: { memories?: { use_memories?: unknown; generate_memories?: unknown } | null } | null }>('config/read', { includeLayers: false, cwd });
   const memories = read.config?.memories ?? {};
   return { enabled, use: memories.use_memories !== false, generate: memories.generate_memories !== false };
@@ -1946,13 +1802,6 @@ async function writeMemories(client: CodexClient, cwd: string, input: CodexMemor
   return { before, after: await readMemories(client, cwd), overridden };
 }
 
-/** A `/memories` call through an app-server of the reading child's own, as trust's (`withTrust`). */
-async function withMemories<T>(call: (client: CodexClient) => Promise<T>): Promise<T> {
-  const answer = await withCodex(os.homedir(), call);
-  if (answer === null) throw notInstalled('codex');
-  return answer;
-}
-
 /** A call's failure as the engine raises it again (`src/engine.ts`, `raised`): its words, and its code where it is Poly's. */
 export type Failure = { message: string; code: ErrorCode | null; status?: number };
 const failure = (error: unknown): { error: Failure } => {
@@ -1964,23 +1813,8 @@ const failure = (error: unknown): { error: Failure } => {
 const CALLS = {
   nativeConfig,
   codexKey,
-  integrations: async (
-    cwd: string,
-    input: IntegrationInput,
-    programs: { codex: string | null; claude: string | null; antigravity?: string | null },
-  ) => {
-    const pooled = <T>(_dir: string, fn: (client: CodexClient) => Promise<T>): Promise<T> => {
-      if (!programs.codex) return Promise.reject(new PolyError('not-installed', 'Codex is not installed.'));
-      return useCodex(programs.codex, fn);
-    };
-    const runner = readIntegration as (
-      cwd: string,
-      input: IntegrationInput,
-      programs: { codex: string | null; claude: string | null; antigravity?: string | null },
-      withCodex?: <T>(dir: string, fn: (client: CodexClient) => Promise<T>) => Promise<T>,
-    ) => Promise<unknown>;
-    return runner(cwd, input, programs, pooled);
-  },
+  integrations: (cwd: string, input: IntegrationInput, programs: IntegrationPrograms) =>
+    readIntegration(cwd, input, programs, call => withCodex(call, programs.codex)),
   forkNative,
   importSources,
   readSession,
@@ -2021,16 +1855,14 @@ const CALLS = {
   // Codex plugins listed by `@` for a chat's folder.
   plugins: codexPlugins,
   // Reads or grants Codex folder trust on the user's click.
-  trust: (folder: string) => withTrust(folder, readTrust),
-  trustFolder: (folder: string) => withTrust(folder, writeTrust),
+  trust: (folder: string) => withCodex(client => readTrust(client, folder)),
+  trustFolder: (folder: string) => withCodex(client => writeTrust(client, folder)),
   // Codex's `/memories` for a chat's folder: read; and a choice made in it.
-  memories: (folder: string) => withMemories(client => readMemories(client, folder)),
-  memoriesWrite: (folder: string, input: CodexMemoriesInput) => withMemories(client => writeMemories(client, folder, input)),
+  memories: (folder: string) => withCodex(client => readMemories(client, folder)),
+  memoriesWrite: (folder: string, input: CodexMemoriesInput) => withCodex(client => writeMemories(client, folder, input)),
   // A thread's memory mode where no Codex of Poly's holds it, as Codex's screen sets it (`thread/memoryMode/set`).
-  memoryMode: (threadId: string, mode: 'enabled' | 'disabled') => withMemories(client => client.request('thread/memoryMode/set', { threadId, mode })),
+  memoryMode: (threadId: string, mode: 'enabled' | 'disabled') => withCodex(client => client.request('thread/memoryMode/set', { threadId, mode })),
 };
-import { subagentTranscript } from './final-conversation/claude-subagent.ts';
-import { readIntegration } from './final-machines/integrations.ts';
 export type Calls = typeof CALLS;
 
 type ReaderMessage = { id: number; call: keyof Calls; args: unknown[] } | { shutdown: true };

@@ -37,7 +37,7 @@ const DEFAULT_CLEANUP_MODELS: Record<SpeechCleanupCloudProvider, string> = {
   groq: 'llama-3.1-8b-instant',
   openai: 'gpt-4.1-nano',
   gemini: 'gemini-2.5-flash-lite',
-  anthropic: 'claude-haiku-4-5-20251001',
+  anthropic: 'claude-haiku-5-5',
   openrouter: 'google/gemini-2.5-flash-lite',
   custom: '',
 };
@@ -178,9 +178,40 @@ async function readErrorBody(response: Response, apiKey?: string | null): Promis
   }
 }
 
-function combinedSignal(signal?: AbortSignal, timeoutMs = STT_TIMEOUT_MS): AbortSignal {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+interface Ask { what: string; url: string; key: string | null; headers?: Record<string, string>; signal: AbortSignal }
+
+/** A POST to a provider; its refusal is thrown as `what`, the status and its own words, the key never among them. */
+async function ask({ what, url, key, headers, signal }: Ask, body: BodyInit): Promise<Response> {
+  const response = await fetch(url, { method: 'POST', headers, body, redirect: 'error', signal });
+  if (!response.ok) throw new Error(`${what} failed (${response.status}): ${await readErrorBody(response, key)}`);
+  return response;
+}
+
+async function askJson<T>(to: Ask, body: unknown): Promise<T> {
+  return (await ask({ ...to, headers: { 'Content-Type': 'application/json', ...to.headers } }, JSON.stringify(body))).json() as Promise<T>;
+}
+
+/** An answer that ran out of room is no answer: its missing end would go unseen. */
+const cutOff = (what: string) => new PolyError('unavailable', `${what} was cut off before its end.`);
+
+/** Gemini's `generateContent`: the text of its first candidate. */
+async function askGemini(to: Omit<Ask, 'url'>, model: string, body: unknown): Promise<string> {
+  const data = await askJson<{ candidates?: Array<{ finishReason?: string; content?: { parts?: Array<{ text?: string }> } }> }>({
+    ...to,
+    url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+    headers: { 'x-goog-api-key': to.key! },
+  }, body);
+  if (data.candidates?.[0]?.finishReason === 'MAX_TOKENS') throw cutOff(to.what);
+  return (data.candidates?.[0]?.content?.parts ?? []).map(part => part.text ?? '').join('').trim();
+}
+
+/** An OpenAI-compatible chat completion: the text of its first choice. */
+async function askChat(to: Ask, body: unknown): Promise<string> {
+  const data = await askJson<{ choices?: Array<{ finish_reason?: string; message?: { content?: string } }> }>({
+    ...to, headers: to.key ? { Authorization: `Bearer ${to.key}` } : {},
+  }, body);
+  if (data.choices?.[0]?.finish_reason === 'length') throw cutOff(to.what);
+  return (data.choices?.[0]?.message?.content ?? '').trim();
 }
 
 function buildVocabularyPrompt(terms: string[], removeFillers: boolean): string {
@@ -205,7 +236,6 @@ export interface CloudSttInput {
   language: string;
   vocabulary: string[];
   removeFillers: boolean;
-  signal?: AbortSignal;
 }
 
 async function transcribeOpenAiMultipart(
@@ -213,29 +243,19 @@ async function transcribeOpenAiMultipart(
   model: string,
   apiKey: string | null,
   input: CloudSttInput,
+  signal: AbortSignal,
 ): Promise<string> {
   const form = new FormData();
-  const wavCopy = new Uint8Array(input.wav.byteLength);
-  wavCopy.set(input.wav);
-  form.append('file', new Blob([wavCopy], { type: 'audio/wav' }), 'dictation.wav');
+  form.append('file', new Blob([new Uint8Array(input.wav)], { type: 'audio/wav' }), 'dictation.wav');
   if (model) form.append('model', model);
   if (input.language.trim()) form.append('language', input.language.trim().split(/[-_]/)[0]);
   const prompt = buildVocabularyPrompt(input.vocabulary, input.removeFillers);
   if (prompt) form.append('prompt', prompt);
 
-  const headers: Record<string, string> = {};
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: form,
-    redirect: 'error',
-    signal: combinedSignal(input.signal),
-  });
-  if (!response.ok) {
-    throw new Error(`${input.provider} transcription failed (${response.status}): ${await readErrorBody(response, apiKey)}`);
-  }
+  const response = await ask({
+    what: `${input.provider} transcription`, url: endpoint, key: apiKey,
+    headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {}, signal,
+  }, form);
   const contentType = response.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
     const data = (await response.json()) as { text?: unknown };
@@ -247,23 +267,24 @@ async function transcribeOpenAiMultipart(
 export async function transcribeCloud(input: CloudSttInput): Promise<string> {
   const model = input.model.trim() || DEFAULT_STT_MODELS[input.provider];
   const key = input.apiKey?.trim() || null;
+  const signal = AbortSignal.timeout(STT_TIMEOUT_MS);
 
   if (input.provider !== 'custom' && !key) {
     throw new PolyError('unavailable', `Add an API key for ${input.provider} in Settings › Voice.`);
   }
 
   if (input.provider === 'openai') {
-    return transcribeOpenAiMultipart('https://api.openai.com/v1/audio/transcriptions', model, key, input);
+    return transcribeOpenAiMultipart('https://api.openai.com/v1/audio/transcriptions', model, key, input, signal);
   }
   if (input.provider === 'groq') {
-    return transcribeOpenAiMultipart('https://api.groq.com/openai/v1/audio/transcriptions', model, key, input);
+    return transcribeOpenAiMultipart('https://api.groq.com/openai/v1/audio/transcriptions', model, key, input, signal);
   }
   if (input.provider === 'aqua') {
-    return transcribeOpenAiMultipart('https://api.aquavoice.com/v1/audio/transcriptions', model, key, input);
+    return transcribeOpenAiMultipart('https://api.aquavoice.com/v1/audio/transcriptions', model, key, input, signal);
   }
   if (input.provider === 'custom') {
     const endpoint = joinEndpoint(input.baseUrl, '/audio/transcriptions');
-    return transcribeOpenAiMultipart(endpoint, model, key, input);
+    return transcribeOpenAiMultipart(endpoint, model, key, input, signal);
   }
 
   if (input.provider === 'deepgram') {
@@ -281,21 +302,10 @@ export async function transcribeCloud(input: CloudSttInput): Promise<string> {
     for (const term of input.vocabulary.slice(0, 40)) {
       if (term.trim()) params.append('keyterm', term.trim());
     }
-    const wavCopy = new Uint8Array(input.wav.byteLength);
-    wavCopy.set(input.wav);
-    const response = await fetch(`https://api.deepgram.com/v1/listen?${params.toString()}`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Token ${key}`,
-        'Content-Type': 'audio/wav',
-      },
-      body: wavCopy,
-      redirect: 'error',
-      signal: combinedSignal(input.signal),
-    });
-    if (!response.ok) {
-      throw new Error(`Deepgram transcription failed (${response.status}): ${await readErrorBody(response, key)}`);
-    }
+    const response = await ask({
+      what: 'Deepgram transcription', url: `https://api.deepgram.com/v1/listen?${params.toString()}`, key,
+      headers: { Authorization: `Token ${key}`, 'Content-Type': 'audio/wav' }, signal,
+    }, new Uint8Array(input.wav));
     const data = (await response.json()) as {
       results?: { channels?: Array<{ alternatives?: Array<{ transcript?: string }> }> };
     };
@@ -310,33 +320,15 @@ export async function transcribeCloud(input: CloudSttInput): Promise<string> {
       input.vocabulary.length ? `Domain vocabulary: ${input.vocabulary.slice(0, 40).join(', ')}.` : '',
     ].filter(Boolean).join(' ');
 
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': key!,
-      },
-      body: JSON.stringify({
-        contents: [{
-          parts: [
-            { text: prompt },
-            { inline_data: { mime_type: 'audio/wav', data: input.wav.toString('base64') } },
-          ],
-        }],
-        generationConfig: { temperature: 0 },
-      }),
-      redirect: 'error',
-      signal: combinedSignal(input.signal),
+    return askGemini({ what: 'Gemini transcription', key, signal }, model, {
+      contents: [{
+        parts: [
+          { text: prompt },
+          { inline_data: { mime_type: 'audio/wav', data: input.wav.toString('base64') } },
+        ],
+      }],
+      generationConfig: { temperature: 0 },
     });
-    if (!response.ok) {
-      throw new Error(`Gemini transcription failed (${response.status}): ${await readErrorBody(response, key)}`);
-    }
-    const data = (await response.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    const parts = data.candidates?.[0]?.content?.parts ?? [];
-    return parts.map(part => part.text ?? '').join('').trim();
   }
 
   if (input.provider === 'openrouter') {
@@ -350,32 +342,18 @@ export async function transcribeCloud(input: CloudSttInput): Promise<string> {
       input.vocabulary.length ? `Domain vocabulary: ${input.vocabulary.slice(0, 40).join(', ')}.` : '',
     ].filter(Boolean).join(' ');
 
-    const response = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${key}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model,
-        temperature: 0,
-        provider: { zdr: true },
-        messages: [{
-          role: 'user',
-          content: [
-            { type: 'text', text: prompt },
-            { type: 'input_audio', input_audio: { data: input.wav.toString('base64'), format: 'wav' } },
-          ],
-        }],
-      }),
-      redirect: 'error',
-      signal: combinedSignal(input.signal),
+    return askChat({ what: 'OpenRouter transcription', url: 'https://openrouter.ai/api/v1/chat/completions', key, signal }, {
+      model,
+      temperature: 0,
+      provider: { zdr: true },
+      messages: [{
+        role: 'user',
+        content: [
+          { type: 'text', text: prompt },
+          { type: 'input_audio', input_audio: { data: input.wav.toString('base64'), format: 'wav' } },
+        ],
+      }],
     });
-    if (!response.ok) {
-      throw new Error(`OpenRouter transcription failed (${response.status}): ${await readErrorBody(response, key)}`);
-    }
-    const data = (await response.json()) as { choices?: Array<{ message?: { content?: string } }> };
-    return (data.choices?.[0]?.message?.content ?? '').trim();
   }
 
   throw new PolyError('invalid', `Unsupported cloud STT provider: ${String(input.provider)}`);
@@ -403,57 +381,30 @@ export async function cleanupCloudLlm(input: CloudCleanupInput): Promise<string>
     throw new PolyError('invalid', 'Enter a model name for your custom cleanup endpoint.');
   }
 
-  const signal = combinedSignal(input.signal, input.timeoutMs);
+  const timeout = AbortSignal.timeout(input.timeoutMs);
+  const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
 
   if (input.provider === 'gemini') {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': key!,
-      },
-      body: JSON.stringify({
-        system_instruction: { parts: [{ text: input.systemPrompt }] },
-        contents: [{ role: 'user', parts: [{ text: input.userPrompt }] }],
-        generationConfig: { temperature: 0 },
-      }),
-      redirect: 'error',
-      signal,
+    return askGemini({ what: 'Gemini cleanup', key, signal }, model, {
+      system_instruction: { parts: [{ text: input.systemPrompt }] },
+      contents: [{ role: 'user', parts: [{ text: input.userPrompt }] }],
+      generationConfig: { temperature: 0 },
     });
-    if (!response.ok) {
-      throw new Error(`Gemini cleanup failed (${response.status}): ${await readErrorBody(response, key)}`);
-    }
-    const data = (await response.json()) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-    };
-    return (data.candidates?.[0]?.content?.parts ?? []).map(part => part.text ?? '').join('').trim();
   }
 
   if (input.provider === 'anthropic') {
-    const response = await fetch('https://api.anthropic.com/v1/messages', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-api-key': key!,
-        'anthropic-version': '2023-06-01',
-      },
-      body: JSON.stringify({
-        model,
-        max_tokens: 2048,
-        temperature: 0,
-        system: input.systemPrompt,
-        messages: [{ role: 'user', content: input.userPrompt }],
-      }),
-      redirect: 'error',
-      signal,
+    const data = await askJson<{ stop_reason?: string; content?: Array<{ type?: string; text?: string }> }>({
+      what: 'Anthropic cleanup', url: 'https://api.anthropic.com/v1/messages', key,
+      headers: { 'x-api-key': key!, 'anthropic-version': '2023-06-01' }, signal,
+    }, {
+      model,
+      max_tokens: 16_000,
+      // Claude's newer models refuse `temperature`; Haiku 5.5 thinks unless told to spend little (its migration guide).
+      ...(model === DEFAULT_CLEANUP_MODELS.anthropic ? { output_config: { effort: 'low' } } : {}),
+      system: input.systemPrompt,
+      messages: [{ role: 'user', content: input.userPrompt }],
     });
-    if (!response.ok) {
-      throw new Error(`Anthropic cleanup failed (${response.status}): ${await readErrorBody(response, key)}`);
-    }
-    const data = (await response.json()) as {
-      content?: Array<{ type?: string; text?: string }>;
-    };
+    if (data.stop_reason === 'max_tokens') throw cutOff('Anthropic cleanup');
     return (data.content ?? []).filter(item => item.type === 'text').map(item => item.text ?? '').join('').trim();
   }
 
@@ -466,33 +417,13 @@ export async function cleanupCloudLlm(input: CloudCleanupInput): Promise<string>
         ? 'https://openrouter.ai/api/v1/chat/completions'
         : joinEndpoint(input.baseUrl, '/chat/completions');
 
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-  if (key) headers.Authorization = `Bearer ${key}`;
-
-  const payload: Record<string, unknown> = {
+  return askChat({ what: `${input.provider} cleanup`, url: endpoint, key, signal }, {
     model,
     temperature: 0,
     messages: [
       { role: 'system', content: input.systemPrompt },
       { role: 'user', content: input.userPrompt },
     ],
-  };
-  if (input.provider === 'openrouter') {
-    payload.provider = { zdr: true };
-  }
-
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-    redirect: 'error',
-    signal,
+    ...(input.provider === 'openrouter' ? { provider: { zdr: true } } : {}),
   });
-  if (!response.ok) {
-    throw new Error(`${input.provider} cleanup failed (${response.status}): ${await readErrorBody(response, key)}`);
-  }
-  const data = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
-  };
-  return (data.choices?.[0]?.message?.content ?? '').trim();
 }

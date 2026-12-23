@@ -15,7 +15,6 @@ import { execFile } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveBinary, withBinaryPath } from '../binaries.ts';
-import { CodexClient } from '../codex.ts';
 import {
   PolyError,
   type CuaCodexPolicy,
@@ -29,17 +28,21 @@ import type { AcpMcpServer } from '../worker-types.ts';
 import { acpMcpAgents, setAcpMcp } from './acp-mcp.ts';
 import { callCuaSocket, CUA_HELPER_APP, CuaSocketError, cuaSocketPaths } from './cua-mcp.ts';
 import { NOCA_CONTROLLER_ENV } from './noca-mcp.ts';
-import type { CodexRunner, IntegrationInput, IntegrationPrograms } from './integrations.ts';
+import type { IntegrationInput, IntegrationPrograms } from './integrations.ts';
 import {
   antigravityMcp,
   claudeMcp,
+  codexServerOn,
   mcp,
+  object,
   readAntigravityMcpServers,
   readClaudeMcpServers,
   readConfig,
-  runWithCodex,
+  safeDir,
+  serverOn,
   userLayer,
   writeConfig,
+  type CodexRunner,
   type NativeConfig,
 } from './mcp.ts';
 import { parse as parseToml } from 'smol-toml';
@@ -94,15 +97,6 @@ function mcpNode(): string {
   return exec;
 }
 const MCP_NODE = mcpNode();
-const object = (value: unknown): Record<string, unknown> =>
-  value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-const safeDir = (cwd: string): string => {
-  try {
-    return fs.statSync(cwd).isDirectory() ? cwd : os.homedir();
-  } catch {
-    return os.homedir();
-  }
-};
 
 export type ExtendedCuaPresetId = CuaPresetId | 'poly-cua';
 export interface CuaPermissions {
@@ -129,8 +123,6 @@ export interface PolyCuaReading {
 export interface ExtendedCuaState extends Omit<CuaState, 'presets'> {
   permissions: CuaPermissions;
   presets: ExtendedCuaPresetStatus[];
-  /** The ACP agents with `poly-cua` switched on, given it in their sessions' `mcpServers` (`acp-mcp.ts`); one absent is off. */
-  acpAgents: string[];
 }
 
 export interface CuaHostStatus {
@@ -185,10 +177,6 @@ export const EMPTY_CUA_FRAME: CuaHostFrame = {
 };
 
 export const VALID_CUA_ACTIONS = new Set<CuaControlAction>(['pause', 'resume', 'takeover', 'kill', 'open-permissions']);
-export const CUA_PRIVACY_URLS: Record<'accessibility' | 'screenRecording', string> = {
-  accessibility: 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility',
-  screenRecording: 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture',
-};
 
 export function normalizeHostStatus(raw: Record<string, unknown> | null): CuaHostStatus | null {
   if (!raw) return null;
@@ -341,9 +329,6 @@ const CONTROL_TIMEOUT_MS = 1_500;
  * `open-permissions` returns `null` when the host is offline (System Settings is then opened directly).
  */
 export async function cuaHostControl(action: CuaControlAction, opts: CuaControlOptions = {}): Promise<CuaHostStatus | null> {
-  if (!['pause', 'resume', 'takeover', 'kill', 'open-permissions'].includes(action)) {
-    throw new PolyError('invalid', 'Choose pause, resume, takeover, kill, or open-permissions.');
-  }
   if (action === 'open-permissions') {
     const kind = opts.kind === 'screenRecording' ? 'screenRecording' : 'accessibility';
     const opened = await queryCuaHost<Record<string, unknown>>('openPermissions', { kind }, 1_500);
@@ -428,9 +413,7 @@ export function cuaServer(): AcpMcpServer {
 interface McpPresetSpec {
   id: 'poly-cua' | 'noca-controllers' | 'lightpanda' | 'chrome-devtools' | 'playwright-mcp' | 'peekaboo';
   name: string;
-  target: 'browser' | 'desktop';
   description: string;
-  tokenNote: string;
   serverName: string;
   /** `env_vars`: what Codex passes on to the server from its own environment (its default passes few); the others pass all. */
   mcpConfig: { command: string; args: string[]; env_vars?: string[] };
@@ -440,37 +423,29 @@ const MCP_PRESETS: Record<McpPresetSpec['id'], McpPresetSpec> = {
   'poly-cua': {
     id: 'poly-cua',
     name: 'Poly Native macOS CUA',
-    target: 'desktop',
     description: 'Desktop apps in the background, through Poly’s helper PolyCUA; Esc stops it',
-    tokenNote: 'Background input · zero TCP ports · stdio MCP',
     serverName: 'poly-cua',
     mcpConfig: POLY_CUA_MCP,
   },
   'noca-controllers': {
     id: 'noca-controllers',
     name: 'NOCA Controllers MCP',
-    target: 'desktop',
     description: 'Cross-OS desktop, browser, and terminal CUA over standalone NOCA HTTPS controllers (ports 8000–8002, no Docker required).',
-    tokenNote: 'stdio MCP · Linux/Windows/macOS & remote targets · requires NOCA_SERVICE_AUTH_TOKEN_FILE',
     serverName: 'noca-controllers',
     mcpConfig: { command: MCP_NODE, args: [NOCA_MCP_SCRIPT], env_vars: [...NOCA_CONTROLLER_ENV] },
   },
   lightpanda: {
     id: 'lightpanda',
     name: 'Lightpanda MCP',
-    target: 'browser',
     description: 'Fast Zig headless browser over stdio MCP (lightpanda mcp), low RAM with no Chrome overhead.',
-    tokenNote: 'stdio MCP · fast headless · brew install lightpanda-io/browser/lightpanda',
     serverName: 'lightpanda',
     mcpConfig: { command: 'lightpanda', args: ['mcp'] },
   },
   'chrome-devtools': {
     id: 'chrome-devtools',
     name: 'Chrome DevTools (Live Chrome)',
-    target: 'browser',
     description:
       'Connects to your live authenticated Google Chrome (144+) over stdio MCP via --autoConnect for logins, console, and network traces.',
-    tokenNote: '~17k upfront MCP schema tokens · opt-in',
     serverName: 'chrome-devtools',
     mcpConfig: { command: 'npx', args: ['-y', 'chrome-devtools-mcp@latest', '--autoConnect'] },
   },
@@ -479,18 +454,14 @@ const MCP_PRESETS: Record<McpPresetSpec['id'], McpPresetSpec> = {
   'playwright-mcp': {
     id: 'playwright-mcp',
     name: 'Playwright MCP (Headless)',
-    target: 'browser',
     description: 'Headless Chrome for each chat, its own clean profile, over stdio MCP; no sign-ins kept.',
-    tokenNote: 'stdio MCP · opt-in · needs Google Chrome',
     serverName: 'playwright',
     mcpConfig: { command: 'npx', args: ['-y', '@playwright/mcp@latest', '--headless', '--isolated'] },
   },
   peekaboo: {
     id: 'peekaboo',
     name: 'Peekaboo (macOS Desktop)',
-    target: 'desktop',
     description: 'Swift ScreenCaptureKit + AXUIElement macOS desktop automation over stdio MCP.',
-    tokenNote: 'stdio MCP · requires macOS Accessibility & Screen Recording',
     serverName: 'peekaboo',
     mcpConfig: { command: 'npx', args: ['-y', '@steipete/peekaboo-mcp'] },
   },
@@ -508,8 +479,9 @@ function nocaSkillInstalled(agent: 'claude' | 'codex'): boolean {
   }
 }
 
-/** Detects Google Chrome/Chromium and parses version (>= 144 supports native `--autoConnect`). */
+/** Google Chrome or Chromium and its version, by the program itself on Linux and the app's `Info.plist` on a Mac (>= 144 supports `--autoConnect`). */
 async function detectChrome(): Promise<CuaPrerequisites['chrome']> {
+  const found = (version: string | null) => ({ installed: true, version, autoConnect: Number.parseInt(version ?? '', 10) >= 144 });
   if (process.platform === 'linux') {
     const bin =
       resolveBinary('google-chrome')
@@ -517,50 +489,15 @@ async function detectChrome(): Promise<CuaPrerequisites['chrome']> {
       || resolveBinary('chromium')
       || resolveBinary('chromium-browser');
     if (!bin) return { installed: false, version: null, autoConnect: false };
-    let version: string | null = null;
-    try {
-      const { stdout } = await execFileAsync(bin, ['--version'], { timeout: 2000 });
-      const match = /\b(\d+\.\d+(?:\.\d+)*)\b/.exec(stdout);
-      if (match?.[1]) version = match[1];
-    } catch {
-      /* Chrome/Chromium binary exists, version unavailable. */
-    }
-    const major = version ? Number.parseInt(version.split('.')[0] ?? '', 10) : Number.NaN;
-    return { installed: true, version, autoConnect: Number.isFinite(major) && major >= 144 };
+    const said = await execFileAsync(bin, ['--version'], { timeout: 2000 }).catch(() => null);
+    return found(/\b\d+\.\d+(?:\.\d+)*\b/.exec(said?.stdout ?? '')?.[0] ?? null);
   }
   if (process.platform !== 'darwin') return { installed: false, version: null, autoConnect: false };
-  const candidates = [
-    '/Applications/Google Chrome.app/Contents/Info.plist',
-    path.join(os.homedir(), 'Applications', 'Google Chrome.app', 'Contents', 'Info.plist'),
-  ];
-  const plist = candidates.find(file => {
-    try {
-      return fs.statSync(file).isFile();
-    } catch {
-      return false;
-    }
-  });
+  const plist = ['/Applications', path.join(os.homedir(), 'Applications')]
+    .map(folder => path.join(folder, 'Google Chrome.app', 'Contents', 'Info.plist')).find(file => fs.existsSync(file));
   if (!plist) return { installed: false, version: null, autoConnect: false };
-  let version: string | null = null;
-  try {
-    const text = fs.readFileSync(plist, 'utf8');
-    const match = /<key>CFBundleShortVersionString<\/key>\s*<string>([^<]+)<\/string>/.exec(text);
-    if (match?.[1]?.trim()) version = match[1].trim();
-  } catch {
-    /* Fall back to PlistBuddy if unreadable as UTF-8. */
-  }
-  if (!version) {
-    try {
-      const { stdout } = await execFileAsync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', plist], {
-        timeout: 3000,
-      });
-      if (stdout.trim()) version = stdout.trim();
-    } catch {
-      /* Chrome is installed, version unavailable. */
-    }
-  }
-  const major = version ? Number.parseInt(version.split('.')[0] ?? '', 10) : Number.NaN;
-  return { installed: true, version, autoConnect: Number.isFinite(major) && major >= 144 };
+  const read = await execFileAsync('/usr/libexec/PlistBuddy', ['-c', 'Print :CFBundleShortVersionString', plist], { timeout: 3000 }).catch(() => null);
+  return found(read?.stdout.trim() || null);
 }
 
 /** Pure local check (no network probe) for whether standalone NOCA controller credentials or binaries are present. */
@@ -581,9 +518,8 @@ function detectNocaControllers(): boolean {
 }
 
 async function detectPrerequisites(): Promise<CuaPrerequisites> {
-  const chrome = await detectChrome();
   return {
-    chrome,
+    chrome: await detectChrome(),
     noca: Boolean(resolveBinary('noca')),
     nocaControllers: detectNocaControllers(),
     lightpanda: Boolean(resolveBinary('lightpanda')),
@@ -607,64 +543,34 @@ function launchesNode(name: OwnServer, cfg: Record<string, unknown>): boolean {
 }
 /** A server of a CLI's list that is the named one, on, and still run by Node. */
 const onThroughNode = (name: OwnServer, server: { name: string; enabled?: boolean | null; config: Record<string, unknown> }): boolean =>
-  server.name === name && server.enabled !== false && launchesNode(name, server.config);
+  serverOn([server], name) && launchesNode(name, server.config);
 /** The same for Codex's effective `mcp_servers` table. */
 const codexOnThroughNode = (name: OwnServer, servers: Record<string, unknown> | null): boolean =>
-  Boolean(servers && Object.hasOwn(servers, name) && object(servers[name]).enabled !== false && launchesNode(name, object(servers[name])));
+  codexServerOn(servers, name) && launchesNode(name, object(servers![name]));
 
 /**
- * Codex's own effective state of these features, as `codex features list` shows it: its app-server's
- * `experimentalFeature/list`, whose `enabled` includes each feature's default, where `config/read` holds only the keys a
- * config sets. It follows a `config/batchWrite` on the same app-server (measured on Codex 0.173 with a scratch
- * `CODEX_HOME`). Paged as `src/importer.ts` pages it.
+ * Codex's configuration for `cwd` and its own effective state of its two computer-use features, as `codex features list`
+ * shows it: its app-server's `experimentalFeature/list`, whose `enabled` includes each feature's default, where
+ * `config/read` holds only the keys a config sets. It follows a `config/batchWrite` on the same app-server (measured on
+ * Codex 0.173 with a scratch `CODEX_HOME`).
  */
-async function codexFeatureStates(client: CodexClient, names: readonly string[]): Promise<Map<string, boolean>> {
-  const states = new Map<string, boolean>();
-  let cursor: string | undefined;
-  do {
-    const page = await client.request<{ data: { name: string; enabled: boolean }[]; nextCursor?: string | null }>(
-      'experimentalFeature/list',
-      { limit: 100, ...(cursor ? { cursor } : {}) },
-    );
-    for (const feature of page.data) if (names.includes(feature.name)) states.set(feature.name, feature.enabled === true);
-    cursor = page.nextCursor || undefined;
-  } while (cursor);
-  return states;
-}
-
-export async function readCodexState(
-  bin: string | null,
-  cwd: string,
-  withCodex: CodexRunner | undefined,
-): Promise<{ policy: CuaCodexPolicy; config: NativeConfig | null }> {
-  if (!bin) return { policy: { browserUse: null, computerUse: null, available: false }, config: null };
+export async function readCodexState(cwd: string, withCodex: CodexRunner): Promise<{ policy: CuaCodexPolicy; config: NativeConfig | null }> {
   try {
-    const { config, features } = await runWithCodex(bin, cwd, withCodex, async client => ({
-      config: await readConfig(client, cwd),
-      features: await codexFeatureStates(client, ['browser_use', 'computer_use']),
-    }));
-    return {
-      config,
-      policy: {
-        browserUse: features.get('browser_use') ?? null,
-        computerUse: features.get('computer_use') ?? null,
-        available: true,
-      },
-    };
+    return await withCodex(async client => {
+      const config = await readConfig(client, cwd);
+      const features = await client.list<{ name: string; enabled: boolean }>('experimentalFeature/list');
+      const on = (name: string) => { const feature = features.find(item => item.name === name); return feature ? feature.enabled === true : null; };
+      return { config, policy: { browserUse: on('browser_use'), computerUse: on('computer_use'), available: true } };
+    });
   } catch {
     return { policy: { browserUse: null, computerUse: null, available: false }, config: null };
   }
 }
 
-async function listCua(
-  cwd: string,
-  programs: IntegrationPrograms,
-  withCodex?: CodexRunner,
-): Promise<ExtendedCuaState> {
-  const safeCwd = safeDir(cwd);
+async function listCua(safeCwd: string, programs: IntegrationPrograms, withCodex: CodexRunner): Promise<ExtendedCuaState> {
   const [prerequisites, codexState, hostPermissions] = await Promise.all([
     detectPrerequisites(),
-    readCodexState(programs.codex, safeCwd, withCodex),
+    readCodexState(safeCwd, withCodex),
     queryCuaHost<{ accessibility?: boolean; screenRecording?: boolean }>('permissions', {}, 500),
   ]);
   const permissions: CuaPermissions = {
@@ -681,26 +587,22 @@ async function listCua(
     && (!programs.codex || codexServers !== null);
 
   const mcpAgents = (serverName: string): CuaPresetStatus['agents'] => ({
-    claude: claudeServers === null ? null : claudeServers.some(server => server.name === serverName && server.enabled !== false),
-    codex: codexServers === null ? null : Object.hasOwn(codexServers, serverName) && object(codexServers[serverName]).enabled !== false,
-    antigravity:
-      antigravityServers === null
-        ? null
-        : antigravityServers.some(server => server.name === serverName && server.enabled !== false),
+    claude: claudeServers && serverOn(claudeServers, serverName),
+    codex: codexServers && codexServerOn(codexServers, serverName),
+    antigravity: antigravityServers && serverOn(antigravityServers, serverName),
   });
-  const polyServer = MCP_PRESETS['poly-cua'].serverName;
-  const polyCuaAgents = mcpAgents(polyServer);
+  const onForAny = (agents: CuaPresetStatus['agents']) => Object.values(agents).some(value => value === true);
+  /** An MCP preset's row: what it is, and the agents it is on for. */
+  const row = (id: McpPresetSpec['id'], more: Pick<ExtendedCuaPresetStatus, 'ready'> & Partial<ExtendedCuaPresetStatus>): ExtendedCuaPresetStatus => {
+    const { mcpConfig: _config, ...spec } = MCP_PRESETS[id];
+    const agents = mcpAgents(spec.serverName);
+    return { ...spec, kind: 'mcp', installed: onForAny(agents), installCommand: null, agents, ...more };
+  };
   const nocaAgents: CuaPresetStatus['agents'] = {
     claude: programs.claude ? nocaSkillInstalled('claude') : null,
     codex: programs.codex ? nocaSkillInstalled('codex') : null,
     antigravity: null,
   };
-  const nocaControllersAgents = mcpAgents(MCP_PRESETS['noca-controllers'].serverName);
-  const lightpandaAgents = mcpAgents(MCP_PRESETS.lightpanda.serverName);
-  const chromeAgents = mcpAgents(MCP_PRESETS['chrome-devtools'].serverName);
-  const playwrightAgents = mcpAgents(MCP_PRESETS['playwright-mcp'].serverName);
-  const peekabooAgents = mcpAgents(MCP_PRESETS.peekaboo.serverName);
-
   // In the Mac app, each CLI whose settings still run computer use's or Message other chats' server through Node, and
   // which of the two, for Settings' one switch to PolyCUA's binary (`upgrade-poly-cua`).
   const legacyAgents: ('claude' | 'codex' | 'antigravity')[] = [];
@@ -718,137 +620,56 @@ async function listCua(
   }
 
   const presets: ExtendedCuaPresetStatus[] = [
-    {
-      id: 'poly-cua',
-      name: MCP_PRESETS['poly-cua'].name,
-      target: MCP_PRESETS['poly-cua'].target,
-      kind: 'mcp',
+    row('poly-cua', {
       platforms: ['darwin'],
-      description: MCP_PRESETS['poly-cua'].description,
-      tokenNote: MCP_PRESETS['poly-cua'].tokenNote,
-      recommended: process.platform === 'darwin',
       ready: process.platform === 'darwin' && fs.existsSync(POLY_CUA_MCP.command === MCP_NODE ? CUA_MCP_SCRIPT : POLY_CUA_MCP.command),
       // On for an ACP agent too (`acp-mcp.json`), so the helper starts and stays for it alone (`cua-stream.ts` `follow`).
-      installed: Object.values(polyCuaAgents).some(value => value === true) || acpMcpAgents('cua').length > 0,
-      installCommand: null,
-      serverName: polyServer,
-      agents: polyCuaAgents,
+      installed: onForAny(mcpAgents(MCP_PRESETS['poly-cua'].serverName)) || acpMcpAgents('cua').length > 0,
       allRead,
       ...(legacyAgents.length ? { legacyAgents, legacyServers: OWN_SERVERS.filter(name => legacyServers.has(name)), legacyByAgent } : {}),
-    },
+    }),
     {
       id: 'noca',
       name: 'NOCA (VM & Multi-OS CUA)',
-      target: 'desktop',
       kind: 'cli',
       skillAgents: true,
       description: 'NVIDIA Open Computer Agent CLI for isolated VMs and multi-OS desktop, browser, and terminal workflows.',
-      tokenNote: 'CLI + native agent skill · 0 upfront MCP schema tokens · macOS & Linux',
-      recommended: process.platform === 'linux',
       ready: prerequisites.noca,
-      installed: Object.values(nocaAgents).some(value => value === true),
-      installCommand: process.platform === 'win32' ? null : NOCA_INSTALL_COMMAND,
+      installed: onForAny(nocaAgents),
+      installCommand: NOCA_INSTALL_COMMAND,
       serverName: null,
       agents: nocaAgents,
     },
-    {
-      id: 'noca-controllers',
-      name: MCP_PRESETS['noca-controllers'].name,
-      target: MCP_PRESETS['noca-controllers'].target,
-      kind: 'mcp',
-      description: MCP_PRESETS['noca-controllers'].description,
-      tokenNote: MCP_PRESETS['noca-controllers'].tokenNote,
-      recommended: process.platform === 'linux' || process.platform === 'win32',
-      ready: fs.existsSync(NOCA_MCP_SCRIPT),
-      installed: Object.values(nocaControllersAgents).some(value => value === true),
-      installCommand: null,
-      serverName: MCP_PRESETS['noca-controllers'].serverName,
-      agents: nocaControllersAgents,
-    },
-    {
-      id: 'lightpanda',
-      name: MCP_PRESETS.lightpanda.name,
-      target: MCP_PRESETS.lightpanda.target,
-      kind: 'mcp',
-      description: MCP_PRESETS.lightpanda.description,
-      tokenNote: MCP_PRESETS.lightpanda.tokenNote,
-      recommended: true,
-      ready: prerequisites.lightpanda,
-      installed: Object.values(lightpandaAgents).some(value => value === true),
-      installCommand: 'brew install lightpanda-io/browser/lightpanda',
-      serverName: MCP_PRESETS.lightpanda.serverName,
-      agents: lightpandaAgents,
-    },
+    row('noca-controllers', { ready: fs.existsSync(NOCA_MCP_SCRIPT) }),
+    row('lightpanda', { ready: prerequisites.lightpanda, installCommand: 'brew install lightpanda-io/browser/lightpanda' }),
     {
       id: 'agent-browser',
       name: 'agent-browser',
-      target: 'browser',
       kind: 'cli',
       description: 'Fast Rust browser CLI with persistent Unix-socket daemon and compact interactive accessibility refs.',
-      tokenNote: '0 upfront schema tokens · ~7k tokens / 10 steps',
-      recommended: true,
       ready: prerequisites.agentBrowser,
       installed: prerequisites.agentBrowser,
       installCommand: 'npm i -g agent-browser',
       serverName: null,
       agents: { claude: null, codex: null, antigravity: null },
     },
-    {
-      id: 'chrome-devtools',
-      name: MCP_PRESETS['chrome-devtools'].name,
-      target: MCP_PRESETS['chrome-devtools'].target,
-      kind: 'mcp',
-      description: MCP_PRESETS['chrome-devtools'].description,
-      tokenNote: MCP_PRESETS['chrome-devtools'].tokenNote,
-      ready: prerequisites.npx && prerequisites.chrome.autoConnect,
-      installed: Object.values(chromeAgents).some(value => value === true),
-      installCommand: null,
-      serverName: MCP_PRESETS['chrome-devtools'].serverName,
-      agents: chromeAgents,
-    },
+    row('chrome-devtools', { ready: prerequisites.npx && prerequisites.chrome.autoConnect }),
     {
       id: 'playwright-cli',
       name: 'Playwright CLI',
-      target: 'browser',
       kind: 'cli',
       description: 'Cross-browser Chromium, WebKit, and Firefox automation CLI with snapshots offloaded to local files.',
-      tokenNote: '0 upfront schema tokens · ~27k tokens / 10 steps',
       ready: prerequisites.playwrightCli,
       installed: prerequisites.playwrightCli,
       installCommand: 'npm i -g @playwright/cli',
       serverName: null,
       agents: { claude: null, codex: null, antigravity: null },
     },
-    {
-      id: 'playwright-mcp',
-      name: MCP_PRESETS['playwright-mcp'].name,
-      target: MCP_PRESETS['playwright-mcp'].target,
-      kind: 'mcp',
-      description: MCP_PRESETS['playwright-mcp'].description,
-      tokenNote: MCP_PRESETS['playwright-mcp'].tokenNote,
-      ready: prerequisites.npx && prerequisites.chrome.installed,
-      installed: Object.values(playwrightAgents).some(value => value === true),
-      installCommand: null,
-      serverName: MCP_PRESETS['playwright-mcp'].serverName,
-      agents: playwrightAgents,
-    },
-    {
-      id: 'peekaboo',
-      name: MCP_PRESETS.peekaboo.name,
-      target: MCP_PRESETS.peekaboo.target,
-      kind: 'mcp',
-      platforms: ['darwin'],
-      description: MCP_PRESETS.peekaboo.description,
-      tokenNote: MCP_PRESETS.peekaboo.tokenNote,
-      ready: prerequisites.npx && process.platform === 'darwin',
-      installed: Object.values(peekabooAgents).some(value => value === true),
-      installCommand: null,
-      serverName: MCP_PRESETS.peekaboo.serverName,
-      agents: peekabooAgents,
-    },
+    row('playwright-mcp', { ready: prerequisites.npx && prerequisites.chrome.installed }),
+    row('peekaboo', { platforms: ['darwin'], ready: prerequisites.npx && process.platform === 'darwin' }),
   ];
 
-  return { platform: process.platform, prerequisites, permissions, codexPolicy: codexState.policy, presets, acpAgents: acpMcpAgents('cua') };
+  return { platform: process.platform, prerequisites, permissions, codexPolicy: codexState.policy, presets };
 }
 
 export async function applyPresetToHarness(
@@ -857,7 +678,7 @@ export async function applyPresetToHarness(
   enabled: boolean,
   cwd: string,
   programs: IntegrationPrograms,
-  withCodex?: CodexRunner,
+  withCodex: CodexRunner,
 ): Promise<void> {
   if (harness === 'claude') {
     if (!programs.claude) throw new PolyError('not-installed', 'Claude Code is not installed.');
@@ -885,7 +706,7 @@ export async function applyPresetToHarness(
     return;
   }
   if (harness === 'codex') {
-    await runWithCodex(programs.codex, cwd, withCodex, async client => {
+    await withCodex(async client => {
       if (enabled) {
         await mcp(client, cwd, {
           kind: 'mcp',
@@ -942,25 +763,22 @@ export async function applyPresetToHarness(
 /** `PolyCuaReading`: whether `poly-cua` is on for any agent, from the three CLIs' MCP settings files alone. */
 function polyCuaEnabled(cwd: string, programs: IntegrationPrograms): PolyCuaReading {
   const name = MCP_PRESETS['poly-cua'].serverName;
-  const on = (servers: { name: string; enabled?: boolean | null }[]) =>
-    servers.some(server => server.name === name && server.enabled !== false);
   let installed = false;
   let allRead = true;
   if (programs.claude) {
     const read = readClaudeMcpServers(cwd);
-    installed ||= on(read.servers);
+    installed ||= serverOn(read.servers, name);
     allRead &&= read.warnings.length === 0;
   }
   if (programs.antigravity) {
     const read = readAntigravityMcpServers();
-    installed ||= on(read.servers);
+    installed ||= serverOn(read.servers, name);
     allRead &&= read.warnings.length === 0;
   }
   if (programs.codex) {
     const file = path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'config.toml');
     try {
-      const servers = object(object(parseToml(fs.readFileSync(file, 'utf8'))).mcp_servers);
-      installed ||= Object.hasOwn(servers, name) && object(servers[name]).enabled !== false;
+      installed ||= codexServerOn(parseToml(fs.readFileSync(file, 'utf8')).mcp_servers, name);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') allRead = false;
     }
@@ -972,7 +790,7 @@ export async function cuaAction(
   cwd: string,
   input: IntegrationInput,
   programs: IntegrationPrograms,
-  withCodex?: CodexRunner,
+  withCodex: CodexRunner,
 ): Promise<ExtendedCuaState | PolyCuaReading> {
   const safeCwd = safeDir(cwd);
   if (input.action === 'list') return listCua(safeCwd, programs, withCodex);
@@ -997,12 +815,7 @@ export async function cuaAction(
       }
       const nocaBin = resolveBinary('noca');
       if (!nocaBin) {
-        throw new PolyError(
-          'not-installed',
-          process.platform === 'win32'
-            ? 'NOCA CLI is not installed on PATH.'
-            : `NOCA CLI is not installed. Run: ${NOCA_INSTALL_COMMAND}`,
-        );
+        throw new PolyError('not-installed', `NOCA CLI is not installed. Run: ${NOCA_INSTALL_COMMAND}`);
       }
       const targets: ('claude' | 'codex')[] =
         target === 'all'
@@ -1103,8 +916,7 @@ export async function cuaAction(
             : claudeMcp(claude, safeCwd, { kind: 'mcp', agent: 'claude', action: 'save', name, scope, value: specs[name].mcpConfig }).then(() => undefined))));
       }
       if (harness === 'codex') {
-        if (!programs.codex) return [];
-        const codexState = await readCodexState(programs.codex, safeCwd, withCodex);
+        const codexState = await readCodexState(safeCwd, withCodex);
         const servers = codexState.config ? object(codexState.config.config.mcp_servers) : null;
         return OWN_SERVERS.filter(name => codexOnThroughNode(name, servers))
           .map(name => () => applyPresetToHarness('codex', specs[name], true, safeCwd, programs, withCodex));
@@ -1138,7 +950,7 @@ export async function cuaAction(
       throw new PolyError('invalid', 'Choose browser_use or computer_use.');
     }
     if (typeof input.enabled !== 'boolean') throw new PolyError('invalid', 'Choose Enabled or Disabled.');
-    await runWithCodex(programs.codex, safeCwd, withCodex, async client => {
+    await withCodex(async client => {
       const config = await readConfig(client, safeCwd);
       await writeConfig(client, config, [{ keyPath: `features.${key}`, value: input.enabled, mergeStrategy: 'replace' }]);
     });

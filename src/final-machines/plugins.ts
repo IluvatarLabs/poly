@@ -1,11 +1,8 @@
-import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { withBinaryPath } from '../binaries.ts';
-import { CodexClient } from '../codex.ts';
+import type { CodexClient } from '../codex.ts';
 import { PolyError } from '../contract.ts';
 import type { IntegrationInput } from './integrations.ts';
-import { readConfig, userLayer, writeConfig } from './mcp.ts';
+import { cliError, mustRunCli, readConfig, runCli, userLayer, writeConfig } from './mcp.ts';
 
 interface Plugin {
   id: string; name: string; installed: boolean; enabled: boolean; availability: string; installPolicy: string;
@@ -196,21 +193,8 @@ export async function plugins(client: CodexClient, cwd: string, input: Integrati
 interface ClaudeInstalled { id: string; version?: string; scope?: string; enabled?: boolean; errors?: string[] }
 interface ClaudeAvailable { pluginId: string; name: string; marketplaceName: string; description?: string; version?: string; installCount?: number }
 interface ClaudeMarketplace { name: string; source?: string; repo?: string; url?: string; path?: string; installLocation?: string }
-const safeDir = (cwd: string): string => {
-  try { return fs.statSync(cwd).isDirectory() ? cwd : os.homedir(); } catch { return os.homedir(); }
-};
-const runCli = async (bin: string, cwd: string, args: string[]): Promise<{ status: number; stdout: string; stderr: string }> => {
-  const { spawn } = await import('node:child_process');
-  return new Promise(resolve => {
-    const child = spawn(bin, args, { cwd: safeDir(cwd), env: withBinaryPath(bin, { ...process.env }), stdio: ['ignore', 'pipe', 'pipe'], shell: false });
-    let stdout = '', stderr = '';
-    child.stdout.on('data', chunk => { stdout += chunk; });
-    child.stderr.on('data', chunk => { stderr += chunk; });
-    const timer = setTimeout(() => child.kill('SIGTERM'), 120_000);
-    child.on('error', error => { clearTimeout(timer); resolve({ status: -1, stdout, stderr: error.message }); });
-    child.on('close', code => { clearTimeout(timer); resolve({ status: code ?? -1, stdout, stderr }); });
-  });
-};
+/** How long a plugin command may run (`runCli`): an install fetches and builds. */
+const PLUGIN_MS = 120_000;
 // The whole output read as JSON, else its last line, which is where a `--json` result stands.
 const jsonOf = (text: string): unknown => {
   try { return JSON.parse(text); } catch { /* A line before it. */ }
@@ -224,9 +208,9 @@ const word = (value: unknown, what: string): string => {
 export async function claudePlugins(bin: string | null, cwd: string, input: IntegrationInput & { accept?: string }): Promise<unknown> {
   if (!bin) throw new PolyError('not-installed', 'Claude Code is not installed.');
   if (input.action === 'list') {
-    const [plugins, markets] = await Promise.all([runCli(bin, cwd, ['plugin', 'list', '--json', '--available']), runCli(bin, cwd, ['plugin', 'marketplace', 'list', '--json'])]);
+    const [plugins, markets] = await Promise.all([runCli(bin, cwd, ['plugin', 'list', '--json', '--available'], PLUGIN_MS), runCli(bin, cwd, ['plugin', 'marketplace', 'list', '--json'], PLUGIN_MS)]);
     const read = jsonOf(plugins.stdout) as { installed?: ClaudeInstalled[]; available?: ClaudeAvailable[] } | ClaudeInstalled[] | null;
-    if (plugins.status !== 0 || !read) throw new PolyError('unavailable', (plugins.stderr || plugins.stdout).trim().slice(-2000) || 'Claude Code did not list its plugins.');
+    if (plugins.status !== 0 || !read) throw cliError(plugins, 'Claude Code did not list its plugins.');
     const installed = Array.isArray(read) ? read : read.installed ?? [];
     const available = Array.isArray(read) ? [] : read.available ?? [];
     const configured = (jsonOf(markets.stdout) as ClaudeMarketplace[] | null) ?? [];
@@ -264,11 +248,11 @@ export async function claudePlugins(bin: string | null, cwd: string, input: Inte
     : input.action === 'marketplace-upgrade' ? ['plugin', 'marketplace', 'update', word(input.name, 'a marketplace')]
     : null;
   if (!args) throw new PolyError('invalid', 'Choose a plugin or a marketplace action.');
-  const ran = await runCli(bin, cwd, [...args, '--json']);
+  const ran = await runCli(bin, cwd, [...args, '--json'], PLUGIN_MS);
   const result = jsonOf(ran.stdout) as { outcome?: string; message?: string; shownCommand?: { command?: string; sha256?: string }; alreadyInGoalState?: boolean } | null;
   if (result?.outcome === 'ok' || result?.alreadyInGoalState) return { message: result.message ?? '' };
   if (result?.shownCommand?.sha256) return { shownCommand: { command: result.shownCommand.command ?? '', sha256: result.shownCommand.sha256 }, message: result.message ?? '' };
-  throw new PolyError('unavailable', result?.message || (ran.stderr || ran.stdout).trim().slice(-2000) || 'Claude Code refused.');
+  throw result?.message ? new PolyError('unavailable', result.message) : cliError(ran, 'Claude Code refused.');
 }
 
 /**
@@ -298,11 +282,9 @@ interface AgyPluginEntry {
 export async function antigravityPlugins(bin: string | null, cwd: string, input: IntegrationInput): Promise<unknown> {
   if (!bin) throw new PolyError('not-installed', 'Antigravity is not installed.');
   if (input.action === 'list') {
-    const ran = await runCli(bin, cwd, ['plugin', 'list', '--json']);
+    const ran = await runCli(bin, cwd, ['plugin', 'list', '--json'], PLUGIN_MS);
     const read = jsonOf(ran.stdout) as AgyPluginEntry[] | { plugins?: AgyPluginEntry[]; installed?: AgyPluginEntry[] } | null;
-    if (ran.status !== 0 || !read) {
-      throw new PolyError('unavailable', (ran.stderr || ran.stdout).trim().slice(-2000) || 'Antigravity did not list its plugins.');
-    }
+    if (ran.status !== 0 || !read) throw cliError(ran, 'Antigravity did not list its plugins.');
     const entries = Array.isArray(read) ? read : read.plugins ?? read.installed ?? [];
     const grouped = new Map<string, {
       id: string; name: string; installed: boolean; enabled: boolean; scope: string | null;
@@ -352,9 +334,5 @@ export async function antigravityPlugins(bin: string | null, cwd: string, input:
     })()
     : null;
   if (!args) throw new PolyError('invalid', 'Choose Install, Uninstall, Enable, or Disable.');
-  const ran = await runCli(bin, cwd, args);
-  if (ran.status !== 0) {
-    throw new PolyError('unavailable', (ran.stderr || ran.stdout).trim().slice(-2000) || 'Antigravity refused.');
-  }
-  return { message: (ran.stdout || '').trim() };
+  return { message: (await mustRunCli(bin, cwd, args, 'Antigravity refused.', PLUGIN_MS)).stdout.trim() };
 }

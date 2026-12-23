@@ -10,6 +10,7 @@ import { checks } from './checks.js';
 import { portsPanel } from './ports.js';
 import { mountCompare } from './final-conversation/compare.js';
 import { shell } from './core.js';
+import { copyText } from './projects.js';
 
 // ---- Zoom of the tab in focus (⌘+ or ⌘= / ⌘- / ⌘0) ------------------------------------------------------------------
 // ⌘+ (⌘=) / ⌘- / ⌘0, matched by the character typed (`keys.js` `TYPED_ZOOM`), zoom the tab in front of the pane in focus,
@@ -171,8 +172,6 @@ export function mount(poly) {
     // The open tab a path from Files let go on the panes brings there, or null: what the drop's mark asks (core.js
     // `openRecordOf`, `dropTargetAt`).
     openTabOf: path => tree.openTabOf(path),
-    newFile: (options = {}) => tree.newFile(options),
-    saveAs: (options = {}) => tree.saveAs(options),
     review: (options = {}) => changes.show(options),
     terminal: (options = {}) => shells.create(options),
     quickOpen: (options = {}) => tree.quickOpen(options),
@@ -225,7 +224,7 @@ export function mount(poly) {
   poly.commands.register('file.copy-working-folder', { title: 'Copy Working Folder', key: '⇧⌘C', run: () => {
     const folder = kit.scope()?.folder;
     if (!folder) return false;
-    navigator.clipboard.writeText(folder).then(() => poly.ui.toast('Copied'), shell.fail);
+    copyText(folder);
     return true;
   } });
   // Dispatch folder-browser-local shortcuts (⌘[, ⌘], ⌘F, ⌘L) to whichever `.wb-folder-tab` currently holds focus
@@ -840,7 +839,7 @@ export function createImageStage(box, image, { onChange = null } = {}) {
     else return;
     if (!isPannable()) return;
     event.preventDefault();
-    const smooth = !event.repeat && !matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const smooth = !event.repeat && !document.documentElement.hasAttribute('data-reduce-motion');
     box.scrollBy({ left: dx, top: dy, behavior: smooth ? 'smooth' : 'auto' });
   }, { signal });
 

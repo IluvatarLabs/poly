@@ -6,12 +6,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parse as parseYaml } from 'yaml';
 import { reviewCodexHooks, type CodexClient } from '../codex.ts';
 import type { HookInventory } from '../contract.ts';
 import { PolyError } from '../contract.ts';
 import { modeOf, writeFileAtomic } from '../log.ts';
 import { revealInFileManager } from '../platform/index.ts';
 import { agentConfigFiles, antigravityCliHome, antigravityConfigHome, claudeHome, codexHome, kiloHome, opencodeHome, piHome } from '../../server/explorer.ts';
+import { settingsToChange } from './permissions.ts';
 import { removePolySkill, writePolySkill } from './prompts.ts';
 
 export type CustomKind = 'skill' | 'command' | 'agent' | 'hook' | 'instructions';
@@ -33,78 +35,22 @@ const json = (file: string): Record<string, unknown> | null => {
   const text = read(file);
   try { const value = text === null ? null : JSON.parse(text); return value && typeof value === 'object' && !Array.isArray(value) ? value : null; } catch { return null; }
 };
-/** A Markdown file's frontmatter, its top-level keys, each value read as YAML reads a scalar, as each CLI reads `name` and
- *  `description`: on the key's line, plain or quoted, its indented lines after it folded in; or a block (YAML 1.2 §8.1),
- *  `|` keeping its lines and `>` folding them, with its chomping (`-`, `+`) and indentation indicators. A key whose value
- *  is a list or a mapping is read as empty. */
+/** A Markdown file's frontmatter, read as YAML (Windows line ends as `\n`, every value a string as YAML's failsafe schema
+ *  reads it): its top-level keys that hold one value, as each CLI reads `name` and `description`; a key whose value is a
+ *  list or a mapping is left out. Frontmatter YAML refuses is read again with each top-level plain value quoted, as Claude
+ *  Code retries it (a `description:` holding `: ` of its own); refused again, it is none, as Claude Code ignores it. */
 function frontmatter(text: string | null): Record<string, string> {
   if (!text?.startsWith('---')) return {};
   const end = text.indexOf('\n---', 3);
-  const lines = (end < 0 ? '' : text.slice(3, end)).split('\n').map(line => line.replace(/\r$/, ''));
-  const found: Record<string, string> = {};
-  for (let at = 0; at < lines.length; at++) {
-    const match = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(lines[at]);
-    if (!match) continue;
-    // The lines that belong to this key: each indented or empty, up to the next line that starts at the margin.
-    const more: string[] = [];
-    while (at + 1 < lines.length && (lines[at + 1].trim() === '' || /^\s/.test(lines[at + 1]))) more.push(lines[++at]);
-    found[match[1]] = scalar(match[2].trim(), more);
+  if (end < 0) return {};
+  const block = text.slice(3, end + 1).replace(/\r(?=\n|$)/g, '');
+  const read = (source: string): unknown => parseYaml(source, { schema: 'failsafe', uniqueKeys: false, logLevel: 'error' });
+  let value: unknown;
+  try { value = read(block); } catch {
+    try { value = read(block.replace(/^([A-Za-z][\w-]*):[ \t]+([^\s"'|>[{&*!#%@`].*?)(?:[ \t]+#.*|[ \t]*)$/gm, (_, key: string, plain: string) => `${key}: ${JSON.stringify(plain)}`)); } catch { return {}; }
   }
-  return found;
-}
-// One value: `first`, what follows the key on its line, and `more`, its indented lines after it.
-function scalar(first: string, more: string[]): string {
-  const block = /^([|>])(?:([1-9])([-+])?|([-+])([1-9])?)?(?:\s+#.*)?$/.exec(first);
-  if (block) {
-    const chomp = block[3] || block[4] || '';
-    const last = more.findLastIndex(line => line.trim() !== '');
-    const body = more.slice(0, last + 1);
-    const indent = Number(block[2] || block[5]) || (body.find(line => line.trim() !== '')?.match(/^ */)?.[0].length ?? 0);
-    const kept = body.map(line => line.slice(Math.min(indent, line.match(/^ */)![0].length)));
-    let value = '';
-    if (block[1] === '|') value = kept.join('\n');
-    else {
-      // Folded: a break between two lines at the block's indentation is a space, one beside a more-indented line stays,
-      // and each empty line between is a break of its own.
-      let previous: 'plain' | 'indented' | null = null;
-      let empty = 0;
-      for (const line of kept) {
-        if (line.trim() === '') { empty++; continue; }
-        const indented = /^\s/.test(line);
-        const folds = previous === 'plain' && !indented;
-        value += previous === null ? '\n'.repeat(empty) : folds ? (empty ? '\n'.repeat(empty) : ' ') : '\n'.repeat(empty + 1);
-        value += line;
-        previous = indented ? 'indented' : 'plain';
-        empty = 0;
-      }
-    }
-    if (!value || chomp === '-') return value;
-    return value + (chomp === '+' ? '\n'.repeat(more.length - last) : '\n');
-  }
-  // A list or a mapping under the key, not a value of its own.
-  const firstMore = more.find(line => line.trim() !== '')?.trim() ?? '';
-  if (!first && (/^-(\s|$)/.test(firstMore) || /^[^#'"][^:]*:(\s|$)/.test(firstMore))) return '';
-  // Plain or quoted: the lines folded, each trimmed, a single break a space and each empty line a break; a comment
-  // ends a plain value.
-  const quote = first[0] === '"' || first[0] === "'" ? first[0] : '';
-  const closed = quote === '"' ? /^"(?:[^"\\]|\\.)*"/ : /^'(?:[^']|'')*'/;
-  const parts = [quote ? first : first.replace(/(^|\s+)#.*$/, '')];
-  for (const line of more) {
-    if (quote ? closed.test(parts.join(' ')) : line.trim().startsWith('#')) break;
-    parts.push(quote ? line.trim() : line.trim().replace(/\s+#.*$/, ''));
-  }
-  let value = '';
-  let empty = 0;
-  for (const part of parts) {
-    if (part === '') { empty++; continue; }
-    value += value ? (empty ? '\n'.repeat(empty) : ' ') + part : part;
-    empty = 0;
-  }
-  if (!quote) return value;
-  const text = closed.exec(value)?.[0];
-  if (!text) return value;
-  if (quote === "'") return text.slice(1, -1).replaceAll("''", "'");
-  try { return JSON.parse(text); } catch { return text.slice(1, -1); }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
 }
 // Each entry of a folder, following symlinks to their targets (skills are commonly symlinked).
 function entries(folder: string): { name: string; full: string; directory: boolean }[] {
@@ -375,12 +321,7 @@ export async function customizations(cwd: string, client: CodexClient | null, ap
 
 /** Claude Code's settings file written whole, as its own writer writes it: JSON with two spaces, renamed into place. */
 function writeSettings(file: string, change: (settings: Record<string, unknown>) => void): void {
-  let settings: Record<string, unknown> = {};
-  if (fs.existsSync(file)) {
-    const there = json(file);
-    if (!there) throw new PolyError('invalid', `${file} is not JSON Poly can change. Fix it in the editor first.`);
-    settings = there;
-  }
+  const settings = settingsToChange(file);
   change(settings);
   replaceFile(file, `${JSON.stringify(settings, null, 2)}\n`);
 }

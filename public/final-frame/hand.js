@@ -1,6 +1,6 @@
 // Interactive overlays loaded lazily on first use (`core.js` `hand`): modal dialogs, context menus, tab menus
 // (rename, pin, close all), pane + menus, tab drag helpers, and the ⌘/ shortcut sheet (`keys.js`).
-import { poly, shell, el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, closeOwnChat, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast } from '../core.js';
+import { poly, shell, el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, closeOwnChat, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats } from '../core.js';
 import { splitOpens } from '../settings.js';
 
 // Its look comes first: the module is handed out once its sheet has come (`hand.css`), so nothing it draws shows unstyled.
@@ -117,10 +117,12 @@ export function dialog({ title, body = [], submit = 'OK', cancel = 'Cancel', dan
 }
 export const confirm = ({ title, body = '', confirm: label = 'OK', danger = false }) =>
   dialog({ title, body: body ? el('p', { class: 'dialog-body' }, body) : [], submit: label, danger, focusCancel: danger }).then(Boolean);
-export function prompt({ title, value = '', placeholder = '' }) {
+// `stem`: how much of the value starts selected, a file's name without its extension, as Finder's rename selects it.
+export function prompt({ title, value = '', placeholder = '', submit = 'Save', stem = value.length }) {
   const input = el('input', { class: 'input', value, placeholder, autocomplete: 'off' });
   input.spellcheck = false;
-  return dialog({ title, body: input, submit: 'Save', onSubmit: () => input.value.trim() });
+  input.select = () => input.setSelectionRange(0, stem);
+  return dialog({ title, body: input, submit, onSubmit: () => input.value.trim() });
 }
 
 // A menu anchored at an element or point (a context menu event, or `{ x, y }`). Items are `{ label, detail?, value?, key?,
@@ -275,7 +277,8 @@ export function menu(anchor, items, { whole = false } = {}) {
   });
   node.addEventListener('toggle', event => {
     if (event.newState !== 'closed') return;
-    if (anchor instanceof Element) anchor.setAttribute('aria-expanded', 'false');
+    // Left as it was drawn: a mark left on it would have its row read as changed at the next live update, and drawn anew.
+    if (anchor instanceof Element) { if (marked) anchor.setAttribute('aria-expanded', 'false'); else anchor.removeAttribute('aria-expanded'); }
     const at = document.activeElement;
     if (after) after();
     else if (!at || at === document.body || node.contains(at) || at === opener) returnFocus(home);
@@ -292,6 +295,7 @@ export function menu(anchor, items, { whole = false } = {}) {
   node.showPopover();
   openMenu = node;
   place(node, anchor);
+  const marked = anchor instanceof Element && anchor.hasAttribute('aria-expanded');
   if (anchor instanceof Element) anchor.setAttribute('aria-expanded', 'true');
   levels.get(node).find(button => !button.disabled)?.focus({ preventScroll: true });
   return () => { if (node.isConnected) node.hidePopover(); };
@@ -324,7 +328,7 @@ export function tabMenu(event, id, { pane = false } = {}) {
   // Standard tab close actions (close others, close to the right, close all); each skips pinned and non-closable tabs.
   const closing = [
     { label: 'Close other tabs', key: commands.keyLabel('tab.close-others'), disabled: !closableIn(leaf, record.id, 'others').length, run: () => closeMany(closableIn(leaf, record.id, 'others')) },
-    { label: 'Close tabs to the right', disabled: !closableIn(leaf, record.id, 'right').length, run: () => closeMany(closableIn(leaf, record.id, 'right')) },
+    { label: 'Close to the right', disabled: !closableIn(leaf, record.id, 'right').length, run: () => closeMany(closableIn(leaf, record.id, 'right')) },
     { label: 'Close all tabs', disabled: !closableIn(leaf, record.id, 'all').length, run: () => closeAllIn(leaf) },
   ];
   if (record.kind === 'chat') {
@@ -412,6 +416,20 @@ async function closeAllIn(leaf) {
   if (!unsaved && !(await confirm({ title: 'Close all tabs?', body: 'This closes the pane’s unpinned tabs.', confirm: 'Close' }))) return;
   await closeMany(closableIn(leaf, null, 'all'));
 }
+// "New terminal in ›": the project's folders, the chat's own first, when it has more than one.
+function terminalIn(open) {
+  const folders = state.project?.folders || [];
+  if (folders.length < 2) return [];
+  const bare = path => path.replace(/\/+$/, '');
+  const own = bare(String((state.chat?.id === state.chatId && state.chat?.cwd) || state.project.path || ''));
+  const label = path => folders.find(folder => bare(folder.path) === path)?.name || path.split('/').pop() || path;
+  return [{ label: 'New terminal in', items: [
+    { label: label(own), title: own, run: () => open() },
+    ...folders.filter(folder => bare(folder.path) !== own).map(folder => ({
+      label: label(bare(folder.path)), title: folder.path, disabled: folder.available === false, run: () => open(folder.path),
+    })),
+  ] }];
+}
 // A pane's + ("New tab") menu, and the header's while the chat stands alone: New terminal, New terminal in › (the
 // project's folders, the chat's first, when it has more than one), Open file…; everything opens in that pane.
 export function newTabMenu(anchor, paneId) {
@@ -429,21 +447,7 @@ export function newTabMenu(anchor, paneId) {
   // The browser tab, in the Mac app (`browser.js`); the backup's browser is the one it runs in.
   if (poly.browser?.available) items.push({ label: 'New browser tab', key: commands.keyLabel('tab.new'), run: () => poly.browser.open({ pane: paneId }) });
   if (project) items.push({ label: 'Compare agents…', key: commands.keyLabel('chat.compare'), run: () => poly.commands.run('chat.compare') });
-  const folders = Array.isArray(project?.folders) ? project.folders : [];
-  if (folders.length > 1) {
-    const own = String((state.chat && state.chat.id === state.chatId ? state.chat.cwd : null) || project.path || '').replace(/\/+$/, '');
-    const name = path => path.split('/').filter(Boolean).pop() || path;
-    items.push({
-      label: 'New terminal in',
-      items: [
-        { label: folders.find(folder => folder.path.replace(/\/+$/, '') === own)?.name || name(own), title: own, run: () => poly.workbench?.terminal({ pane: paneId }) },
-        ...folders.filter(folder => folder.path.replace(/\/+$/, '') !== own).map(folder => ({
-          label: folder.name || name(folder.path), title: folder.path, disabled: folder.available === false,
-          run: () => poly.workbench?.terminal({ pane: paneId, folder: folder.path }),
-        })),
-      ],
-    });
-  }
+  items.push(...terminalIn(folder => poly.workbench?.terminal({ pane: paneId, folder })));
   // Open an untitled document in this pane (`workbench.js` `file.new`).
   if (commands.list().some(item => item.id === 'file.new')) items.push({ label: 'New file', key: commands.keyLabel('file.new'), run: () => commands.run('file.new', { pane: paneId }) });
   items.push({ label: 'Open file…', key: commands.keyLabel('file.find'), run: () => poly.workbench?.quickOpen?.({ pane: paneId }) });
@@ -457,12 +461,12 @@ export function newTabMenu(anchor, paneId) {
 // Items to open in a brand-new split pane (`right` or `down`) beside `leaf` when splitting a 1-tab pane. Each that
 // Settings' "Split opens" can name carries its `id` there (`settings.js` `splitChoices`); New side chat also its `go`, a
 // side chat of the chat's own agent as ⌥⌘S opens one, where its item lists the agents.
-export function splitItems(leaf, side = 'right') {
+function splitItems(leaf, side = 'right') {
   const leafId = leaf?.id;
   const resolveLeaf = () => leavesOf(currentLayout().root).find(item => item.id === leafId) || null;
   const edgeTarget = () => {
     const targetLeaf = resolveLeaf();
-    return targetLeaf ? { type: 'edge', leaf: targetLeaf, side, size: 'half', room: true } : null;
+    return targetLeaf ? { type: 'edge', leaf: targetLeaf, side, room: true } : null;
   };
   const project = state.project;
   const items = [];
@@ -497,21 +501,7 @@ export function splitItems(leaf, side = 'right') {
       const target = edgeTarget();
       if (target) poly.workbench?.terminal({ pane: target });
     } });
-    const folders = Array.isArray(project.folders) ? project.folders : [];
-    if (folders.length > 1) {
-      const own = String((state.chat && state.chat.id === state.chatId ? state.chat.cwd : null) || project.path || '').replace(/\/+$/, '');
-      const name = path => path.split('/').filter(Boolean).pop() || path;
-      items.push({
-        label: 'New terminal in',
-        items: [
-          { label: folders.find(folder => folder.path.replace(/\/+$/, '') === own)?.name || name(own), title: own, run: () => { const target = edgeTarget(); if (target) poly.workbench?.terminal({ pane: target }); } },
-          ...folders.filter(folder => folder.path.replace(/\/+$/, '') !== own).map(folder => ({
-            label: folder.name || name(folder.path), title: folder.path, disabled: folder.available === false,
-            run: () => { const target = edgeTarget(); if (target) poly.workbench?.terminal({ pane: target, folder: folder.path }); },
-          })),
-        ],
-      });
-    }
+    items.push(...terminalIn(folder => { const target = edgeTarget(); if (target) poly.workbench?.terminal({ pane: target, folder }); }));
     items.push({ id: 'folder', label: 'New file browser', key: commands.keyLabel('file.browse'), run: () => {
       const target = edgeTarget();
       if (target) commands.run('file.browse', { pane: target });
@@ -599,7 +589,6 @@ const FIXED = [
 ];
 const labels = spec => String(spec).split(/,\s+/).map(shell.keyLabel).filter(Boolean).join(', ');
 export function showKeys() {
-  const { el } = poly.ui;
   const rows = poly.commands.list().filter(command => command.title && command.key)
     .sort((a, b) => a.title.localeCompare(b.title)).map(command => [command.title, labels(command.key)]);
   const list = el('dl', { class: 'keys-list' }, ...[...rows, ...FIXED].flatMap(([name, key]) => [el('dt', null, name), el('dd', null, key)]));

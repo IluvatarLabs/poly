@@ -6,7 +6,7 @@ import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
-import { findCommand, resolveBinary, setPrograms } from '../binaries.ts';
+import { findCommand, NATIVE_NAMES, resolveBinary, setPrograms } from '../binaries.ts';
 import {
   AGENTS, GLOBAL_HARNESS_SETTINGS_KEYS, PolyError, SHARED_SETTINGS_KEYS, type Agent, type AgentInfo, type AgentKeysView, type AgentSelector, type ChatSession, type ChatSitrep, type Connection, type CustomAgent,
   type AgentCommand, type HostAgent, type NativeConfigAction, type NativeConfigResult, type ServerAuth, type Settings, type SettingsAnswer,
@@ -22,17 +22,16 @@ import { askedFields, chosen, filled, gatewayGroup, keyGroup } from '../final-ma
 import { readJson, writeJson } from '../log.ts';
 import { acpModels, agentFiles, forgetAcpSettings, modelLabel, modelProvider, remember, rememberedOf, unreported, type RememberedSettings } from '../acp-settings.ts';
 import type { AcpFacts } from '../acp.ts';
-import { agentInfos, archivedAs, fixedSignIn, harnessModes, invalidateAgentProbes, listModels, othersProgram, providerUsage } from '../providers.ts';
+import { agentInfos, archivedAs, fixedSignIn, harnessModes, invalidateAgentProbes, invalidateCodexModels, listModels, othersProgram, providerUsage } from '../providers.ts';
 import { agentModels, setModels, type AgentModelsView, type ModelChange } from '../final-machines/agent-models.ts';
-import { agentOffers, isKeyAgent, loginKey, logoutKey, offeredProviders, providerId, providerTitle, readAgentCredentialsAndOffers, type AgentProgram, type KeyAgent } from '../final-machines/agent-keys.ts';
+import { isKeyAgent, loginKey, logoutKey, offeredProviders, providerId, providerTitle, readAgentCredentialsAndOffers, type AgentProgram, type KeyAgent } from '../final-machines/agent-keys.ts';
 import { refusedPaths } from '../../server/explorer.ts';
-import { NAMES } from '../turn.ts';
 import {
   DEFAULT_SETTINGS, TAG_COLORS, invalid, isDirectory, isNative, primaryOf,
   type ChatEntry, type EngineSettings, type StoredProject,
 } from './engine-types.ts';
 import { codexSaved, providerKey } from './log-derive.ts';
-import { ReaderPool, type DiskCacheOptions } from './reader-pool.ts';
+import { ReaderPool, type DiskCache } from './reader-pool.ts';
 
 const SHARED_KEYS = new Set<string>(SHARED_SETTINGS_KEYS);
 const GLOBAL_HARNESS_KEYS = new Set<string>(GLOBAL_HARNESS_SETTINGS_KEYS);
@@ -137,8 +136,6 @@ function claudeStamp(file: string): string | null {
 /** How long a change waits for Claude Code's lock on its global config, and when proper-lockfile takes a lock as stale. */
 const CLAUDE_LOCK_MS = 2000;
 const CLAUDE_LOCK_STALE_MS = 10_000;
-const STALE_TMP_MS = 5 * 60_000;
-const PRUNE_INTERVAL_MS = 30 * 60_000;
 
 interface PluginListPayload {
   marketplaces: {
@@ -297,8 +294,6 @@ export class SettingsService {
   private host: SettingsHost | null = null;
   /** `claudeChrome` as Claude Code's global config held it at its stamp (`claudeStamp`): read again only once it changes. */
   private chromeRead: { stamp: string; on: boolean } | null = null;
-  /** Timestamp of the last best-effort expired plugin disk cache prune. */
-  private lastCachePrune = 0;
   /** Stable per-agent callbacks fired when a slow background ACP model probe settles after returning `pending: true`. */
   private readonly acpSettled = new Map<Agent, () => void>();
 
@@ -437,7 +432,7 @@ export class SettingsService {
   }
 
   name(agent: Agent): string {
-    return NAMES[agent] ?? this.infosValue.find(info => info.id === agent)?.name ?? agent;
+    return NATIVE_NAMES[agent] ?? this.infosValue.find(info => info.id === agent)?.name ?? agent;
   }
 
   known(agent: Agent): boolean {
@@ -557,7 +552,6 @@ export class SettingsService {
         const listed = await this.acpModels(agent, { wait: true });
         const models = Array.isArray(listed.models) ? listed.models as { value: string }[] : [];
         connected = [...new Set(models.map(row => row.value.slice(0, row.value.indexOf('/'))).filter(Boolean))].map(id => ({ id, name: providerTitle(agent, id), kind: null }));
-        offered = await agentOffers(program);
       } else {
         const read = await readAgentCredentialsAndOffers(program);
         connected = read.connected.map(item => ({ id: item.id ?? offeredProviders(agent).find(one => one.name === item.name)?.id ?? null, name: item.name, kind: item.kind }));
@@ -688,92 +682,26 @@ export class SettingsService {
     return root;
   }
 
-  private pluginDiskCache(agent: string, bin: string | null, cwd: string): DiskCacheOptions {
-    const hash = createHash('sha256').update(`${agent}\0${bin ?? ''}\0${cwd}`).digest('hex');
-    return {
-      file: path.join(this.root, 'cache', `plugins-${hash}.json`),
-      ttlMs: ReaderPool.DISK_STALE_MS,
-      agent,
-      validate: isValidPluginList,
-      shouldPersist: isValidPluginList,
-    };
+  private pluginDiskCache(agent: string, bin: string | null, cwd: string): DiskCache {
+    const hash = createHash('sha256').update(`${bin ?? ''}\0${cwd}`).digest('hex');
+    return { file: path.join(this.root, 'cache', `plugins-${agent}-${hash}.json`), ttlMs: ReaderPool.DISK_STALE_MS, valid: isValidPluginList };
   }
 
-  private async pruneExpiredPluginDiskCache(): Promise<void> {
-    const now = Date.now();
-    if (now - this.lastCachePrune < PRUNE_INTERVAL_MS) return;
-    this.lastCachePrune = now;
+  /** Removes the plugin lists kept on disk that `gone` names, and any past its time. */
+  private prunePluginDiskCache(gone: (name: string) => boolean = () => false): void {
     const dir = path.join(this.root, 'cache');
     let names: string[];
-    try {
-      names = await fs.promises.readdir(dir);
-    } catch {
-      return;
-    }
-    await Promise.all(names.map(async name => {
-      if (!name.startsWith('plugins-')) return;
-      const isJson = name.endsWith('.json');
-      const isTmp = name.endsWith('.tmp');
-      if (!isJson && !isTmp) return;
+    try { names = fs.readdirSync(dir); } catch { return; }
+    for (const name of names) {
+      if (!name.startsWith('plugins-')) continue;
       const file = path.join(dir, name);
-      try {
-        const stat = await fs.promises.stat(file);
-        const age = now - stat.mtimeMs;
-        if ((isJson && age >= ReaderPool.DISK_STALE_MS) || (isTmp && age >= STALE_TMP_MS)) {
-          await fs.promises.unlink(file).catch(() => {});
-        }
-      } catch { /* Gone already. */ }
-    }));
+      const at = fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
+      if (gone(name) || Date.now() - at >= ReaderPool.DISK_STALE_MS) fs.rmSync(file, { force: true });
+    }
   }
-
-  private async clearPluginDiskCache(agent?: string, exceptFile?: string): Promise<void> {
-    await this.host?.reader.flushDiskWrites();
-    const dir = path.join(this.root, 'cache');
-    let names: string[];
-    try {
-      names = await fs.promises.readdir(dir);
-    } catch {
-      return;
-    }
-    const now = Date.now();
-    await Promise.all(names.map(async name => {
-      if (!name.startsWith('plugins-')) return;
-      const file = path.join(dir, name);
-      if (name.endsWith('.tmp')) {
-        try {
-          const stat = await fs.promises.stat(file);
-          if (now - stat.mtimeMs >= STALE_TMP_MS) await fs.promises.unlink(file).catch(() => {});
-        } catch { /* Gone already. */ }
-        return;
-      }
-      if (!name.endsWith('.json')) return;
-      if (exceptFile && file === exceptFile) return;
-      if (agent) {
-        let match = true;
-        let handle: fs.promises.FileHandle | null = null;
-        try {
-          handle = await fs.promises.open(file, 'r');
-          const buf = Buffer.alloc(256);
-          const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
-          const head = buf.subarray(0, bytesRead).toString('utf8');
-          const found = /"agent"\s*:\s*"([^"]+)"/.exec(head);
-          if (found) match = found[1] === agent;
-        } catch {
-          match = true;
-        } finally {
-          await handle?.close().catch(() => {});
-        }
-        if (!match) {
-          // Prune expired (> 24 h) cache files for other agents opportunistically.
-          try {
-            const stat = await fs.promises.stat(file);
-            if (now - stat.mtimeMs >= ReaderPool.DISK_STALE_MS) await fs.promises.unlink(file).catch(() => {});
-          } catch { /* Gone already. */ }
-          return;
-        }
-      }
-      await fs.promises.unlink(file).catch(() => {});
-    }));
+  /** One agent's kept plugin lists, else every agent's, but `except`. */
+  private clearPluginDiskCache(agent?: string, except?: string): void {
+    this.prunePluginDiskCache(name => (!agent || name.startsWith(`plugins-${agent}-`)) && (!except || name !== path.basename(except)));
   }
 
   /**
@@ -790,7 +718,7 @@ export class SettingsService {
     } finally {
       release?.();
     }
-    if (patch.programs !== undefined) await this.clearPluginDiskCache();
+    if (patch.programs !== undefined) this.clearPluginDiskCache();
     return answer;
   }
 
@@ -972,8 +900,8 @@ export class SettingsService {
       if (table && providerKey({ provider: 'codex', modelProvider: table.id }) !== table.before) codexSaved(table.id);
       await after?.();
       host.reader.invalidateReadCache('integrations:');
-      await this.clearPluginDiskCache();
-      (await import('../providers.ts')).invalidateCodexModels();
+      this.clearPluginDiskCache();
+      invalidateCodexModels();
     }
     return result;
   }
@@ -1035,17 +963,17 @@ export class SettingsService {
     // Codex returns marketplaces at all (`[]` vs populated) and must invalidate and reload live.
     const isCodexPluginPatch = input.kind === 'plugins' && agent === 'codex' && input.action === 'toggle';
     const pluginDisk = input.kind === 'plugins' ? this.pluginDiskCache(agent, agentBin, cwd) : undefined;
-    if (input.kind === 'plugins' && input.action === 'list') void this.pruneExpiredPluginDiskCache().catch(() => {});
+    if (input.kind === 'plugins' && input.action === 'list') this.prunePluginDiskCache();
 
     if (mutates && !isCodexPluginPatch) {
       if (input.kind === 'plugins') {
         host.reader.invalidateReadCache(`integrations:plugins:${agent}:`);
-        await this.clearPluginDiskCache(agent);
+        this.clearPluginDiskCache(agent);
       } else if (input.kind === 'mcp') {
         host.reader.invalidateReadCache(`integrations:mcp:${agent}:`);
       } else {
         host.reader.invalidateReadCache('integrations:');
-        await this.clearPluginDiskCache();
+        this.clearPluginDiskCache();
       }
     }
 
@@ -1053,12 +981,7 @@ export class SettingsService {
     try {
       result = await host.writeIn(entry?.id ?? null, async () => {
         if (cacheKey) {
-          return host.reader.cachedRead(cacheKey, () => host.reader.read('integrations', cwd, input, programs), {
-            fresh,
-            staleMs: input.kind === 'plugins' ? ReaderPool.READ_STALE_MS : 0,
-            clone: false,
-            ...(pluginDisk ? { disk: pluginDisk } : {}),
-          });
+          return host.reader.cachedRead(cacheKey, () => host.reader.read('integrations', cwd, input, programs), { fresh, disk: pluginDisk });
         }
         return host.reader.read('integrations', cwd, input, programs);
       });
@@ -1066,7 +989,7 @@ export class SettingsService {
       // Invalidate on any failure except pure client input validation (e.g. `okOverridden` still bumps config.toml version).
       if (isCodexPluginPatch && !(error instanceof PolyError && error.code === 'invalid')) {
         host.reader.invalidateReadCache('integrations:plugins:codex:');
-        await this.clearPluginDiskCache('codex');
+        this.clearPluginDiskCache('codex');
       }
       throw error;
     }
@@ -1074,37 +997,26 @@ export class SettingsService {
 
     if (isCodexPluginPatch && pluginDisk) {
       const targetKey = `integrations:plugins:codex:${cwd}`;
-      const cached = await host.reader.peekCachedRead(targetKey, pluginDisk);
-      if (cached && isValidPluginList(cached)) {
+      const cached = host.reader.peekCachedRead(targetKey, pluginDisk);
+      if (isValidPluginList(cached)) {
         const patched = patchCodexPluginCatalog(cached, input, result);
-        // Prime memory synchronously right after invalidate so concurrent reads never see an unpatched disk gap.
         host.reader.invalidateReadCache('integrations:plugins:codex:');
-        const patchEpoch = host.reader.currentCacheEpoch();
-        const diskWrite = host.reader.primeCachedRead(targetKey, patched, { clone: false, disk: pluginDisk });
-        await diskWrite;
-        if (host.reader.currentCacheEpoch() === patchEpoch) {
-          await this.clearPluginDiskCache('codex', pluginDisk.file);
-        }
-        if (host.reader.currentCacheEpoch() === patchEpoch) {
-          void host.reader.revalidateCachedRead(
-            targetKey,
-            () => host.reader.read('integrations', cwd, { kind: 'plugins', agent: 'codex', action: 'list' }, programs),
-            { clone: false, disk: pluginDisk },
-          ).catch(() => {});
-        }
+        host.reader.primeCachedRead(targetKey, patched, pluginDisk);
+        this.clearPluginDiskCache('codex', pluginDisk.file);
+        host.reader.revalidateCachedRead(targetKey, () => host.reader.read('integrations', cwd, { kind: 'plugins', agent: 'codex', action: 'list' }, programs), pluginDisk);
       } else {
         host.reader.invalidateReadCache('integrations:plugins:codex:');
-        await this.clearPluginDiskCache('codex');
+        this.clearPluginDiskCache('codex');
       }
     } else if (mutates) {
       if (input.kind === 'plugins') {
         host.reader.invalidateReadCache(`integrations:plugins:${agent}:`);
-        await this.clearPluginDiskCache(agent);
+        this.clearPluginDiskCache(agent);
       } else if (input.kind === 'mcp') {
         host.reader.invalidateReadCache(`integrations:mcp:${agent}:`);
       } else {
         host.reader.invalidateReadCache('integrations:');
-        await this.clearPluginDiskCache();
+        this.clearPluginDiskCache();
       }
     }
     if (mutates) {

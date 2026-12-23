@@ -30,7 +30,6 @@ export interface TrashResult {
 
 export interface AwakeGuard {
   readonly active: boolean;
-  readonly supported: boolean;
   stop(): void;
 }
 
@@ -38,12 +37,10 @@ export interface OpenExternalOptions {
   app?: string | null;
   args?: string[];
   textEditor?: boolean;
-  timeoutMs?: number;
 }
 
 export interface SshControlSupport {
-  readonly supported: boolean;
-  readonly baseDir: string | null;
+  readonly baseDir: string;
   validateDir(folder: string, uid: number): void;
   controlOptions(controlPath: string): string[];
 }
@@ -51,16 +48,6 @@ export interface SshControlSupport {
 export interface CleanupShellSpec {
   program: string;
   argsFor(script: string): string[];
-}
-
-/** Whether the host filesystem is conventionally case-insensitive for path comparisons. */
-export function isCaseInsensitivePathPlatform(platform: NodeJS.Platform = process.platform): boolean {
-  return platform === 'darwin';
-}
-
-/** Whether Node's recursive `fs.watch` is safe without exhausting per-directory inotify limits. */
-export function supportsRecursiveWatch(platform: NodeJS.Platform = process.platform): boolean {
-  return platform === 'darwin';
 }
 
 export function isExecutableFile(file: string): boolean {
@@ -73,101 +60,56 @@ export function isExecutableFile(file: string): boolean {
   }
 }
 
-function findInPath(names: string[], env: NodeJS.ProcessEnv = process.env): string | null {
-  const dirs = (env.PATH || '').split(path.delimiter).filter(entry => path.isAbsolute(entry));
-  for (const dir of dirs) {
-    for (const name of names) {
-      const candidate = path.join(dir, name);
-      if (isExecutableFile(candidate)) return candidate;
-    }
-  }
-  return null;
+function findInPath(name: string): string | null {
+  return (process.env.PATH || '').split(path.delimiter).filter(dir => path.isAbsolute(dir)).map(dir => path.join(dir, name)).find(isExecutableFile) ?? null;
 }
 
 // ---- External open & reveal in file manager (macOS) -----------------------------------------------------------------
 
-/** Opens a URL, file, or folder in the default handler or a named application on macOS (`/usr/bin/open`). */
-export async function openExternal(target: string, options: OpenExternalOptions = {}): Promise<void> {
-  if (process.platform !== 'darwin') {
-    throw new Error(`Opening external items is not supported on ${process.platform}.`);
-  }
-  const timeout = options.timeoutMs ?? 10_000;
-  const app = options.app?.trim() || null;
-  const extraArgs = options.args ?? [];
-  let args: string[];
-  if (options.textEditor) {
-    args = ['-t', target];
-  } else if (app && extraArgs.length) {
-    args = ['-a', app, '--args', ...extraArgs, ...(target ? [target] : [])];
-  } else if (app) {
-    args = ['-a', app, target];
-  } else {
-    args = [target];
-  }
+async function macOpen(args: string[], doing: string): Promise<void> {
+  if (process.platform !== 'darwin') throw new Error(`${doing} is not supported on ${process.platform}.`);
   try {
-    await execFileAsync('/usr/bin/open', args, { timeout });
+    await execFileAsync('/usr/bin/open', args, { timeout: 10_000 });
   } catch (error) {
-    const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim();
-    throw new Error(stderr || (error as Error).message);
+    throw new Error(String((error as { stderr?: unknown }).stderr ?? '').trim() || (error as Error).message);
   }
 }
 
+/** Opens a URL, file, or folder in the default handler or a named application on macOS (`/usr/bin/open`). */
+export function openExternal(target: string, options: OpenExternalOptions = {}): Promise<void> {
+  const app = options.app?.trim();
+  return macOpen(options.textEditor ? ['-t', target] : app ? ['-a', app, ...(options.args ? ['--args', ...options.args] : []), target] : [target], 'Opening external items');
+}
+
 /** Reveals a file or folder in Finder on macOS (`/usr/bin/open -R`). */
-export async function revealInFileManager(targetPath: string, options: { timeoutMs?: number } = {}): Promise<void> {
-  if (process.platform !== 'darwin') {
-    throw new Error(`Revealing files in a file manager is not supported on ${process.platform}.`);
-  }
-  const timeout = options.timeoutMs ?? 10_000;
-  const resolved = path.resolve(targetPath);
-  try {
-    await execFileAsync('/usr/bin/open', ['-R', resolved], { timeout });
-  } catch (error) {
-    const stderr = String((error as { stderr?: unknown }).stderr ?? '').trim();
-    throw new Error(stderr || (error as Error).message);
-  }
+export function revealInFileManager(target: string): Promise<void> {
+  return macOpen(['-R', path.resolve(target)], 'Revealing files in a file manager');
 }
 
 // ---- Move to Trash --------------------------------------------------------------------------------------------------
 
-const DARWIN_TRASH = '/usr/bin/trash';
-
-function freeTrashName(dir: string, name: string): string {
-  const isFree = (candidate: string) => {
-    try { fs.lstatSync(path.join(dir, candidate)); return false; } catch { return true; }
-  };
-  if (isFree(name)) return name;
-  const ext = path.extname(name);
-  const stem = ext ? name.slice(0, -ext.length) : name;
+/** The first free name for `name` in `dir`: itself where it is free (unless `copy`), else "name copy.ext", then "name copy
+ *  2.ext", as Finder and VS Code (`explorer.incrementalNaming` "simple") name a copy; a folder keeps no extension. */
+export function freeName(dir: string, name: string, copy: boolean, folder: boolean): string {
+  const free = (candidate: string) => { try { fs.lstatSync(path.join(dir, candidate)); return false; } catch { return true; } };
+  if (!copy && free(name)) return name;
+  const extension = folder ? '' : path.extname(name);
+  const stem = extension ? name.slice(0, -extension.length) : name;
   for (let count = 1; ; count++) {
-    const candidate = `${stem} copy${count > 1 ? ` ${count}` : ''}${ext}`;
-    if (isFree(candidate)) return candidate;
+    const candidate = `${stem} copy${count > 1 ? ` ${count}` : ''}${extension}`;
+    if (free(candidate)) return candidate;
   }
-}
-
-function homeTrashDirs(target: string): { files: string; info: string | null } | null {
-  const mac = process.platform === 'darwin';
-  const root = mac ? path.join(os.homedir(), '.Trash') : path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'Trash');
-  const files = mac ? root : path.join(root, 'files');
-  const info = mac ? null : path.join(root, 'info');
-  try {
-    fs.mkdirSync(files, { recursive: true, mode: 0o700 });
-    if (info) fs.mkdirSync(info, { recursive: true, mode: 0o700 });
-    if (fs.statSync(files).dev !== fs.lstatSync(target).dev) return null;
-  } catch {
-    return null;
-  }
-  return { files, info };
 }
 
 /**
  * Moves a file or folder to the OS Trash without deleting permanently.
- * macOS: `/usr/bin/trash -s` (preserving Put Back metadata) with `~/.Trash` fallback.
+ * macOS: `/usr/bin/trash -s` (preserving Put Back metadata).
  * Linux: XDG Trash specification (`files/` + `.trashinfo`) on the same filesystem, falling back to `gio trash`.
  */
-export async function moveToTrash(target: string, options: { trackChild?: (child: ChildProcess) => void } = {}): Promise<TrashResult> {
-  if (process.platform === 'darwin' && fs.existsSync(DARWIN_TRASH)) {
-    const call = execFileAsync(DARWIN_TRASH, ['-s', target], { timeout: 60_000, encoding: 'utf8' });
-    options.trackChild?.(call.child);
+export async function moveToTrash(target: string, trackChild: (child: ChildProcess) => void): Promise<TrashResult> {
+  const by = async (program: string, args: string[]): Promise<TrashResult> => {
+    const call = execFileAsync(program, args, { timeout: 60_000, encoding: 'utf8' });
+    trackChild(call.child);
     try {
       await call;
       return { trashed: true };
@@ -175,35 +117,25 @@ export async function moveToTrash(target: string, options: { trackChild?: (child
       const said = (error as { stderr?: string }).stderr?.trim();
       return { trashed: false, reason: /NSCocoaErrorDomain Code=\d+ "([^"]+)"/.exec(said ?? '')?.[1] ?? (said || (error as Error).message) };
     }
-  }
-
-  const trash = homeTrashDirs(target);
-  if (trash) {
-    const name = freeTrashName(trash.files, path.basename(target));
-    if (trash.info) {
-      const stamp = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
-      fs.writeFileSync(path.join(trash.info, `${name}.trashinfo`), `[Trash Info]\nPath=${encodeURI(path.resolve(target))}\nDeletionDate=${stamp}\n`, { flag: 'wx', mode: 0o600 });
-    }
-    await fs.promises.rename(target, path.join(trash.files, name));
+  };
+  if (process.platform === 'darwin') return by('/usr/bin/trash', ['-s', target]);
+  const root = path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'Trash');
+  const files = path.join(root, 'files'), info = path.join(root, 'info');
+  let sameDisk = false;
+  try {
+    fs.mkdirSync(files, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(info, { recursive: true, mode: 0o700 });
+    sameDisk = fs.statSync(files).dev === fs.lstatSync(target).dev;
+  } catch { /* No Trash of the account's own here. */ }
+  if (sameDisk) {
+    const name = freeName(files, path.basename(target), false, false);
+    const stamp = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
+    fs.writeFileSync(path.join(info, `${name}.trashinfo`), `[Trash Info]\nPath=${encodeURI(path.resolve(target))}\nDeletionDate=${stamp}\n`, { flag: 'wx', mode: 0o600 });
+    await fs.promises.rename(target, path.join(files, name));
     return { trashed: true };
   }
-
-  if (process.platform === 'linux') {
-    const gio = findInPath(['gio']);
-    if (gio) {
-      const call = execFileAsync(gio, ['trash', target], { timeout: 60_000, encoding: 'utf8' });
-      options.trackChild?.(call.child);
-      try {
-        await call;
-        return { trashed: true };
-      } catch (error) {
-        const said = (error as { stderr?: string }).stderr?.trim();
-        return { trashed: false, reason: said || (error as Error).message };
-      }
-    }
-  }
-
-  return { trashed: false, reason: 'It is on a disk with no Trash Poly can move it to.' };
+  const gio = findInPath('gio');
+  return gio ? by(gio, ['trash', target]) : { trashed: false, reason: 'It is on a disk with no Trash Poly can move it to.' };
 }
 
 // ---- Listening TCP ports & process working directories --------------------------------------------------------------
@@ -212,13 +144,13 @@ const DARWIN_LSOF = '/usr/sbin/lsof';
 
 function runLsof(
   args: string[],
-  options: { timeoutMs?: number; maxBuffer?: number; trackChild?: (child: ChildProcess) => void } = {},
+  options: { timeoutMs?: number; trackChild?: (child: ChildProcess) => void } = {},
 ): Promise<{ stdout: string; failed: string | null }> {
   return new Promise(resolve => {
     const child = execFile(
       DARWIN_LSOF,
       ['-O', '-b', '-w', ...args],
-      { timeout: options.timeoutMs ?? 10_000, maxBuffer: options.maxBuffer ?? 8 * 1024 * 1024, encoding: 'utf8' },
+      { timeout: options.timeoutMs ?? 10_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' },
       (error, stdout) => {
         // lsof exits 1 when it finds no matching descriptors, which is not a failure.
         resolve({
@@ -406,13 +338,12 @@ async function linuxProcDescendants(root: number): Promise<number[]> {
   return bfsDescendants(children, root);
 }
 
-const psBinary = (): string => (fs.existsSync('/bin/ps') ? '/bin/ps' : (findInPath(['ps']) ?? 'ps'));
+const psBinary = (): string => (fs.existsSync('/bin/ps') ? '/bin/ps' : 'ps');
 
 /** Returns all descendant PIDs of `rootPid` via BFS before terminating a shell or process tree. */
-export async function childProcesses(rootPid: number, options: { timeoutMs?: number } = {}): Promise<number[]> {
-  const timeout = options.timeoutMs ?? 2_000;
+export async function childProcesses(rootPid: number): Promise<number[]> {
   const fromPs = await new Promise<number[] | null>(resolve => {
-    execFile(psBinary(), ['-axo', 'pid=,ppid='], { maxBuffer: 4 * 1024 * 1024, timeout, encoding: 'utf8' }, (error, stdout) => {
+    execFile(psBinary(), ['-axo', 'pid=,ppid='], { maxBuffer: 4 * 1024 * 1024, timeout: 2_000, encoding: 'utf8' }, (error, stdout) => {
       if (error) return resolve(null);
       const children = new Map<number, number[]>();
       for (const line of String(stdout).trim().split('\n')) {
@@ -427,7 +358,7 @@ export async function childProcesses(rootPid: number, options: { timeoutMs?: num
 }
 
 /** Returns command lines of all descendant processes of `rootPid` in BFS order (shallowest to deepest) via `ps`. */
-export async function descendantCommands(rootPid: number, timeoutMs = 1_500): Promise<string[]> {
+export async function descendantCommands(rootPid: number, timeoutMs: number): Promise<string[]> {
   if (!Number.isInteger(rootPid) || rootPid <= 0) return [];
   return new Promise(resolve => {
     execFile(psBinary(), ['-axo', 'pid=,ppid=,args='], { timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
@@ -457,6 +388,16 @@ export async function killProcessTree(pid: number | undefined): Promise<void> {
   }
 }
 
+/**
+ * Ends a child run with pipes, with every descendant under it, and closes the pipes: a process it left behind (its parent
+ * gone, so no longer under it) can hold them open, and what waits for the child's output would wait for that process.
+ */
+export async function endChild(child: ChildProcess): Promise<void> {
+  if (child.exitCode === null && child.signalCode === null) await killProcessTree(child.pid);
+  child.stdout?.destroy();
+  child.stderr?.destroy();
+}
+
 /** Sends a termination signal to a POSIX process and its process group. */
 export function killProcessGroup(pid: number, kind: NodeJS.Signals = 'SIGTERM'): void {
   if (!pid || pid <= 0) return;
@@ -467,42 +408,29 @@ export function killProcessGroup(pid: number, kind: NodeJS.Signals = 'SIGTERM'):
 // ---- Idle sleep prevention ------------------------------------------------------------------------------------------
 
 /**
- * Prevents system idle sleep while active, returning an idempotent guard handle tied to the engine process lifecycle so
- * an engine crash or SIGKILL never orphans the inhibitor.
+ * Prevents system idle sleep while active, tied to the engine process lifecycle so an engine crash or SIGKILL never
+ * orphans the inhibitor; null where the machine has none.
  * macOS: `/usr/bin/caffeinate -i -w <pid>`.
  * Linux: `systemd-inhibit --what=idle --who=Poly --why=... --mode=block cat` with piped stdin (EOF on engine exit).
  */
-export function keepAwake(reason = 'Agent turn running'): AwakeGuard {
+export function keepAwake(reason: string): AwakeGuard | null {
   let child: ChildProcess | null = null;
-  let supported = false;
-
-  if (process.platform === 'darwin') {
-    supported = true;
-    child = spawn('/usr/bin/caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' });
-  } else if (process.platform === 'linux') {
-    const inhibit = fs.existsSync('/usr/bin/systemd-inhibit') ? '/usr/bin/systemd-inhibit' : findInPath(['systemd-inhibit']);
-    if (inhibit) {
-      supported = true;
-      child = spawn(inhibit, ['--what=idle', '--who=Poly', `--why=${reason}`, '--mode=block', 'cat'], { stdio: ['pipe', 'ignore', 'ignore'] });
-      child.stdin?.on('error', () => {});
-    }
+  if (process.platform === 'darwin') child = spawn('/usr/bin/caffeinate', ['-i', '-w', String(process.pid)], { stdio: 'ignore' });
+  else {
+    const inhibit = findInPath('systemd-inhibit');
+    if (!inhibit) return null;
+    child = spawn(inhibit, ['--what=idle', '--who=Poly', `--why=${reason}`, '--mode=block', 'cat'], { stdio: ['pipe', 'ignore', 'ignore'] });
+    child.stdin?.on('error', () => {});
   }
-
-  if (child) {
-    const owned = child;
-    owned.on('error', error => console.error('Poly could not keep the machine awake:', error.message));
-    owned.on('exit', () => { if (child === owned) child = null; });
-  }
-
+  const owned = child;
+  owned.on('error', error => console.error('Poly could not keep the machine awake:', error.message));
+  owned.on('exit', () => { child = null; });
   return {
     get active() { return child !== null; },
-    get supported() { return supported; },
     stop() {
-      if (!child) return;
-      const owned = child;
       child = null;
-      try { owned.stdin?.end(); } catch { /* Pipe already closed. */ }
-      try { owned.kill('SIGTERM'); } catch { /* Already exited. */ }
+      owned.stdin?.end();
+      owned.kill('SIGTERM');
     },
   };
 }
@@ -510,8 +438,8 @@ export function keepAwake(reason = 'Agent turn running'): AwakeGuard {
 // ---- Shells, external terminal launch (macOS) -----------------------------------------------------------------------
 
 /** Default interactive login shell for the host OS. */
-export function defaultLoginShell(env: NodeJS.ProcessEnv = process.env, _platform: NodeJS.Platform = process.platform): string {
-  const shell = env.SHELL;
+export function defaultLoginShell(): string {
+  const shell = process.env.SHELL;
   if (shell && path.isAbsolute(shell) && fs.existsSync(shell)) return shell;
   if (fs.existsSync('/bin/zsh')) return '/bin/zsh';
   if (fs.existsSync('/bin/bash')) return '/bin/bash';
@@ -519,12 +447,12 @@ export function defaultLoginShell(env: NodeJS.ProcessEnv = process.env, _platfor
 }
 
 /** Arguments passed to start an interactive login shell. */
-export function loginShellArgs(_program: string, _platform: NodeJS.Platform = process.platform): string[] {
+export function loginShellArgs(_program: string): string[] {
   return ['-l'];
 }
 
 /** Installed shells offered to the user, validated on disk rather than accepting arbitrary paths. */
-export function registeredShells(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string[] {
+export function registeredShells(): string[] {
   let registered: string[] = [];
   try {
     registered = fs.readFileSync('/etc/shells', 'utf8')
@@ -535,12 +463,12 @@ export function registeredShells(env: NodeJS.ProcessEnv = process.env, platform:
     // Minimal Linux containers may lack /etc/shells; fall back to standard POSIX shells.
     registered = ['/bin/zsh', '/bin/bash', '/usr/bin/zsh', '/usr/bin/bash', '/bin/sh'];
   }
-  return [...new Set([defaultLoginShell(env, platform), ...registered])].filter(file => isExecutableFile(file));
+  return [...new Set([defaultLoginShell(), ...registered])].filter(file => isExecutableFile(file));
 }
 
 /** Shell command specification for running project cleanup scripts. */
-export function cleanupShell(env: NodeJS.ProcessEnv = process.env, _platform: NodeJS.Platform = process.platform): CleanupShellSpec {
-  const bash = fs.existsSync('/bin/bash') ? '/bin/bash' : (findInPath(['bash'], env) || '/bin/sh');
+export function cleanupShell(): CleanupShellSpec {
+  const bash = fs.existsSync('/bin/bash') ? '/bin/bash' : (findInPath('bash') || '/bin/sh');
   return { program: bash, argsFor: script => ['-lc', script] };
 }
 
@@ -572,9 +500,8 @@ export async function openInTerminalApp(script: string, app: string): Promise<vo
 const POSIX_CONTROL_BASE = '/tmp';
 
 /** OpenSSH multiplexed control socket capability for macOS & Linux: validates sticky-bit `/tmp` and mode-0700 socket dir. */
-export function sshControlSocketSupport(_platform: NodeJS.Platform = process.platform): SshControlSupport {
+export function sshControlSocketSupport(): SshControlSupport {
   return {
-    supported: true,
     baseDir: POSIX_CONTROL_BASE,
     validateDir(folder: string, uid: number): void {
       const base = fs.lstatSync(fs.realpathSync(POSIX_CONTROL_BASE));

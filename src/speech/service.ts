@@ -9,12 +9,14 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { PolyError } from '../contract.ts';
 import { readJson, writeJson } from '../log.ts';
+import { endChild } from '../platform/index.ts';
 import { SILERO_VAD, SpeechCatalog } from './catalog.ts';
 import {
   DEFAULT_CLEANUP_INSTRUCTIONS,
   applyDictionaryAliases,
   removeFillers,
   runAiCleanup,
+  startClaude,
 } from './cleanup.ts';
 import { SpeechKeyStore, transcribeCloud, validateEndpointUrl } from './cloud.ts';
 import {
@@ -269,14 +271,14 @@ export function encodePcm16ToWav(pcm16: Buffer, sampleRate = TARGET_SAMPLE_RATE)
   return Buffer.concat([header, pcm16]);
 }
 
-function pcm16Base64ResampledTo16k(base64: string, sampleRate?: number): Buffer {
+/** Decodes a client's 16 kHz mono Int16 PCM (every Poly client records at 16 kHz: the Mac app natively, the page through
+ * its AudioContext or `OfflineAudioContext`). */
+function pcm16Base64At16k(base64: string, sampleRate?: number): Buffer {
   if (typeof base64 !== 'string') {
     throw new PolyError('invalid', 'Audio pcm16Base64 must be a base64 string.');
   }
-  if (sampleRate !== undefined) {
-    if (typeof sampleRate !== 'number' || !Number.isFinite(sampleRate) || sampleRate < 8000 || sampleRate > 192000) {
-      throw new PolyError('invalid', 'Audio sampleRate must be between 8000 and 192000 Hz.');
-    }
+  if (sampleRate !== undefined && sampleRate !== TARGET_SAMPLE_RATE) {
+    throw new PolyError('invalid', `Audio must be 16 kHz mono 16-bit PCM (got ${String(sampleRate)} Hz).`);
   }
   const trimmed = base64.trim();
   if (trimmed.length > Math.ceil(MAX_PCM16_BYTES * 4 / 3) + 16) {
@@ -286,22 +288,7 @@ function pcm16Base64ResampledTo16k(base64: string, sampleRate?: number): Buffer 
   if (raw.byteLength > MAX_PCM16_BYTES) {
     throw new PolyError('invalid', 'Audio payload exceeds maximum allowed size (32 MiB).');
   }
-  const evenLen = raw.byteLength & ~1;
-  const aligned = evenLen === raw.byteLength ? raw : raw.subarray(0, evenLen);
-  if (!sampleRate || sampleRate === TARGET_SAMPLE_RATE || evenLen === 0) return aligned;
-  const count = evenLen / 2;
-  const ratio = sampleRate / TARGET_SAMPLE_RATE;
-  const outCount = Math.max(1, Math.round(count / ratio));
-  const out = Buffer.allocUnsafe(outCount * 2);
-  for (let i = 0; i < outCount; i += 1) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const s0 = aligned.readInt16LE(idx * 2);
-    const s1 = aligned.readInt16LE(Math.min(idx + 1, count - 1) * 2);
-    out.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(s0 + (s1 - s0) * frac))), i * 2);
-  }
-  return out;
+  return raw.byteLength % 2 ? raw.subarray(0, raw.byteLength - 1) : raw;
 }
 
 function extractContextTerms(settings: SpeechSettings, context?: SpeechContext): string[] {
@@ -337,6 +324,23 @@ function buildLocalContextPrompt(terms: string[], context?: SpeechContext): stri
   return parts.join(' ');
 }
 
+/** Dictated words after fillers, the dictionary and AI cleanup (`postProcess`). */
+interface Processed { rawText: string; filteredText: string; text: string; cleaned: boolean; cleanupError?: string; cleanupMs?: number }
+
+/** An answer of words; `warning` says why a fallback was used, where one was. */
+const answered = (
+  { cleanupMs, ...words }: Processed, engine: string, contextTerms: string[], since: number, transcribeMs: number, warning?: string,
+): SpeechTranscribeResponse => ({
+  ...words, engine, contextTerms, ...(warning ? { usedFallback: true, warning } : {}),
+  timings: { transcribeMs, ...(cleanupMs !== undefined ? { cleanupMs } : {}), totalMs: Math.round(performance.now() - since) },
+});
+
+/** An answer that leaves the recording to Apple Speech, in the Mac app; `warning` where it is the fallback. */
+const toApple = (contextTerms: string[], since: number, transcribeMs: number, warning?: string): SpeechTranscribeResponse => ({
+  ...answered({ rawText: '', filteredText: '', text: '', cleaned: false }, 'apple', contextTerms, since, transcribeMs, warning),
+  delegateToApple: true,
+});
+
 interface PendingWorkerCall {
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
@@ -348,6 +352,8 @@ export interface SpeechServiceDeps {
   emit: (event: SpeechEvent) => void;
   programs?: () => Record<string, string>;
 }
+
+const running = (run: ReturnType<typeof startClaude>): boolean => run?.child.exitCode === null && run.child.signalCode === null;
 
 export class SpeechService implements SpeechEngine {
   private readonly settingsFile: string;
@@ -365,6 +371,11 @@ export class SpeechService implements SpeechEngine {
   private streamEpoch = 0;
   private pendingStreamStart: Promise<unknown> | null = null;
   private activeCleanups = new Map<string, AbortController>();
+  /** Cleanups running, and how to end a custom speech command that is: waited for as Poly quits, so none is left running. */
+  private readonly cleaning = new Set<Promise<unknown>>();
+  /** Claude Code, started with the recording whose words it will clean up. */
+  private claude: ReturnType<typeof startClaude> = null;
+  private endCommand: (() => Promise<void>) | null = null;
   private sileroLastFailAt = 0;
   private closed = false;
 
@@ -410,6 +421,7 @@ export class SpeechService implements SpeechEngine {
       validateEndpointUrl(next.cleanup.cloudBaseUrl);
     }
     this.currentSettings = next;
+    void this.endClaude();
     writeJson(this.settingsFile, next);
     this.emitEvent({ type: 'speech', kind: 'status' });
     return this.settings();
@@ -429,7 +441,6 @@ export class SpeechService implements SpeechEngine {
       keys: this.keys.presence(),
       activeDownloads: this.catalog.activeDownloads(),
       hardwareBackends: this.cachedBackends ?? [],
-      workerLoadedModelId: this.workerLoadedModelId,
       defaultCleanupInstructions: DEFAULT_CLEANUP_INSTRUCTIONS,
     };
   }
@@ -513,31 +524,12 @@ export class SpeechService implements SpeechEngine {
       if (msg.ok) pending.resolve(msg.data);
       else pending.reject(new Error(msg.error || 'Local speech worker error.'));
     });
-    const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-      if (this.worker === child) {
-        this.worker = null;
-        this.workerLoadedModelId = null;
-        this.activeStreamSession = null;
-      }
-      for (const [id, pending] of this.workerPending) {
-        this.workerPending.delete(id);
-        clearTimeout(pending.timer);
-        pending.reject(new Error(`Local speech worker exited unexpectedly (${signal ?? code ?? 'unknown'}).`));
-      }
+    const gone = (error: Error) => {
+      if (this.worker === child) this.dropWorker();
+      this.rejectPending(error);
     };
-    child.on('exit', onExit);
-    child.on('error', err => {
-      if (this.worker === child) {
-        this.worker = null;
-        this.workerLoadedModelId = null;
-        this.activeStreamSession = null;
-      }
-      for (const [id, pending] of this.workerPending) {
-        this.workerPending.delete(id);
-        clearTimeout(pending.timer);
-        pending.reject(err);
-      }
-    });
+    child.on('exit', (code, signal) => gone(new Error(`Local speech worker exited unexpectedly (${signal ?? code ?? 'unknown'}).`)));
+    child.on('error', gone);
     this.worker = child;
     return child;
   }
@@ -576,11 +568,25 @@ export class SpeechService implements SpeechEngine {
     }
   }
 
-  private killWorker(): void {
+  /** Forgets the worker, with the model and stream it held; the caller ends its process. */
+  private dropWorker(): ChildProcess | null {
     const child = this.worker;
     this.worker = null;
     this.workerLoadedModelId = null;
     this.activeStreamSession = null;
+    return child;
+  }
+
+  private rejectPending(error: Error): void {
+    for (const pending of this.workerPending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(error);
+    }
+    this.workerPending.clear();
+  }
+
+  private killWorker(): void {
+    const child = this.dropWorker();
     if (!child) return;
     try {
       if (child.connected) child.disconnect();
@@ -592,7 +598,7 @@ export class SpeechService implements SpeechEngine {
 
   private maybeEnsureSileroVadBackground(): string | null {
     if (!this.currentSettings.vad) return null;
-    const existing = this.catalog.sileroVadPath();
+    const existing = this.catalog.resolveModelPath(SILERO_VAD.id);
     if (existing) return existing;
     if (this.catalog.sileroVadStatus().downloading) return null;
     if (Date.now() - this.sileroLastFailAt < SILERO_RETRY_COOLDOWN_MS) return null;
@@ -612,7 +618,7 @@ export class SpeechService implements SpeechEngine {
       return { pcm16, wav, tempWavPath: validPath };
     }
     if (req.pcm16Base64) {
-      const pcm16 = pcm16Base64ResampledTo16k(req.pcm16Base64, req.sampleRate);
+      const pcm16 = pcm16Base64At16k(req.pcm16Base64, req.sampleRate);
       const wav = encodePcm16ToWav(pcm16, TARGET_SAMPLE_RATE);
       return { pcm16, wav, tempWavPath: null };
     }
@@ -667,21 +673,28 @@ export class SpeechService implements SpeechEngine {
     const command = cmdTemplate.replace(/"\{audio\}"|'\{audio\}'|\{audio\}/g, '"$POLY_AUDIO_FILE"');
     const timeoutMs = this.currentSettings.customTimeoutSec * 1000;
 
+    let timedOut = false;
+    let timer: NodeJS.Timeout | undefined;
     try {
       const run = execFileAsync('/bin/sh', ['-c', command], {
-        cwd: os.tmpdir(), env: { ...process.env, POLY_AUDIO_FILE: audioPath }, timeout: timeoutMs, maxBuffer: MAX_CMD_OUTPUT_BYTES, killSignal: 'SIGKILL',
+        cwd: os.tmpdir(), env: { ...process.env, POLY_AUDIO_FILE: audioPath }, maxBuffer: MAX_CMD_OUTPUT_BYTES, killSignal: 'SIGKILL',
       });
+      // A timeout, and Poly quitting (`close`), end the shell with its descendants.
+      this.endCommand = () => endChild(run.child);
+      timer = setTimeout(() => { timedOut = true; void endChild(run.child); }, timeoutMs);
       run.child.stdin?.end();
       return { text: (await run).stdout.trim(), engine: 'command' };
     } catch (error) {
+      if (timedOut) throw new Error(`Custom speech command timed out after ${this.currentSettings.customTimeoutSec}s.`);
       const e = error as ExecFileException;
       if (e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('Custom speech command output exceeded maximum allowed size (256 KiB).');
-      if (e.killed) throw new Error(`Custom speech command timed out after ${this.currentSettings.customTimeoutSec}s.`);
       if (typeof e.code === 'number' || e.signal) {
         throw new Error(String(e.stderr ?? '').trim().slice(0, 240) || `Custom speech command exited with status ${e.code ?? e.signal}.`);
       }
       throw error;
     } finally {
+      clearTimeout(timer);
+      this.endCommand = null;
       if (ownsTemp && audioPath) {
         try { fs.unlinkSync(audioPath); } catch { /* ignore */ }
       }
@@ -698,14 +711,7 @@ export class SpeechService implements SpeechEngine {
       skipFillers?: boolean;
       context?: SpeechContext;
     },
-  ): Promise<{
-    rawText: string;
-    filteredText: string;
-    text: string;
-    cleaned: boolean;
-    cleanupError?: string;
-    cleanupMs?: number;
-  }> {
+  ): Promise<Processed> {
     const raw = rawText.trim();
     let filtered = raw;
     if (!opts.skipFillers && this.currentSettings.removeFillers) {
@@ -715,6 +721,7 @@ export class SpeechService implements SpeechEngine {
       filtered = applyDictionaryAliases(filtered, this.currentSettings.dictionary);
     }
 
+    if (!filtered) void this.endClaude();
     if (!filtered || opts.skipCleanup || !this.currentSettings.cleanup.enabled) {
       return { rawText: raw, filteredText: filtered, text: filtered, cleaned: false };
     }
@@ -723,15 +730,20 @@ export class SpeechService implements SpeechEngine {
     const controller = new AbortController();
     this.activeCleanups.set(reqId, controller);
     const t0 = performance.now();
+    const ready = running(this.claude) ? this.claude : null;
+    this.claude = null;
     try {
-      const cleanedText = await runAiCleanup(
+      const running = runAiCleanup(
         filtered,
         this.currentSettings,
         opts.context,
         this.keys,
         controller.signal,
         this.getPrograms(),
+        ready,
       );
+      this.cleaning.add(running);
+      const cleanedText = await running.finally(() => this.cleaning.delete(running));
       const cleanupMs = Math.round(performance.now() - t0);
       return {
         rawText: raw,
@@ -758,6 +770,12 @@ export class SpeechService implements SpeechEngine {
     }
   }
 
+  private async endClaude(): Promise<void> {
+    const run = this.claude;
+    this.claude = null;
+    if (run) await endChild(run.child);
+  }
+
   // ---- Public transcription & cleanup APIs --------------------------------------------------------------------------
 
   async transcribe(req: SpeechTranscribeRequest): Promise<SpeechTranscribeResponse> {
@@ -768,19 +786,7 @@ export class SpeechService implements SpeechEngine {
     const contextTerms = extractContextTerms(this.currentSettings, req.context);
 
     if (engineChoice === 'apple') {
-      if (appleAllowed) {
-        const totalMs = Math.round(performance.now() - tStart);
-        return {
-          rawText: '',
-          filteredText: '',
-          text: '',
-          engine: 'apple',
-          cleaned: false,
-          delegateToApple: true,
-          contextTerms,
-          timings: { transcribeMs: 0, totalMs },
-        };
-      }
+      if (appleAllowed) return toApple(contextTerms, tStart, 0);
       const fallbackModelId = fallback === 'local'
         ? this.catalog.firstInstalledModelId(this.currentSettings.localModelId)
         : null;
@@ -796,40 +802,13 @@ export class SpeechService implements SpeechEngine {
         skipCleanup: req.skipCleanup,
         context: req.context,
       });
-      return {
-        rawText: processed.rawText,
-        filteredText: processed.filteredText,
-        text: processed.text,
-        engine: res.engine,
-        usedFallback: true,
-        cleaned: processed.cleaned,
-        ...(processed.cleanupError ? { cleanupError: processed.cleanupError } : {}),
-        warning: 'Apple Speech is unavailable on this device — used local fallback.',
-        contextTerms,
-        timings: {
-          transcribeMs,
-          ...(processed.cleanupMs !== undefined ? { cleanupMs: processed.cleanupMs } : {}),
-          totalMs: Math.round(performance.now() - tStart),
-        },
-      };
+      return answered(processed, res.engine, contextTerms, tStart, transcribeMs, 'Apple Speech is unavailable on this device — used local fallback.');
     }
 
     // Fast path before reading audio when local model is missing and Apple fallback is configured.
     if (engineChoice === 'local' && !this.catalog.resolveModelPath(this.currentSettings.localModelId)) {
       if (fallback === 'apple' && appleAllowed) {
-        const totalMs = Math.round(performance.now() - tStart);
-        return {
-          rawText: '',
-          filteredText: '',
-          text: '',
-          engine: 'apple',
-          usedFallback: true,
-          cleaned: false,
-          delegateToApple: true,
-          contextTerms,
-          warning: 'Local model not downloaded yet — used Apple Speech fallback.',
-          timings: { transcribeMs: 0, totalMs },
-        };
+        return toApple(contextTerms, tStart, 0, 'Local model not downloaded yet — used Apple Speech fallback.');
       }
       throw new PolyError('unavailable', 'Local speech model is not downloaded yet. Download a model in Settings › Voice or enable Apple Speech fallback.');
     }
@@ -838,7 +817,6 @@ export class SpeechService implements SpeechEngine {
     const tStt = performance.now();
     let rawText = '';
     let usedEngine: string = engineChoice;
-    let usedFallback = false;
     let warning: string | undefined;
 
     try {
@@ -874,25 +852,12 @@ export class SpeechService implements SpeechEngine {
           const res = await this.runLocalTranscribe(fallbackModelId, pcm16, contextTerms, req.context);
           rawText = res.text;
           usedEngine = res.engine;
-          usedFallback = true;
           warning = `${engineChoice} transcription failed (${reason}) — used local fallback.`;
         } else {
           throw primaryError;
         }
       } else if (fallback === 'apple' && appleAllowed) {
-        const totalMs = Math.round(performance.now() - tStart);
-        return {
-          rawText: '',
-          filteredText: '',
-          text: '',
-          engine: 'apple',
-          usedFallback: true,
-          cleaned: false,
-          delegateToApple: true,
-          contextTerms,
-          warning: `${engineChoice} transcription failed (${reason}) — used Apple Speech fallback.`,
-          timings: { transcribeMs: Math.round(performance.now() - tStt), totalMs },
-        };
+        return toApple(contextTerms, tStart, Math.round(performance.now() - tStt), `${engineChoice} transcription failed (${reason}) — used Apple Speech fallback.`);
       } else {
         throw primaryError;
       }
@@ -904,24 +869,7 @@ export class SpeechService implements SpeechEngine {
       skipCleanup: req.skipCleanup,
       context: req.context,
     });
-    const totalMs = Math.round(performance.now() - tStart);
-
-    return {
-      rawText: processed.rawText,
-      filteredText: processed.filteredText,
-      text: processed.text,
-      engine: usedEngine,
-      ...(usedFallback ? { usedFallback: true } : {}),
-      cleaned: processed.cleaned,
-      ...(processed.cleanupError ? { cleanupError: processed.cleanupError } : {}),
-      ...(warning ? { warning } : {}),
-      contextTerms,
-      timings: {
-        transcribeMs,
-        ...(processed.cleanupMs !== undefined ? { cleanupMs: processed.cleanupMs } : {}),
-        totalMs,
-      },
-    };
+    return answered(processed, usedEngine, contextTerms, tStart, transcribeMs, warning);
   }
 
   async cleanupText(req: SpeechCleanupRequest): Promise<SpeechCleanupResponse> {
@@ -967,6 +915,15 @@ export class SpeechService implements SpeechEngine {
 
   // ---- Live streaming APIs ------------------------------------------------------------------------------------------
 
+  private async cancelWorkerStream(): Promise<void> {
+    if (!this.worker?.connected) return;
+    try {
+      await this.callWorker({ kind: 'streamCancel' }, 3_000);
+    } catch {
+      this.killWorker();
+    }
+  }
+
   async streamStart(req: SpeechStreamStartRequest = {}): Promise<SpeechStreamStartResponse> {
     const modelId = req.modelId?.trim() || this.currentSettings.localModelId;
     const modelPath = this.catalog.resolveModelPath(modelId);
@@ -974,6 +931,7 @@ export class SpeechService implements SpeechEngine {
       throw new PolyError('unavailable', `Local speech model "${modelId}" is not downloaded yet.`);
     }
 
+    if (!running(this.claude)) this.claude = startClaude(this.currentSettings, this.getPrograms());
     const epoch = ++this.streamEpoch;
     const prevPending = this.pendingStreamStart;
     const hadPriorSession = Boolean(this.activeStreamSession);
@@ -986,13 +944,7 @@ export class SpeechService implements SpeechEngine {
       if (this.streamEpoch !== epoch) {
         throw new PolyError('cancelled', 'Speech stream start was cancelled.');
       }
-      if (hadPriorSession && this.worker && this.worker.connected) {
-        try {
-          await this.callWorker({ kind: 'streamCancel' }, 3_000);
-        } catch {
-          this.killWorker();
-        }
-      }
+      if (hadPriorSession) await this.cancelWorkerStream();
       if (this.streamEpoch !== epoch) {
         throw new PolyError('cancelled', 'Speech stream start was cancelled.');
       }
@@ -1011,13 +963,7 @@ export class SpeechService implements SpeechEngine {
       this.workerLoadedModelId = modelId;
 
       if (this.streamEpoch !== epoch) {
-        if (this.worker && this.worker.connected) {
-          try {
-            await this.callWorker({ kind: 'streamCancel' }, 3_000);
-          } catch {
-            this.killWorker();
-          }
-        }
+        await this.cancelWorkerStream();
         throw new PolyError('cancelled', 'Speech stream start was cancelled.');
       }
 
@@ -1051,7 +997,7 @@ export class SpeechService implements SpeechEngine {
     if (!this.activeStreamSession || this.activeStreamSession.id !== req.sessionId) {
       throw new PolyError('not-found', 'Speech stream session is not active.');
     }
-    const pcm16 = pcm16Base64ResampledTo16k(req.pcm16Base64, req.sampleRate);
+    const pcm16 = pcm16Base64At16k(req.pcm16Base64, req.sampleRate);
     const res = await this.callWorker<{ committed: string; tentative: string; full: string; revision: number }>({
       kind: 'streamChunk',
       pcm16Base64: pcm16.toString('base64'),
@@ -1086,19 +1032,7 @@ export class SpeechService implements SpeechEngine {
       const appleAllowed = req.appleAvailable !== false;
       if (appleAllowed && this.currentSettings.fallback === 'apple') {
         const reason = error instanceof Error ? error.message : String(error);
-        const totalMs = Math.round(performance.now() - tFinish);
-        return {
-          rawText: '',
-          filteredText: '',
-          text: '',
-          engine: 'apple',
-          usedFallback: true,
-          cleaned: false,
-          delegateToApple: true,
-          contextTerms,
-          warning: `Local streaming transcription failed (${reason}) — used Apple Speech fallback.`,
-          timings: { transcribeMs: totalMs, totalMs },
-        };
+        return toApple(contextTerms, tFinish, Math.round(performance.now() - tFinish), `Local streaming transcription failed (${reason}) — used Apple Speech fallback.`);
       }
       throw error;
     }
@@ -1109,20 +1043,7 @@ export class SpeechService implements SpeechEngine {
       skipCleanup: req.skipCleanup,
       context,
     });
-    return {
-      rawText: processed.rawText,
-      filteredText: processed.filteredText,
-      text: processed.text,
-      engine: `local:${session.modelId}`,
-      cleaned: processed.cleaned,
-      ...(processed.cleanupError ? { cleanupError: processed.cleanupError } : {}),
-      contextTerms,
-      timings: {
-        transcribeMs,
-        ...(processed.cleanupMs !== undefined ? { cleanupMs: processed.cleanupMs } : {}),
-        totalMs: Math.round(performance.now() - tFinish),
-      },
-    };
+    return answered(processed, `local:${session.modelId}`, contextTerms, tFinish, transcribeMs);
   }
 
   async streamCancel(sessionId?: string): Promise<{ cancelled: boolean }> {
@@ -1136,13 +1057,7 @@ export class SpeechService implements SpeechEngine {
     if (pending) {
       await pending.catch(() => { /* ignore */ });
     }
-    if (this.streamEpoch === cancelEpoch && this.worker && this.worker.connected) {
-      try {
-        await this.callWorker({ kind: 'streamCancel' }, 3_000);
-      } catch {
-        this.killWorker();
-      }
-    }
+    if (this.streamEpoch === cancelEpoch) await this.cancelWorkerStream();
     return { cancelled: hadSession };
   }
 
@@ -1151,15 +1066,9 @@ export class SpeechService implements SpeechEngine {
     this.streamEpoch += 1;
     this.catalog.cancelAllDownloads();
     this.cancelCleanup();
-    const child = this.worker;
-    this.worker = null;
-    this.workerLoadedModelId = null;
-    this.activeStreamSession = null;
-    for (const [id, pending] of this.workerPending) {
-      this.workerPending.delete(id);
-      clearTimeout(pending.timer);
-      pending.reject(new Error('Speech engine closed.'));
-    }
+    const child = this.dropWorker();
+    this.rejectPending(new Error('Speech engine closed.'));
+    await Promise.allSettled([this.endCommand?.(), this.endClaude(), ...this.cleaning]);
     if (!child) return;
     await new Promise<void>(resolve => {
       let done = false;

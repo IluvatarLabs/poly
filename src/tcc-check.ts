@@ -10,7 +10,7 @@ import path from 'node:path';
 const PROBE_TIMEOUT_MS = 750;
 const VOLUMES_ROOT = path.join(path.sep, 'Volumes');
 const VOLUMES_PREFIX = `${VOLUMES_ROOT}${path.sep}`;
-export const TCC_HINT = 'macOS may be blocking access to this folder. Check System Settings › Privacy & Security › Files and Folders and allow Poly (and your CLI/terminal).';
+const TCC_HINT = 'macOS may be blocking access to this folder. Check System Settings › Privacy & Security › Files and Folders and allow Poly (and your CLI/terminal).';
 
 const inflightReads = new Map<string, Promise<boolean>>();
 
@@ -19,10 +19,9 @@ const inflightReads = new Map<string, Promise<boolean>>();
  * `~/Downloads`, or a non-boot external volume mount. Checks the mount entry with `readlinkSync` alone so a
  * wedged network/external volume is never `stat`'d.
  */
-export function isTccProtectedPath(resolved: string, home: string = os.homedir()): boolean {
-  const normalizedHome = path.resolve(home);
+function isTccProtectedPath(resolved: string): boolean {
   for (const name of ['Documents', 'Desktop', 'Downloads']) {
-    const dir = path.join(normalizedHome, name);
+    const dir = path.join(os.homedir(), name);
     if (resolved === dir || resolved.startsWith(`${dir}/`)) return true;
   }
   if (resolved.startsWith(VOLUMES_PREFIX)) {
@@ -65,23 +64,18 @@ function startReadProbe(resolved: string): Promise<boolean> {
  * Probes a workspace after a startup/initialize/resume timeout on macOS. Returns an actionable TCC hint when
  * reading the folder stalls past 750 ms or fails with `EPERM`/`EACCES`, otherwise null.
  */
-export async function diagnoseTccTimeout(
-  workspace: string,
-  options: { platform?: string; home?: string; timeoutMs?: number } = {},
-): Promise<string | null> {
-  if ((options.platform ?? process.platform) !== 'darwin' || !workspace) return null;
+async function diagnoseTccTimeout(workspace: string): Promise<string | null> {
+  if (process.platform !== 'darwin' || !workspace) return null;
   const resolved = path.resolve(workspace);
-  if (!isTccProtectedPath(resolved, options.home ?? os.homedir())) return null;
-  const timeoutMs = options.timeoutMs ?? PROBE_TIMEOUT_MS;
+  if (!isTccProtectedPath(resolved)) return null;
   let timer: NodeJS.Timeout | undefined;
   const blocked = await Promise.race([
     startReadProbe(resolved),
     new Promise<boolean>(resolve => {
-      timer = setTimeout(() => resolve(true), timeoutMs);
-      timer.unref?.();
+      timer = setTimeout(() => resolve(true), PROBE_TIMEOUT_MS);
     }),
   ]);
-  if (timer) clearTimeout(timer);
+  clearTimeout(timer);
   return blocked ? TCC_HINT : null;
 }
 

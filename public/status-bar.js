@@ -34,22 +34,12 @@ import { connectionMark, machineState } from './final-sidebar/shared.js';
 import { agentMark, agentName, connectionOf, keyOf, machineName, notConnected } from './projects.js';
 import { attentionCounts, showActive } from './sidebar.js';
 import { subagentName } from './final-frame/agents.js';
+import { effortWord } from './model-picker.js';
 
 const { el, icon } = poly.ui;
 const KEY = 'status-bar';
 const ITEMS_KEY = 'status-bar.items';
-export const DEFAULT_ITEMS = Object.freeze({
-  machine: true,
-  git: true,
-  attention: true,
-  ports: true,
-  terminals: true,
-  agents: true,
-  model: true,
-  context: true,
-  usage: true,
-});
-const SEGMENTS = [
+export const SEGMENTS = [
   ['machine', 'Machine'],
   ['git', 'Git branch & changes'],
   ['attention', 'Activity'],
@@ -60,7 +50,7 @@ const SEGMENTS = [
   ['context', 'Context'],
   ['usage', 'Usage'],
 ];
-const EFFORT_WORDS = { none: 'None', minimal: 'Minimal', low: 'Light', medium: 'Medium', high: 'High', xhigh: 'Extra High', max: 'Max', ultra: 'Ultra' };
+export const DEFAULT_ITEMS = Object.fromEntries(SEGMENTS.map(([id]) => [id, true]));
 // Poll listening ports while the page is visible.
 const PORTS_EVERY = 15_000;
 
@@ -86,7 +76,6 @@ const setData = (node, name, value) => {
   if (value) node.dataset[name] = value;
   else delete node.dataset[name];
 };
-const formatEffort = value => (value ? EFFORT_WORDS[value] || `${String(value).charAt(0).toUpperCase()}${String(value).slice(1)}` : '');
 const shortNumber = value => (value >= 1_000_000 ? `${(value / 1_000_000).toFixed(1)}M` : value >= 1_000 ? `${Math.round(value / 1_000)}k` : String(value));
 
 export function mount(frame) {
@@ -316,7 +305,7 @@ export function mount(frame) {
     }).catch(shell.fail);
   }
 
-  // ---- 2. Git branch + worktree + dirty diff (cached per `(chatId, cwd)`) --------------------------------------------
+  // ---- 2. Git branch + worktree + dirty diff (cached per machine and folder) --------------------------------------------
   const gitCache = new Map();
   let lastReviewAt = 0;
   let lastTurn = { chatId: null, running: false };
@@ -331,8 +320,21 @@ export function mount(frame) {
     if (chatId && place?.kind === 'missing') return null;
     const checkout = summary?.checkout || chat?.checkout || null;
     const cwd = chat?.cwd || checkout?.folder || project.path || '';
-    const key = `${chatId || `project:${project.id}`}:${cwd}`;
+    const key = `${project.connection || ''}:${cwd}`;
     return { key, chatId, project, chat, summary, checkout, cwd };
+  }
+  function keepGit(scope, repo) {
+    const own = repo?.available ? repo : null;
+    gitCache.set(scope.key, {
+      repo: Boolean(own),
+      branch: own?.branch || null,
+      changed: Number(own?.totalChanges) || 0,
+      added: own?.lines ? (Number(own.lines.added) || 0) : null,
+      removed: own?.lines ? (Number(own.lines.removed) || 0) : null,
+      pending: false,
+      fetchedAt: Date.now(),
+    });
+    if (gitCache.size > 40) gitCache.delete(gitCache.keys().next().value);
   }
   function fetchGit(scope, { force = false } = {}) {
     if (!items.git || bar.hidden || !scope) return;
@@ -346,18 +348,7 @@ export function mount(frame) {
       ? `/api/git?chatId=${encodeURIComponent(scope.chatId)}`
       : `/api/git?projectId=${encodeURIComponent(scope.project.id)}`;
     poly.get(path).then(result => {
-      const repo = result?.repositories?.[0];
-      const next = {
-        repo: Boolean(repo?.available),
-        branch: repo?.available ? (repo.branch || null) : null,
-        changed: repo?.available ? (Number(repo.totalChanges) || 0) : 0,
-        added: repo?.available && repo.lines ? (Number(repo.lines.added) || 0) : null,
-        removed: repo?.available && repo.lines ? (Number(repo.lines.removed) || 0) : null,
-        pending: false,
-        fetchedAt: Date.now(),
-      };
-      gitCache.set(scope.key, next);
-      if (gitCache.size > 40) gitCache.delete(gitCache.keys().next().value);
+      keepGit(scope, result?.repositories?.[0]);
       if (!bar.hidden && gitScope()?.key === scope.key) drawGit();
     }, () => {
       const latest = gitCache.get(scope.key);
@@ -539,7 +530,7 @@ export function mount(frame) {
     const visible = cuaState?.available !== false && (active || killed || paused);
     cua.hidden = !visible;
     if (!visible) return;
-    const takeover = !killed && Boolean(cuaState?.takenOver || cuaState?.takeover || (paused && /\b(take\s*over|takeover|human|manual)\b/i.test(cuaState?.pauseReason || '')));
+    const takeover = Boolean(cuaState?.takenOver);
     const label = killed ? 'CUA · Stopped' : takeover ? 'CUA · Takeover' : paused ? 'CUA · Paused' : 'CUA';
     setData(cua, 'tone', (killed || paused || takeover) ? 'warn' : 'work');
     cua.replaceChildren(el('span', { class: 'status-cua-dot', 'aria-hidden': 'true' }), icon('monitor'), el('span', { class: 'status-words' }, label));
@@ -559,9 +550,7 @@ export function mount(frame) {
     cua.setAttribute('aria-label', `${label}. Open Live CUA Viewer`);
   }
   poly.on('cua', event => {
-    const status = event?.status || event;
-    if (!status || typeof status !== 'object') return;
-    cuaState = { ...status };
+    cuaState = event.status;
     if (!bar.hidden) drawCua();
   });
   shell.ready.then(() => poly.get('/api/cua/status').then(status => {
@@ -580,9 +569,8 @@ export function mount(frame) {
     const planEl = watched?.[3] || focused('.plan-mode');
     const chat = focusedChat();
     const sel = chat?.selection || null;
-    // No agent installed (the new chat's box, `model-picker.js`): no agent or mode named, as the box names none; nor
-    // while a chat just switched to is read, whose own selection the box does not hold yet (`composer.js` `unsettled`).
-    if (trigger?.hasAttribute('data-no-agent') || trigger?.hasAttribute('data-unsettled')) { model.hidden = true; return; }
+    // No agent installed (the new chat's box, `model-picker.js`): no agent or mode named, as the box names none.
+    if (trigger?.hasAttribute('data-no-agent')) { model.hidden = true; return; }
 
     let mark = null;
     let agentLabel = '';
@@ -618,7 +606,7 @@ export function mount(frame) {
       effortLabel = [shownLevel, speed].filter(Boolean).join(' · ');
       effortTitle = effortLabel ? (nounFirst ? effortLabel : `${effortLabel} ${noun}`) : '';
     } else if (!effortEl && sel?.effort) {
-      effortLabel = formatEffort(sel.effort);
+      effortLabel = sel.effort ? effortWord(sel.effort) : '';
       effortTitle = `${effortLabel} effort`;
     }
 
@@ -766,15 +754,22 @@ export function mount(frame) {
   // ---- Observe only the focused composer's indicator nodes (never the text input) ------------------------------------
   let watched = null;
   let queued = false;
+  // The chat's own items: while a chat just switched to is read (`composer.js` `unsettled`), they stand as they were.
+  function drawChat() {
+    const { chatId, failedChat } = poly.state;
+    const waits = Boolean(chatId) && failedChat !== chatId && !focusedChat();
+    for (const item of [model, context, usage]) item.toggleAttribute('data-unsettled', waits);
+    if (waits) return;
+    drawModel();
+    drawContext();
+    drawUsage();
+  }
   const scheduleObserved = () => {
     if (queued || bar.hidden) return;
     queued = true;
     queueMicrotask(() => {
       queued = false;
-      if (bar.hidden) return;
-      drawModel();
-      drawContext();
-      drawUsage();
+      if (!bar.hidden) drawChat();
     });
   };
   const watcher = new MutationObserver(scheduleObserved);
@@ -885,9 +880,7 @@ export function mount(frame) {
     drawActivity();
     drawCua();
     watch();
-    drawModel();
-    drawContext();
-    drawUsage();
+    drawChat();
     drawZoom();
     drawWindowZoom();
   }
@@ -899,7 +892,7 @@ export function mount(frame) {
     lastTurn = { chatId: poly.state.chatId || null, running: chat?.status === 'running' };
     if (bar.hidden) return;
     draw();
-    ensureGit(false);
+    ensureGit(true);
     // A project's ports are read at once when it opens; the chats of one project share its reading.
     if (poly.state.project?.id !== portsProject) { portsProject = poly.state.project?.id || null; readPorts(); }
   });
@@ -930,16 +923,7 @@ export function mount(frame) {
     const scope = gitScope();
     const repo = event?.repo;
     if (scope && repo && event.folder && trimmed(event.folder) === trimmed(scope.cwd) && (scope.chatId || null) === (event.chat || null)) {
-      gitCache.set(scope.key, {
-        repo: Boolean(repo.available),
-        branch: repo.available ? (repo.branch || null) : null,
-        changed: repo.available ? (Number(repo.totalChanges) || 0) : 0,
-        added: repo.available && repo.lines ? (Number(repo.lines.added) || 0) : null,
-        removed: repo.available && repo.lines ? (Number(repo.lines.removed) || 0) : null,
-        pending: false,
-        fetchedAt: Date.now(),
-      });
-      if (gitCache.size > 40) gitCache.delete(gitCache.keys().next().value);
+      keepGit(scope, repo);
       drawGit();
       return;
     }

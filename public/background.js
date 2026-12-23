@@ -6,7 +6,7 @@
 // open in their own tab (`kind: 'side'`, `final-conversation/side.js`). Visible running tabs refresh on open, on every
 // `chat` event for their chat, and every 2 seconds while running, active, and visible.
 
-import { subagentName } from './final-frame/agents.js';
+import { asTask, subagentName } from './final-frame/agents.js';
 
 // Styles for agent-session tabs and sub-agent status rows load eagerly with the chat, since sub-agent lines appear in
 // the conversation before any tab is opened (`final-conversation/session.css`).
@@ -41,8 +41,6 @@ export function createBackground(view) {
     try { await poly.post(tasksPath(poly.state.chatId, 'stop-all'), options); }
     catch (error) { for (const task of tasks) stopped.delete(task.id); view.fail(error); }
   }
-  // Represent a finished sub-agent (`EndedSubagent`) in the same item shape as a running one.
-  const asTask = task => (task?.kind ? task : { ...task, kind: 'agent', title: task?.title ?? task?.name ?? '', stoppable: false, output: false });
   // Open an item's tab from the right panel's Agents list or the sidebar; side chats (`kind: 'side'`) open in their own tab.
   Object.assign(poly.background, { open: task => (task?.kind === 'side' ? openSide(task) : openItem(asTask(task))) });
   function openSide(task) {

@@ -4,6 +4,7 @@
 // plain link to the provider's key page. The engine writes the documented configuration; the key typed goes to it once
 // and never comes back to the page.
 import { poly, shell } from '../core.js';
+import { colour, loadXterm } from '../terminals.js';
 
 const { el, icon } = poly.ui;
 let reading = null;
@@ -486,44 +487,10 @@ export function makerFields(agent, current = null, changed = () => {}, { connect
 // A small terminal in a window over Settings, for an agent's own interactive sign-in (its `auth login`, a provider's
 // OAuth or device code, its own setup questions): the agent's command runs in one of Poly's shells (`src/terminal.ts`,
 // node-pty), drawn with the same xterm.js the terminal tabs use (`terminals.js`), so the whole flow is the agent's own
-// and Settings stays where it was, as Zed and the Codex app hand a CLI's login to a terminal. The shell belongs to the
-// chat on screen, else to one made for it, which goes with the shell when it was made only for this (`Terminals.close`'s
-// `removeChat`). Done ends the shell; the caller then reads the agent's lists again.
+// and Settings stays where it was, as Zed and the Codex app hand a CLI's login to a terminal. The shell is the machine's,
+// of no chat (`terminal.ts` `openHost`). Done ends it; the caller then reads the agent's lists again.
 
 const encoded = encodeURIComponent;
-let library = null;
-// xterm.js and its fit addon, loaded once; its stylesheet as `terminals.js` loads it, and its <style> elements given the
-// page's nonce, which `terminals.js` also does where it has loaded first.
-function load() {
-  if (library) return library;
-  const nonce = poly.nonce;
-  if (nonce && !document.createElement.polyNonce) {
-    const create = document.createElement.bind(document);
-    document.createElement = Object.assign((tag, options) => {
-      const element = create(tag, options);
-      if (String(tag).toLowerCase() === 'style') element.nonce = nonce;
-      return element;
-    }, { polyNonce: true });
-  }
-  if (!document.querySelector('link[data-xterm]')) {
-    const sheet = Object.assign(document.createElement('link'), { rel: 'stylesheet', href: 'vendor/xterm/xterm.css' });
-    sheet.dataset.xterm = '';
-    document.head.append(sheet);
-  }
-  library = Promise.all([import('../vendor/xterm/xterm.mjs'), import('../vendor/xterm/addon-fit.mjs')])
-    .then(([xterm, fit]) => ({ Terminal: xterm.Terminal, FitAddon: fit.FitAddon }));
-  library.catch(() => { library = null; });
-  return library;
-}
-const colour = token => {
-  const probe = el('span', { hidden: true });
-  document.body.append(probe);
-  probe.style.setProperty('color', `var(${token})`);
-  const value = getComputedStyle(probe).color;
-  probe.remove();
-  return value;
-};
-
 /** Whether a host-level terminal can open for Settings now: always locally, or on any connected remote host. */
 export const terminalHere = (host = '') => (!host || (poly.state.connections || []).some(item => item.id === host && item.state === 'connected'));
 
@@ -533,7 +500,7 @@ export const terminalHere = (host = '') => (!host || (poly.state.connections || 
  */
 export async function terminalDialog({ title, command, words = '', under = '', host = '' }) {
   if (!terminalHere(host)) throw new Error(host ? 'That remote host is not connected.' : 'Terminal is unavailable.');
-  const xterm = await load();
+  const xterm = await loadXterm();
   const container = el('div', { class: 'settings-terminal' });
   const status = el('p', { class: 'setting-hint settings-terminal-state', role: 'status' });
   const term = new xterm.Terminal({

@@ -6,11 +6,7 @@
 import { holds, referenceText, type IssueReference, type Provider, type ReferenceRow } from '../checks.ts';
 import { PolyError } from '../contract.ts';
 import type { CheckRun, ChecksReading, PrAction, PrComment, PrState, PullRequestSummary, ReviewDetail, ReviewItem, ReviewWrite } from '../contract.ts';
-import { gitIn, gitPr, ownGh, prBases, refusal, type GitFolder, type GitResult } from '../git.ts';
-
-// As `src/git.ts`'s: an error with the HTTP status the server returns for it.
-const failure = (message: string, status: number) => Object.assign(new Error(message), { status });
-const text = (result: GitResult) => result.stdout.toString('utf8');
+import { failure, gitIn, gitPr, ownGh, prBases, refusal, text, type GitFolder, type GitResult } from '../git.ts';
 
 // `gh`'s own words where the branch has no pull request, or the pull request no checks; its exit status is 1 for
 // these as for any error (`gh pr view --help`, `gh pr checks --help`, gh 2.97.0), so only its words tell them apart,

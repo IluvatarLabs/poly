@@ -14,7 +14,7 @@ import { imageMime as imageType } from './final-files/images.ts';
 import { checkRelative, confirmAbove, refusedPaths, veryLarge } from '../server/explorer.ts';
 
 // An error with the HTTP status the server returns for it.
-const failure = (message: string, status: number) => Object.assign(new Error(message), { status });
+export const failure = (message: string, status: number) => Object.assign(new Error(message), { status });
 
 export interface GitFolder { id: string; name: string; displayName?: string; path: string }
 /** One Git's end. `status` is null where it did not exit by itself; `failed` says why, where it did not run or finish. */
@@ -23,18 +23,18 @@ type Run = (args: string[], extra?: string[]) => Promise<GitResult>;
 
 const SAFE = ['--no-pager', '--literal-pathspecs', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'];
 // Same read-only Git flags without `--literal-pathspecs` so callers may pass pathspec magic such as `:(exclude,literal)`.
-const SAFE_MAGIC = SAFE.filter(flag => flag !== '--literal-pathspecs');
+export const SAFE_MAGIC = SAFE.filter(flag => flag !== '--literal-pathspecs');
 // Nothing a read runs waits for a terminal either: no credential prompt, pager or editor.
-const ISOLATED = { GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true' };
+export const ISOLATED = { GIT_OPTIONAL_LOCKS: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_PAGER: 'cat', GIT_TERMINAL_PROMPT: '0', GIT_EDITOR: 'true' };
 // How much of a refusal's output reaches the user, from its end.
 const OUTPUT_LIMIT = 6000;
-const text = (result: GitResult) => result.stdout.toString('utf8');
+export const text = (result: GitResult) => result.stdout.toString('utf8');
 
 // Every Git and `gh` still running, so that none outlives the engine (terminated by `endGit`).
 const live = new Set<ChildProcess>();
 
 // `input`: what the program reads on its standard input (e.g., a hunk patch), else nothing.
-function exec(file: string, cwd: string, args: string[], env: NodeJS.ProcessEnv, { timeout = 5000, maxBuffer = 1024 * 1024, input }: { timeout?: number; maxBuffer?: number; input?: string } = {}): Promise<GitResult> {
+export function exec(file: string, cwd: string, args: string[], env: NodeJS.ProcessEnv, { timeout = 5000, maxBuffer = 1024 * 1024, input }: { timeout?: number; maxBuffer?: number; input?: string } = {}): Promise<GitResult> {
   return new Promise(resolve => {
     const child = execFile(file, args, { cwd, env, timeout, maxBuffer, encoding: 'buffer', shell: false }, (error: ExecFileException | null, stdout: Buffer, stderr: Buffer) => {
       live.delete(child);
@@ -118,6 +118,13 @@ async function repository(run: Run): Promise<string | null> {
   return out.slice(end + 1).replace(/\n$/, '');
 }
 
+/** The folder's place (`repository`), refused where it is in no working tree. */
+async function placeIn(run: Run): Promise<string> {
+  const prefix = await repository(run);
+  if (prefix === null) throw failure('No Git repository in this folder.', 404);
+  return prefix;
+}
+
 // Status and diff can run configured attribute filters; each one found is switched off for this read.
 export async function filterOverrides(run: Run): Promise<{ overrides: string[]; error?: undefined } | { error: string; overrides?: undefined }> {
   const listed = await run(['config', '--null', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process|required)$']);
@@ -131,6 +138,12 @@ export async function filterOverrides(run: Run): Promise<{ overrides: string[]; 
     }
   }
   return { overrides };
+}
+/** The settings that switch the filters off (`filterOverrides`), refused where they cannot be read. */
+async function filtersOff(run: Run): Promise<string[]> {
+  const { overrides, error } = await filterOverrides(run);
+  if (error !== undefined) throw failure(error, 409);
+  return overrides;
 }
 
 /** `added` and `removed`: the file's lines, where `git diff --numstat HEAD` counts it. */
@@ -194,8 +207,7 @@ function nameStatus(output: string): Named[] {
 }
 
 export async function gitTurnPatch(cwd: string, patch: string, undo: boolean): Promise<void> {
-  const prefix = await repository(gitIn(cwd));
-  if (prefix === null) throw failure('No Git repository in this folder.', 404);
+  const prefix = await placeIn(gitIn(cwd));
   const directory = prefix ? [`--directory=${prefix}`] : [];
   const input = patch.endsWith('\n') ? patch : `${patch}\n`;
   for (const reverse of [[], ['--reverse']]) {
@@ -445,7 +457,16 @@ async function baseNamed(run: Run, refs: { base: string | null } | null, branch:
 const notABase = (base: string) => failure(`${base} is not a branch of this repository. Choose another base.`, 404);
 
 // Git's codes for a file a merge or rebase left unmerged (git-status's documentation, "Short Format").
-const UNMERGED = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
+export const UNMERGED = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
+
+/** The merge or rebase the folder is in the middle of: a merge first, as Orca tells them apart (`git-conflict-operation.ts:33-38`). */
+async function underWay(run: Run, folderPath: string): Promise<'merge' | 'rebase' | null> {
+  const read = await run(['rev-parse', '--git-dir']);
+  if (read.status !== 0) throw refusal(read);
+  const gitDir = path.resolve(folderPath, text(read).replace(/\r?\n$/, ''));
+  const there = (name: string) => fs.existsSync(path.join(gitDir, name));
+  return there('MERGE_HEAD') ? 'merge' : there('rebase-merge') || there('rebase-apply') ? 'rebase' : null;
+}
 
 /**
  * The reads made while Changes is in view (`view`), for the chat's folder alone: upstream ahead/behind, base branch
@@ -496,27 +517,17 @@ async function inView(run: Run, folder: GitFolder, overrides: string[], branch: 
     }
   }
 
-  let operation: GitReadingAdded['operation'] = null;
-  const gitDir = await run(['rev-parse', '--git-dir']);
-  if (gitDir.status === 0) {
-    const where = path.resolve(folder.path, text(gitDir).replace(/\r?\n$/, ''));
-    const [merge, rebaseMerge, rebaseApply] = await Promise.all(['MERGE_HEAD', 'rebase-merge', 'rebase-apply']
-      .map(name => fs.promises.access(path.join(where, name)).then(() => true, () => false)));
-    // A merge first, then a rebase, as Orca tells them apart (`git-conflict-operation.ts:33-38`).
-    const kind = merge ? 'merge' as const : rebaseMerge || rebaseApply ? 'rebase' as const : null;
-    if (kind) operation = { kind, conflicts: changes.filter(change => UNMERGED.has(change.code)).length };
-  }
+  const kind = await underWay(run, folder.path).catch(() => null);
+  const operation = kind && { kind, conflicts: changes.filter(change => UNMERGED.has(change.code)).length };
   return { upstream, base, operation, baseChoice: selected ? chosen! : null };
 }
 
 /** The folder's uncommitted changes, as Review lists them; throws where Git cannot read them. */
 export async function uncommitted(folderPath: string): Promise<GitChange[]> {
   const run = gitIn(folderPath);
-  const prefix = await repository(run);
-  if (prefix === null) throw failure('No Git repository in this folder.', 404);
-  const filters = await filterOverrides(run);
-  if (filters.error !== undefined) throw failure(filters.error, 409);
-  const status = await workingChanges(run, filters.overrides, prefix);
+  const prefix = await placeIn(run);
+  const overrides = await filtersOff(run);
+  const status = await workingChanges(run, overrides, prefix);
   if (!status.ok) throw failure('Could not read working changes.', 500);
   return status.changes;
 }
@@ -584,7 +595,7 @@ export async function gitHead(folder: GitFolder): Promise<string | null> {
  */
 export async function gitBranches(folder: GitFolder): Promise<{ current: string | null; branches: string[]; dirty: boolean }> {
   const run = gitIn(folder.path);
-  if (await repository(run) === null) throw failure('No Git repository in this folder.', 404);
+  await placeIn(run);
   const current = await run(['symbolic-ref', '--quiet', '--short', 'HEAD']);
   const listed = await run(['for-each-ref', '--format=%(refname:short)', 'refs/heads']);
   if (listed.status !== 0) throw failure('Could not read the branches.', 500);
@@ -630,7 +641,7 @@ export async function gitReviewPdf(folder: GitFolder, query: import('./contract.
   // A PDF of a change shows as a file opens, up to the 1,024 MB limit (`server/explorer.ts`, `confirmAbove`).
   const limit = confirmAbove();
   const run = gitIn(folder.path, { maxBuffer: limit + 1 });
-  if (await repository(run) === null) throw failure('No Git repository in this folder.', 404);
+  await placeIn(run);
   const source = await sourceOf(run, query.source, query.ref);
   const side = source[query.side];
   const file = query.side === 'old' ? query.oldPath || query.path : query.path;
@@ -666,11 +677,9 @@ export async function gitReviewCommit(folder: GitFolder, input: import('./contra
   if (input.branch) await gitBranch(folder, input.branch, true);
   if (input.includeUnstaged) {
     const run = gitIn(folder.path);
-    const prefix = await repository(run);
-    if (prefix === null) throw failure('No Git repository in this folder.', 404);
-    const filters = await filterOverrides(run);
-    if (filters.error !== undefined) throw failure(filters.error, 409);
-    const status = await workingChanges(run, filters.overrides, prefix, 'all');
+    const prefix = await placeIn(run);
+    const overrides = await filtersOff(run);
+    const status = await workingChanges(run, overrides, prefix, 'all');
     if (!status.ok) throw failure('Could not read working changes.', 409);
     const paths = pathsOf(status.changes.filter(file => file.code[1] !== ' ' && shown(file.path) && (!file.originalPath || shown(file.originalPath))));
     if (paths.length) await must(ownGit(folder.path, ['add', '-A', '--', ...paths]));
@@ -738,18 +747,16 @@ const checkPath = (value: string) => checkRelative(value.replace(/\/$/, ''));
 async function diffOf(folder: GitFolder, filePath: string, against: 'head' | 'staged' | 'unstaged', limit: number) {
   checkPath(filePath);
   const run = gitIn(folder.path, { timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
-  const prefix = await repository(run);
-  if (prefix === null) throw failure('No Git repository in this folder.', 404);
-  const filters = await filterOverrides(run);
-  if (filters.error !== undefined) throw failure(filters.error, 409);
-  const file = (await workingChanges(run, filters.overrides, prefix)).changes.find(entry => entry.path === filePath)
-    || (await workingChanges(run, filters.overrides, prefix, 'all')).changes.find(entry => entry.path === filePath);
+  const prefix = await placeIn(run);
+  const off = await filtersOff(run);
+  const file = (await workingChanges(run, off, prefix)).changes.find(entry => entry.path === filePath)
+    || (await workingChanges(run, off, prefix, 'all')).changes.find(entry => entry.path === filePath);
   if (!file) throw failure('This file has no current changes. Refresh Git activity.', 404);
   if (file.originalPath) checkPath(file.originalPath);
   const base = { folderId: folder.id, path: file.path, code: file.code, ...(file.originalPath ? { originalPath: file.originalPath } : {}) };
   if (file.path.endsWith('/')) return { ...base, diff: '', directory: true, truncated: false };
   const options = PATCH;
-  const overrides = [...filters.overrides, ...PATCH_CONFIG];
+  const overrides = [...off, ...PATCH_CONFIG];
   const head = await run(['rev-parse', '--verify', '--quiet', 'HEAD']);
   const hasHead = head.status === 0;
   // A file Git does not track is diffed as files, by the folder's own path.
@@ -790,20 +797,19 @@ export async function gitDiffBase(folder: GitFolder, filePath: string, base: str
   checkPath(filePath);
   const limit = 400 * 1024;
   const run = gitIn(folder.path, { timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
-  if (await repository(run) === null) throw failure('No Git repository in this folder.', 404);
-  const filters = await filterOverrides(run);
-  if (filters.error !== undefined) throw failure(filters.error, 409);
+  await placeIn(run);
+  const overrides = await filtersOff(run);
   const branch = await run(['symbolic-ref', '--quiet', '--short', 'HEAD']);
   // Only the base the reading names, or a branch of the repository's, reaches Git as a revision.
   const against = await baseNamed(run, await refsOf(run, null), branch.status === 0 ? text(branch).trim() : null, base);
   if (!against) throw failure('The branch’s base has changed. Refresh Git activity.', 409);
   const range = `${against}...HEAD`;
-  const named = await run(['diff', '--relative', '--name-status', '-z', '-M', range, '--', '.'], filters.overrides);
+  const named = await run(['diff', '--relative', '--name-status', '-z', '-M', range, '--', '.'], overrides);
   const file = named.status === 0 ? nameStatus(text(named)).find(entry => entry.path === filePath) : undefined;
   if (!file) throw failure('This file has no changes since the base. Refresh Git activity.', 404);
   if (file.originalPath) checkPath(file.originalPath);
   const result = await run(['diff', '--relative', '--no-color', '--no-ext-diff', '--no-textconv', '-M', range,
-    '--', ...(file.originalPath ? [file.originalPath] : []), file.path], filters.overrides);
+    '--', ...(file.originalPath ? [file.originalPath] : []), file.path], overrides);
   if ((result.failed && !result.overflow) || (!result.overflow && result.status !== 0)) throw failure('Could not read this file’s changes.', 500);
   const diff = text(result);
   return {
@@ -897,12 +903,10 @@ export async function gitPatch(folder: GitFolder, options: ReviewPatchOptions): 
   if (onlyPath) checkPath(onlyPath);
   const limit = 400 * 1024;
   const run = gitIn(folder.path, { timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
-  const prefix = await repository(run);
-  if (prefix === null) throw failure('No Git repository in this folder.', 404);
-  const filters = await filterOverrides(run);
-  if (filters.error !== undefined) throw failure(filters.error, 409);
+  const prefix = await placeIn(run);
+  const overrides = await filtersOff(run);
   const { range } = await sourceOf(run, source, ref);
-  const named = await run(['diff', '--relative', '--name-status', '-z', '-M', ...range, '--', '.'], filters.overrides);
+  const named = await run(['diff', '--relative', '--name-status', '-z', '-M', ...range, '--', '.'], overrides);
   if (named.status !== 0) throw failure('Could not read these changes.', 500);
   const paths = [...new Set(nameStatus(text(named))
     .filter(file => !onlyPath || file.path === onlyPath)
@@ -912,19 +916,19 @@ export async function gitPatch(folder: GitFolder, options: ReviewPatchOptions): 
   let overflow = false;
   // With no path, `git diff` would diff every file, including restricted paths.
   if (paths.length) {
-    const result = await run(['diff', '--relative', ...PATCH, ...reviewPatchArgs(options), ...range, '--', ...paths], [...filters.overrides, ...PATCH_CONFIG]);
+    const result = await run(['diff', '--relative', ...PATCH, ...reviewPatchArgs(options), ...range, '--', ...paths], [...overrides, ...PATCH_CONFIG]);
     if ((result.failed && !result.overflow) || (!result.overflow && result.status !== 0)) throw failure('Could not read these changes.', 500);
     diff = text(result);
     overflow = result.overflow;
   }
   if (source === 'unstaged') {
-    const status = await workingChanges(run, filters.overrides, prefix, 'all');
+    const status = await workingChanges(run, overrides, prefix, 'all');
     if (!status.ok) throw failure('Could not read working changes.', 500);
     for (const file of status.changes) {
       if (overflow || diff.length > limit) break;
       if (file.code !== '??' || !shown(file.path) || (onlyPath && file.path !== onlyPath)) continue;
       // --no-index exits 1 when the files differ.
-      const result = await run(['diff', '--no-index', ...PATCH, ...reviewPatchArgs(options), '--', '/dev/null', file.path], [...filters.overrides, ...PATCH_CONFIG]);
+      const result = await run(['diff', '--no-index', ...PATCH, ...reviewPatchArgs(options), '--', '/dev/null', file.path], [...overrides, ...PATCH_CONFIG]);
       if ((result.failed && !result.overflow) || (!result.overflow && ![0, 1].includes(result.status ?? -1))) throw failure('Could not read these changes.', 500);
       diff += text(result);
       overflow = result.overflow;
@@ -992,7 +996,7 @@ export async function gitContents(folder: GitFolder, { path: file, oldPath, sour
   checkPath(file);
   if (oldPath !== undefined) checkPath(oldPath);
   const run = gitIn(folder.path, { timeout: 10000, maxBuffer: WHOLE_LIMIT + 1 });
-  if (await repository(run) === null) throw failure('No Git repository in this folder.', 404);
+  await placeIn(run);
   const sides = await sourceOf(run, source, ref);
   const oldContents = await sideOf(run, folder.path, sides.old, oldPath || file);
   const newContents = await sideOf(run, folder.path, sides.new, file);
@@ -1015,11 +1019,9 @@ export async function prBases(folder: GitFolder): Promise<{ current: string | nu
 export async function preparePr(folder: GitFolder, message: string): Promise<void> {
   if (typeof message !== 'string' || !message.trim()) throw failure('Write a commit message.', 400);
   const run = gitIn(folder.path);
-  const prefix = await repository(run);
-  if (prefix === null) throw failure('No Git repository in this folder.', 404);
-  const filters = await filterOverrides(run);
-  if (filters.error !== undefined) throw failure(filters.error, 409);
-  const status = await workingChanges(run, filters.overrides, prefix, 'all');
+  const prefix = await placeIn(run);
+  const overrides = await filtersOff(run);
+  const status = await workingChanges(run, overrides, prefix, 'all');
   if (!status.ok) throw failure('Could not read working changes.', 500);
   const changes = status.changes;
   // Validate every path before staging; a protected change must not be silently committed.
@@ -1093,12 +1095,10 @@ export async function gitHunk(folder: GitFolder, { path: file, patch, action }: 
   if (typeof file !== 'string' || typeof patch !== 'string' || !patch.trim()) throw failure('Send the hunk and its file.', 400);
   checkPath(file);
   const run = gitIn(folder.path);
-  const prefix = await repository(run);
-  if (prefix === null) throw failure('No Git repository in this folder.', 404);
-  const filters = await filterOverrides(run);
-  if (filters.error !== undefined) throw failure(filters.error, 409);
-  const change = (await workingChanges(run, filters.overrides, prefix)).changes.find(entry => entry.path === file)
-    || (await workingChanges(run, filters.overrides, prefix, 'all')).changes.find(entry => entry.path === file);
+  const prefix = await placeIn(run);
+  const overrides = await filtersOff(run);
+  const change = (await workingChanges(run, overrides, prefix)).changes.find(entry => entry.path === file)
+    || (await workingChanges(run, overrides, prefix, 'all')).changes.find(entry => entry.path === file);
   if (!change) throw failure(`${file} has no current changes. Refresh Git activity.`, 409);
   if (change.originalPath) checkPath(change.originalPath);
   // Git ends a patch with a newline, which a hunk cut from one by its lines may have lost; `git apply` refuses one without.
@@ -1186,13 +1186,8 @@ export async function gitAbort(folder: GitFolder, kind: 'merge' | 'rebase'): Pro
  */
 export async function gitUpdateFromBase(folder: GitFolder, chosen?: string): Promise<UpdateFromBaseResult> {
   const run = gitIn(folder.path);
-  if (await repository(run) === null) throw failure('No Git repository in this folder.', 404);
-  const gitDirRes = await run(['rev-parse', '--git-dir']);
-  if (gitDirRes.status !== 0) throw refusal(gitDirRes);
-  const gitDir = path.resolve(folder.path, text(gitDirRes).replace(/\r?\n$/, ''));
-  const activeOps = await Promise.all(['MERGE_HEAD', 'rebase-merge', 'rebase-apply']
-    .map(name => fs.promises.access(path.join(gitDir, name)).then(() => true, () => false)));
-  if (activeOps.some(Boolean)) throw failure('Finish or abort the current merge or rebase before updating from base.', 409);
+  await placeIn(run);
+  if (await underWay(run, folder.path)) throw failure('Finish or abort the current merge or rebase before updating from base.', 409);
 
   const branchRes = await run(['symbolic-ref', '--quiet', '--short', 'HEAD']);
   const branchName = branchRes.status === 0 ? text(branchRes).trim() : null;
@@ -1228,8 +1223,7 @@ export async function gitUpdateFromBase(folder: GitFolder, chosen?: string): Pro
       message: outText || (upToDate ? `Already up to date with ${baseLabel}.` : `Updated from ${baseLabel}.`),
     };
   }
-  const hasMergeHead = await fs.promises.access(path.join(gitDir, 'MERGE_HEAD')).then(() => true, () => false);
-  if (hasMergeHead) {
+  if (await underWay(run, folder.path) === 'merge') {
     const unmergedRes = await run(['diff', '--name-only', '--diff-filter=U', '-z']);
     const conflicted = unmergedRes.status === 0 ? text(unmergedRes).split('\0').filter(Boolean) : [];
     return {
@@ -1411,9 +1405,8 @@ export async function ownGh(folderPath: string, args: string[], { timeout = 60_0
 export interface FileBlameLine { line: number; hash: string; author: string; date: string; summary: string; text: string }
 export async function fileBlame(folder: GitFolder, relative: string): Promise<FileBlameLine[]> {
   const run = gitIn(folder.path, { timeout: 15000, maxBuffer: 16 * 1024 * 1024 });
-  const filters = await filterOverrides(run);
-  if (filters.error !== undefined) throw failure(filters.error, 409);
-  const read = await run(['blame', '--line-porcelain', '--no-textconv', '--', relative], filters.overrides);
+  const overrides = await filtersOff(run);
+  const read = await run(['blame', '--line-porcelain', '--no-textconv', '--', relative], overrides);
   if (read.status !== 0 || read.overflow) throw refusal(read);
   const rows: FileBlameLine[] = [];
   let row: FileBlameLine | null = null;
@@ -1441,9 +1434,7 @@ export async function fileGithub(folder: GitFolder, relative: string): Promise<s
   return `${url}/blob/${hash}/${file.split('/').map(encodeURIComponent).join('/')}`;
 }
 export async function repositoryPath(folder: GitFolder, relative: string): Promise<string> {
-  const prefix = await repository(gitIn(folder.path));
-  if (prefix === null) throw failure('No Git repository in this folder.', 404);
-  return prefix + relative;
+  return await placeIn(gitIn(folder.path)) + relative;
 }
 /**
  * Opens a pull request for the branch with the user's own `gh` and returns its URL; supports `--draft` and `--base`.

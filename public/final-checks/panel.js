@@ -14,6 +14,7 @@
 // "Not read yet".
 import { shell } from '../core.js';
 import { repoChecks } from '../checks.js';
+import { fenced } from '../terminals.js';
 
 // A check's status icon by `gh`'s `bucket` (pending uses the spinner).
 const MARK = { pass: 'check', fail: 'failed', skipping: 'minus', cancel: 'close' };
@@ -51,12 +52,6 @@ function tail(text) {
   const end = String(text).slice(-256 * 1024).replace(/\r\n?/g, '\n').replace(/\s+$/, '');
   const kept = end.split('\n').slice(-150).join('\n');
   return kept.length > 8000 ? kept.slice(-8000) : kept;
-}
-// A block of the message, its fence longer than any run of backticks in it, as Add to message makes one (`terminals.js`,
-// `addToMessage`).
-function block(text) {
-  const fence = '`'.repeat(Math.max(3, ...(text.match(/`+/g) || []).map(run => run.length + 1)));
-  return `${fence}text\n${text}\n${fence}`;
 }
 // Collapse a field to one line of at most 1,000 characters; treat bodies containing only HTML comments as empty.
 function bounded(value) {
@@ -129,22 +124,14 @@ function mergeOf(pr, checks, host) {
 function mergeSpec(pr, method, host, checks = []) {
   const failing = checks.filter(broken).length;
   const pending = checks.filter(check => check.bucket === 'pending').length;
-  const warning = failing && pending
-    ? `${failing} ${failing === 1 ? 'check is' : 'checks are'} failing and ${pending} ${pending === 1 ? 'is' : 'are'} still running.`
-    : failing
-    ? `${failing} ${failing === 1 ? 'check is' : 'checks are'} failing.`
-    : pending
-    ? `${pending} ${pending === 1 ? 'check is' : 'checks are'} still running.`
-    : '';
-  const base = `This will update the ${host.noun} on ${host.name}.`;
-  const body = warning ? `${warning} ${base}` : base;
+  const warning = [failing && `${failing} ${failing === 1 ? 'check is' : 'checks are'} failing`, pending && `${pending} ${pending === 1 ? 'check is' : 'checks are'} still running`].filter(Boolean).join(' and ');
   return {
     action: 'merge', number: pr.number, url: pr.url, method, head: pr.head,
-    ask: method === 'rebase'
-      ? { title: `Rebase and merge ${named(host, pr.number)}?`, body, confirm: 'Rebase and merge' }
-      : method === 'squash'
-      ? { title: `Squash and merge ${named(host, pr.number)}?`, body, confirm: 'Squash and merge' }
-      : { title: `Merge ${named(host, pr.number)} with a merge commit?`, body, confirm: 'Create merge commit' },
+    ask: {
+      title: method === 'merge' ? `Merge ${named(host, pr.number)} with a merge commit?` : `${METHOD[method]} ${named(host, pr.number)}?`,
+      body: `${warning ? `${warning}. ` : ''}This will update the ${host.noun} on ${host.name}.`,
+      confirm: method === 'merge' ? 'Create merge commit' : METHOD[method],
+    },
     done: `${capital(host.noun)} merged`,
   };
 }
@@ -314,7 +301,7 @@ export function checks(poly, kit, host, repos = new Map()) {
     if (reading?.pr) {
       const { pr } = reading;
       const words = hostOf(pr);
-      const number = make('span', 'wb-checks-pr', `#${pr.number}`);
+      const number = make('span', 'wb-checks-pr', `${words.sign}${pr.number}`);
       number.title = pr.title;
       head.append(number);
       // Merged or closed pull request status details.
@@ -532,7 +519,7 @@ export function checks(poly, kit, host, repos = new Map()) {
     failing.forEach((check, index) => {
       lines.push('', `${[check.name, check.workflow].filter(Boolean).join(' · ')}${check.link ? `: ${check.link}` : ''}`);
       if (texts[index] === null) lines.push('Its log could not be read.');
-      else if (texts[index].trim()) lines.push(block(tail(texts[index])));
+      else if (texts[index].trim()) lines.push(fenced(tail(texts[index])).trimEnd());
     });
     return lines.join('\n');
   }
@@ -593,7 +580,7 @@ export function checks(poly, kit, host, repos = new Map()) {
     if (['merge', 'auto-merge'].includes(spec.action) && poly.state.chat?.worktree) {
       const remove = poly.ui.el('input', { type: 'checkbox' });
       const answer = await shell.dialog({ title: spec.ask.title, submit: spec.ask.confirm,
-        body: [poly.ui.el('p', null, spec.ask.body), poly.ui.el('label', { class: 'wb-draft' }, remove, poly.ui.el('span', null, 'Delete workspace after merge (snapshot kept; queued merges checked on Refresh)'))],
+        body: [poly.ui.el('p', null, spec.ask.body), poly.ui.el('label', { class: 'wb-draft', title: 'A snapshot is kept' }, remove, poly.ui.el('span', null, 'Delete worktree after merge'))],
         onSubmit: () => ({ remove: remove.checked }) });
       if (!answer) return;
       deleteWorkspace = answer.remove;
@@ -604,7 +591,7 @@ export function checks(poly, kit, host, repos = new Map()) {
     try {
       const url = spec.url || kept.get(scope.key)?.reading?.pr?.url;
       const result = await poly.post(kit.api('/api/git/pr-action', {}, scope), { action: spec.action, number: spec.number, deleteWorkspace, ...(url ? { url } : {}), ...(spec.method ? { method: spec.method } : {}), ...(spec.head ? { head: spec.head } : {}) });
-      poly.ui.toast(result.workspace === 'scheduled' ? 'Workspace cleanup saved. Refresh Checks after merging; running turns postpone cleanup.' : spec.action === 'merge' && result.reading?.pr?.state !== 'MERGED' ? 'Merge requested; not merged yet.' : spec.done);
+      poly.ui.toast(result.workspace === 'scheduled' ? 'Refresh Checks once it has merged to delete the worktree' : spec.action === 'merge' && result.reading?.pr?.state !== 'MERGED' ? 'Merge requested; not merged yet.' : spec.done);
     } catch (error) { shell.fail(error); }
     finally {
       acting = null;
@@ -622,7 +609,6 @@ export function checks(poly, kit, host, repos = new Map()) {
       if (made && kit.scope()?.key === scope.key) read(true);
     } catch (error) { shell.fail(error); }
   }
-  // A 28 px row: its state's mark, its name, its workflow in the secondary colour; a click opens it on GitHub; a failed
   async function attachExisting() {
     const project = poly.state.project?.id;
     const input = poly.ui.el('input', { class: 'input', placeholder: 'Paste a pull request or merge request link', 'aria-label': 'Link' });
@@ -698,7 +684,7 @@ export function checks(poly, kit, host, repos = new Map()) {
             if (own !== generation) return;
             const { item, reading } = detail;
             // Its branches by name (the head is a commit id for GitLab), its description drawn as the replies' Markdown is.
-            content.replaceChildren(el('h2', { class: 'wb-line' }, `#${item.number} ${item.title}`),
+            content.replaceChildren(el('h2', { class: 'wb-line' }, `${words.sign}${item.number} ${item.title}`),
               line(`${stateWord(item.state)} · ${item.author} · ${reading?.branch || detail.head} → ${detail.base}`));
             if (detail.body.trim()) {
               const { renderMarkdown } = await import('../conversation.js');
@@ -712,7 +698,7 @@ export function checks(poly, kit, host, repos = new Map()) {
                 choice.addEventListener('change', () => { spec.decision = choice.value; });
                 write(spec, 'Submit review', [choice]).catch(shell.fail);
               })));
-            if (reading?.pr?.reviewDecision) content.append(line(`Review: ${reading.pr.reviewDecision}`));
+            if (reading?.pr?.reviewDecision) content.append(line(`Review: ${reading.pr.reviewDecision.toLowerCase().replaceAll('_', ' ')}`));
             if (reading?.pr?.inMergeQueue) content.append(line('In the merge queue'));
             if (reading?.pr?.queueError) content.append(line(`Merge queue unavailable: ${reading.pr.queueError}`));
             for (const check of reading?.checks || []) content.append(row(line(`${check.name}: ${check.bucket}${check.workflow ? ` · ${check.workflow}` : ''}`),
@@ -724,7 +710,7 @@ export function checks(poly, kit, host, repos = new Map()) {
                 const here = related.url === url;
                 const node = here ? make('div', 'wb-row') : button(null, 'wb-row', () => openPrPage(related.url, scope));
                 if (here) node.setAttribute('aria-current', 'page');
-                node.append(make('span', 'wb-name', `#${related.number} ${related.title}`), make('span', 'wb-dir', here ? `${stateWord(related.state)} · This one` : stateWord(related.state)));
+                node.append(make('span', 'wb-name', `${words.sign}${related.number} ${related.title}`), make('span', 'wb-dir', here ? `${stateWord(related.state)} · This one` : stateWord(related.state)));
                 content.append(node);
               }
             }
@@ -794,7 +780,7 @@ export function checks(poly, kit, host, repos = new Map()) {
     logs.set(id, log);
     return poly.tabs.open({
       id, kind: 'output', title: check.name,
-      reopen: () => showLog(check),
+      reopen: () => showLog(check, undefined, selectedUrl),
       mount(host) {
         const element = make('div', 'wb-fill item-tab');
         const text = make('p', 'item-empty', 'Loading…');

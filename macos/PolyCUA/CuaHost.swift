@@ -42,7 +42,7 @@ private final class CuaSubscriberHub: @unchecked Sendable {
             _ = fcntl(fd, F_SETNOSIGPIPE, 1)
             let flags = fcntl(fd, F_GETFL, 0)
             if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
-            if let initialData, !Self.writeAll(fd: fd, data: initialData) {
+            if let initialData, McpStdio.writeAll(fd, initialData) != 0 {
                 close(fd)
                 return
             }
@@ -67,7 +67,7 @@ private final class CuaSubscriberHub: @unchecked Sendable {
         queue.async { [weak self] in
             guard let self else { return }
             var dead: [Int32] = []
-            for fd in self.sources.keys where !Self.writeAll(fd: fd, data: data) {
+            for fd in self.sources.keys where McpStdio.writeAll(fd, data) != 0 {
                 dead.append(fd)
             }
             for fd in dead {
@@ -97,23 +97,6 @@ private final class CuaSubscriberHub: @unchecked Sendable {
         guard var data = try? JSONSerialization.data(withJSONObject: payload) else { return nil }
         data.append(0x0A)
         return data
-    }
-
-    private static func writeAll(fd: Int32, data: Data) -> Bool {
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return false }
-            var offset = 0
-            while offset < raw.count {
-                let written = write(fd, base.advanced(by: offset), raw.count - offset)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    return false
-                }
-                if written == 0 { return false }
-                offset += written
-            }
-            return true
-        }
     }
 }
 
@@ -614,15 +597,7 @@ final class CuaHost {
     private nonisolated static func writeResponse(fd: Int32, payload: [String: Any]) {
         guard var data = try? JSONSerialization.data(withJSONObject: payload) else { return }
         data.append(0x0A)
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var offset = 0
-            while offset < raw.count {
-                let written = write(fd, base.advanced(by: offset), raw.count - offset)
-                if written <= 0 { break }
-                offset += written
-            }
-        }
+        McpStdio.writeAll(fd, data)
     }
 
     private nonisolated static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {

@@ -13,6 +13,7 @@ import { PolyError } from '../contract.ts';
 import { modeOf, writeFileAtomic } from '../log.ts';
 import { codexApproveForMe } from '../permission-modes.ts';
 import { claudeHome, codexHome } from '../../server/explorer.ts';
+import { object } from './mcp.ts';
 import { askedFields, chosen, codexModel, filled, gatewayGroup, keyGroup, matchAddress, type ClaudeOption } from './provider-catalogue.ts';
 
 /** Claude Code's modes (`sdk.d.ts`, `PermissionMode`) in its own words, as its status line names each. */
@@ -80,6 +81,12 @@ const readJson = (file: string): Record<string, unknown> | null => {
   try { const value = JSON.parse(fs.readFileSync(file, 'utf8')); return value && typeof value === 'object' && !Array.isArray(value) ? value : null; }
   catch { return null; }
 };
+/** A CLI's settings file read whole to be changed and written back; one that is there and is not JSON is not written over. */
+export function settingsToChange(file: string): Record<string, unknown> {
+  const settings = readJson(file);
+  if (!settings && fs.existsSync(file)) throw new PolyError('invalid', `${file} is not JSON Poly can change. Fix it in the editor first.`);
+  return settings ?? {};
+}
 const modeIn = (settings: Record<string, unknown> | null): string | null => {
   const mode = (settings?.permissions as { defaultMode?: unknown } | undefined)?.defaultMode;
   return typeof mode === 'string' && Object.hasOwn(CLAUDE_MODES, mode) ? mode : null;
@@ -141,7 +148,7 @@ export function claudeStarting(cwd: string | null): StartingPermissions {
   // What Claude Code's own ⇧Tab may reach (code.claude.com/docs/en/permission-modes): auto mode and bypass permissions
   // unless a settings file turns them off. Any layer's "disable" counts, so that neither is offered where it may be off.
   const off = (pick: (settings: Record<string, unknown>) => unknown) => parsed.some(({ settings }) => settings && pick(settings) === 'disable');
-  const permissionsOf = (settings: Record<string, unknown>) => (settings.permissions && typeof settings.permissions === 'object' ? settings.permissions as Record<string, unknown> : {});
+  const permissionsOf = (settings: Record<string, unknown>) => object(settings.permissions);
   return {
     agent: 'claude',
     mode,
@@ -164,16 +171,10 @@ export function claudeStarting(cwd: string | null): StartingPermissions {
 export function writeClaudeStarting(mode: string | null): StartingPermissions {
   if (mode !== null && !Object.hasOwn(CLAUDE_MODES, mode)) throw new PolyError('invalid', 'Choose one of Claude Code’s permission modes.');
   const file = path.join(claudeHome(), 'settings.json');
-  let settings: Record<string, unknown> = {};
-  if (fs.existsSync(file)) {
-    const read = readJson(file);
-    if (!read) throw new PolyError('invalid', `${file} is not JSON Poly can change. Fix it in the editor first.`);
-    settings = read;
-  }
-  const permissions = { ...((settings.permissions && typeof settings.permissions === 'object' ? settings.permissions : {}) as Record<string, unknown>) };
+  const settings = settingsToChange(file);
+  const permissions = { ...object(settings.permissions) };
   if (mode === null) delete permissions.defaultMode; else permissions.defaultMode = mode;
-  settings = { ...settings, permissions };
-  if (!Object.keys(permissions).length) delete settings.permissions;
+  if (Object.keys(permissions).length) settings.permissions = permissions; else delete settings.permissions;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   writeFileAtomic(file, `${JSON.stringify(settings, null, 2)}\n`, { mode: modeOf(file) ?? 0o644 });
   return claudeStarting(null);
@@ -215,18 +216,10 @@ async function codexProfiles(client: CodexClient, cwd: string | null): Promise<P
   try {
     const profiles: { id: string; description: string | null; allowed: boolean }[] = [];
     const builtins: Record<string, boolean> = {};
-    let cursor: string | null = null;
-    for (let page = 0; page < 10; page += 1) {
-      const answer: { data?: { id?: unknown; description?: unknown; allowed?: unknown }[]; nextCursor?: string | null } = await client.request('permissionProfile/list', {
-        limit: 100, ...(cursor ? { cursor } : {}), ...(cwd ? { cwd } : {}),
-      });
-      for (const item of answer.data ?? []) {
-        if (typeof item.id !== 'string' || !item.id) continue;
-        if (item.id.startsWith(':')) builtins[item.id] = item.allowed !== false;
-        else profiles.push({ id: item.id, description: typeof item.description === 'string' && item.description.trim() ? item.description.trim() : null, allowed: item.allowed !== false });
-      }
-      cursor = answer.nextCursor ?? null;
-      if (!cursor) break;
+    for (const item of await client.list<{ id?: unknown; description?: unknown; allowed?: unknown }>('permissionProfile/list', cwd ? { cwd } : {})) {
+      if (typeof item.id !== 'string' || !item.id) continue;
+      if (item.id.startsWith(':')) builtins[item.id] = item.allowed !== false;
+      else profiles.push({ id: item.id, description: typeof item.description === 'string' && item.description.trim() ? item.description.trim() : null, allowed: item.allowed !== false });
     }
     return { profiles, builtins };
   } catch {
@@ -292,12 +285,7 @@ export function antigravityStarting(): StartingPermissions {
 export function writeAntigravityStarting(choice: string | null): StartingPermissions {
   if (choice !== null && !Object.hasOwn(ANTIGRAVITY_CHOICES, choice)) throw new PolyError('invalid', 'Choose one of Antigravity’s permission settings.');
   const file = antigravitySettingsFile();
-  let settings: Record<string, unknown> = {};
-  if (fs.existsSync(file)) {
-    const read = readJson(file);
-    if (!read) throw new PolyError('invalid', `${file} is not JSON Poly can change. Fix it in the editor first.`);
-    settings = { ...read };
-  }
+  const settings = settingsToChange(file);
   for (const key of AGY_PERMISSION_KEYS) delete settings[key];
   if (choice !== null) {
     const picked = ANTIGRAVITY_CHOICES[choice];
@@ -422,13 +410,8 @@ function planClaudeProvider(choice: ClaudeProviderChoice): { file: string; setti
     throw new PolyError('invalid', 'Choose your Claude account, Amazon Bedrock, Google Vertex AI, a provider or a gateway.');
   }
   const file = userSettings();
-  let settings: Record<string, unknown> = {};
-  if (fs.existsSync(file)) {
-    const read = readJson(file);
-    if (!read) throw new PolyError('invalid', `${file} is not JSON Poly can change. Fix it in the editor first.`);
-    settings = read;
-  }
-  const was = (settings.env && typeof settings.env === 'object' && !Array.isArray(settings.env) ? settings.env : {}) as Record<string, unknown>;
+  const settings = settingsToChange(file);
+  const was = object(settings.env);
   const helper = text(settings.apiKeyHelper);
   const env = { ...was };
   const before = { token: text(env.ANTHROPIC_AUTH_TOKEN), apiKey: text(env.ANTHROPIC_API_KEY), baseUrl: text(env.ANTHROPIC_BASE_URL) };
@@ -478,12 +461,11 @@ function planClaudeProvider(choice: ClaudeProviderChoice): { file: string; setti
     pin(option.keyIn, key, true);
     env.ANTHROPIC_CUSTOM_HEADERS = '';
   }
-  settings = { ...settings, env };
+  if (Object.keys(env).length) settings.env = env; else delete settings.env;
   // Clear any user `apiKeyHelper` when switching to a catalogue provider: in a terminal Claude Code prompts before using
   // `ANTHROPIC_API_KEY`, defaults to No, and falls back to sending the helper's key to the provider; a settings file cannot
   // blank a helper the way it can an env variable.
   if (choice.kind === 'named') delete settings.apiKeyHelper;
-  if (!Object.keys(env).length) delete settings.env;
   // What of the person's own this Save replaces or takes out: a value the file holds that is not what the entry of the
   // maker the file now points at writes under that name (its values). Not the providers' switches, which are the choice
   // itself, nor what the dialog asks for and shows (a cloud's region, profile, project; a gateway's address). The outgoing provider's own key
@@ -560,7 +542,7 @@ export function swapClaudeKey(listed: string[], key: string): boolean {
   const file = userSettings();
   const settings = readJson(file);
   if (!settings) return false;
-  const env = { ...((settings.env && typeof settings.env === 'object' && !Array.isArray(settings.env) ? settings.env : {}) as Record<string, unknown>) };
+  const env = { ...object(settings.env) };
   const slots = ['ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'].filter(name => typeof env[name] === 'string' && listed.includes(env[name] as string));
   if (!slots.length) return false;
   if (slots.every(name => env[name] === key)) return true;
@@ -603,8 +585,7 @@ function normalizeSubagentInput(agent: SubagentDefaults['agent'], next: { model:
 /** Reads Claude Code's native sub-agent model and effort overrides from `~/.claude/settings.json`'s `env` block. */
 export function claudeSubagentDefaults(): SubagentDefaults {
   const file = userSettings();
-  const read = readJson(file);
-  const env = (read?.env && typeof read.env === 'object' && !Array.isArray(read.env) ? read.env : {}) as Record<string, unknown>;
+  const env = object(readJson(file)?.env);
   return {
     agent: 'claude',
     model: text(env.CLAUDE_CODE_SUBAGENT_MODEL),
@@ -621,17 +602,11 @@ export function claudeSubagentDefaults(): SubagentDefaults {
 export function writeClaudeSubagentDefaults(next: { model: string | null; effort: string | null }): SubagentDefaults {
   const { model, effort } = normalizeSubagentInput('claude', next);
   const file = userSettings();
-  let settings: Record<string, unknown> = {};
-  if (fs.existsSync(file)) {
-    const read = readJson(file);
-    if (!read) throw new PolyError('invalid', `${file} is not JSON Poly can change. Fix it in the editor first.`);
-    settings = read;
-  }
-  const env = { ...((settings.env && typeof settings.env === 'object' && !Array.isArray(settings.env) ? settings.env : {}) as Record<string, unknown>) };
+  const settings = settingsToChange(file);
+  const env = { ...object(settings.env) };
   if (model === null) delete env.CLAUDE_CODE_SUBAGENT_MODEL; else env.CLAUDE_CODE_SUBAGENT_MODEL = model;
   if (effort === null) delete env.CLAUDE_CODE_SUBAGENT_EFFORT; else env.CLAUDE_CODE_SUBAGENT_EFFORT = effort;
-  settings = { ...settings, env };
-  if (!Object.keys(env).length) delete settings.env;
+  if (Object.keys(env).length) settings.env = env; else delete settings.env;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   writeFileAtomic(file, `${JSON.stringify(settings, null, 2)}\n`, { mode: modeOf(file) ?? 0o644 });
   return claudeSubagentDefaults();
@@ -640,8 +615,7 @@ export function writeClaudeSubagentDefaults(next: { model: string | null; effort
 /** Reads Codex's native `[agents].default_subagent_model` and `default_subagent_reasoning_effort` via `config/read`. */
 export async function codexSubagentDefaults(client: CodexClient, cwd: string | null): Promise<SubagentDefaults> {
   const read = await client.request<ConfigRead>('config/read', { includeLayers: false, ...(cwd ? { cwd } : {}) });
-  const agents = (read.config?.agents && typeof read.config.agents === 'object' && !Array.isArray(read.config.agents)
-    ? read.config.agents : {}) as Record<string, unknown>;
+  const agents = object(read.config?.agents);
   const fallback = cliConfigPath('codex');
   const file = read.origins?.['agents.default_subagent_model']?.name?.file
     ?? read.origins?.['agents.default_subagent_reasoning_effort']?.name?.file

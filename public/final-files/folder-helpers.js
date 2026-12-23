@@ -1,11 +1,10 @@
 // Pure path, formatting, sort-preference, and bounded lazy thumbnail helpers for `folder-tab.js`.
 import { fileIcon } from '../files.js';
 
-export const RASTER_IMAGE = /\.(?:png|jpe?g|gif|webp|bmp|ico|avif)$/i;
-export const SVG_IMAGE = /\.svg$/i;
+const SVG_IMAGE = /\.svg$/i;
 export const ANY_IMAGE = /\.(?:png|jpe?g|gif|webp|bmp|ico|avif|svg)$/i;
-export const MAX_THUMBS = 6;
-export const MAX_SVG_THUMB = 512 * 1024;
+const MAX_THUMBS = 6;
+const MAX_SVG_THUMB = 512 * 1024;
 export const ZOOM_MIN = 50;
 export const ZOOM_MAX = 300;
 export const ZOOM_STEP = 10;
@@ -39,6 +38,7 @@ const KIND_BY_EXT = {
   wasm: 'WebAssembly', bin: 'Binary',
 };
 
+// Encode SVG XML text safely as a base64 data: URL for <img> rendering (CSP & XSS safe; scripts cannot execute in <img>).
 export function svgDataUrl(text) {
   const bytes = new TextEncoder().encode(String(text || ''));
   let binary = '';
@@ -52,18 +52,23 @@ export const trimPath = value => {
 };
 
 export function folderTitle(path) {
-  const clean = trimPath(path);
-  if (clean === '/' || clean === '~') return clean;
-  return clean.split('/').pop() || clean || 'Folder';
+  return trimPath(path).split('/').pop() || path || 'Folder';
+}
+
+// A tab's text at `pct` of its size: each of the page's text sizes named, from what Appearance has set now, and
+// `--doc-zoom` for what is sized by it alone.
+export function zoomText(body, pct, sizes) {
+  const page = getComputedStyle(document.documentElement);
+  const set = (name, value) => (pct === 100 ? body.style.removeProperty(name) : body.style.setProperty(name, value));
+  set('--doc-zoom', pct / 100);
+  for (const name of sizes) set(name, `${+(parseFloat(page.getPropertyValue(name)) * pct / 100).toFixed(2)}px`);
 }
 
 export function parentFolder(path) {
   const clean = trimPath(path);
   if (!clean || clean === '/' || clean === '~') return null;
   const slash = clean.lastIndexOf('/');
-  if (slash < 0) return null;
-  if (slash === 0) return '/';
-  return clean.slice(0, slash);
+  return slash < 0 ? null : clean.slice(0, slash) || '/';
 }
 
 export function resolveDots(value) {

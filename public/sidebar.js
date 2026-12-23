@@ -1,11 +1,12 @@
-// Left sidebar: New chat, Search, and History controls; the Pinned section (Compact/Tall, Flat/Group by project with
-// independent draggable project folder order, Manual/Most recent); anchored list header (view switcher: Projects,
-// Worktrees, List, Machines; Sort & Display menu, Activity, stay-open Filter popover, Add project menu; single-row
+// Left sidebar: New chat, Search, and History controls; the Pinned section (Compact/Tall; Flat, Group by project with
+// independent draggable project folder order, or Group by tag with each tag's own order; Manual/Most recent); anchored
+// list header (view switcher: Projects, Worktrees, List, Machines; Sort & Display menu, Activity, stay-open Filter
+// popover, Add project menu; single-row
 // Tag strip with overflow; honest Active Filter strip); project/tree/list/machine groups; chat rows (agent logo, unread
 // dot, title, status or age, optional tags/worktree line); keyboard shortcuts; History swap-in; and the lower "This chat"
 // card. Incremental updates redraw only the changed chat row (or a single folded project row). Rows, projects, and
 // grouped Pinned folders support drag-and-drop and keyboard reordering. Cross-module calls happen at event time.
-import { poly, shell } from './core.js';
+import { forkedWords, keepSame, poly, shell, untipped } from './core.js';
 import { bind } from './keys.js';
 import {
   addFolders, addProjectMenu, agentMark, age, archiveChat, archiveMany, nextRunLabel, baseName, chatMenu, connectionOf, deleteChat, deleteWords, historySummaries, importProjects, keyOf, machineName,
@@ -13,8 +14,9 @@ import {
 } from './projects.js';
 import { phoneIcon } from './composer.js';
 import { mount as mountHistory } from './history.js';
-import { mount as mountLower } from './lower.js';
+import { lowerDivider, mount as mountLower } from './lower.js';
 import { actLabel, copyChatLocation, connectionMark, machineState, refreshConnectionColors } from './final-sidebar/shared.js';
+import { edgeScroll, resumeFlips, startFlip } from './final-sidebar/glide.js';
 
 const { el, icon } = poly.ui;
 const LIMIT = 10;
@@ -60,8 +62,8 @@ async function importUnread() {
 }
 const manual = poly.store.get('chat-order', {}) || {};
 const expanded = new Set();
-const ROW_WORKTREE_MODES = [['worktrees', 'Worktrees only'], ['always', 'Always'], ['off', 'Off']];
-function readRowWorktree() {
+export const ROW_WORKTREE_MODES = [['worktrees', 'Worktrees only'], ['always', 'Always'], ['off', 'Off']];
+export function readRowWorktree() {
   const saved = poly.store.get('row-worktree', null);
   if (saved === 'worktrees' || saved === 'always' || saved === 'off') return saved;
   const legacy = poly.store.get('show-worktree', null);
@@ -70,8 +72,6 @@ function readRowWorktree() {
   // Default to "Worktrees only": show the second-line worktree label only for chats running in a linked worktree.
   return 'worktrees';
 }
-// Clean up removed legacy `pinned-layout` ("Inside projects only") so users always see their Pinned section at top.
-if (poly.store.get('pinned-layout', null) !== null) poly.store.set('pinned-layout', undefined);
 // One-time migration from legacy `sidebar-details.pinned === 'on'` to `pinned-style: 'tall'`.
 const legacyDetails = poly.store.get('sidebar-details', null);
 if (legacyDetails !== null) {
@@ -83,33 +83,34 @@ if (poly.store.get('pinned-grouped', null) === null && poly.store.get('pinned-or
   poly.store.set('pinned-grouped', true);
   poly.store.set('pinned-order', 'manual');
 }
-const readPinnedStyle = () => (poly.store.get('pinned-style', 'compact') === 'tall' ? 'tall' : 'compact');
-const readPinnedGrouped = () => poly.store.get('pinned-grouped', false) === true;
-const readPinnedOrder = () => (poly.store.get('pinned-order', 'manual') === 'recent' ? 'recent' : 'manual');
+export const readPinnedStyle = () => (poly.store.get('pinned-style', 'compact') === 'tall' ? 'tall' : 'compact');
+// Pinned's layout, kept in `pinned-grouped`: `true` by project (as before Group by tag), `'tag'` by tag, else flat.
+export const readPinnedLayout = () => { const saved = poly.store.get('pinned-grouped', false); return saved === true ? 'project' : saved === 'tag' ? 'tag' : 'flat'; };
+export const readPinnedOrder = () => (poly.store.get('pinned-order', 'manual') === 'recent' ? 'recent' : 'manual');
 const readPinnedProject = () => poly.store.get('pinned-project', true) !== false;
-const readPinnedTags = () => poly.store.get('pinned-tags', true) !== false;
 const readPinnedTime = () => poly.store.get('pinned-time', true) !== false;
 const readPinnedProjectOrder = () => {
   const saved = poly.store.get('pinned-project-order', null);
   return Array.isArray(saved) ? saved.filter(id => typeof id === 'string' && id) : [];
 };
 const readShowPinnedInProjects = () => poly.store.get('show-pinned-in-projects', false) === true;
-const ROW_TAG_MODES = [['off', 'Off'], ['compact', 'Compact'], ['full', 'Full']];
+export const ROW_TAG_MODES = [['off', 'Off'], ['compact', 'Compact'], ['full', 'Full']];
+// One-time migration of Pinned's own Show tags (to 0.3.21), which left the list's tags on: turned off, tags are off on
+// every row.
+if (poly.store.get('pinned-tags', null) !== null) {
+  if (poly.store.get('pinned-tags', true) === false) poly.store.set('row-tags', 'off');
+  poly.store.set('pinned-tags', undefined);
+}
 const readShowTagBar = () => poly.store.get('show-tag-bar', true) !== false;
-const readRowTags = () => {
+export const readRowTags = () => {
   const raw = poly.store.get('row-tags', 'compact');
   if (raw === false || raw === 'off') return 'off';
   if (raw === 'full') return 'full';
   return 'compact';
 };
-const AGENT_MARK_MODES = [['logo', 'Logo'], ['color', 'Color'], ['tag', 'Tag'], ['none', 'None']];
-// One-time migration from 0.3.18 `sidebar-agent-icon` toggle into unified `agent-marks`.
-if (poly.store.get('sidebar-agent-icon', null) !== null) {
-  if (poly.store.get('sidebar-agent-icon', true) === false) poly.store.set('agent-marks', 'none');
-  poly.store.set('sidebar-agent-icon', undefined);
-}
+export const AGENT_MARK_MODES = [['logo', 'Logo'], ['color', 'Color'], ['tag', 'Tag'], ['none', 'None']];
 const readShowWorkingSides = () => poly.store.get('sidebar-working-sides', true) !== false;
-const readAgentMarks = () => {
+export const readAgentMarks = () => {
   const saved = poly.store.get('agent-marks', 'logo');
   return saved === 'color' || saved === 'tag' || saved === 'none' ? saved : 'logo';
 };
@@ -119,17 +120,18 @@ let sort = poly.store.get('chat-sort', 'updated');
 let group = poly.store.get('chat-group', 'project');
 let rowWorktree = readRowWorktree();
 let pinnedStyle = readPinnedStyle();
-let pinnedGrouped = readPinnedGrouped();
+let pinnedLayout = readPinnedLayout();
 let pinnedOrder = readPinnedOrder();
 let pinnedProject = readPinnedProject();
-let pinnedTags = readPinnedTags();
 let pinnedTime = readPinnedTime();
 let pinnedProjectOrder = readPinnedProjectOrder();
 let pinnedFolded = poly.store.get('pinned-folded', false) === true;
-// Keep pinned chats in the Pinned section alone unless "Also show in regular list" is enabled.
+// Keep pinned chats in the Pinned section alone unless "Also show in list" is enabled.
 let showPinnedInProjects = readShowPinnedInProjects();
 let showTagBar = readShowTagBar();
 let rowTags = readRowTags();
+// What Pinned's Show tags turns back on: the look the tags last had.
+let shownTags = rowTags === 'off' ? 'compact' : rowTags;
 // Optional nested rows for working/unread side chats under their parent chat (on by default).
 let showWorkingSides = readShowWorkingSides();
 // Leading chat-list mark mode (`agent-marks`: 'logo' | 'color' | 'tag' | 'none'; 'none' keeps unread dots aligned).
@@ -206,15 +208,16 @@ let addButton;
 let historyRow;
 let history = null;
 const selection = new Set();
-let selectionAnchor = null;
+// The row a Shift-click's range starts at: its chat, and its tag group where Pinned shows the chat under several.
+let selectionAnchor = null, anchorTag = null;
 function selectChat(chatId, range = false, row = null) {
   // Lazily load bulk selection actions on first multi-select before rendering the selection bar.
   if (!more) { loadMore().then(() => selectChat(chatId, range, row)).catch(shell.fail); return; }
   if (range && selectionAnchor) {
     const rows = [...list.querySelectorAll('.chat-row[data-chat]')];
     const toRow = row && rows.includes(row) ? row : rows.find(item => item.dataset.chat === chatId);
-    const sameParent = toRow ? rows.find(item => item.dataset.chat === selectionAnchor && item.parentElement === toRow.parentElement) : null;
-    const fromRow = sameParent || rows.find(item => item.dataset.chat === selectionAnchor);
+    const anchors = rows.filter(item => item.dataset.chat === selectionAnchor);
+    const fromRow = anchors.find(item => anchorTag !== null && inTagOf(item) === anchorTag) || anchors.find(item => item.parentElement === toRow?.parentElement) || anchors[0];
     const from = rows.indexOf(fromRow);
     const to = rows.indexOf(toRow);
     if (from >= 0 && to >= 0) {
@@ -225,6 +228,7 @@ function selectChat(chatId, range = false, row = null) {
   }
   if (!selection.delete(chatId)) selection.add(chatId);
   selectionAnchor = chatId;
+  anchorTag = row ? inTagOf(row) : null;
   render();
 }
 // Bulk delete confirmation: prompts "Stop and delete" if any selected chat holds active work and notes any owned tasks.
@@ -248,9 +252,14 @@ const selectedActions = () => more.selectedActions({ selection, render, archiveM
 const selectionBar = () => more?.selectionBar({ selection, render, selectedActions }) ?? null;
 let selectionShown = null;
 let clearsSelection = () => false;
-function sidebarChatMenu(anchor, chatId) { chatMenu(anchor, chatId, [
-  ...(selection.has(chatId) && selection.size > 1 ? selectedActions() : []),
-]); }
+// The tag group of the row a chat's menu was opened on (`neighborChat`: the focus goes back elsewhere as it closes).
+let menuTag = null;
+function sidebarChatMenu(anchor, chatId) {
+  menuTag = { chat: chatId, tag: (anchor.currentTarget ?? anchor).closest?.('.chat-row')?.dataset.inTag };
+  // On one of several selected chats, what acts on them all (Finder's, VS Code's); any other chat's menu is its own.
+  if (selection.has(chatId) && selection.size > 1) poly.ui.menu(anchor, selectedActions());
+  else chatMenu(anchor, chatId);
+}
 // Cache of rendered DOM groups and their chat IDs so single-chat summary updates can patch one row in place.
 const drawn = new Map();
 // Each group drawn (Pinned, a project, a machine's row, the unreadable chats) with what it was drawn from, so that `render`
@@ -519,10 +528,23 @@ export function putPinBack(id, after) {
 const onlyPinned = project => { const chats = chatsFor(project).filter(listed); return chats.length > 0 && chats.every(chat => chat.pinned); };
 const pinnedHere = project => includePinnedInProject() || onlyPinned(project);
 const sortedChats = project => ordered(chatsFor(project).filter(chat => listed(chat) && matchesHere(chat) && (pinnedHere(project) || !chat.pinned)), project.id);
+// A pinned folder (`project.pinned`, its menu's Pin project) stands in Pinned, in every view, as it would in the list, and
+// leaves the list as a pinned chat does, unless "Also show in list" is on; Recents keeps its chats, a pin of its own aside.
+const inList = project => includePinnedInProject() || !project.pinned;
+const listProjects = () => shell.ordered(poly.state.projects).filter(inList);
 // In flat List view, sort every shown chat purely by the active List sort so pinned chats aren't duplicated at the top.
 const allChats = () => shell.ordered(poly.state.projects)
   .flatMap(project => chatsFor(project).filter(chat => listed(chat) && matchesHere(chat) && (includePinnedInProject() || !chat.pinned)))
   .sort(bySort(LIST));
+// Pinned's folders, after its own chats, in the projects' one order (`shell.ordered`), the list's too; under a filter,
+// those with a match, as the list keeps its projects.
+const pinnedFolders = () => shell.ordered(poly.state.projects).filter(project => project.pinned && (!filtering() || sortedChats(project).length));
+// What Pinned shows, drawn (`pinnedGroup`) and checked against what was drawn (`pinnedShown`): its own chats, then its
+// folders.
+function pinnedContents() {
+  const groups = pinnedLayout === 'tag' ? pinnedTagGroups() : null;
+  return { folders: pinnedFolders().map(folderOf), groups, chats: groups ? [...new Set(groups.flatMap(entry => entry.chats))] : pinnedChats() };
+}
 function keepPinnedProjectOrder(order) {
   const clean = [...new Set(order.filter(id => typeof id === 'string' && id))];
   if (same(clean, pinnedProjectOrder)) return;
@@ -579,14 +601,13 @@ function fullPinnedProjectOrder(mode = pinnedOrder) {
   const projects = shell.ordered(poly.state.projects);
   return [...pinnedProjectRankMap(projects, allListedPinnedChats(projects), mode).keys()];
 }
+// Pinned's own chats in the order shown, each once (by tag, as first shown).
 function pinnedChats() {
+  if (pinnedLayout === 'tag') return [...new Set(pinnedTagGroups().flatMap(entry => entry.chats))];
   const projects = shell.ordered(poly.state.projects);
-  const matching = projects.flatMap(project => [
-    ...chatsFor(project),
-    ...sidesFor(project).filter(side => !side.archived),
-  ].filter(chat => listed(chat) && matches(chat) && chat.pinned));
+  const matching = allListedPinnedChats(projects).filter(matches);
   const mine = pinnedOrder === 'recent' ? [...matching].sort(newest('updatedAt')) : ordered(matching, PINNED);
-  if (!pinnedGrouped) return mine;
+  if (pinnedLayout !== 'project') return mine;
   // When grouped by project, sort groups by independent `pinned-project-order` (Manual) or max chat recency (Most recent).
   const rank = pinnedProjectRankMap(projects, matching, pinnedOrder);
   const at = new Map(mine.map((chat, index) => [chat.id, index]));
@@ -596,6 +617,34 @@ function pinnedChats() {
 // every sort, read once by `readPins`.
 const PINNED = '\u0000pins';
 const OLD_PINNED = '\u0000pinned';
+// Group by tag: a group per tag (Settings › Tags order) holding the pinned chats shown that carry it, a chat under each
+// of its tags, then the untagged (`NO_TAG`); each newest first (Most recent) or in its tag's own Manual order, kept in
+// `manual` under `TAG_ORDER` + the tag's id by a drop in its group: its chats there first, the others after them in
+// Pinned's order (`manual[PINNED]`), so a chat pinned or tagged since goes last.
+const TAG_ORDER = `${PINNED}\u0000`;
+// A tag Settings no longer has (deleted while the chat's machine was away) counts as none.
+const inTag = (chat, id) => (id === NO_TAG ? !(chat.tags || []).some(tag => (poly.state.settings?.tags || []).some(known => known.id === tag)) : (chat.tags || []).includes(id));
+function tagOrdered(chats, id) {
+  const own = manual[TAG_ORDER + id] || [];
+  const at = chat => { const index = own.indexOf(chat.id); return index < 0 ? own.length : index; };
+  return ordered(chats, PINNED).sort((a, b) => at(a) - at(b));
+}
+function pinnedTagGroups() {
+  const matching = allListedPinnedChats().filter(matches);
+  return [...(poly.state.settings?.tags || []), { id: NO_TAG, name: 'Untagged' }].map(tag => {
+    const chats = matching.filter(chat => inTag(chat, tag.id));
+    return { tag, chats: pinnedOrder === 'recent' ? chats.sort(newest('updatedAt')) : tagOrdered(chats, tag.id) };
+  }).filter(entry => entry.chats.length);
+}
+// A tag's whole order, for a drop in its group: its kept order less the chats known to have left it (unpinned or the tag
+// taken off; one on a machine not connected keeps its place), then its other pinned chats as Manual shows them; or, from
+// Most recent (`recent`), its chats as that shows them.
+function fullTagOrder(id, recent = false) {
+  const chats = allListedPinnedChats().filter(chat => inTag(chat, id));
+  const kept = (manual[TAG_ORDER + id] || []).filter(chatId => { const chat = rowChat(chatId); return !chat || (chat.pinned && inTag(chat, id)); });
+  if (recent) return [...chats.sort(newest('updatedAt')).map(chat => chat.id), ...kept.filter(chatId => !rowChat(chatId))];
+  return [...kept, ...tagOrdered(chats, id).map(chat => chat.id).filter(chatId => !kept.includes(chatId))];
+}
 // Worktrees view: under each Git repository project, render a heading per Git working tree (Primary checkout first,
 // then configured project folders, then remaining worktrees), each named by `checkout.tree` (branch, creating chat, or
 // folder basename) with a `+` button to start a chat there. Empty trees are hidden while a filter is active.
@@ -670,9 +719,14 @@ function shownFolders(project) {
     return { ...folder, more: folder.chats.length > LIMIT && !filtering() ? key : null, chats: folder.chats.slice(0, limitOf(key)) };
   });
 }
-function visibleChats(project) {
-  if (byTrees(project)) return shownFolders(project).flatMap(folder => folder.chats);
-  return sortedChats(project).slice(0, limitOf(project.id));
+// A project's folder as it stands, in the list or Pinned: its chats, and while open those it shows, by worktree under its
+// trees, drawn even when empty (unless a filter is active).
+function folderOf(project) {
+  const chats = sortedChats(project);
+  const open = (isOpen(project) || filtering()) && (chats.length > 0 || (byTrees(project) && !filtering()));
+  const trees = open && byTrees(project) ? shownFolders(project) : null;
+  return { project, chats, trees, shown: trees ? trees.flatMap(tree => tree.chats) : open ? chats.slice(0, limitOf(project.id)) : [],
+    more: open && !trees && chats.length > LIMIT && !filtering() ? project.id : null };
 }
 // Visual neighbor lookup for archiving/deleting the active chat (`projects.js` `leaveIfGone`): inspects the active
 // sidebar ordering (respecting grouping, Pinned vs regular section, sort order, and active filters), preferring the
@@ -691,18 +745,25 @@ function neighborChat(chatId, exclude = []) {
   const skip = new Set([chatId, ...(Array.isArray(exclude) ? exclude : exclude ? [exclude] : [])]);
   const summary = shell.chatSummary(chatId);
   const project = summary ? shell.projectById(summary.project) : null;
-  const activeRow = document.activeElement?.closest?.('.chat-row');
-  const activeInPinned = activeRow?.dataset.chat === chatId && Boolean(activeRow.closest('.pinned-group'));
-  const activeInRegular = activeRow?.dataset.chat === chatId && !activeRow.closest('.pinned-group');
+  const focusedRow = document.activeElement?.closest?.('.chat-row');
+  const activeRow = focusedRow?.dataset.chat === chatId ? focusedRow : null;
+  // The tag or the pinned folder of the row the focus is on or its menu was opened on.
+  const rowTag = activeRow ? activeRow.dataset.inTag : menuTag?.chat === chatId ? menuTag.tag : undefined;
+  const inFolder = Boolean(project?.pinned) && rowTag === project.id;
+  const activeInPinned = !inFolder && Boolean(activeRow?.closest('.pinned-group'));
+  const activeInRegular = inFolder || Boolean(activeRow && !activeInPinned);
   const inPinned = Boolean(summary?.pinned) && !activeInRegular && (activeInPinned || !includePinnedInProject() || (project && !onlyPinned(project)));
   if (inPinned) {
     const pins = pinnedChats();
-    const scope = pinnedGrouped && summary?.project ? pins.filter(chat => chat.project === summary.project) : pins;
+    // By tag, its row's group, else its first.
+    const groups = pinnedLayout === 'tag' ? pinnedTagGroups() : [];
+    const held = groups.filter(entry => entry.chats.some(chat => chat.id === chatId));
+    const tagged = held.find(entry => entry.tag.id === rowTag) || held[0];
+    const scope = pinnedLayout === 'project' && summary?.project ? pins.filter(chat => chat.project === summary.project) : tagged ? tagged.chats : pins;
     const picked = pickNeighbor(scope, chatId, skip);
     if (picked) return picked;
   }
-  if (group === 'list') return pickNeighbor(allChats(), chatId, skip);
-  if (project) {
+  if (project && (group !== 'list' || inFolder)) {
     if (byTrees(project)) {
       const folders = byFolder(project);
       const folder = folders.find(entry => entry.chats.some(chat => chat.id === chatId));
@@ -715,9 +776,10 @@ function neighborChat(chatId, exclude = []) {
     const inProject = pickNeighbor(sortedChats(project), chatId, skip);
     if (inProject) return inProject;
   }
+  if (group === 'list') return pickNeighbor(allChats(), chatId, skip);
   // Fallback: inspect currently rendered DOM rows in the same container if summaries were already updated.
   const row = list?.querySelector?.(`.chat-row[data-chat="${CSS.escape(chatId)}"]:not(.side-chat-row)`);
-  const container = row?.closest?.('.pinned-project-group, .pinned-group, .worktree-group, .project[data-id], .one-list');
+  const container = row?.closest?.('.pinned-project-group, .pinned-tag-group, .pinned-folder, .pinned-group, .worktree-group, .project[data-id], .one-list');
   if (row && container) {
     const rows = [...container.querySelectorAll('.chat-row:not(.side-chat-row)')];
     const at = rows.indexOf(row);
@@ -733,7 +795,7 @@ shell.neighborChat = neighborChat;
 function toolButton(iconName, label, run, extra = {}) {
   return el('button', { type: 'button', class: 'icon-btn', title: extra.title || label, 'aria-label': extra.aria || label, disabled: Boolean(extra.disabled), onclick: event => { event.stopPropagation(); run(event); } }, icon(iconName));
 }
-// Leading chat mark: agent logo/color, tag pie (up to 4 tags), or hidden ('none'), with an unread dot when unread.
+// Leading chat mark: agent logo/color, tag colours (up to 4), or hidden ('none'), with an unread dot when unread.
 // Shared by sidebar and command palette (`inline` for inline flow; `read` allows a snapshot unread set).
 export function chatMark(chat, inline = false, read = unread, { mode = agentMarks } = {}) {
   const mark = mode === 'none' ? null
@@ -881,8 +943,6 @@ function emojiOf(project) {
 function rowLine(chat, withTree, owner = null) {
   const parts = [];
   if (owner) parts.push(el('span', { class: 'chat-line-part' }, emojiOf(owner), el('span', { class: 'chat-line-words' }, owner.name)));
-  // Render remote host mark (server icon + status corner dot) and host name.
-  if (owner?.connection) parts.push(el('span', { class: 'chat-line-part', title: machineTitle(owner.connection) }, connectionMark(owner.connection), el('span', { class: 'chat-line-words' }, machineName(owner.connection))));
   const tree = checkoutWords(chat, withTree);
   if (tree) parts.push(el('span', { class: 'chat-line-part' }, icon('branch'), el('span', { class: 'chat-line-words' }, tree)));
   parts.push(nextRunPart(chat));
@@ -890,16 +950,18 @@ function rowLine(chat, withTree, owner = null) {
     const plan = planLinePart(chat);
     if (plan) parts.push(plan);
   }
+  parts.push(machinePart(owner));
   return parts.some(Boolean) ? el('span', { class: 'chat-line' }, parts) : null;
 }
-// Dedicated tags row under a session row (controlled by `row-tags`: `'off'` | `'compact'` | `'full'`, and `pinned-tags`
-// on Tall Pinned rows). `'compact'` (default) renders one row of 10 px rounded color squares with per-square hover
+// A remote chat's machine (server icon + status corner dot, name), at the right end of its second line.
+const machinePart = owner => (owner?.connection ? el('span', { class: 'chat-line-part chat-line-machine', title: machineTitle(owner.connection) },
+  connectionMark(owner.connection), el('span', { class: 'chat-line-words' }, machineName(owner.connection))) : null);
+// Dedicated tags row under a session row, in Pinned (Tall) and the list alike (`row-tags`: `'off'` | `'compact'` |
+// `'full'`). `'compact'` (default) renders one row of 10 px rounded color squares with per-square hover
 // tooltips and no pill outline; `'full'` renders full outlined pill chips wrapping cleanly on their own row.
-function rowTagsLine(chat, { tallPinned = false, compactPinned = false } = {}) {
-  if (compactPinned) return null;
-  const mode = tallPinned ? (pinnedTags ? (rowTags === 'full' ? 'full' : 'compact') : 'off') : rowTags;
-  if (mode === 'off') return null;
-  if (mode === 'full') {
+function rowTagsLine(chat, { compactPinned = false } = {}) {
+  if (compactPinned || rowTags === 'off') return null;
+  if (rowTags === 'full') {
     const chips = tagChips(chat.tags);
     return chips ? el('span', { class: 'chat-tags-row chat-tags-full' }, chips) : null;
   }
@@ -929,10 +991,6 @@ function pinnedTallLine(chat, owner) {
     const remote = owner.connection || null;
     parts.push(el('span', { class: 'chat-line-part', title: remote ? `${owner.name} · ${machineName(remote)}:${owner.path}` : owner.path },
       emojiOf(owner), el('span', { class: 'chat-line-words' }, owner.name)));
-    if (remote) {
-      parts.push(el('span', { class: 'chat-line-part', title: machineTitle(remote) },
-        connectionMark(remote), el('span', { class: 'chat-line-words' }, machineName(remote))));
-    }
   }
   const treeMode = rowWorktree === 'off' ? 'off' : grouped ? 'always' : rowWorktree;
   const treeWords = checkoutWords(chat, treeMode);
@@ -942,17 +1000,27 @@ function pinnedTallLine(chat, owner) {
   parts.push(agentsPart(chat));
   parts.push(planLinePart(chat));
   parts.push(nextRunPart(chat));
+  if (pinnedProject) parts.push(machinePart(owner));
   return parts.some(Boolean) ? el('span', { class: 'chat-line' }, parts) : null;
 }
-// Prefix forked chat titles with "Fork ·" and set a "Fork of {source}" tooltip (stripping any trailing " (fork)").
+// A fork's source while that chat exists (`ChatSummary.forkedFrom`, none once it is deleted: `engine.ts` `forkedFromOf`).
 const forkOf = chat => (chat.forkedFrom && typeof chat.forkedFrom === 'object' ? chat.forkedFrom : null);
+// A fork's title without the trailing " (fork)" older forks were named with; its source is its mark's (`forkMark`).
 export function chatTitle(chat) {
-  const fork = forkOf(chat);
   const title = chat.title || 'New chat';
-  if (!fork) return el('span', { class: 'chat-title' }, title);
-  const source = fork.title ? (fork.forked ? `Fork · ${fork.title}` : fork.title) : null;
-  return el('span', { class: 'chat-title', title: source ? `Fork of ${source}` : 'Fork of another chat' },
-    el('span', { class: 'fork-mark' }, 'Fork · '), title.replace(/ \(fork\)$/, ''));
+  return el('span', { class: 'chat-title' }, forkOf(chat) ? title.replace(/ \(fork\)$/, '') : title);
+}
+// A fork's mark among the row's marks at its right: a button opening the chat it was forked from, shown where that chat
+// is in the list. Its source's id is in the row (`data-source`), so a row that reads the same acts the same (`settle`).
+function forkMark(fork) {
+  if (!fork) return null;
+  const node = toolButton('fork', forkedWords(fork), () => {
+    if (selection.size) { selection.clear(); render(); }
+    poly.openChat(fork.chat, { reveal: true, focus: true });
+  });
+  node.classList.add('chat-fork');
+  node.dataset.source = fork.chat;
+  return node;
 }
 // Sidebar chat row: agent logo, title, pin/remote indicators, PR badge, status/age, and hover tools (Archive/Unpin + ⋯
 // beside the trailing slot, never overlapping age). Click opens the chat, ⌘/⇧-click multi-selects, right-click opens
@@ -963,11 +1031,12 @@ function remoteMark(chat) {
   const words = `Remote Control on${chat.remote.state ? ` · ${chat.remote.state}` : ''}`;
   return el('span', { class: 'chat-remote', title: words }, phoneIcon(), el('span', { class: 'sr-only' }, words));
 }
-// Right-aligned project label on Compact flat Pinned rows (with remote machine mark or emoji when set) so titles stay aligned.
+// Right-aligned project label on Compact flat Pinned rows (with remote machine mark or emoji when set) so titles stay aligned;
+// its icon, for a project without an emoji, where the row keeps no room for the name (`sidebar.css` `--name`).
 function placeMark(project) {
   const remote = project.connection || null;
   return el('span', { class: 'chat-place', title: remote ? `${project.name} · ${machineName(remote)}:${project.path}` : project.path },
-    remote ? connectionMark(remote) : null, emojiOf(project), el('span', { class: 'chat-place-name' }, project.name));
+    remote ? connectionMark(remote) : null, project.standalone ? icon('chat') : projectMark(project), el('span', { class: 'chat-place-name' }, el('span', null, project.name)));
 }
 export function chatRow(chat, { project = false, line: withLine = rowWorktree, inPinned = false, grouped = false } = {}) {
   // A side chat's row (above, "Side chats as rows"): under its chat one step in, or in Pinned; never selected with
@@ -978,29 +1047,34 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
   const owner = project ? shell.projectById(chat.project) : null;
   const tallPinned = inPinned && pinnedStyle === 'tall';
   const compactPinned = inPinned && !tallPinned;
+  // Under a tag's heading a row shows no tags, as under a project's no project: the headings say them, and a chat with two
+  // is under both.
+  const underTag = inPinned && pinnedLayout === 'tag';
   // Compact Pinned is 1 line; Tall Pinned uses `pinnedTallLine`; regular rows use `rowLine`. Tags sit on their own
   // wrapping `tagsRow` so they never share horizontal space with branch/project metadata.
   const second = tallPinned ? pinnedTallLine(chat, grouped ? null : owner) : compactPinned ? null : rowLine(chat, withLine, owner);
-  const tagsRow = rowTagsLine(chat, { tallPinned, compactPinned });
+  const tagsRow = underTag ? null : rowTagsLine(chat, { compactPinned });
   const hasExtraLine = Boolean(second || tagsRow);
   const parentTitle = side ? chat.sideParentTitle || rowChat(chat.sideParent)?.title || 'New chat' : '';
   const names = tagNames(chat.tags);
   const tagText = Array.isArray(names) ? names.filter(Boolean).join(', ') : String(names || '').trim();
   const fork = forkOf(chat);
-  const forkText = fork ? (fork.title ? `Fork of ${fork.forked ? `Fork · ${fork.title}` : fork.title}` : 'Fork of another chat') : null;
-  const baseTitle = side ? `${title}\nSide chat of ${parentTitle}` : fork ? null : title;
-  const rowTitle = tagText ? [side ? baseTitle : (forkText ? `${title}\n${forkText}` : title), `Tags: ${tagText}`].join('\n') : baseTitle;
+  const baseTitle = side ? `${title}\nSide chat of ${parentTitle}` : fork ? `${title}\n${forkedWords(fork)}` : title;
+  const rowTitle = tagText ? `${baseTitle}\nTags: ${tagText}` : baseTitle;
   const showPr = !inPinned || tallPinned || grouped;
+  // A Compact row's project at its right, and its tags beside it, but where its mark is its tags (Mark agents by Tag).
+  const place = compactPinned && !grouped && pinnedProject && owner ? placeMark(owner) : null;
+  const dots = compactPinned && !underTag && rowTags !== 'off' && !(place && agentMarks === 'tag') ? tagDots(chat.tags, place ? 4 : 3) : null;
   const row = el('div', {
     class: `side-row chat-row${side && !inPinned ? ' side-chat-row' : ''}${selected ? ' selected' : ''}${selection.has(chat.id) ? ' multi-selected' : ''}${unread.has(chat.id) ? ' unread' : ''}${hasExtraLine ? ' has-line' : ''}`,
     role: 'treeitem', tabIndex: -1, 'aria-selected': String(selection.size ? selection.has(chat.id) : selected),
     title: rowTitle, draggable: 'true',
     dataset: { chat: chat.id, nav: '', ...(side ? { parent: chat.sideParent } : {}) },
     onclick: event => {
-      if (side) { if (selection.size) { selection.clear(); render(); } openSide(chat); return; }
+      if (side) { if (selection.size) { selection.clear(); render(); } openSide(rowChat(chat.id) || chat); return; }
       if (event.shiftKey || event.metaKey || event.ctrlKey) { event.preventDefault(); selectChat(chat.id, event.shiftKey, event.currentTarget); return; }
       if (selection.size) { selection.clear(); render(); }
-      selectionAnchor = chat.id; poly.openChat(chat.id, { reveal: false, focus: true });
+      selectionAnchor = chat.id; anchorTag = inTagOf(event.currentTarget); poly.openChat(chat.id, { reveal: false, focus: true });
     },
     oncontextmenu: event => { event.preventDefault(); if (side) sideMenu({ x: event.clientX, y: event.clientY }, chat); else sidebarChatMenu(event, chat.id); },
   }, chatMark(chat, false, unread),
@@ -1009,11 +1083,12 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
     chatTitle(chat),
     chat.pinned && !inPinned ? el('span', { class: 'chat-pin', title: 'Pinned' }, icon('pin')) : null,
     remoteMark(chat),
-    compactPinned && pinnedTags ? tagDots(chat.tags, 3) : null,
+    dots && place ? el('span', { class: 'tag-fit' }, dots) : dots,
     el('span', { class: 'row-gap' }),
+    forkMark(fork),
     showPr ? prMark(chat.pr) : null,
     second ? null : planCountMark(chat),
-    compactPinned && !grouped && pinnedProject && owner ? placeMark(owner) : null,
+    place,
     // Trailing status/age slot followed by hover tools at the right edge so clicks on the title never hit hover icons.
     // In Pinned with Show time off, omit idle ages while keeping active/waiting states.
     el('span', { class: 'row-end' }, ((end) => (inPinned && !pinnedTime && end.classList.contains('age') ? null : end))(stateNode(chat))),
@@ -1051,7 +1126,9 @@ function projectTools(project) {
     notConnected(project) ? null : toolButton('plus', `New chat in ${project.name}`, () => poly.newChat(project.id, { reveal: false, focus: true }), { disabled: project.available === false }),
     toolButton('more', 'More', event => projectMenu(event.currentTarget, project.id), { aria: `${project.name} options` }));
 }
-function projectRow(project) {
+// `pinned`: the row of a pinned folder in Pinned, keyed apart from its row in the list (`data-pinned-folder`), which "Also
+// show in list" keeps too.
+function projectRow(project, { pinned = false } = {}) {
   const chats = sortedChats(project);
   const open = isOpen(project) || Boolean(filtering() && chats.length);
   const missing = project.available === false;
@@ -1064,7 +1141,7 @@ function projectRow(project) {
   const title = `${location}\n${counted.length} chats · ${counted.filter(chatRuns).length} active · ${counted.filter(chat => unread.has(chat.id)).length} unread · ${counted.filter(chatWaits).length} waiting`;
   // Highlight the active project's folder icon (`current`, updated by onRoute).
   const current = project.id === poly.state.project?.id;
-  const named = remote && group !== 'connection';
+  const named = remote && (pinned || group !== 'connection');
   const second = named && away && connection ? machineLine(connection, { withWhy: false }) : null;
   // Show General's default folder (`~` or configured `projectlessFolder` basename) with full path on hover.
   const generalHint = project.standalone && !remote
@@ -1083,7 +1160,7 @@ function projectRow(project) {
   return el('div', {
     class: `side-row project-row${chats.length ? '' : ' empty'}${missing && !remote ? ' missing' : ''}${current ? ' current' : ''}${second ? ' has-line' : ''}`, role: 'treeitem', tabIndex: -1,
     'aria-expanded': chats.length ? String(open) : null, title, draggable: 'true',
-    dataset: { project: project.id, nav: '' },
+    dataset: { [pinned ? 'pinnedFolder' : 'project']: project.id, nav: '' },
   }, second ? [el('span', { class: 'row-main' }, first), second] : first);
 }
 const showMoreRow = key => el('button', { type: 'button', class: 'side-row show-more', tabIndex: -1, dataset: { more: key, nav: '' } }, expanded.has(key) ? 'Show less' : 'Show more');
@@ -1091,7 +1168,7 @@ const showMoreRow = key => el('button', { type: 'button', class: 'side-row show-
 // it); Pinned uses Compact (1-line) or Tall (2-line) style; regular rows show quiet pin mark when duplicated.
 const listRow = (chat, { inPinned = false, hideProject = false } = {}) => (inPinned
   ? chatRow(chat, { project: !hideProject, inPinned: true, grouped: hideProject })
-  : chatRow(chat, { project: group === 'list', line: group === 'worktree' ? false : rowWorktree, inPinned: false }));
+  : chatRow(chat, { project: group === 'list' && !hideProject, line: group === 'worktree' ? false : rowWorktree }));
 // ---- Side chats as rows ----------------------------------------------------------------------------------------------
 // Side chats are stored alongside a project's chats in `sides` (`core.js` `sidesApart`). When "Working side chats" is
 // enabled, active, waiting, or unread side chats nest indented under their parent chat row and clear once viewed.
@@ -1123,6 +1200,7 @@ function openSide(side, { reveal = false } = {}) {
 const sideMenu = (anchor, side) => import('./projects.js').then(module => module.sideChatMenu(anchor, side.id, side.sideParent)).catch(shell.fail);
 const sideRows = (chat, inPinned = false) => standingSides(chat, inPinned).filter(side => !filtering() || matches(side)).map(side => chatRow(side, { line: false }));
 function openLiveSubagent(chat, sub) {
+  sub = rowChat(chat.id)?.liveSubagents?.find(item => item.id === sub.id) || sub;
   Promise.resolve(poly.openChat(chat.id, { reveal: false }))
     .then(() => poly.background?.open?.({ kind: 'agent', id: sub.id, agent: sub.agent, title: sub.title, state: sub.state }))
     .catch(shell.fail);
@@ -1148,6 +1226,9 @@ const liveSubagentRows = chat => (chat.liveSubagents || []).map(sub => {
 });
 // A chat's row and, under it, its working side chats and live cross-harness sub-agents.
 const rowsOf = (chat, options = {}) => [listRow(chat, options), ...sideRows(chat, Boolean(options.inPinned)), ...liveSubagentRows(chat)];
+// A row drawn again in its place, as its place draws it: a folder's, Pinned's own (under a project's heading or alone), or
+// the list's.
+const rowAgain = (row, chat) => listRow(chat, { inPinned: Boolean(row.closest('.pinned-group')) && !row.closest('.pinned-folder'), hideProject: Boolean(row.closest('.pinned-project-group, .pinned-folder')) });
 // Worktree header row (Orca-style): branch icon, tree name, "Primary" badge for the main checkout, active highlight,
 // and `+` / `⋯` hover actions. Clicking opens the tree's newest chat or starts a new chat there if empty.
 const headOf = folder => `${folder.key}\u0000${folder.words}`;
@@ -1164,6 +1245,8 @@ const openTreeKey = () => {
   return project ? `${project.id}\u0000${treeOf(chat, project).root}` : null;
 };
 function treeRow(project, folder) {
+  // The tree as it is when a button is pressed: the row stands while it reads the same (`STANDS`).
+  const now = event => treeAt(event.currentTarget.closest('.tree-row')) || { project, folder };
   const key = `${project.id}\u0000${folder.key}`;
   const off = project.available === false || notConnected(project);
   return el('div', {
@@ -1173,8 +1256,8 @@ function treeRow(project, folder) {
   el('span', { class: 'side-label worktree-words' }, folder.words),
   folder.tree.primary ? el('span', { class: 'worktree-primary' }, 'Primary') : null,
   el('span', { class: 'row-gap' }),
-  el('span', { class: 'row-tools' }, toolButton('plus', `New chat in ${folder.words}`, () => newChatIn(project, folder), { disabled: off }),
-    toolButton('more', 'More', event => treeMenu(event.currentTarget, project, folder), { aria: `${folder.words} options` })));
+  el('span', { class: 'row-tools' }, toolButton('plus', `New chat in ${folder.words}`, event => { const at = now(event); newChatIn(at.project, at.folder); }, { disabled: off }),
+    toolButton('more', 'More', event => { const at = now(event); treeMenu(event.currentTarget, at.project, at.folder); }, { aria: `${folder.words} options` })));
 }
 const treeAt = row => {
   const project = shell.projectById(row.dataset.of);
@@ -1213,26 +1296,21 @@ function selectTree(row) {
   if (latest) poly.openChat(latest.id, { reveal: false, focus: true });
   else if (project.available !== false && !notConnected(project)) newChatIn(project, folder);
 }
+// Its rows carry the project (`data-in-tag`, as a tag's group's do) in Pinned, where a chat pinned too has its own row.
+function drawFolder({ project, trees, shown, more }, pinned = false) {
+  const box = el('div', { class: `${pinned ? 'pinned-folder' : 'project'}${notConnected(project) ? ' away' : ''}`, role: 'group', 'aria-label': project.name, dataset: { [pinned ? 'folder' : 'id']: project.id } },
+    projectRow(project, { pinned }));
+  const rows = chat => rowsOf(chat, { hideProject: true });
+  if (trees) box.append(...trees.map(tree => el('div', { class: 'worktree-group', role: 'group', 'aria-label': tree.words }, treeRow(project, tree), tree.chats.map(rows), tree.more ? showMoreRow(tree.more) : null)));
+  else box.append(...shown.flatMap(rows), ...(more ? [showMoreRow(more)] : []));
+  if (pinned) for (const row of box.querySelectorAll('.chat-row')) row.dataset.inTag = project.id;
+  return box;
+}
+const folderHeads = folder => (folder.trees || []).map(headOf);
 function projectGroup(project) {
-  const box = el('div', { class: `project${notConnected(project) ? ' away' : ''}`, role: 'group', dataset: { id: project.id } }, projectRow(project));
-  const ids = [];
-  const heads = [];
-  const chats = sortedChats(project);
-  // In Worktrees view, draw working trees even when empty (unless a filter is active).
-  if ((isOpen(project) || filtering()) && (chats.length || (byTrees(project) && !filtering()))) {
-    if (byTrees(project)) {
-      for (const folder of shownFolders(project)) {
-        box.append(el('div', { class: 'worktree-group', role: 'group', 'aria-label': folder.words },
-          treeRow(project, folder), folder.chats.flatMap(chat => rowsOf(chat)), folder.more ? showMoreRow(folder.more) : null));
-        ids.push(...folder.chats.map(chat => chat.id));
-        heads.push(headOf(folder));
-      }
-    } else {
-      for (const chat of visibleChats(project)) { box.append(...rowsOf(chat)); ids.push(chat.id); }
-      if (chats.length > LIMIT && !filtering()) box.append(showMoreRow(project.id));
-    }
-  }
-  drawGroup(project.id, { group: box, ids, heads });
+  const folder = folderOf(project);
+  const box = drawFolder(folder);
+  drawGroup(project.id, { group: box, ids: folder.shown.map(chat => chat.id), heads: folderHeads(folder) });
   return box;
 }
 // Flat "List" view: all listed chats across projects, showing project name on line 2, capped at 10 with Show more.
@@ -1296,37 +1374,65 @@ function pinnedProjectGroup(projectId, items) {
     project ? projectTools(project) : null),
     items.flatMap(chat => rowsOf(chat, { inPinned: true, hideProject: true })));
 }
-function pinnedGroup() {
-  const chats = pinnedChats();
-  if (!chats.length) return null;
+// A tag's heading inside Pinned by tag, built as a project's: its colour dot (the untagged's hollow) and its name. Never
+// dragged: the groups stand in the tags' order, changed in Manage tags…, which its right-click opens. Its rows carry its
+// tag (`data-in-tag`), so that each row of a chat under two tags is found again as itself.
+function pinnedTagGroup({ tag, chats }) {
+  const rows = chats.flatMap(chat => rowsOf(chat, { inPinned: true }));
+  for (const row of rows) row.dataset.inTag = tag.id;
+  return el('div', { class: 'pinned-tag-group', role: 'group', 'aria-label': tag.name, dataset: { pinnedTag: tag.id } },
+    el('div', { class: 'side-row pinned-project-label pinned-tag-label', role: 'treeitem', tabIndex: -1, title: tag.name, dataset: { nav: '', pinnedTagHead: tag.id } },
+      el('span', { class: 'pinned-tag-mark' }, tag.id === NO_TAG ? el('span', { class: 'tag-dot tag-none' }) : tagDot(tag, { title: false })),
+      el('span', { class: 'pinned-project-name' }, tag.name)),
+    rows);
+}
+// Pinned's ids and trees as drawn, in the page's order; by tag, each row's group and its own.
+const pinnedIds = ({ folders, groups, chats }) => [...(groups ? groups.flatMap(entry => entry.chats.map(chat => `${entry.tag.id}\u0000${chat.id}`)) : chats.map(chat => chat.id)), ...folders.flatMap(folder => folder.shown.map(chat => chat.id))];
+const pinnedHeads = ({ folders }) => folders.flatMap(folder => [folder.project.id, ...folderHeads(folder)]);
+function pinnedGroup(inputs) {
+  const contents = pinnedContents();
+  const { folders, groups, chats } = contents;
+  if (!chats.length && !folders.length) return null;
   const folded = !filtering() && pinnedFolded;
   const body = [];
+  const add = (projectId, ...nodes) => { for (const node of nodes) drawnFrom.set(node, inputs.get(projectId)); body.push(...nodes); };
   if (!folded) {
-    if (pinnedGrouped) {
+    if (groups) {
+      // A tag's group is drawn from each project with a chat in it.
+      for (const entry of groups) {
+        const node = pinnedTagGroup(entry);
+        drawnFrom.set(node, [...new Set(entry.chats.map(chat => chat.project))].flatMap(id => [id, ...inputs.get(id)]));
+        body.push(node);
+      }
+    } else if (pinnedLayout === 'project') {
       const byProject = new Map();
       for (const chat of chats) {
         if (!byProject.has(chat.project)) byProject.set(chat.project, []);
         byProject.get(chat.project).push(chat);
       }
-      for (const [projectId, items] of byProject) body.push(pinnedProjectGroup(projectId, items));
+      for (const [projectId, items] of byProject) add(projectId, pinnedProjectGroup(projectId, items));
     } else {
-      body.push(...chats.flatMap(chat => rowsOf(chat, { inPinned: true })));
+      for (const chat of chats) add(chat.project, ...rowsOf(chat, { inPinned: true }));
     }
+    for (const folder of folders) add(folder.project.id, drawFolder(folder, true));
   }
   // Pinned section heading (visually distinct from project rows): click folds/unfolds, ⋯ and right-click open Pinned
-  // options, and when folded shows the highest-priority state badge alongside the pinned chat count.
+  // options, and when folded shows the highest-priority state badge across everything in it alongside its count of
+  // folders and chats.
+  const count = folders.length + chats.length;
+  const within = [...chats, ...folders.flatMap(folder => [...folder.chats, ...folder.chats.flatMap(chat => standingSides(chat))])];
   const headBtn = el('div', {
     class: 'side-row pinned-heading',
     role: 'button', tabIndex: -1,
     'aria-expanded': String(!folded),
-    title: folded ? `Expand Pinned chats (${chats.length})` : 'Collapse Pinned chats',
+    title: folded ? `Expand ${folders.length ? 'Pinned' : 'Pinned chats'} (${count})` : `Collapse ${folders.length ? 'Pinned' : 'Pinned chats'}`,
     dataset: { nav: '', pinnedHead: '' },
   }, el('span', { class: 'pinned-heading-label' }, 'Pinned'), el('span', { class: 'pinned-fold' }, icon('chevron-down')),
   el('span', { class: 'row-gap' }),
-  el('span', { class: 'row-end' }, folded ? [foldedOf(chats, true), el('span', { class: 'section-count' }, String(chats.length))] : null),
+  el('span', { class: 'row-end' }, folded ? [foldedOf(within, true), el('span', { class: 'section-count' }, String(count))] : null),
   el('span', { class: 'row-tools' }, toolButton('more', 'Pinned options', event => poly.ui.menu(event.currentTarget, pinnedItems()))));
   const node = el('div', { class: `pinned-group${folded ? ' folded' : ''}`, role: 'group', 'aria-label': 'Pinned' }, headBtn, ...body);
-  drawGroup(PINNED, { group: node, ids: folded ? [] : chats.map(chat => chat.id), heads: [] });
+  drawGroup(PINNED, { group: node, ids: folded ? [] : pinnedIds(contents), heads: folded ? [] : pinnedHeads(contents) });
   return node;
 }
 function activeFilterSummary() {
@@ -1462,7 +1568,10 @@ function focusOrigin(node) {
     subagent: row.dataset.subagent || null,
     parent: row.dataset.parent || null,
     project: row.dataset.project || null,
+    pinnedFolder: row.dataset.pinnedFolder || null,
     pinnedProjectHead: row.dataset.pinnedProjectHead || null,
+    pinnedTagHead: row.dataset.pinnedTagHead ?? null,
+    inTag: row.dataset.inTag ?? null,
     pinnedHead: 'pinnedHead' in row.dataset,
     inPinned: Boolean(row.closest('.pinned-group')),
     projectId: row.closest('.project[data-id]')?.dataset.id || null,
@@ -1473,7 +1582,7 @@ function focusOrigin(node) {
 // Folds, a group's Show more, its manual order, Pinned's own options and order are its own inputs (`projectInputs`,
 // `pinnedInputs`).
 function sharedInputs() {
-  return JSON.stringify([group, sort, rowWorktree, pinnedStyle, pinnedGrouped, pinnedOrder, pinnedProject, pinnedTags, pinnedTime,
+  return JSON.stringify([group, sort, rowWorktree, pinnedStyle, pinnedLayout, pinnedOrder, pinnedProject, pinnedTime,
     showPinnedInProjects, rowTags, showWorkingSides, agentMarks, showEmptyTrees, query, tagMatch, generalOnly, [...filters.tags], [...filters.agents],
     [...filters.states], [...selection], poly.state.settings?.tags || [], poly.state.settings?.projectlessFolder || '',
     poly.state.connections || [], (poly.state.agents || []).map(agent => [agent.id, agent.name]), keyOf('chat.archive'), new Date().toDateString()]);
@@ -1508,16 +1617,23 @@ function projectInputs(project, shared) {
   parts.push(chats.length, ...chats.map(chat => textOf(chat)), ...sides.map(side => textOf(side)));
   return parts;
 }
-// Pinned is drawn from the projects that hold a pin (each as its group is: its project heading, its chats' states and
-// unreads), the projects' order, and its own fold and order.
-function pinnedInputs(shared) {
-  const parts = [shared, pinnedFolded, JSON.stringify([pinnedProjectOrder, manual[PINNED] ?? null, manual[OLD_PINNED] ?? null]),
-    shell.ordered(poly.state.projects).map(project => project.id).join(' ')];
+// Pinned is drawn from the projects pinned or holding a pin (each as its group is, `projectInputs`: put in `each` by the
+// project's id), the projects' order, and its own fold and orders (by tag, each tag's).
+function pinnedInputs(shared, each) {
+  const pins = JSON.stringify([manual[PINNED] ?? null, manual[OLD_PINNED] ?? null, Object.entries(manual).filter(([key]) => key.startsWith(TAG_ORDER))]);
+  const parts = [shared, pinnedFolded, pins, JSON.stringify(pinnedProjectOrder), shell.ordered(poly.state.projects).map(project => project.id).join(' ')];
   for (const project of poly.state.projects) {
-    if (chatsFor(project).some(chat => chat.pinned) || sidesFor(project).some(side => side.pinned)) parts.push(...projectInputs(project, ''));
+    if (!project.pinned && !chatsFor(project).some(chat => chat.pinned) && !sidesFor(project).some(side => side.pinned)) continue;
+    const own = projectInputs(project, '');
+    each.set(project.id, [shared, pins, ...own]);
+    parts.push(...own);
   }
   return parts;
 }
+// What each part of Pinned (a folder, a project's group, a chat's rows) was drawn from: its project's inputs. While they
+// are the same the part stays in the page as it is (`settle`), as a project's own group does in the list (`keepGroup`):
+// a chat at work in one pinned project never takes the rows of another from under the pointer or the keys.
+const drawnFrom = new WeakMap();
 const keptProject = (project, shared) => keepGroup(project.id, projectInputs(project, shared), () => projectGroup(project));
 // Ages move on with the clock, not with a summary: a group kept is given its rows' ages again at most every 15 s.
 const ageStamp = () => Math.floor(Date.now() / 15000);
@@ -1559,33 +1675,62 @@ function keepGroup(key, inputs, build) {
 // A group changed in place (a row patched, a reorder's move) is drawn again at the next render, with every group it is in.
 function markChanged(node) {
   for (let at = node; at && at !== list; at = at.parentElement) {
+    drawnFrom.delete(at);
     const entry = kept.get(groupKey.get(at));
     if (entry?.node === at) entry.changed = true;
   }
 }
 // The rows a redraw leaves standing where they read the same: what their own buttons act on is in the row itself (its
-// chat's or project's id, a list's key), so a row that reads the same acts the same. A side chat's, a sub-agent's and a
-// working tree's rows hold what they were drawn from, and are drawn again.
-const STANDS = '.project-row, .chat-row[data-chat]:not([data-parent]), .show-more, .pinned-heading';
-const standKey = node => (node.matches(STANDS) ? ROW_KEYS.map(key => (key in node.dataset ? `${key}\u0000${node.dataset[key]}` : '')).join('') : null);
+// chat's or project's id, a list's key), so a row that reads the same acts the same; a side chat's, a sub-agent's and a
+// working tree's buttons read it again as they act (`rowChat`, `treeAt`).
+const STANDS = '.project-row, .chat-row, .tree-row, .show-more, .pinned-heading, .pinned-project-label';
+// A pinned folder, a project's or a tag's group within Pinned, and a working tree's group within a project or a pinned
+// folder, stand as groups: kept, and their rows settled into them as their group's are (`settle`), so that a row in one
+// stays there with its hover; each group's rows are keyed within it alone.
+const NESTS = '.pinned-folder, .pinned-project-group, .pinned-tag-group, .worktree-group';
+const standKey = node => (node.matches(STANDS) ? [...ROW_KEYS, 'parent'].map(key => (key in node.dataset ? `${key}\u0000${node.dataset[key]}` : '')).join('')
+  : node.matches('.pinned-project-group') ? `group\u0000${node.dataset.pinnedProject}`
+  : node.matches('.pinned-tag-group') ? `tag\u0000${node.dataset.pinnedTag}`
+  : node.matches('.pinned-folder') ? `folder\u0000${node.dataset.folder}`
+  : node.matches('.worktree-group') ? `worktree\u0000${node.querySelector(':scope > .tree-row')?.dataset.tree ?? ''}` : null);
 const settles = (old, fresh) => ['project', 'pinned-group'].some(kind => old.classList.contains(kind) && fresh.classList.contains(kind));
 // Groups drawn again by `render` (`keepGroup`), each with the one in the page it goes into, as the list is put in order.
 let settling = [];
+// Whether a row in the page reads as the one just drawn for it. Its tooltip's words alone (a folder's counts) are brought to
+// now in place, never a reason to replace the row under the pointer; one picked up by the keyboard stays so in the new row.
+function reads(old, fresh) {
+  if (old === picked) fresh.classList.add('picked');
+  const same = untipped(() => { if (fresh.title && old.title !== fresh.title) old.title = fresh.title; return old.isEqualNode(fresh); });
+  if (!same && old === picked) picked = fresh;
+  return same;
+}
 // A group drawn again (`fresh`) goes into the one in the page (`old`) row by row: a row that stands there the same is
 // left as it is, with its hover, its focus and a press under way (a row taken out and put back loses all three); the
 // others come in, go out or move (`place`). Every summary of a working chat draws its group's rows again, and its
 // project's row with them: replaced whole each time, a row lost its hover tools under the pointer and a click its release.
 function settle(old, fresh) {
-  const twins = new Map();
+  const moving = picked && unitOf(picked)?.parentElement === old;
+  const twins = new Map(), stoodFor = new Map();
   for (const node of old.children) { const key = standKey(node); if (key) twins.set(key, node); }
   const wanted = [...fresh.children].map(node => {
     const twin = twins.get(standKey(node));
     if (!twin) return node;
+    const from = drawnFrom.get(node);
+    if (from && same(from, drawnFrom.get(twin) || [])) { refreshAges(twin); return twin; }
+    if (from) drawnFrom.set(twin, from);
+    if (twin.matches(NESTS)) { settle(twin, node); return twin; }
     node.tabIndex = twin.tabIndex;
-    return twin.isEqualNode(node) ? twin : node;
+    if (reads(twin, node)) return twin;
+    stoodFor.set(node, twin);
+    return node;
   });
   for (const name of old.getAttributeNames()) if (!fresh.hasAttribute(name)) old.removeAttribute(name);
   for (const name of fresh.getAttributeNames()) if (old.getAttribute(name) !== fresh.getAttribute(name)) old.setAttribute(name, fresh.getAttribute(name));
+  // Rows among which one is being moved by the keyboard keep the order it has given them, till it is dropped (`drop`).
+  if (moving && wanted.length === old.childElementCount && wanted.every(node => node.parentElement === old || stoodFor.has(node))) {
+    for (const node of wanted) stoodFor.get(node)?.replaceWith(node);
+    return;
+  }
   place({ parent: old, wanted, how: 'some' });
 }
 // How `wanted` is put in `parent`: not at all where it stands so already; one node at a time where a few groups come or
@@ -1654,7 +1799,9 @@ function topOf(node) {
 }
 // What a row is drawn for, the same in a group drawn again: its chat, project, tree, Pinned's heading or one of its
 // projects, machine, or Show more; Pinned's rows apart from the same chats' in their projects.
-const ROW_KEYS = ['chat', 'subagent', 'project', 'tree', 'pinnedProjectHead', 'pinnedHead', 'machine', 'more'];
+const ROW_KEYS = ['chat', 'subagent', 'project', 'pinnedFolder', 'tree', 'pinnedProjectHead', 'pinnedTagHead', 'pinnedHead', 'machine', 'more'];
+// The tag group a row is in by tag (`pinnedTagGroup`), told apart from the same chat's row under its other tags.
+const inTagOf = row => row.dataset.inTag ?? null;
 // The rows in view, the one just above them and the one just below, in the page's order, which is the list's from the top.
 function inView(top) {
   const rows = [...list.querySelectorAll('[data-nav]')];
@@ -1685,8 +1832,8 @@ function shiftOf(seen) {
   const move = at => {
     if (!moves.has(at)) {
       const { row, key, pinned, y } = seen[at];
-      const now = list.contains(row) ? row : key ? [...list.querySelectorAll(`[data-nav][data-${key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`)}="${CSS.escape(row.dataset[key])}"]`)]
-        .find(other => Boolean(other.closest('.pinned-group')) === pinned) : null;
+      const now = list.contains(row) ? row : key ? [...list.querySelectorAll(`[data-nav][data-${key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`)}]`)]
+        .find(other => other.dataset[key] === row.dataset[key] && Boolean(other.closest('.pinned-group')) === pinned && inTagOf(other) === inTagOf(row)) : null;
       moves.set(at, now ? topOf(now) - y : null);
     }
     return moves.get(at);
@@ -1728,7 +1875,7 @@ function showFirstMatch() {
 }
 // The list drawn from the state: each group kept or drawn again (`keepGroup`), then put in order (`steady`).
 function render() {
-  if (drag) { drag.redraw = true; return; }
+  if (rowsHeld()) return;
   sidebarRoot?.classList.toggle('hide-agent-icons', agentMarks === 'none');
   drawn.clear();
   keeping = new Map();
@@ -1744,9 +1891,10 @@ function render() {
   const refiltered = filter !== filterDrawn && list.clientHeight > 0;
   if (refiltered && !filterDrawn) unfiltered = { ...noteView(), chatId: poly.state.chatId };
   const shared = sharedInputs();
-  const pinned = keepGroup(PINNED, pinnedInputs(shared), pinnedGroup);
+  const parts = new Map();
+  const pinned = keepGroup(PINNED, pinnedInputs(shared, parts), () => pinnedGroup(parts));
   // While a filter is active, hide projects that have no matching chats.
-  const projects = shell.ordered(poly.state.projects).filter(project => !filtering() || sortedChats(project).length);
+  const projects = listProjects().filter(project => !filtering() || sortedChats(project).length);
   const rest = group === 'list' ? [oneList()].filter(Boolean)
     : group === 'connection' ? connectionGroups(projects, shared) : projects.map(project => keptProject(project, shared));
   const nodes = [];
@@ -1762,6 +1910,9 @@ function render() {
   const settled = settling;
   settling = [];
   const ended = refiltered && !filter ? unfiltered : null;
+  // The times in the page first brought to now, as the rows just drawn read them (`tick`, `refreshAges`): else a working
+  // chat's row drawn as its second turns reads "12s" against "11s", and is replaced under the pointer.
+  if (settled.length) { tick(); for (const [old] of settled) refreshAges(old); }
   if (plans.length || settled.length || ended) steady(() => { for (const [old, fresh] of settled) settle(old, fresh); plans.forEach(place); }, ended);
   if (refiltered) {
     filterDrawn = filter;
@@ -1788,7 +1939,7 @@ function render() {
   if (onBar && !bar && document.activeElement === document.body) sortButton.focus({ preventScroll: true });
   renderHead();
   drawFilter();
-  resumeFlips();
+  resumeFlips(list);
   startTicking();
 }
 // The keys to one row, the one the list's Tab then reaches (`roving`).
@@ -1800,24 +1951,30 @@ function takeRow(row) {
 // The row now drawn for one drawn before (a chat's, a project's, a tree's), or null.
 function rowLike(old) {
   const data = old?.dataset;
-  const key = data && (data.chat !== undefined ? ['chat', data.chat] : data.subagent !== undefined ? ['subagent', data.subagent] : data.project !== undefined ? ['project', data.project] : data.tree !== undefined ? ['tree', data.tree] : null);
-  return key ? list.querySelector(`[data-nav][data-${key[0]}="${CSS.escape(key[1])}"]`) : null;
+  const key = data && (data.chat !== undefined ? ['chat', data.chat] : data.subagent !== undefined ? ['subagent', data.subagent] : data.project !== undefined ? ['project', data.project]
+    : data.pinnedFolder !== undefined ? ['pinned-folder', data.pinnedFolder] : data.tree !== undefined ? ['tree', data.tree] : null);
+  const rows = key ? [...list.querySelectorAll(`[data-nav][data-${key[0]}="${CSS.escape(key[1])}"]`)] : [];
+  return rows.find(row => inTagOf(row) === inTagOf(old)) || rows[0] || null;
 }
 // WAI-ARIA roving tabindex: one tree row accepts Tab, arrow keys move between rows.
 function roving(focused = null) {
   const rows = [...list.querySelectorAll('[data-nav]')];
   const pick = (focused?.chat && (rows.find(row => row.dataset.chat === focused.chat
-      && Boolean(row.closest('.pinned-group')) === Boolean(focused.inPinned)
+      && Boolean(row.closest('.pinned-group')) === Boolean(focused.inPinned) && inTagOf(row) === focused.inTag
       && (!focused.projectId || row.closest('.project[data-id]')?.dataset.id === focused.projectId))
     || rows.find(row => row.dataset.chat === focused.chat)))
     || (focused?.subagent && (rows.find(row => row.dataset.subagent === focused.subagent
       && (!focused.parent || row.dataset.parent === focused.parent)
-      && Boolean(row.closest('.pinned-group')) === Boolean(focused.inPinned)
+      && Boolean(row.closest('.pinned-group')) === Boolean(focused.inPinned) && inTagOf(row) === focused.inTag
       && (!focused.projectId || row.closest('.project[data-id]')?.dataset.id === focused.projectId))
       || rows.find(row => row.dataset.subagent === focused.subagent)))
     || (focused?.pinnedProjectHead && rows.find(row => row.dataset.pinnedProjectHead === focused.pinnedProjectHead))
+    || (focused?.pinnedTagHead != null && rows.find(row => row.dataset.pinnedTagHead === focused.pinnedTagHead))
     || (focused?.pinnedHead && rows.find(row => 'pinnedHead' in row.dataset))
     || (focused?.project && rows.find(row => row.dataset.project === focused.project))
+    || (focused?.pinnedFolder && rows.find(row => row.dataset.pinnedFolder === focused.pinnedFolder))
+    // A folder pinned or unpinned from its row's menu: the keys follow it into Pinned or back to the list.
+    || ((focused?.project || focused?.pinnedFolder) && rows.find(row => (row.dataset.project || row.dataset.pinnedFolder) === (focused.project || focused.pinnedFolder)))
     || rows.find(row => row.classList.contains('selected')) || rows[0];
   // Written only where it changes, so the rows kept as they were are not touched.
   for (const row of rows) { const index = row === pick ? 0 : -1; if (row.tabIndex !== index) row.tabIndex = index; }
@@ -1844,10 +2001,15 @@ export function treeKeys(event) {
 // stood moves the rows in view only where it lies wholly above them, by as much as its height changed; the offset WebKit
 // pulls in, where the row is within the list's last screen, is put back. The layout is read after only for those two.
 function replaceRow(old, fresh) {
-  if (drag) { drag.redraw = true; return; }
+  if (rowsHeld()) return;
   fresh.tabIndex = old.tabIndex;
-  // The row as it stands already: left in the page, with its hover, its focus and a press under way (`settle`).
-  if (old.isEqualNode(fresh)) return;
+  // Drawn again in its place, it is in the same tag's group by tag.
+  if (old.dataset.inTag !== undefined) fresh.dataset.inTag = old.dataset.inTag;
+  // The row as it stands already: left in the page, with its hover, its focus and a press under way (`settle`); its
+  // times brought to now first (`render`).
+  tick();
+  refreshAges(old);
+  if (reads(old, fresh)) return;
   const hadFocus = old.contains(document.activeElement);
   markChanged(old);
   const top = list.scrollTop;
@@ -1862,12 +2024,13 @@ function replaceRow(old, fresh) {
   if (hadFocus) fresh.focus({ preventScroll: true });
 }
 function redrawGroup(key) {
-  if (drag) { drag.redraw = true; return; }
+  if (rowsHeld()) return;
   // Pinned section changes can add or remove the section header, so redraw the full list.
   if (key === PINNED) { render(); return; }
   const entry = drawn.get(key);
   const project = key === LIST ? null : shell.projectById(key);
-  if (!entry || (key !== LIST && !project)) { render(); return; }
+  // A pinned folder stands in Pinned too (its trees read, a Show more): every group it is in is drawn again.
+  if (!entry || (key !== LIST && !project) || project?.pinned) { render(); return; }
   const focused = entry.group.contains(document.activeElement) ? focusOrigin(document.activeElement) : null;
   const fresh = key === LIST ? oneList() : projectGroup(project);
   if (!fresh) { render(); return; }
@@ -1884,16 +2047,22 @@ function redrawGroup(key) {
   } else markChanged(group);
   roving(focused);
 }
-// Snapshot rendered row IDs and worktree headings for a group to detect order/heading changes.
-const shownIds = key => (key === PINNED ? (!filtering() && pinnedFolded ? [] : pinnedChats().map(chat => chat.id))
-  : key === LIST ? (expanded.has(LIST) || filtering() ? allChats() : allChats().slice(0, LIMIT)).map(chat => chat.id)
-  : (() => { const project = shell.projectById(key); return project && (isOpen(project) || filtering()) ? visibleChats(project).map(chat => chat.id) : []; })());
-const shownHeads = key => {
-  const project = group === 'worktree' && key !== LIST ? shell.projectById(key) : null;
-  return project && (isOpen(project) || filtering()) ? shownFolders(project).map(headOf) : [];
-};
 const same = (a, b) => a.length === b.length && a.every((item, at) => item === b[at]);
-const stale = key => { const entry = drawn.get(key); return Boolean(entry) && (!same(shownIds(key), entry.ids) || !same(shownHeads(key), entry.heads)); };
+// A group's ids and trees as they would be drawn now, to tell a change of order or heading.
+function shownIn(key) {
+  if (key === LIST) return [allChats().slice(0, limitOf(LIST)).map(chat => chat.id), []];
+  const project = shell.projectById(key);
+  const folder = project && folderOf(project);
+  return folder ? [folder.shown.map(chat => chat.id), folderHeads(folder)] : [[], []];
+}
+// Pinned's from one reading: its chats, folders and their trees.
+const pinnedShown = () => { const contents = !filtering() && pinnedFolded ? null : pinnedContents(); return contents ? [pinnedIds(contents), pinnedHeads(contents)] : [[], []]; };
+const stale = key => {
+  const entry = drawn.get(key);
+  if (!entry) return false;
+  const [ids, heads] = key === PINNED ? pinnedShown() : shownIn(key);
+  return !same(ids, entry.ids) || !same(heads, entry.heads);
+};
 // Incremental update on chat summary change: patch just the row (or folded project row), redrawing the group only if
 // visibility or order changed, or the whole list while filters are active.
 function onSummary(summary, previous) {
@@ -1924,7 +2093,7 @@ function onSummary(summary, previous) {
     if (sideStateChanged) {
       const parent = shell.chatSummary(summary.sideParent);
       const project = parent ? shell.projectById(parent.project) : shell.projectById(summary.project);
-      const foldedPinnedHit = Boolean(parent?.pinned && pinnedFolded && !filtering());
+      const foldedPinnedHit = Boolean((parent?.pinned || project?.pinned) && pinnedFolded && !filtering());
       const foldedMachineHit = Boolean(group === 'connection' && project && foldedMachines.has(project.connection || LOCAL));
       if (filtering() || sort === 'activity' || foldedPinnedHit || foldedMachineHit) {
         render();
@@ -1932,20 +2101,14 @@ function onSummary(summary, previous) {
       }
       if (parent) {
         for (const row of list.querySelectorAll(`.chat-row[data-chat="${CSS.escape(parent.id)}"]:not(.side-chat-row)`)) {
-          const inPinned = Boolean(row.closest('.pinned-group'));
-          const inPinnedProject = Boolean(row.closest('.pinned-project-group'));
-          const inList = Boolean(row.closest('.one-list'));
-          const inWorktree = Boolean(row.closest('.worktree-group'));
-          replaceRow(row, inPinned ? listRow(parent, { inPinned: true, hideProject: inPinnedProject }) : chatRow(parent, {
-            project: inList,
-            line: inWorktree ? false : rowWorktree,
-            inPinned: false,
-          }));
+          replaceRow(row, rowAgain(row, parent));
         }
       }
       if (project) {
         const pRow = list.querySelector(`.project-row[data-project="${CSS.escape(project.id)}"]`);
         if (pRow) replaceRow(pRow, projectRow(project));
+        const head = list.querySelector(`.project-row[data-pinned-folder="${CSS.escape(project.id)}"]`);
+        if (head) replaceRow(head, projectRow(project, { pinned: true }));
       }
       startTicking();
     }
@@ -1969,9 +2132,10 @@ function onSummary(summary, previous) {
   // Live cross-harness sub-agent rows sit as siblings under the parent row, so redraw when they appear, change, or end.
   if (JSON.stringify(previous?.liveSubagents || null) !== JSON.stringify(summary.liveSubagents || null)) { render(); return; }
   const project = shell.projectById(summary.project);
-  const keys = summary.pinned
-    ? [PINNED, ...(showPinnedInProjects || (group !== 'list' && project && onlyPinned(project)) ? [group === 'list' ? LIST : summary.project] : [])]
-    : [group === 'list' ? LIST : summary.project];
+  // In Pinned: a pinned chat, or any chat of a pinned folder; in the list too where it stands there as well.
+  const folder = Boolean(project?.pinned);
+  const listedToo = group === 'list' ? includePinnedInProject() || !summary.pinned : project && inList(project) && (!summary.pinned || pinnedHere(project));
+  const keys = [...(summary.pinned || folder ? [PINNED] : []), ...(listedToo ? [group === 'list' ? LIST : summary.project] : [])];
   if (!project || !drawn.has(keys[0])) { render(); return; }
   if (summary.archived || (keys.includes(PINNED) && (pinnedFolded || stale(PINNED)))) { render(); return; }
   for (const key of keys) {
@@ -1981,9 +2145,15 @@ function onSummary(summary, previous) {
       const pRow = entry.group.querySelector(`[data-project="${CSS.escape(project.id)}"]`);
       if (pRow) { replaceRow(pRow, projectRow(project)); if (!isOpen(project)) continue; }
     }
-    if (stale(key) || (prevFolder && nextFolder && prevFolder !== nextFolder && group === 'worktree')) { redrawGroup(key); continue; }
-    const row = entry.group.querySelector(`[data-chat="${CSS.escape(summary.id)}"]`);
-    if (row) replaceRow(row, listRow(summary, { inPinned: key === PINNED, hideProject: key === PINNED && pinnedGrouped }));
+    if (key === PINNED && folder) {
+      const head = entry.group.querySelector(`[data-pinned-folder="${CSS.escape(project.id)}"]`);
+      if (head) replaceRow(head, projectRow(project, { pinned: true }));
+    }
+    if ((key !== PINNED && stale(key)) || (prevFolder && nextFolder && prevFolder !== nextFolder && group === 'worktree')) { redrawGroup(key); continue; }
+    // Every row of it there: by tag, one under each of its tags.
+    for (const row of entry.group.querySelectorAll(`[data-chat="${CSS.escape(summary.id)}"]`)) {
+      replaceRow(row, rowAgain(row, summary));
+    }
   }
   if (group === 'worktree') {
     const activeTree = openTreeKey();
@@ -2035,9 +2205,17 @@ function onRoute({ projectId, chatId, reveal = false } = {}) {
   const shouldReveal = Boolean(reveal);
   const routed = projectId && shell.projectById(projectId);
   const opened = chatId ? shell.chatSummary(chatId) : null;
-  const inPinnedList = Boolean(chatId && opened?.pinned && pinnedChats().some(chat => chat.id === chatId));
-  const shownInPinned = inPinnedList && (!pinnedFolded || filtering());
-  const onlyInPinned = inPinnedList && (group === 'list' ? !includePinnedInProject() : (!routed || !pinnedHere(routed)));
+  // Where it stands: its own row in Pinned, a pinned folder there (the project alone, for New chat or a project opened, its
+  // folder), and the list; in a folder, `capKey` is the Show more it is past.
+  const past = chats => chats.findIndex(chat => chat.id === chatId) >= LIMIT;
+  const deep = routed && byTrees(routed) ? byFolder(routed).find(entry => past(entry.chats)) : null;
+  const capKey = deep ? headKey(routed, deep) : routed && !byTrees(routed) && past(sortedChats(routed)) ? projectId : null;
+  const ownPin = Boolean(chatId && opened?.pinned && pinnedChats().some(chat => chat.id === chatId));
+  const inFolder = Boolean(routed?.pinned) && (!chatId || sortedChats(routed).some(chat => chat.id === chatId));
+  const inTheList = group === 'list' ? Boolean(chatId) && (includePinnedInProject() || !opened?.pinned)
+    : Boolean(routed) && inList(routed) && (!opened?.pinned || pinnedHere(routed));
+  const shownInPinned = (!pinnedFolded || filtering()) && (ownPin || (inFolder && (isOpen(routed) || filtering()) && (!capKey || limitOf(capKey) === Infinity)));
+  const onlyInPinned = (ownPin || inFolder) && !inTheList;
   // Scroll the active row into view with `block: 'nearest'` ONLY on explicit jump navigation (`reveal: true`) and only
   // when no matching row is already visible in the sidebar viewport.
   const showOpen = () => {
@@ -2046,7 +2224,7 @@ function onRoute({ projectId, chatId, reveal = false } = {}) {
     if (box.height <= 0) return;
     const selectedRows = [...list.querySelectorAll('.chat-row.selected')];
     const targets = selectedRows.length ? selectedRows
-      : (projectId ? [...list.querySelectorAll(`.project-row[data-project="${CSS.escape(projectId)}"]`)] : []);
+      : (projectId ? [...list.querySelectorAll(`.project-row:is([data-project="${CSS.escape(projectId)}"], [data-pinned-folder="${CSS.escape(projectId)}"])`)] : []);
     if (!targets.length) return;
     const visible = targets.some(row => {
       const rect = row.getBoundingClientRect();
@@ -2059,16 +2237,8 @@ function onRoute({ projectId, chatId, reveal = false } = {}) {
   // Only expand past the 10-item cap or auto-unfold collapsed groups on explicit jump navigation (`reveal: true`),
   // never on passive events (tab close, archive/delete neighbor, sidebar click, startup restore, or background updates).
   if (shouldReveal && chatId && !shownInPinned) {
-    if (group === 'list') {
-      if (!onlyInPinned && allChats().findIndex(chat => chat.id === chatId) >= LIMIT) expanded.add(LIST);
-    } else if (routed && !onlyInPinned) {
-      if (byTrees(routed)) {
-        const folder = byFolder(routed).find(entry => entry.chats.findIndex(chat => chat.id === chatId) >= LIMIT);
-        if (folder) expanded.add(headKey(routed, folder));
-      } else if (sortedChats(routed).findIndex(chat => chat.id === chatId) >= LIMIT) {
-        expanded.add(projectId);
-      }
-    }
+    if (group === 'list' && !onlyInPinned) { if (past(allChats())) expanded.add(LIST); }
+    else if (capKey && !(ownPin && onlyInPinned)) expanded.add(capKey);
   }
   let unfoldedAny = false;
   if (firstFresh && projectId && !unfolded.has(projectId)) {
@@ -2076,9 +2246,9 @@ function onRoute({ projectId, chatId, reveal = false } = {}) {
     keep('unfolded', unfolded);
     unfoldedAny = true;
   } else if (shouldReveal && !shownInPinned) {
-    if (onlyInPinned && pinnedFolded && !filtering()) {
-      pinnedFolded = false;
-      poly.store.set('pinned-folded', false);
+    if (onlyInPinned && !filtering()) {
+      if (pinnedFolded) { pinnedFolded = false; poly.store.set('pinned-folded', false); }
+      if (!ownPin && !isOpen(routed)) { unfolded.add(projectId); keep('unfolded', unfolded); }
       unfoldedAny = true;
     } else if (group !== 'list' && projectId && !onlyInPinned) {
       if (group === 'connection' && routed) {
@@ -2094,29 +2264,23 @@ function onRoute({ projectId, chatId, reveal = false } = {}) {
   }
   if (unfoldedAny) { render(); showOpen(); return; }
   for (const row of list.querySelectorAll('.chat-row.selected')) { row.classList.remove('selected'); row.setAttribute('aria-selected', 'false'); }
-  for (const row of list.querySelectorAll('.project-row')) row.classList.toggle('current', row.dataset.project === projectId);
+  for (const row of list.querySelectorAll('.project-row')) row.classList.toggle('current', (row.dataset.project || row.dataset.pinnedFolder) === projectId);
   // By worktree, the open chat's tree is the one selected (Orca's active worktree card).
   const tree = openTreeKey();
   for (const row of list.querySelectorAll('.tree-row')) row.classList.toggle('current', row.dataset.tree === tree);
   // Drop an empty chat that was just navigated away from, and insert the newly opened chat if not yet rendered.
   const keys = [...(drawn.has(PINNED) ? [PINNED] : []), ...(group === 'list' ? [LIST] : [...new Set([projectId, left?.project].filter(Boolean))])];
   const moved = keys.filter(key => stale(key) || (key !== LIST && key === left?.project && left.empty));
-  const pinnedFoldedChanged = pinnedFolded && !filtering() && ((clearedUnread && opened?.pinned) || (left?.empty && left.pinned) || (opened?.empty && opened.pinned));
+  // A folded Pinned's badge, and a folded pinned folder's, count the unread in it.
+  const pinnedFoldedChanged = (pinnedFolded && !filtering() && ((clearedUnread && (opened?.pinned || routed?.pinned)) || (left?.empty && left.pinned) || (opened?.empty && opened.pinned)))
+    || (clearedUnread && Boolean(routed?.pinned) && !isOpen(routed) && !filtering());
   if (moved.includes(PINNED) || pinnedFoldedChanged) { render(); renderHead(); drawActivity(); showOpen(); return; }
   for (const key of moved) redrawGroup(key);
   if (chatId) {
     const summary = opened || { id: chatId, project: projectId };
     for (const row of list.querySelectorAll(`[data-chat="${CSS.escape(chatId)}"]`)) {
       if (row.classList.contains('selected')) continue;
-      const inPinned = Boolean(row.closest('.pinned-group'));
-      const inPinnedProject = Boolean(row.closest('.pinned-project-group'));
-      const inList = Boolean(row.closest('.one-list'));
-      const inWorktree = Boolean(row.closest('.worktree-group'));
-      replaceRow(row, inPinned ? listRow(summary, { inPinned: true, hideProject: inPinnedProject }) : chatRow(summary, {
-        project: inList,
-        line: inWorktree ? false : rowWorktree,
-        inPinned: false,
-      }));
+      replaceRow(row, rowAgain(row, summary));
     }
   }
   showOpen();
@@ -2124,11 +2288,12 @@ function onRoute({ projectId, chatId, reveal = false } = {}) {
   renderHead();
   drawActivity();
 }
-function setOpen(projectId, open) {
+// `inPinned`: folded or opened at its row in Pinned (a pinned folder), which keeps the keys.
+function setOpen(projectId, open, inPinned = false) {
   if (open) unfolded.add(projectId); else unfolded.delete(projectId);
   keep('unfolded', unfolded);
   redrawGroup(projectId);
-  list.querySelector(`[data-project="${CSS.escape(projectId)}"]`)?.focus({ preventScroll: true });
+  list.querySelector(`[data-${inPinned ? 'pinned-folder' : 'project'}="${CSS.escape(projectId)}"]`)?.focus({ preventScroll: true });
 }
 let renderHead = () => {};
 
@@ -2143,17 +2308,23 @@ const CHAT_TYPE = 'application/x-poly-chat';
 // worktree group of the same project to switch their worktree.
 const worktreeDraggable = row => Boolean(row?.dataset.chat && row.classList.contains('side-chat-row') && group === 'worktree');
 // A side chat's row moves only among the pins, as a pinned row: under its chat it keeps its place there.
-// Projects (including General) and grouped Pinned project headers reorder freely.
+// Projects (including General), grouped Pinned project headers and pinned folders (among themselves, in Pinned) reorder
+// freely; a pinned folder's chats as a project's do.
 const movable = row => Boolean(
   row?.dataset.project
   || row?.dataset.pinnedProjectHead
+  || row?.dataset.pinnedFolder
   || (row?.dataset.chat && (!row.dataset.parent || !row.classList.contains('side-chat-row'))
-      && row.parentElement?.matches('.project, .worktree-group, .pinned-group, .pinned-project-group, .one-list')),
+      && row.parentElement?.matches('.project, .worktree-group, .pinned-group, .pinned-project-group, .pinned-tag-group, .pinned-folder, .one-list')),
 );
 function peers(row) {
   if (row.dataset.pinnedProjectHead) {
     const pins = row.closest('.pinned-group');
     return pins ? [...pins.querySelectorAll(':scope > .pinned-project-group > .pinned-project-label[data-pinned-project-head]')] : [];
+  }
+  if (row.dataset.pinnedFolder) {
+    const pins = row.closest('.pinned-group');
+    return pins ? [...pins.querySelectorAll(':scope > .pinned-folder > .project-row[data-pinned-folder]')] : [];
   }
   if (row.dataset.project) {
     const project = shell.projectById(row.dataset.project);
@@ -2170,10 +2341,11 @@ function peers(row) {
   const pinned = Boolean(rowChat(row.dataset.chat)?.pinned);
   return direct.filter(item => Boolean(rowChat(item.dataset.chat)?.pinned) === pinned);
 }
-const nameOf = row => (row.dataset.pinnedProjectHead ? shell.projectById(row.dataset.pinnedProjectHead)?.name
+const nameOf = row => (row.dataset.pinnedProjectHead || row.dataset.pinnedFolder ? shell.projectById(row.dataset.pinnedProjectHead || row.dataset.pinnedFolder)?.name
   : row.dataset.project ? shell.projectById(row.dataset.project)?.name
   : rowChat(row.dataset.chat)?.title) || 'Item';
 const unitOf = row => (row.dataset.pinnedProjectHead ? row.closest('.pinned-project-group')
+  : row.dataset.pinnedFolder ? row.closest('.pinned-folder')
   : row.dataset.project ? row.closest('.project')
   : row);
 function placeBefore(row, target, after) {
@@ -2189,7 +2361,7 @@ function orderKeyOf(container) {
   // Pinned's own, its chats in one list or, by Group by project, each in its project's group within it.
   if (container.matches('.pinned-group, .pinned-project-group')) return PINNED;
   if (container.matches('.one-list')) return LIST;
-  return container.closest('.project')?.dataset.id || null;
+  return container.closest('.project')?.dataset.id || container.closest('.pinned-folder')?.dataset.folder || null;
 }
 function membersOf(key) {
   const projects = shell.ordered(poly.state.projects);
@@ -2229,6 +2401,40 @@ function restorePinnedOrder(before, { hadProjectOrder, prevProjectOrder, prevPin
     render();
   };
 }
+// A drop in a tag's group (Group by tag) keeps that tag's order alone: Pinned's own (Flat's, By project's) and the other
+// tags' stay as they were. From Most recent, Manual takes over with each tag's order as it showed, as a drop in Flat does.
+function commitTagOrder(container) {
+  const id = container.dataset.pinnedTag;
+  const moved = [...container.querySelectorAll(':scope > .chat-row:not(.side-chat-row)')].map(item => item.dataset.chat);
+  const before = pinnedOrder;
+  const kept = Object.entries(manual).filter(([key]) => key.startsWith(TAG_ORDER));
+  if (before !== 'manual') {
+    for (const tag of [...(poly.state.settings?.tags || []), { id: NO_TAG }]) {
+      const shown = fullTagOrder(tag.id, true);
+      if (shown.length) manual[TAG_ORDER + tag.id] = shown;
+    }
+  }
+  const order = fullTagOrder(id);
+  const shown = moved.filter(chatId => order.includes(chatId));
+  shown.map(chatId => order.indexOf(chatId)).sort((a, b) => a - b).forEach((at, index) => { order[at] = shown[index]; });
+  manual[TAG_ORDER + id] = order;
+  poly.store.set('chat-order', manual);
+  if (before !== 'manual') {
+    pinnedOrder = 'manual';
+    poly.store.set('pinned-order', 'manual');
+    shell.emit('prefs', { key: 'pinned-order' });
+    poly.ui.toast('Pinned set to Manual order', { action: 'Back to Most recent', run: () => {
+      for (const key of Object.keys(manual)) if (key.startsWith(TAG_ORDER)) delete manual[key];
+      Object.assign(manual, Object.fromEntries(kept));
+      poly.store.set('chat-order', manual);
+      pinnedOrder = before;
+      poly.store.set('pinned-order', before);
+      shell.emit('prefs', { key: 'pinned-order' });
+      render();
+    } });
+  }
+  render();
+}
 async function commit(row) {
   // Reordering grouped Pinned project folders persists to independent `pinned-project-order` without touching main list.
   if (row.dataset.pinnedProjectHead) {
@@ -2260,10 +2466,11 @@ async function commit(row) {
     render();
     return;
   }
-  if (row.dataset.project) {
+  // A pinned folder moves among Pinned's folders in the projects' one order, the list's (`shell.ordered`).
+  if (row.dataset.project || row.dataset.pinnedFolder) {
     // Capture full order before flipping `project-order` so hidden/other-machine/filtered projects keep their exact slots.
     const full = shell.ordered(poly.state.projects).map(project => project.id);
-    const moved = peers(row).map(item => item.dataset.project);
+    const moved = peers(row).map(item => item.dataset.project || item.dataset.pinnedFolder);
     const shown = moved.filter(id => full.includes(id));
     shown.map(id => full.indexOf(id)).sort((a, b) => a - b).forEach((at, index) => { full[at] = shown[index]; });
     if (projectOrder() !== 'manual') {
@@ -2277,11 +2484,12 @@ async function commit(row) {
   // The chats moved among (the group's shown), in their new order, take the places they held in the group's order; every
   // other chat keeps its place.
   const container = row.parentElement;
+  if (container.matches('.pinned-tag-group')) { commitTagOrder(container); return; }
   const key = orderKeyOf(container);
   if (!key) return;
   // Exclude nested side-chat rows (they travel with their parent) so pinned side chats are never double-counted.
   const moved = [...container.querySelectorAll(':scope > .chat-row:not(.side-chat-row)')].map(item => item.dataset.chat);
-  const pins = container.closest('.pinned-group');
+  const pins = !container.closest('.pinned-folder') && container.closest('.pinned-group');
   const inList = container.matches('.one-list');
   // In List view, all rows share `manual[LIST]`; in Pinned or project folders, pinned chats follow `manual[PINNED]`.
   const pinned = !inList && Boolean(rowChat(row.dataset.chat)?.pinned);
@@ -2300,7 +2508,7 @@ async function commit(row) {
     const shown = moved.filter(id => order.includes(id));
     shown.map(id => order.indexOf(id)).sort((a, b) => a - b).forEach((at, index) => { order[at] = shown[index]; });
     keepPins(order);
-    if (pinnedGrouped) keepPinnedProjectOrder(fullPinnedProjectOrder(before));
+    if (pinnedLayout === 'project') keepPinnedProjectOrder(fullPinnedProjectOrder(before));
     pinnedOrder = 'manual';
     poly.store.set('pinned-order', 'manual');
     shell.emit('prefs', { key: 'pinned-order' });
@@ -2343,58 +2551,10 @@ function drop(save) {
   const row = picked;
   picked = null;
   row.classList.remove('picked');
+  // Drawn in its own order again, whatever was drawn while it was moved (`settle`).
+  markChanged(row);
   if (save) { say(`${nameOf(row)} released`); commit(row).catch(shell.fail); }
   else { say('Reordering cancelled'); render(); }
-}
-// Subtle FLIP settle glide (140 ms) for reordered sidebar rows/groups; tracks active animations by stable key so an
-// intervening `render()` (e.g. `saveOrder` -> `index`) continues each unit's remaining glide smoothly without snapping.
-// A glide's time runs from its first frame, not from the drop: what the drop draws before any frame (the first reorder's
-// switch to Manual order draws every group again, `toManualOrder`) is no part of it. Counted from the drop, with 90
-// projects of 8 chats open that took 100 ms of the 140 in WebKit, and the first reorder after load landed in one frame.
-const prefersReducedMotion = () => Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-const activeFlips = new Map();
-const FLIP_MS = 140;
-function unitKey(node) {
-  if (!node?.dataset) return null;
-  if (node.dataset.pinnedProject) return `pp:${node.dataset.pinnedProject}`;
-  if (node.dataset.id) return `p:${node.dataset.id}`;
-  if (node.dataset.chat) return `${node.closest('.pinned-group') ? 'pin:' : 'c:'}${node.dataset.chat}`;
-  return null;
-}
-function findUnitByKey(key) {
-  if (key.startsWith('pp:')) return list.querySelector(`.pinned-project-group[data-pinned-project="${CSS.escape(key.slice(3))}"]`);
-  if (key.startsWith('p:')) return list.querySelector(`.project[data-id="${CSS.escape(key.slice(2))}"]`);
-  if (key.startsWith('pin:')) return list.querySelector(`.pinned-group .chat-row[data-chat="${CSS.escape(key.slice(4))}"]:not(.side-chat-row)`);
-  if (key.startsWith('c:')) return [...list.querySelectorAll(`.chat-row[data-chat="${CSS.escape(key.slice(2))}"]:not(.side-chat-row)`)].find(node => !node.closest('.pinned-group')) || null;
-  return null;
-}
-function applyFlip(unit, dy, duration) {
-  if (duration <= 0 || Math.abs(dy) < 0.5 || typeof unit?.animate !== 'function') return;
-  unit.animate([{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0)' }], { duration, easing: 'cubic-bezier(0.2, 0, 0, 1)' });
-}
-function startFlip(beforeRects, units) {
-  if (prefersReducedMotion()) return;
-  for (const unit of units) {
-    const key = unitKey(unit);
-    const prevTop = beforeRects.get(unit);
-    if (!key || prevTop === undefined) continue;
-    const dy = prevTop - unit.getBoundingClientRect().top;
-    if (Math.abs(dy) < 0.5) continue;
-    activeFlips.set(key, { dy, start: null, duration: FLIP_MS });
-    applyFlip(unit, dy, FLIP_MS);
-  }
-  requestAnimationFrame(time => { for (const entry of activeFlips.values()) entry.start ??= time; });
-}
-function resumeFlips() {
-  if (!activeFlips.size || prefersReducedMotion()) { activeFlips.clear(); return; }
-  const now = performance.now();
-  for (const [key, entry] of [...activeFlips]) {
-    const dt = entry.start === null ? 0 : now - entry.start;
-    if (dt >= entry.duration) { activeFlips.delete(key); continue; }
-    const eased = 1 - Math.pow(1 - dt / entry.duration, 3);
-    const node = findUnitByKey(key);
-    if (node) applyFlip(node, entry.dy * (1 - eased), entry.duration - dt);
-  }
 }
 // Position a persistent `.drop-line` via `transform: translateY(...)`, snapping cleanly on first appearance so it never
 // streaks in from y=0, then gliding smoothly across slots.
@@ -2412,43 +2572,7 @@ function positionDropLine(node, y, wasVisible) {
     node.classList.add('visible');
   }
 }
-// Smooth rAF edge auto-scroll when dragging within 36 px of `#projects`'s top or bottom edge.
-const EDGE_ZONE = 36;
-const EDGE_MAX_SPEED = 14;
-let scrollRaf = 0;
-function stopAutoScroll() {
-  if (scrollRaf) { cancelAnimationFrame(scrollRaf); scrollRaf = 0; }
-}
-function tickAutoScroll() {
-  scrollRaf = 0;
-  if (!drag) return;
-  const { clientX, clientY } = drag;
-  const box = list.getBoundingClientRect();
-  let delta = 0;
-  if (clientY < box.top + EDGE_ZONE) {
-    const ratio = Math.min(1, Math.max(0, (box.top + EDGE_ZONE - clientY) / EDGE_ZONE));
-    delta = -Math.ceil(ratio * ratio * EDGE_MAX_SPEED);
-  } else if (clientY > box.bottom - EDGE_ZONE) {
-    const ratio = Math.min(1, Math.max(0, (clientY - (box.bottom - EDGE_ZONE)) / EDGE_ZONE));
-    delta = Math.ceil(ratio * ratio * EDGE_MAX_SPEED);
-  }
-  if (delta === 0) return;
-  const before = list.scrollTop;
-  list.scrollTop = before + delta;
-  if (list.scrollTop !== before) {
-    // The row under a stationary pointer changes even before WebKit sends another dragover.
-    showDrop(dropTarget({ clientX, clientY, target: document.elementFromPoint(clientX, clientY) }));
-    scrollRaf = requestAnimationFrame(tickAutoScroll);
-  }
-}
-function updateAutoScroll({ clientX, clientY }) {
-  drag.clientX = clientX;
-  drag.clientY = clientY;
-  const box = list.getBoundingClientRect();
-  const nearEdge = clientY < box.top + EDGE_ZONE || clientY > box.bottom - EDGE_ZONE;
-  if (!nearEdge) { stopAutoScroll(); return; }
-  if (!scrollRaf) scrollRaf = requestAnimationFrame(tickAutoScroll);
-}
+let edgeScrolling = null;
 let dragLeaveTimer = 0;
 const cancelDragLeave = () => { if (dragLeaveTimer) { clearTimeout(dragLeaveTimer); dragLeaveTimer = 0; } };
 // Replacing a native drag source can cancel the gesture. While held, keep receiving state but postpone all
@@ -2460,10 +2584,25 @@ function currentDragRow(row) {
   if (!key) return null;
   const pinned = Boolean(row.closest('.pinned-group'));
   return [...list.querySelectorAll('.side-row')].find(other => other.dataset[key] === row.dataset[key]
-    && other.dataset.parent === row.dataset.parent && Boolean(other.closest('.pinned-group')) === pinned
+    && other.dataset.parent === row.dataset.parent && Boolean(other.closest('.pinned-group')) === pinned && inTagOf(other) === inTagOf(row)
     && other.closest('.project')?.dataset.id === row.closest('.project')?.dataset.id);
 }
 let drag = null;
+// A press holds the rows as a drag does, until its click and for a second at most: a row moved from under the pointer
+// (one above it new, or sorted elsewhere) would take the click with it.
+let press = null;
+function rowsHeld() {
+  const by = drag || press;
+  if (by) by.redraw = true;
+  return Boolean(by);
+}
+function letGo() {
+  if (!press) return;
+  const { redraw, timer } = press;
+  clearTimeout(timer);
+  press = null;
+  if (redraw) setTimeout(render);
+}
 // Where a drop over `event` lands: { line: { item, after } } to reorder, { into: projectRow } to move a chat to another
 // project, { intoTree } to switch worktree, { noop: true } over its own unchanged slot (keeps drop accepted without
 // WebKit snap-back or redundant commit); null where nothing takes it. Resolves across horizontal padding and inter-row
@@ -2475,13 +2614,15 @@ function dropTarget(event) {
   const inListX = event.clientX >= listBox.left && event.clientX <= listBox.right;
   const inListY = event.clientY >= listBox.top && event.clientY <= listBox.bottom;
   if (!inListX || !inListY) return null;
-  const over = event.target instanceof Element ? event.target.closest('.side-row, .worktree-group, .project, .pinned-group, .one-list') : null;
+  const over = event.target instanceof Element ? event.target.closest('.side-row, .worktree-group, .project, .pinned-folder, .pinned-group, .one-list') : null;
   const isSideRow = Boolean(row.dataset.parent);
   const pinnedGroupEl = row.closest('.pinned-group');
   const inPinned = Boolean(pinnedGroupEl);
   const inPinnedZone = Boolean(inPinned && event.clientY <= pinnedGroupEl.getBoundingClientRect().bottom + 12);
+  // A chat in a pinned folder is its folder's, as a chat in a project is: within Pinned it moves onto its folder's trees.
+  const ownFolder = row.closest('.pinned-folder');
   // Dragging a chat (including a side chat) onto another worktree group within the same project switches its worktree directly.
-  if (row.dataset.chat && group === 'worktree' && !inPinnedZone) {
+  if (row.dataset.chat && group === 'worktree' && (!inPinnedZone || ownFolder)) {
     const treeGroup = over?.closest('.worktree-group')
       || [...list.querySelectorAll('.worktree-group')].find(node => { const r = node.getBoundingClientRect(); return event.clientY >= r.top && event.clientY <= r.bottom; });
     const targetTreeRow = treeGroup?.querySelector(':scope > .tree-row');
@@ -2496,19 +2637,20 @@ function dropTarget(event) {
       const sameTree = Boolean((currentRoot && bare(targetRoot) === currentRoot) || treeGroup.contains(row));
       if (chat && targetProjectId && targetRoot && chat.project === targetProjectId && chat.status !== 'running') {
         if (!sameTree) return { intoTree: targetTreeRow, chatId: chat.id, projectId: targetProjectId, folder: targetRoot };
-        if (row.classList.contains('side-chat-row') || inPinned) return { noop: true };
+        if (row.classList.contains('side-chat-row') || (inPinned && !ownFolder?.contains(treeGroup))) return { noop: true };
       }
     }
   }
   // Nested side chats can only switch worktree via drop — never move to another project or reorder among main chats.
   if (row.classList.contains('side-chat-row')) return null;
-  // A chat over another project (including horizontal padding), its row or its chats, moves into it.
-  if (row.dataset.chat && !isSideRow && !inPinnedZone) {
-    const box = over?.closest('.project[data-id]')
-      || [...list.querySelectorAll('.project[data-id]')].find(node => { const r = node.getBoundingClientRect(); return event.clientY >= r.top && event.clientY <= r.bottom; });
+  // A chat over another project (including horizontal padding), its row or its chats, moves into it; over a pinned folder
+  // too.
+  if (row.dataset.chat && !isSideRow) {
+    const box = over?.closest('.project[data-id], .pinned-folder')
+      || (inPinnedZone ? null : [...list.querySelectorAll('.project[data-id], .pinned-folder')].find(node => { const r = node.getBoundingClientRect(); return event.clientY >= r.top && event.clientY <= r.bottom; }));
     if (box && !box.contains(row)) {
       const chat = shell.chatSummary(row.dataset.chat);
-      const target = shell.projectById(box.dataset.id);
+      const target = shell.projectById(box.dataset.id || box.dataset.folder);
       const from = shell.projectById(chat?.project);
       const projectRow = box.querySelector(':scope > .project-row');
       if (projectRow && target && chat && target.id !== chat.project && !target.standalone && (target.connection || null) === (from?.connection || null)) return { into: projectRow };
@@ -2519,7 +2661,7 @@ function dropTarget(event) {
   if (peerList.length) {
     const firstBox = unitOf(peerList[0]).getBoundingClientRect();
     const lastBox = unitOf(peerList.at(-1)).getBoundingClientRect();
-    const container = row.dataset.pinnedProjectHead
+    const container = row.dataset.pinnedProjectHead || row.dataset.pinnedFolder
       ? row.closest('.pinned-group')
       : row.dataset.project
         ? (row.closest('.connection-group') || list)
@@ -2563,7 +2705,7 @@ function showDrop(target) {
 }
 function endDrag() {
   cancelDragLeave();
-  stopAutoScroll();
+  edgeScrolling.stop();
   if (!drag) return;
   drag.line?.remove();
   drag.row.classList.remove('dragging');
@@ -2600,7 +2742,7 @@ async function dropOn(source, target) {
     return;
   }
   const id = row.dataset.project || row.dataset.chat;
-  if (target.into && currentDragRow(target.into)) await moveChatProject(id, target.into.dataset.project);
+  if (target.into && currentDragRow(target.into)) await moveChatProject(id, target.into.dataset.project || target.into.dataset.pinnedFolder);
 }
 
 // ---- Folder drop onto sidebar ----------------------------------------------------------------------------------------
@@ -2610,6 +2752,14 @@ function folderIndex(clientY) {
   const groups = [...list.querySelectorAll('.project[data-id]')];
   const at = groups.findIndex(item => clientY < item.getBoundingClientRect().top + item.getBoundingClientRect().height / 2);
   return at < 0 ? groups.length : at;
+}
+// That place among the groups on screen as a place in the projects' order (`placeProjects`), which holds the pinned
+// folders standing in Pinned, and By machine another order, too.
+function orderAt(index) {
+  const groups = [...list.querySelectorAll('.project[data-id]')];
+  const ids = shell.ordered(poly.state.projects).map(project => project.id);
+  if (groups[index]) return Math.max(0, ids.indexOf(groups[index].dataset.id));
+  return groups.length ? ids.indexOf(groups.at(-1).dataset.id) + 1 : 0;
 }
 
 // ---- Chat navigation shortcuts ---------------------------------------------------------------------------------------
@@ -2652,7 +2802,7 @@ function needsYou() {
     if (hiddenWait) { openSide(hiddenWait, { reveal: true }); return true; }
   }
   const seen = new Set();
-  const all = [...pinnedChats(), ...(group === 'list' ? allChats() : shell.ordered(poly.state.projects).flatMap(projectChats))].filter(chat => {
+  const all = [...pinnedChats(), ...pinnedFolders().flatMap(projectChats), ...(group === 'list' ? allChats() : listProjects().flatMap(projectChats))].filter(chat => {
     if (seen.has(chat.id)) return false;
     seen.add(chat.id);
     return true;
@@ -2753,15 +2903,14 @@ function applyPref(key) {
   take('chat-group', group, () => poly.store.get('chat-group', 'project'), v => { group = v; });
   take('row-worktree', rowWorktree, readRowWorktree, v => { rowWorktree = v; });
   take('pinned-style', pinnedStyle, readPinnedStyle, v => { pinnedStyle = v; });
-  take('pinned-grouped', pinnedGrouped, readPinnedGrouped, v => { pinnedGrouped = v; });
+  take('pinned-grouped', pinnedLayout, readPinnedLayout, v => { pinnedLayout = v; });
   take('pinned-order', pinnedOrder, readPinnedOrder, v => { pinnedOrder = v; });
   take('pinned-project', pinnedProject, readPinnedProject, v => { pinnedProject = v; });
-  take('pinned-tags', pinnedTags, readPinnedTags, v => { pinnedTags = v; });
   take('pinned-time', pinnedTime, readPinnedTime, v => { pinnedTime = v; });
   take('pinned-folded', pinnedFolded, () => poly.store.get('pinned-folded', false) === true, v => { pinnedFolded = v; });
   take('show-pinned-in-projects', showPinnedInProjects, readShowPinnedInProjects, v => { showPinnedInProjects = v; });
   take('show-tag-bar', showTagBar, readShowTagBar, v => { showTagBar = v; });
-  take('row-tags', rowTags, readRowTags, v => { rowTags = v; });
+  take('row-tags', rowTags, readRowTags, v => { rowTags = v; if (v !== 'off') shownTags = v; });
   take('sidebar-working-sides', showWorkingSides, readShowWorkingSides, v => { showWorkingSides = v; });
   take('agent-marks', agentMarks, readAgentMarks, v => { agentMarks = v; });
   take('worktrees-empty', showEmptyTrees, readShowEmptyTrees, v => { showEmptyTrees = v; });
@@ -2800,21 +2949,24 @@ function writePref(key, value) {
 function pinnedItems() {
   return [
     { heading: 'Style' },
-    { label: 'Compact', detail: '1 line', checked: pinnedStyle === 'compact', run: () => writePref('pinned-style', 'compact') },
-    { label: 'Tall', detail: '2 lines', checked: pinnedStyle === 'tall', run: () => writePref('pinned-style', 'tall') },
+    { label: 'Compact', checked: pinnedStyle === 'compact', run: () => writePref('pinned-style', 'compact') },
+    { label: 'Tall', checked: pinnedStyle === 'tall', run: () => writePref('pinned-style', 'tall') },
     '-',
     { heading: 'Layout' },
-    { label: 'Flat', checked: !pinnedGrouped, run: () => writePref('pinned-grouped', false) },
-    { label: 'Group by project', checked: pinnedGrouped, run: () => writePref('pinned-grouped', true) },
+    { label: 'Flat', checked: pinnedLayout === 'flat', run: () => writePref('pinned-grouped', false) },
+    { label: 'Group by project', checked: pinnedLayout === 'project', run: () => writePref('pinned-grouped', true) },
+    // Listed where there are tags to group by, as the Display menu lists its tag items (`sortMenu`).
+    ...((poly.state.settings?.tags || []).length || pinnedLayout === 'tag'
+      ? [{ label: 'Group by tag', checked: pinnedLayout === 'tag', run: () => writePref('pinned-grouped', 'tag') }] : []),
     '-',
     { heading: 'Order' },
     { label: 'Manual', checked: pinnedOrder === 'manual', run: () => writePref('pinned-order', 'manual') },
     { label: 'Most recent', checked: pinnedOrder === 'recent', run: () => writePref('pinned-order', 'recent') },
     '-',
-    ...(!pinnedGrouped ? [{ label: 'Show project', checked: pinnedProject, keepOpen: true, run: next => writePref('pinned-project', typeof next === 'boolean' ? next : !pinnedProject) }] : []),
-    { label: 'Show tags', checked: pinnedTags, keepOpen: true, run: next => writePref('pinned-tags', typeof next === 'boolean' ? next : !pinnedTags) },
+    ...(pinnedLayout !== 'project' ? [{ label: 'Show project', checked: pinnedProject, keepOpen: true, run: next => writePref('pinned-project', typeof next === 'boolean' ? next : !pinnedProject) }] : []),
+    { label: 'Show tags', checked: rowTags !== 'off', keepOpen: true, run: next => writePref('row-tags', (typeof next === 'boolean' ? next : rowTags === 'off') ? shownTags : 'off') },
     { label: 'Show time', checked: pinnedTime, keepOpen: true, run: next => writePref('pinned-time', typeof next === 'boolean' ? next : !pinnedTime) },
-    { label: 'Also show in regular list', checked: showPinnedInProjects, keepOpen: true, run: next => writePref('show-pinned-in-projects', typeof next === 'boolean' ? next : !showPinnedInProjects) },
+    { label: 'Also show in list', checked: showPinnedInProjects, keepOpen: true, run: next => writePref('show-pinned-in-projects', typeof next === 'boolean' ? next : !showPinnedInProjects) },
   ];
 }
 function sortMenu(anchor) {
@@ -3272,14 +3424,26 @@ function drawFilterPop() {
       dataset: { filterKey: 'scope:general' },
       onclick: () => { generalOnly = !generalOnly; render(); },
     }, el('span', { class: 'filter-pill-name' }, 'General chats only')))));
-  filterPopBody.replaceChildren(...sections);
+  // A pill stays the same button as counts come and go, so that a press under way on it reaches it.
+  const old = [...filterPopBody.children];
+  if (old.length !== sections.length || old.some((node, at) => node.children.length !== sections[at].children.length)) filterPopBody.replaceChildren(...sections);
+  else old.forEach((node, at) => [...node.children].forEach((part, index) => {
+    const pills = new Map([...part.children].map(pill => [pill.dataset.filterKey, pill]));
+    keepSame(part, [...sections[at].children[index].children].map(fresh => {
+      const pill = fresh.classList.contains('filter-pill') && fresh.children.length ? pills.get(fresh.dataset.filterKey) : null;
+      if (!pill) return fresh;
+      pill.setAttribute('aria-pressed', fresh.getAttribute('aria-pressed'));
+      keepSame(pill, [...fresh.children]);
+      return pill;
+    }));
+  }));
   const active = activeFilterCount();
-  filterPopFoot.replaceChildren(
+  keepSame(filterPopFoot, [
     el('span', { class: 'filter-pop-summary' }, active ? `${active} active ${active === 1 ? 'filter' : 'filters'}` : 'No active filters'),
     el('button', {
       type: 'button', class: 'filter-pop-clear', disabled: active === 0, dataset: { filterKey: 'clear' },
       onclick: () => clearFilters(),
-    }, 'Clear all'));
+    }, 'Clear all')]);
   placeFilterPop();
   if (activeKey) {
     const refocus = filterPop.querySelector(`[data-filter-key="${CSS.escape(activeKey)}"]`);
@@ -3352,66 +3516,6 @@ function setQuery(text) {
   if (next === query) return;
   query = next;
   render();
-}
-
-// ---- Lower section divider -------------------------------------------------------------------------------------------
-// Horizontal sash separating the chat list from the lower "This chat" card: grows up to 40% of sidebar height by
-// default or to the dragged max-height while keeping at least 120 px for the list above.
-const LOWER_MIN = 60;
-function lowerDivider(part, body) {
-  // Out of the Tab order, as every divider is (`core.js` `sash`).
-  const handle = el('div', { class: 'divider divider-y lower-divider', role: 'separator', tabIndex: -1, 'aria-orientation': 'horizontal', 'aria-label': 'Resize the lower part' });
-  handle.style.setProperty('top', '-4px');
-  const saved = () => poly.store.get('lower', null) || {};
-  const keepHeight = height => poly.store.set('lower', { ...saved(), height });
-  const apply = height => { if (height === null) part.style.removeProperty('max-height'); else part.style.setProperty('max-height', `${height}px`); };
-  const fit = value => {
-    // The list's 120 px and its heading are the body's least height (`sidebar.css`).
-    const high = Math.max(LOWER_MIN, part.offsetHeight + body.offsetHeight - parseFloat(getComputedStyle(body).minHeight));
-    const height = Math.round(Math.min(high, Math.max(LOWER_MIN, value)));
-    apply(height);
-    return height;
-  };
-  apply(typeof saved().height === 'number' ? saved().height : null);
-  let dragging = null;
-  handle.addEventListener('pointerdown', event => {
-    if (event.button !== 0) return;
-    event.preventDefault();
-    dragging = { pointer: event.pointerId, from: event.clientY, size: part.offsetHeight, height: null, before: saved().height ?? null, cover: el('div', { class: 'resize-cover y' }) };
-    document.body.append(dragging.cover);
-    handle.classList.add('dragging');
-    handle.setPointerCapture(event.pointerId);
-  });
-  handle.addEventListener('pointermove', event => {
-    if (!dragging || event.pointerId !== dragging.pointer) return;
-    dragging.height = fit(dragging.size - (event.clientY - dragging.from));
-  });
-  const stop = save => {
-    if (!dragging) return;
-    const { cover, height, before } = dragging;
-    cover.remove();
-    dragging = null;
-    handle.classList.remove('dragging');
-    if (!save) apply(before);
-    else if (height !== null) keepHeight(height);
-  };
-  handle.addEventListener('pointerup', () => stop(true));
-  handle.addEventListener('pointercancel', () => stop(false));
-  // Esc cancels the drag and restores the prior height without bubbling.
-  document.addEventListener('keydown', event => {
-    if (event.key !== 'Escape' || !dragging) return;
-    event.preventDefault();
-    if (handle.hasPointerCapture(dragging.pointer)) handle.releasePointerCapture(dragging.pointer);
-    stop(false);
-  }, true);
-  handle.addEventListener('dblclick', () => { apply(null); keepHeight(null); });
-  handle.addEventListener('keydown', event => {
-    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
-    event.preventDefault();
-    const step = (event.shiftKey ? 48 : 16) * (event.key === 'ArrowUp' ? 1 : -1);
-    keepHeight(fit(part.offsetHeight + step));
-  });
-  return handle;
 }
 
 // ---- Shortcut labels in tooltips and rows ----------------------------------------------------------------------------
@@ -3566,9 +3670,16 @@ export function mount() {
   heading.addEventListener('keydown', event => { if (event.target.closest?.('.sidebar-selection')) clearsSelection(event); });
   listHead = el('div', { class: 'list-head' }, viewSwitch, heading, filterBox, tagBar, activeFilters);
   list = el('div', { class: 'project-list', role: 'tree', 'aria-label': 'Chats', 'aria-multiselectable': 'true' });
+  // The row under a stationary pointer changes even before WebKit sends another dragover.
+  edgeScrolling = edgeScroll(list, at => showDrop(dropTarget({ ...at, target: document.elementFromPoint(at.clientX, at.clientY) })));
   list.addEventListener('wheel', () => { wheeled = performance.now(); }, { passive: true });
-  list.addEventListener('pointerdown', event => { barHeld = event.target === list; });
-  for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, () => { barHeld = false; }, true);
+  list.addEventListener('pointerdown', event => {
+    barHeld = event.target === list;
+    letGo();
+    if (event.button === 0 && !barHeld) press = { redraw: false, timer: setTimeout(letGo, 1000) };
+  });
+  for (const type of ['pointerup', 'pointercancel', 'dragend']) window.addEventListener(type, () => { barHeld = false; setTimeout(letGo); }, true);
+  window.addEventListener('click', letGo, true);
   const historyHost = el('div', { class: 'history', hidden: true });
   const body = el('div', { class: 'side-body' }, listHead, list, historyHost);
   const lowerHost = el('div', { class: 'lower-scroll' });
@@ -3609,7 +3720,7 @@ export function mount() {
     },
   });
   commands.register('view.history-leave', { run: () => { if (historyShown) history.leave(); return true; } });
-  lower = mountLower(lowerHost, { showWorktree: () => rowWorktree !== 'off' });
+  lower = mountLower(lowerHost);
   poly.on('summary', onSummary);
   poly.on('route', onRoute);
   poly.on('unread', data => {
@@ -3664,11 +3775,11 @@ export function mount() {
       // A heading's Show more (By worktree) is keyed by its project, then its tree; the group drawn again is the project's.
       const key = row.dataset.more;
       redrawGroup(key.startsWith('\u0000') ? key : key.split('\u0000')[0]);
-    } else if (row.dataset.project) {
-      const project = shell.projectById(row.dataset.project);
+    } else if (row.dataset.project || row.dataset.pinnedFolder) {
+      const project = shell.projectById(row.dataset.project || row.dataset.pinnedFolder);
       if (!project) return;
       const wasOpen = isOpen(project);
-      setOpen(project.id, !wasOpen);
+      setOpen(project.id, !wasOpen, !row.dataset.project);
       if (!wasOpen && event.target.closest('.project-label')) poly.openProject(project.id, { reveal: false, focus: true });
     }
   });
@@ -3677,6 +3788,9 @@ export function mount() {
     if (row && 'pinnedHead' in row.dataset) { event.preventDefault(); poly.ui.menu(event, pinnedItems()); return; }
     // Project heading inside grouped Pinned opens the standard project menu.
     if (row?.dataset.pinnedProjectHead && row.dataset.projectLabel) { event.preventDefault(); projectMenu(event, row.dataset.projectLabel); return; }
+    // A tag's heading by tag: Manage tags…, where the tags (and so its groups) are ordered, renamed and coloured.
+    if (row && 'pinnedTagHead' in row.dataset) { event.preventDefault(); poly.ui.menu(event, [{ label: 'Manage tags…', run: () => poly.commands.run('tags.edit') }]); return; }
+    if (row?.dataset.pinnedFolder) { event.preventDefault(); projectMenu(event, row.dataset.pinnedFolder); return; }
     const tree = row?.dataset.tree ? treeAt(row) : null;
     if (tree) { event.preventDefault(); treeMenu(event, tree.project, tree.folder); return; }
     if (!row?.dataset.project) return;
@@ -3716,19 +3830,24 @@ export function mount() {
       }
     }
     const project = row.dataset.project && shell.projectById(row.dataset.project);
+    const pinnedFolder = row.dataset.pinnedFolder && shell.projectById(row.dataset.pinnedFolder);
     const machineFolded = row.dataset.machine ? foldedMachines.has(row.dataset.machine) : null;
     if (machineFolded !== null && (event.key === 'ArrowRight' ? machineFolded : event.key === 'ArrowLeft' && !machineFolded)) toggleMachine(row.dataset.machine);
     else if (event.key === 'ArrowRight' && project && sortedChats(project).length && !isOpen(project)) setOpen(project.id, true);
     else if (event.key === 'ArrowLeft' && project && isOpen(project)) setOpen(project.id, false);
+    else if (event.key === 'ArrowRight' && pinnedFolder && sortedChats(pinnedFolder).length && !isOpen(pinnedFolder)) setOpen(pinnedFolder.id, true, true);
+    else if (event.key === 'ArrowLeft' && pinnedFolder && isOpen(pinnedFolder)) setOpen(pinnedFolder.id, false, true);
     else if (event.key === 'ArrowLeft' && row.dataset.subagent) {
-      const container = row.closest('.pinned-project-group, .pinned-group, .worktree-group, .project, .one-list') || list;
+      const container = row.closest('.pinned-project-group, .pinned-tag-group, .pinned-folder, .pinned-group, .worktree-group, .project, .one-list') || list;
       (container.querySelector(`.chat-row[data-chat="${CSS.escape(row.dataset.parent || '')}"]:not(.side-chat-row)`)
         || row.closest('.project')?.querySelector('.project-row')
-        || row.closest('.pinned-project-group')?.querySelector('.pinned-project-label')
+        || row.closest('.pinned-folder')?.querySelector(':scope > .project-row')
+        || row.closest('.pinned-project-group, .pinned-tag-group')?.querySelector('.pinned-project-label')
         || row.closest('.pinned-group')?.querySelector('.pinned-heading'))?.focus();
     } else if (event.key === 'ArrowLeft' && row.dataset.chat) {
       (row.closest('.project')?.querySelector('.project-row')
-        || row.closest('.pinned-project-group')?.querySelector('.pinned-project-label')
+        || row.closest('.pinned-folder')?.querySelector(':scope > .project-row')
+        || row.closest('.pinned-project-group, .pinned-tag-group')?.querySelector('.pinned-project-label')
         || row.closest('.pinned-group')?.querySelector('.pinned-heading'))?.focus();
     } else if (event.key === ' ' && movable(row)) pickUp(row);
     // A printable character typed on a row the keyboard reached starts the filter with it (type-select). A row a click
@@ -3745,8 +3864,8 @@ export function mount() {
     endDrag();
     // Use the peers on screen until release, then check the two rows against the latest list in dropOn.
     drag = { row, peers: peers(row), line: null, lineShown: false, redraw: false };
-    const kind = row.dataset.pinnedProjectHead ? 'pinned-projects' : row.dataset.project ? 'projects' : 'chats';
-    const id = row.dataset.pinnedProjectHead || row.dataset.project || row.dataset.chat;
+    const kind = row.dataset.pinnedProjectHead ? 'pinned-projects' : row.dataset.pinnedFolder ? 'pinned-folders' : row.dataset.project ? 'projects' : 'chats';
+    const id = row.dataset.pinnedProjectHead || row.dataset.pinnedFolder || row.dataset.project || row.dataset.chat;
     event.dataTransfer.setData(SIDEBAR_TYPE, JSON.stringify({ kind, id }));
     if (row.dataset.chat && !row.dataset.parent) {
       event.dataTransfer.setData(CHAT_TYPE, id);
@@ -3756,7 +3875,7 @@ export function mount() {
     // The drag image is the row as it stands; the row (or grouped pinned project) then dims in its place.
     requestAnimationFrame(() => {
       if (drag?.row !== row) return;
-      if (row.dataset.pinnedProjectHead) unitOf(row)?.classList.add('dragging');
+      if (row.dataset.pinnedProjectHead || row.dataset.pinnedFolder) unitOf(row)?.classList.add('dragging');
       else row.classList.add('dragging');
     });
   });
@@ -3764,7 +3883,7 @@ export function mount() {
   for (const type of ['dragenter', 'dragover']) list.addEventListener(type, event => {
     if (!drag || !event.dataTransfer.types.includes(SIDEBAR_TYPE)) return;
     cancelDragLeave();
-    updateAutoScroll(event);
+    edgeScrolling.follow(event);
     const target = dropTarget(event);
     showDrop(target);
     if (!target) return;
@@ -3778,7 +3897,7 @@ export function mount() {
     dragLeaveTimer = setTimeout(() => {
       dragLeaveTimer = 0;
       if (!drag) return;
-      stopAutoScroll();
+      edgeScrolling.stop();
       showDrop(null);
     }, 60);
   });
@@ -3812,7 +3931,7 @@ export function mount() {
   side.addEventListener('drop', async event => {
     if (!hasFiles(event)) return;
     event.preventDefault();
-    const at = folderIndex(event.clientY);
+    const at = orderAt(folderIndex(event.clientY));
     clearDrop();
     const paths = await poly.app.droppedPaths().catch(error => { shell.fail(error); return []; });
     if (paths.length) await addFolders(paths, { at });

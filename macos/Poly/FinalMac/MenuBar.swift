@@ -12,10 +12,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
     }
 
     private struct TerminalWaitingPayload: Decodable {
-        var id: String?
         var kind: String?
         var app: String?
-        var detail: String?
     }
 
     private struct ChatPayload: Decodable {
@@ -25,15 +23,19 @@ final class MenuBar: NSObject, NSMenuDelegate {
         var pinned: Bool?
         var archived: Bool?
         var empty: Bool?
-        var background: Int?
         var subagents: Int?
         var status: String?
         var agent: String?
         var waiting: Int?
         var waitingFor: String?
         var terminalWaiting: TerminalWaitingPayload?
-        var updatedAt: String?
+        var updatedAt: String
         var sideParent: String?
+
+        var isRunning: Bool { status == "running" || (subagents ?? 0) > 0 }
+        var isWaiting: Bool { (waiting ?? 0) > 0 || terminalWaiting != nil }
+        /// Shown among the recent chats even where it is a side chat or has nothing in it.
+        var stands: Bool { pinned == true || isRunning || isWaiting }
     }
 
     private struct SummaryEvent: Decodable {
@@ -49,44 +51,6 @@ final class MenuBar: NSObject, NSMenuDelegate {
         var paused: Bool?
     }
 
-    private struct ChatEntry {
-        var id: String
-        var project: String
-        var title: String
-        var pinned: Bool
-        var empty: Bool
-        var background: Int
-        var subagents: Int
-        var status: String
-        var agent: String?
-        var waiting: Int
-        var waitingFor: String?
-        var terminalWaiting: TerminalWaitingPayload?
-        var updatedAt: String
-        var sideParent: String?
-
-        init(from payload: ChatPayload) {
-            id = payload.id
-            project = payload.project
-            title = payload.title
-            pinned = payload.pinned == true
-            empty = payload.empty == true
-            background = payload.background ?? 0
-            subagents = payload.subagents ?? 0
-            status = payload.status ?? "idle"
-            agent = payload.agent
-            waiting = payload.waiting ?? 0
-            waitingFor = payload.waitingFor
-            terminalWaiting = payload.terminalWaiting
-            updatedAt = payload.updatedAt ?? ""
-            sideParent = payload.sideParent
-        }
-
-        var isSide: Bool { sideParent != nil }
-        var isRunning: Bool { status == "running" || subagents > 0 }
-        var isWaiting: Bool { waiting > 0 || terminalWaiting != nil }
-    }
-
     private weak var app: AppDelegate?
     private let engine: Engine
     private let statusItem: NSStatusItem
@@ -95,7 +59,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
     private let glyph: NSImage
 
     private var projects: [String: (name: String, standalone: Bool)] = [:]
-    private var chats: [String: ChatEntry] = [:]
+    private var chats: [String: ChatPayload] = [:]
     private var loaded = false
     private var refreshGeneration = 0
     private var cuaActive = false
@@ -166,7 +130,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             if payload.archived == true {
                 chats.removeValue(forKey: payload.id)
             } else {
-                chats[payload.id] = ChatEntry(from: payload)
+                chats[payload.id] = payload
             }
             updateButton()
         case "cua":
@@ -199,12 +163,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
             else { return }
             guard self.refreshGeneration == generation, !Task.isCancelled else { return }
             var nextProjects: [String: (name: String, standalone: Bool)] = [:]
-            var nextChats: [String: ChatEntry] = [:]
+            var nextChats: [String: ChatPayload] = [:]
             for project in list {
                 nextProjects[project.id] = (project.name, project.standalone == true)
                 for chat in project.chats ?? []
                 where chat.archived != true && chat.sideParent?.hasPrefix("session:") != true {
-                    nextChats[chat.id] = ChatEntry(from: chat)
+                    nextChats[chat.id] = chat
                 }
             }
             self.projects = nextProjects
@@ -233,9 +197,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     /// Groups side chats under their parent chat so MenuBar counts match the sidebar and status bar (each parent counts
     /// at most once, waiting takes priority over running; orphan side chats whose parent is absent still surface).
-    private func rolledUpGroups() -> (waiting: [ChatEntry], running: [ChatEntry]) {
-        var sidesByParent: [String: [ChatEntry]] = [:]
-        var roots: [ChatEntry] = []
+    private func rolledUpGroups() -> (waiting: [ChatPayload], running: [ChatPayload]) {
+        var sidesByParent: [String: [ChatPayload]] = [:]
+        var roots: [ChatPayload] = []
         for chat in chats.values {
             if let parent = chat.sideParent, chats[parent] != nil {
                 sidesByParent[parent, default: []].append(chat)
@@ -243,8 +207,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 roots.append(chat)
             }
         }
-        var waiting: [ChatEntry] = []
-        var running: [ChatEntry] = []
+        var waiting: [ChatPayload] = []
+        var running: [ChatPayload] = []
         for root in roots {
             let sides = sidesByParent[root.id] ?? []
             let waitingSides = sides.filter(\.isWaiting).sorted { $0.updatedAt > $1.updatedAt }
@@ -271,19 +235,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
         return (waiting, running)
     }
 
-    private var waitingChats: [ChatEntry] {
-        rolledUpGroups().waiting
-    }
-
-    private var runningChats: [ChatEntry] {
-        rolledUpGroups().running
-    }
-
-    private var recentChats: [ChatEntry] {
-        chats.values.filter {
-            (!$0.isSide || $0.pinned || $0.isRunning || $0.isWaiting)
-                && (!$0.empty || $0.pinned || $0.isRunning || $0.isWaiting)
-        }.sorted { $0.updatedAt > $1.updatedAt }
+    private var recentChats: [ChatPayload] {
+        chats.values.filter { ($0.sideParent == nil && $0.empty != true) || $0.stands }
+            .sorted { $0.updatedAt > $1.updatedAt }
     }
 
     private func updateButton() {
@@ -458,7 +412,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
         return item
     }
 
-    private func makeChatItem(_ chat: ChatEntry, detail: String?) -> NSMenuItem {
+    private func makeChatItem(_ chat: ChatPayload, detail: String?) -> NSMenuItem {
         let rawTitle = chat.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let title = clip(rawTitle.isEmpty ? "Untitled chat" : rawTitle, to: 42)
         let item = NSMenuItem(title: title, action: #selector(openChatItem(_:)), keyEquivalent: "")
@@ -473,8 +427,8 @@ final class MenuBar: NSObject, NSMenuDelegate {
         return item
     }
 
-    private func waitingDetail(for chat: ChatEntry) -> String {
-        if chat.waiting > 0 || chat.waitingFor != nil {
+    private func waitingDetail(for chat: ChatPayload) -> String {
+        if (chat.waiting ?? 0) > 0 || chat.waitingFor != nil {
             return waitingReason(chat.waitingFor)
         }
         if let term = chat.terminalWaiting {

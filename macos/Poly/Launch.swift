@@ -28,11 +28,6 @@ struct EngineFailure: Equatable, Error, Sendable {
 }
 
 enum EngineLaunch {
-    /// The checkout this build was made from, so that a build always runs the engine of its own checkout. This file is
-    /// `<checkout>/macos/Poly/Launch.swift`.
-    private static let checkout = URL(filePath: #filePath)
-        .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-
     /// A release build's own engine and Node.js: `Contents/Resources/engine` and `Contents/Helpers/node`, placed
     /// inside the app bundle at release time. Nil in any other build, which runs its checkout on the PATH's Node.
     static let bundled: (engine: URL, node: URL)? = {
@@ -46,8 +41,16 @@ enum EngineLaunch {
         return (engine, node)
     }()
 
-    /// The engine's folder: the release build's own, else the checkout.
-    static let folder = bundled?.engine ?? checkout
+    /// The engine's folder: the release build's own, else the checkout a Debug build was made from (this file is
+    /// `<checkout>/macos/Poly/Launch.swift`). A release build names no path of the Mac that built it.
+    #if DEBUG
+        static let folder =
+            bundled?.engine
+            ?? URL(filePath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    #else
+        static let folder = Bundle.main.bundleURL.appending(path: "Contents/Resources/engine")
+    #endif
 
     /// Node runs the engine's TypeScript directly from 26.7 on.
     private static let lowestNode = [26, 7, 0]

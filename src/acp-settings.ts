@@ -7,7 +7,7 @@
 // runs in the home folder, so that no project's folder is written by it, and every process it starts is ended with what
 // runs under it. Nothing here is given to any session: a pick goes to the agent at a turn through its own
 // `session/set_config_option` (`acp.ts` `apply`).
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -17,6 +17,7 @@ import { listIn, loaded, majorVersion, SERVERS, textOf, withServer, type ServerK
 import { findCommand } from './binaries.ts';
 import type { AgentCommand, AgentInfo, AgentSelector } from './contract.ts';
 import type { AcpFacts } from './acp.ts';
+import { eachLine } from './final-machines/lines.ts';
 import { killProcessTree } from './platform/index.ts';
 import { providerName, providerTitle } from './final-machines/agent-keys.ts';
 import { harnessSettings, type HarnessSettings } from './providers.ts';
@@ -314,35 +315,20 @@ const variantName = (variant: string): string => variant.split(/[_-]/).map(part 
  */
 function output(bin: string, args: string[], env: NodeJS.ProcessEnv, timeout: number, folder = os.homedir()): Promise<string> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { cwd: folder, env, stdio: ['ignore', 'pipe', 'pipe'] });
-    const out: Buffer[] = [];
-    let size = 0;
-    let said = '';
-    let settled = false;
-    const settle = (error: Error | null, text = '') => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (error) reject(error); else resolve(text);
-    };
-    // Ended with what runs under it, and settled at once: a descendant that left its tree may hold the pipes open.
-    const end = async (why: string) => {
-      settle(new Error(why));
-      await killProcessTree(child.pid);
-    };
     const named = `\`${path.basename(bin)} ${args.join(' ')}\``;
-    const timer = setTimeout(() => { void end(`${named} did not finish in ${Math.round(timeout / 1000)} s.`); }, timeout);
-    child.stdout.on('data', (chunk: Buffer) => {
-      size += chunk.length;
-      if (size > 64 * 1024 * 1024) { void end(`${named} printed more than 64 MB.`); return; }
-      out.push(chunk);
+    const child = execFile(bin, args, { cwd: folder, env, maxBuffer: 64 * 1024 * 1024 }, (error, stdout, stderr) => {
+      clearTimeout(timer);
+      // It did not run, or printed too much: Node's own reason.
+      if (typeof error?.code === 'string') reject(error);
+      else if (error) reject(new Error(stderr.slice(-4000).trim() || `${named} ended with ${error.code ?? null}.`));
+      else resolve(stdout);
     });
-    child.stderr.on('data', (chunk: Buffer) => { said = (said + chunk.toString('utf8')).slice(-4000); });
-    child.on('error', error => { settle(error); });
-    child.on('close', code => {
-      if (code !== 0) settle(new Error(said.trim() || `${named} ended with ${code}.`));
-      else settle(null, Buffer.concat(out).toString('utf8'));
-    });
+    child.stdin?.end();
+    // Ended with what runs under it, and settled at once: a descendant that left its tree may hold the pipes open.
+    const timer = setTimeout(() => {
+      reject(new Error(`${named} did not finish in ${Math.round(timeout / 1000)} s.`));
+      void killProcessTree(child.pid);
+    }, timeout);
   });
 }
 
@@ -541,7 +527,6 @@ function rpc(bin: string, args: string[], env: NodeJS.ProcessEnv, commands: stri
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { cwd: folder, env, stdio: ['pipe', 'pipe', 'pipe'] });
     const answers = new Map<string, unknown>();
-    let buffered = '';
     let said = '';
     let settled = false;
     const finish = async (error: Error | null) => {
@@ -552,20 +537,13 @@ function rpc(bin: string, args: string[], env: NodeJS.ProcessEnv, commands: stri
       if (error) reject(error); else resolve({ answers, stderr: said });
     };
     const timer = setTimeout(() => { void finish(new Error(said.trim() || `\`${path.basename(bin)}\` did not answer in ${Math.round(timeout / 1000)} s.`)); }, timeout);
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      buffered += chunk;
-      let newline: number;
-      while ((newline = buffered.indexOf('\n')) !== -1) {
-        const line = buffered.slice(0, newline);
-        buffered = buffered.slice(newline + 1);
-        let message: { type?: unknown; id?: unknown; success?: unknown; data?: unknown; error?: unknown } | null = null;
-        try { message = JSON.parse(line); } catch { continue; }
-        if (message?.type !== 'response' || typeof message.id !== 'string' || !commands.includes(message.id)) continue;
-        if (message.success === false) { void finish(new Error(`${message.id}: ${String(message.error ?? 'refused')}`)); return; }
-        answers.set(message.id, message.data);
-        if (answers.size === commands.length) void finish(null);
-      }
+    eachLine(child.stdout, line => {
+      let message: { type?: unknown; id?: unknown; success?: unknown; data?: unknown; error?: unknown } | null = null;
+      try { message = JSON.parse(line); } catch { return; }
+      if (message?.type !== 'response' || typeof message.id !== 'string' || !commands.includes(message.id)) return;
+      if (message.success === false) { void finish(new Error(`${message.id}: ${String(message.error ?? 'refused')}`)); return; }
+      answers.set(message.id, message.data);
+      if (answers.size === commands.length) void finish(null);
     });
     child.stderr.on('data', (chunk: Buffer) => { said = (said + chunk.toString('utf8')).slice(-4000); });
     child.on('error', error => { void finish(error); });
@@ -613,24 +591,20 @@ const LISTS: Record<NonNullable<HarnessSettings['list']>, (bin: string, env: Nod
 async function readSources(info: AgentInfo, folder: string): Promise<{ value: AcpSettings | null; error: string | null }> {
   const bin = info.command!;
   const own = info.custom ? null : harnessSettings(info.id);
-  const home = folder;
   const list = own?.list ? LISTS[own.list] : null;
-  const probe = Boolean(own?.probe) && !list;
   const failed: string[] = [];
   const said = (error: unknown) => { failed.push((error as Error)?.message || String(error)); return null; };
-  // Its ACP process is started where it may offer `session/options`, as its `initialize` last said this run, or where it
-  // is probed; otherwise not, every 5 minutes, only to ask again.
+  // Its ACP process is started where it may offer `session/options`, as its `initialize` last said this run; otherwise not,
+  // every 5 minutes, only to ask again.
   const program = `${info.id}\0${bin}\0${info.args.join('\0')}`;
-  const ask = !noOptions.has(program) || probe;
   // In turn, not at once: an agent's processes share its own database (OpenCode's and Kilo's found it locked).
-  const first = ask ? await readAcpSettings(info.id, bin, info.args, home, { probe }).catch(said) : null;
-  if (first && first.from !== 'options') noOptions.add(program);
+  const first = noOptions.has(program) ? null : await readAcpSettings(info.id, bin, info.args, folder).catch(said);
   if (first?.from === 'options') return { value: fromSelectors(first.selectors, 'options', null), error: null };
+  if (first) noOptions.add(program);
   let listed = list ? await list(bin, startOf(info.id, bin, info.args).env, folder).catch(said) : null;
   if (listed?.models.length) return { value: listed, error: null };
-  if (first?.from === 'probe') return { value: fromSelectors(first.selectors, 'probe', null), error: null };
-  if (list && own?.probe) {
-    const probed = await readAcpSettings(info.id, bin, info.args, home, { probe: true }).catch(said);
+  if (own?.probe) {
+    const probed = await readAcpSettings(info.id, bin, info.args, folder, { probe: true }).catch(said);
     if (probed?.from === 'options' || probed?.from === 'probe') {
       const settings = fromSelectors(probed.selectors, probed.from, null);
       // Only treat an empty probe as a clean success when the primary list command did not report an actionable error.

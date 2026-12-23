@@ -320,7 +320,7 @@ final class MenuKeys {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate, NSMenuItemValidation {
     static weak var current: AppDelegate?
-    var closePolicies: [ObjectIdentifier: ClosePolicy] = [:]
+    private let closePolicy = ClosePolicy()
     var closingByShortcut = false
     var menuBar: MenuBar?
     var globalKeys: GlobalKeys?
@@ -335,13 +335,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         NSApp.keyWindow?.performClose(nil)
     }
 
-    func watchClose(_ window: NSWindow) {
-        let id = ObjectIdentifier(window)
-        guard closePolicies[id] == nil else { return }
-        let policy = ClosePolicy(original: window.delegate)
-        closePolicies[id] = policy
-        window.delegate = policy
-    }
     /// The page a menu command or a global key goes to: the one window's.
     var commandBridge: Bridge { bridge }
 
@@ -366,9 +359,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     func applicationWillFinishLaunching(_ notification: Notification) {
         Self.current = self
         Self.raiseFileDescriptorLimit()
-        updates.onPendingUpdate = { [weak self] pending in
-            self?.notifyPendingUpdate(pending)
-        }
+        updates.onChange = { [weak self] in self?.notifyPendingUpdate() }
         // One window: the system's window tabs would open a second from their "+" button.
         NSWindow.allowsAutomaticWindowTabbing = false
         // What is typed in the page is kept as typed: smart quotes, smart dashes and spelling correction are off, since
@@ -457,7 +448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if let main { return main }
         let made = MainWindow(engine: engine, bridge: bridge)
         main = made
-        watchClose(made.window)
+        made.window.delegate = closePolicy
         return made
     }
 
@@ -560,7 +551,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         return payload
     }
 
-    private func notifyPendingUpdate(_ pending: Updates.PendingUpdate?) {
+    private func notifyPendingUpdate() {
         let payload = pendingUpdatePayload()
         guard let bytes = try? JSONSerialization.data(withJSONObject: payload),
             let text = String(data: bytes, encoding: .utf8)

@@ -1,4 +1,4 @@
-// Settings pages, loaded lazily on first use: 8 pages with aliases preserving legacy deep links.
+// Settings' pages, loaded lazily on first use.
 import { HARNESS_KEYS, poly, readSettingsForHost, rememberHostSettings, settingsForHost, shell, withHarnessSettings } from '../core.js';
 import { setMenuKeysCapturing, sendMenuKeys } from '../keys.js';
 import { THEMES, resolveTheme, button, prefer, mac, macNative, splitChoices, splitOpens } from '../settings.js';
@@ -6,11 +6,13 @@ import { SOUNDS, notificationRefusal, notificationStatus, openNotificationSettin
 import { agentMark } from '../projects.js';
 import { autoSaveOn } from '../files.js';
 import { connectionMark, connectionLabel, machineState } from '../final-sidebar/shared.js';
-import { copySignIn as copyMachineSignIn, disconnectMachine, machineItems, retryMachine, updateMachine } from '../machines.js';
-import { buildCustomizePanel } from './customize.js';
+import { connectionDialog, copySignIn as copyMachineSignIn, disconnectMachine, discoverConnections, machineItems, retryMachine, updateMachine } from '../machines.js';
+import { boxed, buildCustomizePanel } from './customize.js';
 import { mountSchedules } from '../schedules.js';
-import { agentMakers, gatewayGroup, keyGroup, keysField, makerFields, makerLabel, makersOf, makerWords, menuSelect, namedWords, planName, providerSaved, readCatalogue, readKeys, groupName, terminalDialog, terminalHere } from './provider-catalogue.js';
-import { readItems as readStatusBarItems } from '../status-bar.js';
+import { shellQuote } from '../terminals.js';
+import { agentMakers, gatewayGroup, keyGroup, keysField, makerFields, makerLabel, makersOf, makerWords, menuSelect, namedWords, providerSaved, readCatalogue, readKeys, groupName, terminalDialog, terminalHere } from './provider-catalogue.js';
+import { AGENT_MARK_MODES, ROW_TAG_MODES, ROW_WORKTREE_MODES, readAgentMarks, readPinnedLayout, readPinnedOrder, readPinnedStyle, readRowTags, readRowWorktree } from '../sidebar.js';
+import { DEFAULT_ITEMS, SEGMENTS as STATUS_BAR_ITEMS, readItems as readStatusBarItems } from '../status-bar.js';
 import { EFFORT_WORD, GATEWAY_ROWS, byMaker, byProviderRank, effortWord, modelEfforts, modelMaker, optionName, providerRank, rereadAfterConnect } from '../model-picker.js';
 import { createRemoteAccess } from './remote-access.js';
 import { createVoiceSettings } from './voice.js';
@@ -52,17 +54,7 @@ const ALIASES = {
   'file-viewers': 'general',
   configuration: 'agents',
   mobile: 'remote-access',
-  'remote-access': 'remote-access',
   remote: 'remote-access',
-};
-const ROW_ALIASES = {
-  'media-microphone': { page: 'voice', row: 'voice-microphone' },
-  'dictation-noise': { page: 'voice', row: 'voice-noise-reduction' },
-  'dictation-language': { page: 'voice', row: 'voice-language' },
-  'dictation-mode': { page: 'voice', row: 'voice-shortcut-mode' },
-  'voice-noise': { page: 'voice', row: 'voice-noise-reduction' },
-  'voice-shortcut': { page: 'voice', row: 'voice-shortcut-mode' },
-  'sidebar-agent-icon': { page: 'appearance', row: 'agent-marks' },
 };
 const EXTENSION_TABS = [
   ['mcp', 'MCP servers', 'mcp servers integrations tools claude codex antigravity stdio http'],
@@ -524,8 +516,8 @@ function projectlessFolderRow() {
   } };
 }
 function upstreamRefreshRow() {
-  return { id: 'upstream-refresh', title: 'Always fetch upstream before creating worktrees', sharedKey: 'upstreamRefresh', keywords: 'worktrees upstream fetch',
-    controls: () => toggle(Boolean(selectedSettings()?.upstreamRefresh), 'Always fetch upstream before creating worktrees',
+  return { id: 'upstream-refresh', title: 'Fetch before creating worktrees', sharedKey: 'upstreamRefresh', keywords: 'worktrees upstream fetch',
+    controls: () => toggle(Boolean(selectedSettings()?.upstreamRefresh), 'Fetch before creating worktrees',
       checked => saveEngine(rowOf('upstream-refresh'), { upstreamRefresh: checked })) };
 }
 function tell(text, { action = null, run = null } = {}) {
@@ -562,8 +554,8 @@ function general() {
   };
   // Boolean toggles render as switches.
   const output = {
-    id: 'command-output', title: 'Expand command output in chats', keywords: 'command output steps expanded collapsed tool',
-    controls: () => toggle(poly.store.get('commandOutput', 'collapsed') === 'expanded', 'Expand command output in chats',
+    id: 'command-output', title: 'Expand command output', keywords: 'command output steps expanded collapsed tool',
+    controls: () => toggle(poly.store.get('commandOutput', 'collapsed') === 'expanded', 'Expand command output',
       checked => poly.store.set('commandOutput', checked ? 'expanded' : 'collapsed')),
   };
   // Rich text composer is enabled by default, with a toggle to switch to plain text mode.
@@ -672,7 +664,7 @@ function general() {
   }[value] || value.replace(/^external:/, '') || 'System default app');
   const fileViewers = {
     id: 'file-viewers', title: 'File viewers by type',
-    tip: 'Default view when opening a file type; right-click any file to open in another view once.',
+    tip: 'Right-click a file to open it in another view once',
     keywords: 'file viewers viewer type extension md markdown html htm svg csv tsv json jsonl ndjson pdf png source preview split table tree browser render open external app',
     controls: () => {
       const addBtn = el('button', {
@@ -763,8 +755,8 @@ function general() {
     controls: () => select(splitChoices(), splitOpens(), next => prefer('split-opens', next), 'Split opens'),
   };
   const awake = settings ? {
-    id: 'keep-awake', title: 'Keep the Mac awake while an agent works', keywords: 'keep awake sleep caffeinate mac',
-    controls: () => toggle(settings.keepAwake, 'Keep the Mac awake while an agent works', checked => saveEngine(rowOf('keep-awake'), { keepAwake: checked })),
+    id: 'keep-awake', title: 'Keep Mac awake while agents work', keywords: 'keep awake sleep caffeinate mac',
+    controls: () => toggle(settings.keepAwake, 'Keep Mac awake while agents work', checked => saveEngine(rowOf('keep-awake'), { keepAwake: checked })),
   } : null;
   // Chat and window behaviour, then files & storage.
   if (settingsHost && !settings) return [{ rows: [], note: unreadable('general') }];
@@ -855,8 +847,9 @@ const DANGEROUS = { claude: 'bypassPermissions', codex: 'full', antigravity: 'fu
 // configuration API (`/api/native-config`). Poly performs no sign-in flows of its own.
 const CLAUDE_PROVIDERS = [['account', 'Claude account'], ['bedrock', 'Amazon Bedrock'], ['vertex', 'Google Vertex AI'], ['gateway', 'LLM gateway']];
 const SUBAGENT_CLAUDE_MODELS = [['', 'Inherit primary'], ['sonnet', 'Sonnet'], ['haiku', 'Haiku'], ['opus', 'Opus']];
-const SUBAGENT_CLAUDE_EFFORTS = [['', 'Default'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'XHigh'], ['max', 'Max']];
-const SUBAGENT_CODEX_EFFORTS = [['', 'Default'], ['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'XHigh'], ['ultra', 'Ultra']];
+// Named as the model menu names them (`effortWord`). Codex takes any level its models list (its `ReasoningEffort`).
+const SUBAGENT_CLAUDE_EFFORTS = [['', 'Default'], ...['low', 'medium', 'high', 'xhigh', 'max'].map(level => [level, effortWord(level)])];
+const SUBAGENT_CODEX_EFFORTS = [...SUBAGENT_CLAUDE_EFFORTS, ['ultra', effortWord('ultra')]];
 const CONFIG_FALLBACKS = {
   claude: '~/.claude/settings.json',
   codex: '~/.codex/config.toml',
@@ -986,7 +979,7 @@ function subagentDefaultsRow(agent) {
   const rowId = `subagent-default:${agent.id}`;
   const known = subagentDefaults.get(agent.id);
   return {
-    id: rowId, title: 'Sub-agent default',
+    id: rowId, title: 'Sub-agent model & effort',
     hint: known?.error || '',
     keywords: `subagent sub-agent default model effort routing ${agent.name}`,
     controls: () => {
@@ -1008,7 +1001,7 @@ function subagentDefaultsRow(agent) {
       }
       const retained = currentEffort && !effortOptions.some(([id]) => id === currentEffort);
       if (retained) {
-        effortOptions.push([currentEffort, currentEffort[0].toUpperCase() + currentEffort.slice(1)]);
+        effortOptions.push([currentEffort, effortWord(currentEffort)]);
       }
       let modelSelect, effortSelect;
       const save = async (nextModel, nextEffort) => {
@@ -1458,10 +1451,10 @@ export async function setUpProvider(agent, maker, connection = null) {
 // "Delete agent history when a chat is deleted" (`settings.deleteAgentHistory`): off by default; enabling confirms
 // first, and the engine deletes each session through its own CLI.
 function historyRow(settings) {
-  return { id: 'delete-history-with-chat', title: 'Delete agent history when a chat is deleted', sharedKey: 'deleteAgentHistory',
+  return { id: 'delete-history-with-chat', title: 'Delete agent history with chats', sharedKey: 'deleteAgentHistory',
     hint: hasRemoteMachines() ? (settingsScope === 'all' ? 'All machines' : hostNameOf(settingsHost)) : '', keywords: 'delete chat history sessions transcripts disk space claude codex antigravity',
     tip: 'Its Claude Code, Codex, and Antigravity sessions are deleted with it. They can’t be recovered.',
-    controls: () => toggle(settings.deleteAgentHistory === true, 'Delete agent history when a chat is deleted', async (checked, node) => {
+    controls: () => toggle(settings.deleteAgentHistory === true, 'Delete agent history with chats', async (checked, node) => {
       if (checked && !await shell.dialog({ title: 'Delete agent history with deleted chats?', submit: 'Turn on', focusCancel: true,
         body: el('p', { class: 'dialog-body' }, 'Poly will delete the Claude Code, Codex, and Antigravity sessions of each chat you delete, through each CLI. Chats you keep keep theirs. Deleted sessions can’t be recovered.') })) { node.checked = false; return; }
       await saveEngine(rowOf('delete-history-with-chat'), { deleteAgentHistory: checked });
@@ -1481,7 +1474,7 @@ function agents() {
     id: 'start', title: 'Agent, model and effort', sharedKey: 'start', keywords: 'new chat start default agent model effort harness',
     controls: () => {
       const host = el('span', { class: 'settings-models' });
-      const control = hostModelControl(host, { value: settings.start, heading: 'New chats start with', acpOptions: true, onChange: value => saveEngine(rowOf('start'), { start: value }) });
+      const control = hostModelControl(host, { value: settings.start, heading: 'New chats start with', acpOptions: true, cliDefaults: startDefaults, onChange: value => saveEngine(rowOf('start'), { start: value }) });
       disposers.get('agents').push(() => control.dispose());
       return host;
     },
@@ -1593,13 +1586,13 @@ function agents() {
     const saved = settings.agentDefaults?.[agent.id];
     const named = !ownSettings(agent) || !listed || listed.loading || listed.pending || listed.list?.length || saved?.model || saved?.options;
     const fallback = named ? {
-      id: `default-model:${agent.id}`, title: 'Default model & effort', sharedKey: 'agentDefaults', hint: 'For a new chat, a switch and a takeover',
+      id: `default-model:${agent.id}`, title: 'Default model & effort', sharedKey: 'agentDefaults',
       keywords: `agent default model effort takeover limit switch ${agent.name}`,
       controls: () => {
         const host = el('span', { class: 'settings-models' });
         const control = hostModelControl(host, {
           value: { agent: agent.id, model: saved?.model ?? null, effort: saved?.effort ?? null, ...(saved?.options ? { options: saved.options } : {}) },
-          heading: `${agent.name} default model & effort`, agent: agent.id, acpOptions: true,
+          agent: agent.id, acpOptions: true,
           // The field is every agent's at once: the others' entries go back as the engine holds them.
           onChange: value => saveEngine(rowOf(`default-model:${agent.id}`),
             { agentDefaults: { ...(selectedSettings()?.agentDefaults || {}), [agent.id]: { model: value.model, effort: value.effort, ...(value.options ? { options: value.options } : {}) } } }),
@@ -1664,6 +1657,18 @@ function archivedWords(agent) {
 // Run an agent's official installer (`AgentInfo.install`) in a terminal sheet (`terminalDialog`) on the target host
 // (this Mac or a connected remote SSH host) after showing the exact command, then refresh agents automatically on Done.
 const installing = new Set();
+// Reads `host`'s agents after an install, the new one's own facts too; its button goes once it is found.
+async function checkInstalled(agent, host) {
+  const read = () => (host ? refreshHostAgents(host) : shell.readAgents());
+  const found = () => hostAgentsList(host).find(item => item.id === agent.id);
+  await read();
+  if (found()?.installed) {
+    await poly.post(hostAddress('/api/agents/refresh', host), { agent: agent.id }).catch(() => {});
+    await read().catch(() => {});
+  }
+  if (found()?.installed && !found().archived) installing.delete(`${host}:${agent.id}`);
+  draw('agents');
+}
 function installButton(agent) {
   if (!agent.install) return null;
   const host = settingsHost;
@@ -1671,19 +1676,8 @@ function installButton(agent) {
   if (installing.has(key)) {
     const check = button('Check again', async () => {
       check.disabled = true;
-      try {
-        if (host) await refreshHostAgents(host);
-        else await shell.readAgents();
-        const fresh = hostAgentsList(host).find(item => item.id === agent.id);
-        if (fresh?.installed) {
-          await poly.post(hostAddress('/api/agents/refresh', host), { agent: agent.id }).catch(() => {});
-          if (host) await refreshHostAgents(host).catch(() => {});
-          else await shell.readAgents().catch(() => {});
-        }
-        const latest = hostAgentsList(host).find(item => item.id === agent.id);
-        if (latest?.installed && !latest.archived) installing.delete(key);
-        draw('agents');
-      } catch (error) {
+      try { await checkInstalled(agent, host); }
+      catch (error) {
         shell.fail(error);
       } finally {
         check.disabled = false;
@@ -1705,17 +1699,7 @@ export async function installAgent(agent, host = '') {
   draw('agents');
   try {
     await terminalDialog({ title: `Install ${agent.name}${onHost(host)}`, command: agent.install, host, under: 'Done checks for the installed CLI.' });
-    if (host) await refreshHostAgents(host).catch(() => {});
-    else await shell.readAgents().catch(() => {});
-    const fresh = hostAgentsList(host).find(item => item.id === agent.id);
-    if (fresh?.installed) {
-      await poly.post(hostAddress('/api/agents/refresh', host), { agent: agent.id }).catch(() => {});
-      if (host) await refreshHostAgents(host).catch(() => {});
-      else await shell.readAgents().catch(() => {});
-    }
-    const latest = hostAgentsList(host).find(item => item.id === agent.id);
-    if (latest?.installed && !latest.archived) installing.delete(key);
-    draw('agents');
+    await checkInstalled(agent, host).catch(shell.fail);
     return true;
   } catch (error) {
     installing.delete(key);
@@ -1779,12 +1763,12 @@ async function runSignIn(agent, line, host = '', title = `${agent.name} sign-in`
 // or verified `HARNESSES` login/connect commands). Where both `connectRow` and `signInRow` run the same line with no
 // separate logout, `connectRow` alone stays. The button says the agent's own short label, else "Sign in…".
 const BUTTON_WORDS = /^[\p{L}\p{N}][\p{L}\p{N} ’'&+-]{0,23}$/u;
-const quoted = text => (/^[A-Za-z0-9@%_+=:,./-]+$/.test(text) ? text : `'${text.replace(/'/g, `'\\''`)}'`);
+
 function signInOf(agent) {
   if (agent.signIn?.command) return agent.signIn;
   // Fallback for remote engines still running an older build before `AgentInfo.signIn` carried native/Antigravity auth.
   if (!agent.installed || !agent.command) return null;
-  const bin = quoted(agent.command);
+  const bin = shellQuote(agent.command);
   if (agent.id === 'antigravity') return { command: `${bin} login`, remoteCommand: `${bin} login --no-browser`, logout: `${bin} logout`, label: 'Sign in' };
   if (agent.id === 'claude') return { command: `${bin} auth login`, logout: `${bin} auth logout`, label: 'Sign in' };
   if (agent.id === 'codex') return { command: `${bin} login`, remoteCommand: `${bin} login --device-auth`, logout: `${bin} logout`, label: 'Sign in' };
@@ -2032,7 +2016,6 @@ function providersRow(agent) {
   const connected = view?.connected || [];
   const free = view && !view.loading ? freeProviders(agent, view) : [];
   const host = settingsHost;
-  const here = Boolean(host || terminalHere());
   // A shared default may name a provider that only another machine has connected. Offer this CLI's own
   // setup on the machine we are viewing, without changing the default or copying the other machine's key.
   const start = poly.state.settings?.start;
@@ -2050,7 +2033,7 @@ function providersRow(agent) {
       const name = providerNameOf(view, item);
       const line = el('li', null, el('span', { class: 'settings-provider-name' }, name), item.kind ? el('span', { class: 'setting-hint' }, kindWords(item.kind)) : null);
       if (keyKind(item.kind)) line.append(button('Change key…', () => editAgentKeys(agent, settingsHost, item.id || item.name), { class: 'btn btn-small' }));
-      line.append(button('Remove', () => removeProvider(agent, item, name), { class: 'btn btn-small', title: here ? `Signs ${agent.name} out of ${name}` : null }));
+      line.append(button('Remove', () => removeProvider(agent, item, name), { class: 'btn btn-small', title: `Signs ${agent.name} out of ${name}` }));
       return line;
     }), ...free.map(item => el('li', null, el('span', { class: 'settings-provider-name' }, item.name), el('span', { class: 'setting-hint' }, 'Free · no key')))) : undefined,
   };
@@ -2076,7 +2059,7 @@ async function connectProvider(agent, item, host = settingsHost) {
   const line = agent.connect?.line;
   if (item.login && line) {
     try {
-      await terminalDialog({ title: `${item.name} for ${agent.name}${onHost(host)}`, command: `${line} ${quoted(item.id)}`, host, under: `${agent.name}’s own sign-in. Done reads its providers again.` });
+      await terminalDialog({ title: `${item.name} for ${agent.name}${onHost(host)}`, command: `${line} ${shellQuote(item.id)}`, host, under: `${agent.name}’s own sign-in. Done reads its providers again.` });
     } catch (error) { tell(error.message); }
     await refreshAgent(agent, host, true, { watch: true });
     return;
@@ -2221,9 +2204,6 @@ function readProviderGroups(host = settingsHost) {
   );
 }
 const sameName = name => String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-// A catalogue maker of Claude Code's or Codex's by a provider's one name: its own name, or one of its plans' names.
-const makerNamed = (cli, name) => makersOf(cli).find(maker => sameName(maker.name) === sameName(name)
-  || maker.options.some(option => sameName(planName(maker.name, option.label)) === sameName(name))) || null;
 // Every provider any agent on the machine could use, by one name: each its agents and how each sets it up.
 function providerChoices() {
   const all = hostAgentsList();
@@ -2782,8 +2762,7 @@ async function editModels(agent) {
   });
 }
 
-// "Add an agent" dialog: Name, Command, and shell-split Arguments (preserving quoted segments).
-const splitArgs = text => [...String(text).matchAll(/"([^"]*)"|'([^']*)'|(\S+)/g)].map(match => match[1] ?? match[2] ?? match[3]);
+// "Add an agent" dialog: Name, Command, and Arguments, split as a shell splits them (`shellWords`).
 function addAgent() {
   const field = (label, placeholder) => {
     const input = el('input', { class: 'input', placeholder, autocomplete: 'off', 'aria-label': label });
@@ -2804,7 +2783,7 @@ function addAgent() {
       const base = label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'agent';
       let id = base;
       for (let n = 2; taken.has(id); n += 1) id = `${base}-${n}`;
-      await saveSettings({ agents: [...(currentSettings?.agents || []), { id, name: label, command: run, args: splitArgs(args.input.value) }] });
+      await saveSettings({ agents: [...(currentSettings?.agents || []), { id, name: label, command: run, args: shellWords(args.input.value) }] });
       return true;
     },
   });
@@ -2884,29 +2863,25 @@ function appearance() {
       value => appearancePreference('chat-style', value), 'Chat style'),
   };
   const chatWidth = {
-    id: 'chat-width', title: 'Chat content width', tip: 'Can also be overridden per chat from the chat menu',
+    id: 'chat-width', title: 'Chat width', tip: 'Can also be overridden per chat from the chat menu',
     keywords: 'chat content width standard wide full column layout reading',
     controls: () => select([['standard', 'Standard'], ['wide', 'Wide'], ['full', 'Full']],
       ['standard', 'wide', 'full'].includes(poly.store.get('chat-width', 'standard')) ? poly.store.get('chat-width', 'standard') : 'standard',
-      value => prefer('chat-width', value), 'Chat content width'),
+      value => prefer('chat-width', value), 'Chat width'),
   };
   const jumpRail = {
-    id: 'show-message-rail', title: 'Show message jump rail', tip: 'Your messages and where you are, along the left edge of a long chat',
+    id: 'show-message-rail', title: 'Message jump rail', tip: 'Your messages and where you are, along the left edge of a long chat',
     keywords: 'message jump rail navigation dashes sidebar left edge prompts',
-    controls: () => toggle(poly.store.get('show-message-rail', true) !== false, 'Show message jump rail',
+    controls: () => toggle(poly.store.get('show-message-rail', true) !== false, 'Message jump rail',
       checked => prefer('show-message-rail', checked)),
   };
   // Mark agents by: Logo, Color (everywhere via `data-agent-marks`), Tag (up to 4-slice tag color pie in chat lists),
   // or None (hides the leading mark in chat lists while keeping unread dots visible); synced with sidebar Display menu.
-  const marksValue = () => {
-    const saved = poly.store.get('agent-marks', 'logo');
-    return saved === 'color' || saved === 'tag' || saved === 'none' ? saved : 'logo';
-  };
   const marks = {
     id: 'agent-marks', title: 'Mark agents by',
-    tip: 'Logo or Color identifies each chat’s agent; Tag shows a pie of up to 4 tag colors; None hides the mark in chat lists (unread dots stay visible)',
+    tip: 'Tag shows up to 4 of a chat’s tag colors; None hides the mark in chat lists',
     keywords: 'agent logo color colour tag pie none hide show mark icon icons harness sidebar',
-    controls: () => select([['logo', 'Logo'], ['color', 'Color'], ['tag', 'Tag'], ['none', 'None']], marksValue(), value => {
+    controls: () => select(AGENT_MARK_MODES, readAgentMarks(), value => {
       syncingAppearance = true;
       try { appearancePreference('agent-marks', value); }
       finally { syncingAppearance = false; }
@@ -3073,11 +3048,11 @@ function terminalLocationRow() {
     controls: () => select([['', 'Last placement'], ['down', 'Bottom'], ['right', 'Right']], poly.store.get('terminal-location', ''), value => prefer('terminal-location', value), 'Where terminals open') };
 }
 function terminalShellRow() {
-  return { id: 'terminal-shell', title: 'Integrated terminal shell', keywords: 'terminal shell login bash zsh fish',
+  return { id: 'terminal-shell', title: 'Shell', keywords: 'terminal shell login bash zsh fish',
     controls: () => {
       const host = el('span', null, 'Loading shells…');
       poly.get('/api/terminal-shells').then(paths => host.replaceChildren(select([['', 'Login shell'], ...paths.map(path => [path, path])],
-        poly.store.get('terminal-shell', ''), value => prefer('terminal-shell', value), 'Integrated terminal shell')),
+        poly.store.get('terminal-shell', ''), value => prefer('terminal-shell', value), 'Shell')),
       error => { host.textContent = error.message; });
       return host;
     } };
@@ -3496,11 +3471,11 @@ function worktreesPage() {
     },
   };
   const auto = {
-    id: 'auto-delete-worktrees', title: 'Automatically delete old worktrees', sharedKey: 'autoDeleteWorktrees',
-    tip: 'Without asking, beyond Worktrees to keep. A recovery snapshot is saved first: local commits and file changes, staged ones and untracked files Git doesn’t ignore among them, in the original repository so that Restore worktree brings them back. The folder, with the files Git ignores, goes to the Trash.',
+    id: 'auto-delete-worktrees', title: 'Auto-delete old worktrees', sharedKey: 'autoDeleteWorktrees',
+    tip: 'Without asking, past Worktrees to keep. Restore worktree brings back its commits and changes; the folder, with the files Git ignores, goes to the Trash.',
     keywords: 'worktrees automatically delete old cleanup remove recovery snapshot restore',
     // Turning it off asks first, Cancel focused; Cancel leaves it on. Turning it on asks nothing.
-    controls: () => toggle(settings.autoDeleteWorktrees, 'Automatically delete old worktrees', async (checked, node) => {
+    controls: () => toggle(settings.autoDeleteWorktrees, 'Auto-delete old worktrees', async (checked, node) => {
       if (!checked) {
         const ok = await shell.dialog({ title: 'Turn off automatic worktree deletion?', body: el('p', { class: 'dialog-body' }, 'Old worktrees stay on disk until their chats are archived or deleted.'), submit: 'Turn off', focusCancel: true });
         if (!ok) { node.checked = true; return; }
@@ -3597,22 +3572,10 @@ function shortcutSearch(field) {
 }
 // Status bar item visibility synced with `status-bar.js`'s right-click menu via `status-bar.items` (`readStatusBarItems`
 // handles migrating older saved configurations).
-const STATUS_BAR_DEFAULTS = { machine: true, git: true, attention: true, ports: true, terminals: true, agents: true, model: true, context: true, usage: true };
-const STATUS_BAR_MINIMAL = { machine: true, git: false, attention: false, ports: false, terminals: false, agents: false, model: false, context: false, usage: true };
-const STATUS_BAR_ITEMS = [
-  ['machine', 'Machine'],
-  ['git', 'Git branch & changes'],
-  ['attention', 'Activity'],
-  ['ports', 'Ports'],
-  ['terminals', 'Terminals'],
-  ['agents', 'Sub-agents'],
-  ['model', 'Model & permissions'],
-  ['context', 'Context'],
-  ['usage', 'Usage'],
-];
+const STATUS_BAR_MINIMAL = Object.fromEntries(STATUS_BAR_ITEMS.map(([key]) => [key, key === 'machine' || key === 'usage']));
 let syncingStatusBar = false;
 function statusBarPresetOf(items) {
-  if (STATUS_BAR_ITEMS.every(([key]) => items[key] === STATUS_BAR_DEFAULTS[key])) return 'full';
+  if (STATUS_BAR_ITEMS.every(([key]) => items[key] === DEFAULT_ITEMS[key])) return 'full';
   if (STATUS_BAR_ITEMS.every(([key]) => items[key] === STATUS_BAR_MINIMAL[key])) return 'minimal';
   return 'custom';
 }
@@ -3625,7 +3588,7 @@ function writeStatusBarItems(next) {
 }
 // Sidebar display preferences synced two-way with `sidebar.js` via `poly.store` + `prefs`.
 const SIDEBAR_PREF_KEYS = new Set([
-  'pinned-style', 'pinned-grouped', 'pinned-order', 'pinned-project', 'pinned-tags', 'pinned-time',
+  'pinned-style', 'pinned-grouped', 'pinned-order', 'pinned-project', 'pinned-time',
   'show-pinned-in-projects', 'show-tag-bar', 'row-tags', 'row-worktree', 'sidebar-working-sides',
   'worktrees-empty', 'translucent-sidebar',
 ]);
@@ -3637,36 +3600,17 @@ function writeSidebarPref(key, value) {
     shell.emit('prefs', { key });
   } finally { syncingSidebarPref = false; }
 }
-function readPinnedStyle() {
-  const saved = poly.store.get('pinned-style', null);
-  if (saved === 'tall' || saved === 'compact') return saved;
-  return (poly.store.get('sidebar-details', null) || {}).pinned === 'on' ? 'tall' : 'compact';
-}
-function readPinnedGrouped() {
-  const saved = poly.store.get('pinned-grouped', null);
-  if (saved !== null) return saved === true;
-  return poly.store.get('pinned-order', null) === 'project';
-}
-const readPinnedOrder = () => (poly.store.get('pinned-order', 'manual') === 'recent' ? 'recent' : 'manual');
-function readRowWorktree() {
-  const saved = poly.store.get('row-worktree', null);
-  if (saved === 'worktrees' || saved === 'always' || saved === 'off') return saved;
-  const legacy = poly.store.get('show-worktree', null);
-  if (legacy === true) return 'always';
-  if (legacy === false) return 'off';
-  return 'worktrees';
-}
 function sidebarRows() {
   return [{
     id: 'pinned-style', title: 'Pinned style',
     keywords: 'sidebar pinned style compact tall one line two lines layout density details',
-    controls: () => select([['compact', 'Compact (1 line)'], ['tall', 'Tall (2 lines)']], readPinnedStyle(),
+    controls: () => select([['compact', 'Compact'], ['tall', 'Tall']], readPinnedStyle(),
       value => writeSidebarPref('pinned-style', value), 'Pinned style'),
   }, {
     id: 'pinned-grouped', title: 'Pinned grouping',
-    keywords: 'sidebar pinned group grouping folder project flat projects layout',
-    controls: () => select([['flat', 'Flat'], ['grouped', 'Group by project']], readPinnedGrouped() ? 'grouped' : 'flat',
-      value => { writeSidebarPref('pinned-grouped', value === 'grouped'); draw('appearance'); }, 'Pinned grouping'),
+    keywords: 'sidebar pinned group grouping folder project flat projects layout tag tags',
+    controls: () => select([['flat', 'Flat'], ['project', 'Group by project'], ['tag', 'Group by tag']], readPinnedLayout(),
+      value => { writeSidebarPref('pinned-grouped', value === 'tag' ? 'tag' : value === 'project'); draw('appearance'); }, 'Pinned grouping'),
   }, {
     id: 'pinned-order', title: 'Pinned order',
     keywords: 'sidebar pinned order sort manual drag recent',
@@ -3674,47 +3618,36 @@ function sidebarRows() {
       value => writeSidebarPref('pinned-order', value), 'Pinned order'),
   }, {
     id: 'pinned-project', title: 'Show project on pinned rows',
-    tip: 'Show the project folder name on flat pinned rows (disabled while Pinned grouping is Group by project)',
     keywords: 'sidebar pinned project folder name flat rows',
     controls: () => {
-      const grouped = readPinnedGrouped();
+      const grouped = readPinnedLayout() === 'project';
       const node = toggle(poly.store.get('pinned-project', true) !== false, 'Show project on pinned rows',
         value => writeSidebarPref('pinned-project', value));
       node.disabled = grouped;
-      if (grouped) node.title = 'Applies only when Pinned grouping is Flat';
+      if (grouped) node.title = 'Not shown while Pinned grouping is Group by project';
       return node;
     },
-  }, {
-    id: 'pinned-tags', title: 'Show tags on pinned rows',
-    keywords: 'sidebar pinned tags labels badges chips rows',
-    controls: () => toggle(poly.store.get('pinned-tags', true) !== false, 'Show tags on pinned rows',
-      value => writeSidebarPref('pinned-tags', value)),
   }, {
     id: 'pinned-time', title: 'Show time on pinned rows',
     keywords: 'sidebar pinned time dates age timestamps rows',
     controls: () => toggle(poly.store.get('pinned-time', true) !== false, 'Show time on pinned rows',
       value => writeSidebarPref('pinned-time', value)),
   }, {
-    id: 'show-pinned-in-projects', title: 'Also show pinned in regular list',
+    id: 'show-pinned-in-projects', title: 'Also show pinned in list',
     keywords: 'sidebar pinned projects folder regular list duplicate show',
-    controls: () => toggle(poly.store.get('show-pinned-in-projects', false) === true, 'Also show pinned in regular list',
+    controls: () => toggle(poly.store.get('show-pinned-in-projects', false) === true, 'Also show pinned in list',
       value => writeSidebarPref('show-pinned-in-projects', value)),
   }, {
     id: 'show-tag-bar', title: 'Show tag bar',
-    tip: 'Show the quick-filter tag strip at the top of the sidebar when tags exist',
+    tip: 'The tags to filter by, atop the sidebar',
     keywords: 'sidebar tag bar strip quick filter tags labels',
     controls: () => toggle(poly.store.get('show-tag-bar', true) !== false, 'Show tag bar',
       value => writeSidebarPref('show-tag-bar', value)),
   }, {
     id: 'row-tags', title: 'Sidebar tags',
-    tip: 'Compact: single-row tag bar (+N) and one row of rounded color pills per session; Full: all tags wrapped at top and full tag pills on their own row',
-    keywords: 'sidebar tags labels badges chips squares compact full off regular rows chats',
-    controls: () => {
-      const raw = poly.store.get('row-tags', 'compact');
-      const current = raw === false || raw === 'off' ? 'off' : raw === 'full' ? 'full' : 'compact';
-      return select([['off', 'Off'], ['compact', 'Compact'], ['full', 'Full']], current,
-        value => writeSidebarPref('row-tags', value), 'Sidebar tags');
-    },
+    tip: 'Compact: one row of tags, the rest as +N; Full: every tag, by name',
+    keywords: 'sidebar show tags labels badges chips squares compact full off pinned regular rows chats',
+    controls: () => select(ROW_TAG_MODES, readRowTags(), value => writeSidebarPref('row-tags', value), 'Sidebar tags'),
   }, {
     id: 'tags', title: 'Tags',
     hint: () => {
@@ -3726,11 +3659,11 @@ function sidebarRows() {
   }, {
     id: 'row-worktree', title: 'Worktree line',
     keywords: 'sidebar worktree worktrees branch line rows chats',
-    controls: () => select([['worktrees', 'Worktrees only'], ['always', 'Always'], ['off', 'Off']], readRowWorktree(),
+    controls: () => select(ROW_WORKTREE_MODES, readRowWorktree(),
       value => writeSidebarPref('row-worktree', value), 'Worktree line'),
   }, {
     id: 'sidebar-working-sides', title: 'Working side chats',
-    tip: 'Off: rolls active or waiting side chats onto their parent row; on: shows nested rows',
+    tip: 'Off, a side chat at work or waiting shows on its chat’s own row',
     keywords: 'sidebar working side chats sub-agents running nested',
     controls: () => toggle(poly.store.get('sidebar-working-sides', true) !== false, 'Working side chats',
       value => writeSidebarPref('sidebar-working-sides', value)),
@@ -3765,8 +3698,8 @@ function appearanceRows() {
       const preset = statusBarPresetOf(items);
       const options = [['full', 'Full'], ['minimal', 'Minimal'], ...(preset === 'custom' ? [['custom', 'Custom']] : [])];
       const presetControl = on ? select(options, preset, value => {
-        if (value === 'full') { writeStatusBarItems({ ...STATUS_BAR_DEFAULTS }); draw('appearance'); }
-        else if (value === 'minimal') { writeStatusBarItems({ ...STATUS_BAR_MINIMAL }); draw('appearance'); }
+        if (value === 'full') { writeStatusBarItems(DEFAULT_ITEMS); draw('appearance'); }
+        else if (value === 'minimal') { writeStatusBarItems(STATUS_BAR_MINIMAL); draw('appearance'); }
       }, 'Status bar preset') : null;
       if (presetControl) presetControl.classList.add('settings-status-preset');
       const mainToggle = toggle(on, 'Status bar', value => {
@@ -4154,7 +4087,6 @@ function editMcpDialog(agentId, server, { projectSelected = false, save }) {
     fields.set(key, input);
     return el('label', { class: 'field' }, label, input);
   };
-  const boxed = node => el('span', { class: 'select-box' }, node, icon('chevron-down'));
   const original = server?.config || {};
   const isCodex = agentId === 'codex';
   const pairs = value => Object.entries(value || {}).map(([k, v]) => `${k}=${v}`).join('\n');
@@ -4249,9 +4181,8 @@ function buildIntegrationPanel(kind, connection) {
   const errorBox = el('div', { class: 'setting-error', role: 'alert', hidden: true });
   const result = el('div', { 'aria-live': 'polite' });
   const shownPlugins = new Map();
-  let data = null, generation = 0, busy = false, loading = false;
+  let data = null, generation = 0, busy = false;
 
-  const boxed = node => el('span', { class: 'select-box' }, node, icon('chevron-down'));
   const moreMenu = (label, items) => (items.length ? el('button', {
     type: 'button', class: 'icon-btn', title: 'More actions', 'aria-label': `${label} actions`, 'aria-haspopup': 'menu',
     onclick: event => poly.ui.menu(event.currentTarget, items),
@@ -4553,7 +4484,6 @@ function buildIntegrationPanel(kind, connection) {
 
   async function read({ fresh = false } = {}) {
     const current = ++generation;
-    loading = true;
     refreshBtn.setAttribute('aria-busy', 'true');
     data = null;
     setError('');
@@ -4573,7 +4503,6 @@ function buildIntegrationPanel(kind, connection) {
       setError(error.message, true);
     } finally {
       if (current === generation) {
-        loading = false;
         refreshBtn.setAttribute('aria-busy', 'false');
         if (ownTab(selectedAgent)) updatePrimary();
       }
@@ -4871,11 +4800,20 @@ function hostSections(name, parts) {
 // machine Settings shows (`connection`), its models and efforts what that machine's agent lists, an ACP agent's own effort
 // in `options` (`acpOptions`).
 function hostModelControl(host, options) {
-  return poly.models.control(host, { ...options, ...(settingsHost ? { connection: settingsHost } : {}), cliDefaults: id => starts.get(id) || null });
+  return poly.models.control(host, { cliDefaults: id => starts.get(id) || null, ...options, ...(settingsHost ? { connection: settingsHost } : {}) });
+}
+// "New chats start with"'s Default: where it names no model, or the model the agent's own Default model & effort names,
+// that default's model and effort, else the CLI's (as a new chat starts, `composer.js` `adopt`).
+function startDefaults(id) {
+  const cli = starts.get(id) || null;
+  const settings = selectedSettings();
+  const own = poly.store.get('switch-defaults', 'settings') === 'cli' ? null : settings?.agentDefaults?.[id];
+  if (!own?.model && !own?.effort) return cli;
+  const named = settings?.start?.agent === id ? settings.start.model : null;
+  if (named) return named === own.model && own.effort ? { ...cli, modelEfforts: { ...cli?.modelEfforts, [named]: own.effort } } : cli;
+  return { ...cli, defaultModel: own.model ?? cli?.defaultModel ?? null, ...(own.effort ? { defaultEffort: own.effort, modelEfforts: null } : {}) };
 }
 // ---- Connections: dialogs & host actions -----------------------------------------------------------------------------
-async function connectionDialog(saved, initialHost = '', existing = null) { return (await import('../machines.js')).connectionDialog(saved, initialHost, existing); }
-async function discoverConnections(saved) { return (await import('../machines.js')).discoverConnections(saved); }
 async function connectNow(status) {
   rowOf(`connection:${status.id}`)?.showError('');
   return retryMachine(status, machineOptions(status));
@@ -4935,15 +4873,15 @@ function macRows() {
   if (!macNative) return [];
   // One reading of the app's settings for all these rows; where it fails, the first row says why, once.
   const read = mac('preferences');
-  const choice = (key, options, states) => () => nativeChoice(read, key, options, states, key === 'confirmClose');
+  const choice = (key, options) => () => nativeChoice(read, key, options, key === 'confirmClose');
   // Boolean macOS app preferences render as switches while persisting string `'on'`/`'off'` values.
-  const onOff = (key, label) => () => nativeChoice(read, key, [['off', 'Off'], ['on', 'On']], {}, false, label);
+  const onOff = (key, label) => () => nativeChoice(read, key, [], false, label);
   return [{ id: 'mac-close', title: 'Confirm before closing a window', keywords: 'window close confirmation shortcut',
     controls: choice('confirmClose', [['always', 'Always'], ['shortcut', 'Close shortcut only'], ['never', 'Never']]) },
   { id: 'mac-menu-bar', title: 'Show in menu bar', keywords: 'mac menu bar tray status',
     controls: onOff('menuBar', 'Show in menu bar') },
   { id: 'mac-hide-dock', title: 'Hide Dock icon when window is closed', keywords: 'mac dock icon menu bar accessory background',
-    tip: 'Keeps Poly in the menu bar when you close the window; requires Show in menu bar.',
+    tip: 'Needs Show in menu bar',
     controls: onOff('hideDockWhenClosed', 'Hide Dock icon when window is closed') },
   { id: 'mac-launch-login', title: 'Launch at login', keywords: 'mac startup login items autostart boot',
     controls: onOff('launchAtLogin', 'Launch at login') },
@@ -4955,7 +4893,7 @@ function macRows() {
   // Sparkle's: on, updates download and install when Poly quits; off, Sparkle asks first. Only a release build has it.
   { id: 'mac-auto-update', title: 'Update automatically', keywords: 'updates software update automatic install version check error',
     controls: () => [
-      nativeChoice(read, 'autoUpdate', [['off', 'Off'], ['on', 'On']], {}, false, 'Update automatically'),
+      nativeChoice(read, 'autoUpdate', [], false, 'Update automatically'),
       button('Check now', async () => {
         rowOf('mac-auto-update')?.showError('');
         try {
@@ -4965,8 +4903,8 @@ function macRows() {
       }),
     ] }];
 }
-// `states`: a value the app reports that is no choice, as the choice it shows (none: no control) and the words for it.
-function nativeChoice(read, key, options, states = {}, saysFailure = false, switchLabel = '') {
+// One of the app's own settings: a switch where `switchLabel` names it, else a choice of `options`.
+function nativeChoice(read, key, options, saysFailure = false, switchLabel = '') {
   const host = el('span');
   read.then(values => {
     const row = () => host.closest('.setting');
@@ -4979,26 +4917,23 @@ function nativeChoice(read, key, options, states = {}, saysFailure = false, swit
         node.hidden = true;
       });
     }
-    const [shown, words] = states[values[key]] || [values[key]];
+    let current = values[key];
     // Explain why an enabled global shortcut could not be registered on startup (e.g., held by another app), or the
     // last Sparkle update error alongside its last check timestamp.
-    const why = words || values[`${key}Error`];
+    const why = values[`${key}Error`];
     if (key === 'autoUpdate') {
       queueMicrotask(() => applyUpdateMeta(row(), { lastError: why || '', lastCheckedAt: values.autoUpdateCheckedAt || '' }));
     } else if (why) {
       queueMicrotask(() => row()?.showError(why));
     }
-    if (shown === null) return;
-    let current = shown;
     const change = async (value, set) => {
       try {
         values = await mac('preference', { key, value });
-        const [now, said] = states[values[key]] || [values[key]];
-        set(current = now ?? value);
+        set(current = values[key] ?? value);
         if (key === 'autoUpdate') {
-          applyUpdateMeta(row(), { lastError: said || values.autoUpdateError || '', lastCheckedAt: values.autoUpdateCheckedAt || '' });
+          applyUpdateMeta(row(), { lastError: values.autoUpdateError || '', lastCheckedAt: values.autoUpdateCheckedAt || '' });
         } else {
-          row()?.showError(said || values[`${key}Error`] || '');
+          row()?.showError(values[`${key}Error`] || '');
         }
       } catch (error) { set(current); row()?.showError(error.message); }
     };
@@ -5009,7 +4944,7 @@ function nativeChoice(read, key, options, states = {}, saysFailure = false, swit
       }
     });
     if (switchLabel) {
-      host.replaceChildren(toggle(shown === 'on', switchLabel, async (checked, node) => {
+      host.replaceChildren(toggle(current === 'on', switchLabel, async (checked, node) => {
         node.disabled = true;
         await change(checked ? 'on' : 'off', value => { node.checked = value === 'on'; });
         node.disabled = false;
@@ -5017,7 +4952,7 @@ function nativeChoice(read, key, options, states = {}, saysFailure = false, swit
       focusIfMarked();
       return;
     }
-    host.replaceChildren(select(options, shown, async (value, node) => {
+    host.replaceChildren(select(options, current, async (value, node) => {
       node.disabled = true;
       await change(value, now => { node.value = now; });
       node.disabled = false;
@@ -5055,9 +4990,7 @@ function hostRow(status) {
   // Where logind ends the login session's processes at logout and Poly's work runs there, lingering is no help: only an
   // administrator's change to logind's settings is (`server/remote-linger.ts` `checkLinger`, `reason`).
   const sessionKilled = lingerOff && status.linger?.reason === 'kill-user-processes';
-  const lingerUser = status.linger?.user
-    ? (/^[A-Za-z0-9_.-]+$/.test(status.linger.user) ? status.linger.user : `'${status.linger.user.replace(/'/g, `'\\''`)}'`)
-    : '$USER';
+  const lingerUser = status.linger?.user ? shellQuote(status.linger.user) : '$USER';
   const lingerCmd = lingerOff && !sessionKilled ? `sudo loginctl enable-linger -- ${lingerUser}` : null;
   return {
     id: `connection:${status.id}`, label: status.name,
@@ -5136,16 +5069,17 @@ function sitrepRows() {
 }
 
 // ---- Computer & Browser Use (TCC permissions & per-machine CUA presets) ------------------------------------------------
+// Named before the engine's own list is read (`cua.ts`, which gives everything but the search words), so ⌘K finds them.
 const CUA_DEFAULTS = [
-  { id: 'poly-cua', name: 'Poly Native macOS CUA', kind: 'mcp', platforms: ['darwin'], description: 'Desktop apps in the background, through Poly’s helper PolyCUA; Esc stops it', keywords: 'cua computer use macos desktop poly-cua native swift background accessibility screen recording' },
-  { id: 'noca', name: 'NOCA (VM & Multi-OS CUA)', kind: 'cli', skillAgents: true, description: 'NVIDIA Open Computer Agent CLI for isolated VMs and multi-OS desktop, browser, and terminal workflows', installCommand: 'curl -fsSL https://github.com/NVIDIA/NOCA/releases/latest/download/install.sh | sh', keywords: 'cua computer use noca nvidia vm linux windows macos desktop browser terminal sandbox cli skill' },
-  { id: 'noca-controllers', name: 'NOCA Controllers MCP', kind: 'mcp', description: 'Cross-OS desktop, browser, and terminal CUA over standalone NOCA HTTPS controllers (ports 8000–8002, no Docker required)', keywords: 'cua computer use noca controllers mcp linux windows macos remote desktop browser terminal https' },
-  { id: 'lightpanda', name: 'Lightpanda MCP', kind: 'mcp', description: 'Fast Zig headless browser over stdio MCP (lightpanda mcp), low RAM with no Chrome overhead', installCommand: 'brew install lightpanda-io/browser/lightpanda', keywords: 'cua browser lightpanda zig headless mcp computer use' },
-  { id: 'agent-browser', name: 'agent-browser', kind: 'cli', description: 'Fast Chromium automation over Unix socket', installCommand: 'npm install -g agent-browser', keywords: 'cua browser agent-browser vercel chromium cli computer use' },
-  { id: 'chrome-devtools', name: 'Chrome DevTools (Live Chrome)', kind: 'mcp', description: 'Live authenticated Chrome via --autoConnect', keywords: 'cua browser chrome devtools mcp autoconnect live computer use' },
-  { id: 'playwright-cli', name: 'Playwright CLI', kind: 'cli', description: 'Cross-browser Chromium, WebKit and Firefox', installCommand: 'npm install -g @playwright/cli', keywords: 'cua browser playwright cli webkit firefox computer use' },
-  { id: 'playwright-mcp', name: 'Playwright MCP (Headless)', kind: 'mcp', description: 'Headless Chrome for each chat, its own clean profile', keywords: 'cua browser playwright mcp headless isolated chrome computer use' },
-  { id: 'peekaboo', name: 'Peekaboo MCP', kind: 'mcp', platforms: ['darwin'], description: 'macOS desktop capture and background input', keywords: 'cua computer use macos desktop peekaboo mcp' },
+  { id: 'poly-cua', name: 'Poly Native macOS CUA', platforms: ['darwin'], keywords: 'cua computer use macos desktop poly-cua native swift background accessibility screen recording' },
+  { id: 'noca', name: 'NOCA (VM & Multi-OS CUA)', keywords: 'cua computer use noca nvidia vm linux windows macos desktop browser terminal sandbox cli skill' },
+  { id: 'noca-controllers', name: 'NOCA Controllers MCP', keywords: 'cua computer use noca controllers mcp linux windows macos remote desktop browser terminal https' },
+  { id: 'lightpanda', name: 'Lightpanda MCP', keywords: 'cua browser lightpanda zig headless mcp computer use' },
+  { id: 'agent-browser', name: 'agent-browser', keywords: 'cua browser agent-browser vercel chromium cli computer use' },
+  { id: 'chrome-devtools', name: 'Chrome DevTools (Live Chrome)', keywords: 'cua browser chrome devtools mcp autoconnect live computer use' },
+  { id: 'playwright-cli', name: 'Playwright CLI', keywords: 'cua browser playwright cli webkit firefox computer use' },
+  { id: 'playwright-mcp', name: 'Playwright MCP (Headless)', keywords: 'cua browser playwright mcp headless isolated chrome computer use' },
+  { id: 'peekaboo', name: 'Peekaboo MCP', platforms: ['darwin'], keywords: 'cua computer use macos desktop peekaboo mcp' },
 ];
 let cuaState = null;
 let cuaLiveStatus = null;
@@ -5234,18 +5168,6 @@ async function openMacPermission(kind) {
     rowOf('cua-permissions')?.showError(error.message || String(error));
   }
 }
-function presetAgentState(preset, agentId) {
-  const map = preset?.agents ?? preset?.harnesses;
-  if (map && Object.hasOwn(map, agentId)) {
-    const entry = map[agentId];
-    if (entry === null) return null;
-    if (typeof entry === 'boolean') return entry;
-    if (entry && typeof entry === 'object') return Boolean(entry.enabled ?? entry.configured ?? entry.installed);
-  }
-  if (Array.isArray(preset?.enabledAgents)) return preset.enabledAgents.includes(agentId);
-  if (preset?.enabled && typeof preset.enabled === 'object') return Boolean(preset.enabled[agentId]);
-  return false;
-}
 // The legacy Node bridge's banner and its switch to PolyCUA's binary (`cua.ts` `upgrade-poly-cua`): for every CLI on
 // computer use's row (`who` names them), or for one CLI (`agent`) on its Message other chats row (Settings › Agents),
 // where the switch moves that CLI's servers alone.
@@ -5286,35 +5208,11 @@ const legacyOf = agentId => {
   const own = cuaState?.presets?.find(preset => preset.id === 'poly-cua')?.legacyByAgent?.[agentId];
   return Array.isArray(own) ? own : [];
 };
-function cuaPresetList({ isRemote = false, hostPlatform = null } = {}) {
-  const byId = new Map(CUA_DEFAULTS.map(item => [item.id, item]));
-  const backend = Array.isArray(cuaState?.presets) ? cuaState.presets : [];
-  const raw = backend.length
-    ? (() => {
-        const merged = backend.map(item => {
-          const fallback = byId.get(item.id) || {};
-          const kind = item.kind || item.type || fallback.kind || (['chrome-devtools', 'playwright-mcp', 'peekaboo', 'poly-cua', 'noca-controllers', 'lightpanda'].includes(item.id) ? 'mcp' : 'cli');
-          return {
-            ...fallback, ...item, kind,
-            name: item.name || item.title || fallback.name || item.id,
-            description: item.description || item.summary || fallback.description || '',
-            installCommand: item.installCommand !== undefined ? item.installCommand : (item.install || fallback.installCommand || null),
-            keywords: `${fallback.keywords || ''} cua browser computer use ${item.id || ''} ${item.name || ''}`,
-          };
-        });
-        for (const fallback of CUA_DEFAULTS) {
-          if (!merged.some(item => item.id === fallback.id)) merged.push(fallback);
-        }
-        return merged;
-      })()
-    : CUA_DEFAULTS;
-  return raw.filter(preset => {
+function cuaPresetList({ isRemote, hostPlatform }) {
+  return (cuaState?.presets.map(item => ({ ...CUA_DEFAULTS.find(({ id }) => id === item.id), ...item })) || CUA_DEFAULTS).filter(preset => {
     if (isRemote && preset.id === 'poly-cua') return false;
-    if (Array.isArray(preset.platforms) && preset.platforms.length) {
-      if (hostPlatform) return preset.platforms.includes(hostPlatform);
-      if (isRemote) return false;
-    }
-    return true;
+    if (!preset.platforms) return true;
+    return hostPlatform ? preset.platforms.includes(hostPlatform) : !isRemote;
   });
 }
 function cuaRows() {
@@ -5337,8 +5235,8 @@ function cuaRows() {
     granted ? null : button('Open Settings', () => openMacPermission(kind)));
 
   const permissionsRow = !isRemote && isMac ? {
-    id: 'cua-permissions', title: 'macOS permissions & live viewer',
-    tip: 'Accessibility (listed as PolyCUA) and Screen Recording (listed as Poly), read by Poly’s computer-use helper while computer use is on',
+    id: 'cua-permissions', title: 'Permissions & live viewer',
+    tip: 'Read while computer use is on',
     keywords: 'cua permissions tcc accessibility screen recording macos live viewer computer use',
     controls: () => [
       button('Open Live Viewer', () => { close(); poly.commands.run('cua.viewer'); }),
@@ -5437,9 +5335,8 @@ function cuaRows() {
   const agentPills = (preset, rowId, { disableOff = false } = {}) =>
     el('div', { class: 'cua-pills', role: 'group', 'aria-label': `${preset.name} agents` },
       ...installedHarnesses.map(([agentId, label, full]) => {
-        const state = presetAgentState(preset, agentId);
-        const unavailable = state === null;
-        const enabled = state === true;
+        const unavailable = preset.agents[agentId] === null;
+        const enabled = preset.agents[agentId] === true;
         const blocked = disableOff && !enabled;
         const check = enabled ? icon('check') : null;
         if (check) check.classList.add('cua-pill-check');
@@ -5451,7 +5348,7 @@ function cuaRows() {
           title: unavailable ? unavailableTip
             : blocked ? `Install ${preset.name} first`
             : `${enabled ? 'Disable' : 'Enable'} ${preset.name} for ${full}`,
-          disabled: !cuaState || unavailable || blocked,
+          disabled: unavailable || blocked,
           onclick: async () => {
             rowOf(rowId)?.showError('');
             pill.disabled = true;
@@ -5473,39 +5370,31 @@ function cuaRows() {
 
   const presetRows = cuaPresetList({ isRemote, hostPlatform }).map(preset => {
     const rowId = `cua-preset:${preset.id}`;
-    const isMcp = preset.kind === 'mcp';
-    const hasAgentPills = isMcp || preset.skillAgents === true;
-    const legacyAgents = !isRemote && preset.id === 'poly-cua' && Array.isArray(preset.legacyAgents) ? preset.legacyAgents : [];
+    const hasAgentPills = preset.kind === 'mcp' || preset.skillAgents;
+    const legacyAgents = isRemote ? [] : preset.legacyAgents || [];
     return {
       id: rowId, title: preset.name, tip: preset.description || '',
       // Why computer use's helper could not start, while it could not (`cua-stream.ts` `withStartFailure`).
       hint: preset.helperError || '',
       keywords: preset.keywords,
       controls: () => {
+        if (!cuaState) return el('span', { class: 'setting-hint' }, cuaError ? 'Unavailable' : 'Checking…');
         if (hasAgentPills) {
-          if (!cuaState && (preset.installCommand || preset.skillAgents)) return el('span', { class: 'setting-hint' }, cuaError ? 'Unavailable' : 'Checking…');
-          if (preset.skillAgents && Boolean(cuaState) && preset.ready === false) return installControl(preset);
-          const needsInstall = Boolean(cuaState) && preset.ready === false && Boolean(preset.installCommand);
-          if (needsInstall) {
-            const anyEnabled = installedHarnesses.some(([id]) => presetAgentState(preset, id) === true);
+          if (preset.skillAgents && !preset.ready) return installControl(preset);
+          if (!preset.ready && preset.installCommand) {
+            const anyEnabled = installedHarnesses.some(([id]) => preset.agents[id] === true);
             const install = installControl(preset);
             return anyEnabled ? [install, agentPills(preset, rowId, { disableOff: true })] : install;
           }
           if (!installedHarnesses.length) return el('span', { class: 'setting-hint' }, 'No compatible agent installed');
           return agentPills(preset, rowId);
         }
-        if (!cuaState && (cuaLoading || isHostLoading(host))) return el('span', { class: 'setting-hint' }, 'Checking…');
-        const installed = preset.installed === true
-          || preset.ready === true
-          || (preset.id === 'agent-browser' && prereqs?.agentBrowser === true)
-          || (preset.id === 'playwright-cli' && prereqs?.playwrightCli === true);
-        if (installed) return el('span', { class: 'badge cua-badge-ok' }, icon('check'), 'Installed');
+        if (preset.installed) return el('span', { class: 'badge cua-badge-ok' }, icon('check'), 'Installed');
         return installControl(preset);
       },
       ...(legacyAgents.length ? {
         // Which of Poly's own servers still start Node (`cua.ts` `legacyServers`): one switch moves them all.
-        body: () => legacyBanner(rowId, Array.isArray(preset.legacyServers) && preset.legacyServers.length ? preset.legacyServers : ['poly-cua'],
-          legacyAgents.map(id => names[id] || agentName(id)).join(', ')),
+        body: () => legacyBanner(rowId, preset.legacyServers, legacyAgents.map(agentName).join(', ')),
       } : {}),
     };
   });
@@ -5598,7 +5487,6 @@ const voiceSettings = createVoiceSettings({
   rowOf,
   toggle,
   select,
-  addDisposer: fn => { disposers.get('voice')?.push(fn); },
   isVisible: () => viewingVoice,
 });
 
@@ -5747,17 +5635,6 @@ function filter() {
   }
 }
 function unmark() { for (const node of page?.querySelectorAll('.setting.marked') || []) node.classList.remove('marked'); }
-function resolveTarget(rawName, rawRow) {
-  let requested = typeof rawName === 'string' ? rawName : '';
-  let row = rawRow;
-  if (typeof row === 'string' && Object.hasOwn(ROW_ALIASES, row)) {
-    const aliased = ROW_ALIASES[row];
-    requested = aliased.page;
-    row = aliased.row;
-  }
-  const name = ALIASES[requested] || requested;
-  return { requested, name, row };
-}
 function resetHostForLocalPage(name) {
   if (!settingsHost) return false;
   if (!visiblePages().some(([key]) => key === name) || HOST_PAGES.has(name)) return false;
@@ -5775,7 +5652,9 @@ function resetHostForLocalPage(name) {
 }
 function show(rawName, rawRow = null) {
   const prev = pageName;
-  let { requested, name, row } = resolveTarget(rawName, rawRow);
+  const requested = typeof rawName === 'string' ? rawName : '';
+  let name = ALIASES[requested] || requested;
+  let row = rawRow;
   pendingVoiceRow = null;
   if (['mcp', 'plugins', 'customize', 'prompts'].includes(requested)) {
     extensionsTab = requested;
@@ -5914,7 +5793,7 @@ function open(name = '', row = null, back = undefined) {
     settingsHost = '';
     if (hadHost) resetCuaState();
   }
-  resetHostForLocalPage(resolveTarget(target, row).name);
+  resetHostForLocalPage(ALIASES[target] || target);
   focusBack = back === undefined ? shell.focusBefore() : back;
   shell.closeOverlays?.();
   const shownPages = visiblePages();
@@ -5991,12 +5870,7 @@ function rows() {
   for (const part of keysSections()) {
     for (const spec of part.rows) out.push({ page: 'keys', pageTitle: 'Keyboard Shortcuts', row: spec.id, title: spec.label || spec.title, keywords: spec.keywords || '', shortcut: true });
   }
-  for (const [tabId, tabTitle, kw] of [
-    ['mcp', 'MCP servers', 'mcp servers integrations tools claude codex antigravity'],
-    ['plugins', 'Plugins', 'plugins marketplaces install enable disable claude codex antigravity'],
-    ['customize', 'Customize', 'customize skills commands sub-agents hooks instructions'],
-    ['prompts', 'Prompts', 'prompts skill command templates'],
-  ]) {
+  for (const [tabId, tabTitle, kw] of EXTENSION_TABS) {
     if (!out.some(entry => entry.page === 'extensions' && entry.title === tabTitle)) {
       out.push({ page: tabId, pageTitle: 'Extensions', row: null, title: tabTitle, keywords: kw });
     }
@@ -6030,7 +5904,17 @@ DRAW.general = () => [
 poly.on('media-ready', () => { if (viewingVoice) void voiceSettings.read(); else draw('voice'); });
 poly.on('speech', event => voiceSettings.onEvent(event));
 poly.on('settings', () => { draw('general'); draw('agents'); draw('git'); if (!capturing) draw('appearance'); });
-poly.on('agents', () => { if (page && pageName === 'agents') readModels(); draw('agents'); if (page && pageName === 'general') draw('general'); });
+// The agents read again (each SSE `ready`, a machine connecting) and the same as before: nothing drawn from them changed,
+// so the pages are not drawn again; drawn again, the page would take a press under way with it (WebKit drops its click).
+let agentsSeen = '';
+poly.on('agents', () => {
+  if (page && pageName === 'agents') readModels();
+  const words = JSON.stringify([poly.state.agents, poly.state.remoteAgents]);
+  if (words === agentsSeen) return;
+  agentsSeen = words;
+  draw('agents');
+  if (page && pageName === 'general') draw('general');
+});
 // The engine's word that an agent's providers or models changed on a machine (its own sign-in or configuration files, a
 // refresh): its providers list read again where Settings has read it.
 poly.on('agent-lists', event => {
@@ -6048,11 +5932,8 @@ poly.on('usage', event => {
   node.textContent = poly.usage.runsOn(event.agent, settingsHost || null) || '';
 });
 poly.on('cua', event => {
-  const status = event?.status || event;
-  if (status && typeof status === 'object') {
-    cuaLiveStatus = { ...status };
-    if (page && pageName === 'general') draw('general');
-  }
+  cuaLiveStatus = event.status;
+  if (page && pageName === 'general') draw('general');
 });
 poly.on('keys', () => { if (!capturing) draw('keys'); });
 poly.on('notification-outcome', () => draw('appearance'));

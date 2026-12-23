@@ -160,7 +160,7 @@ export function createBrief(view) {
   let pinsKit = null;
   let pinsKitLoad = null;
   function pinsPart(chatId) {
-    const pins = Array.isArray(view.chat()?.briefPins) ? view.chat().briefPins : Array.isArray(preview?.pins) ? preview.pins : [];
+    const pins = view.chat()?.briefPins || [];
     if (!pins.length) return null;
     if (!pinsKit) {
       pinsKitLoad ||= import('./final-compose/pins.js').then(module => { pinsKit = module; draw(); }, error => { pinsKitLoad = null; view.fail(error); });
@@ -178,7 +178,7 @@ export function createBrief(view) {
     for (const pin of pins) {
       const row = make('li', `brief-pin-item${pin.fits === false ? ' is-out' : ''}`);
       // A side chat's pin of its main chat's names a record of that log, not this one: no jump from here.
-      const reach = !pin.parent && typeof view.revealMessage === 'function';
+      const reach = !pin.parent;
       const jump = reach ? button('brief-pin-body', '', () => view.revealMessage(chatId, pin.recordSeq, pin.quote.slice(0, 60))) : make('div', 'brief-pin-body');
       jump.title = reach ? `${PIN.jump}\n\n${pin.quote}` : pin.quote;
       const badge = make('span', 'brief-pin-badge', pinFrom(view, pin));
@@ -227,17 +227,11 @@ export function createBrief(view) {
     requestAnimationFrame(fit);
     return part;
   }
-  // "Next message to Claude", showing the agent's logo mark (`marks.js` `agentMark`) before its name.
-  let marks = null;
+  // "Next message to Claude", showing the agent's logo mark before its name.
   function heading(words, agent) {
     const node = make('h3', 'brief-heading');
-    const mark = make('span', `agent-mark agent-${String(agent || '').replace(/[^\w-]/g, '')} wb-mark`);
     // Keep a space on each side of the logo so it reads cleanly inline (e.g. "to <logo> Claude").
-    node.append(`${words} `, mark, ` ${view.agentName(agent)}`);
-    (marks ||= import('./marks.js').catch(() => null)).then(module => {
-      const drawn = module?.agentMark?.(agent);
-      if (drawn && mark.parentNode) mark.replaceWith(drawn);
-    });
+    node.append(`${words} `, view.mark(agent), ` ${view.agentName(agent)}`);
     return node;
   }
   const sentenceOf = (next, agent) => `${view.agentName(agent)} ${next?.session === 'resume' ? 'resumes its own session' : 'starts a new session'}${NOTE[next?.brief] || '.'}`;

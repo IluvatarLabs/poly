@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PolyError, type Worktree, type WorktreeRecovery, type WorktreeStart } from './contract.ts';
-import { filterOverrides, gitIn, ownGh, ownGit, refusal, type GitResult } from './git.ts';
+import { filterOverrides, gitIn, ISOLATED, ownGh, ownGit, refusal, SAFE_MAGIC, UNMERGED, type GitResult } from './git.ts';
 import { moveToTrash } from '../server/explorer.ts';
 
 const out = (result: { stdout: Buffer }) => result.stdout.toString('utf8').trim();
@@ -52,9 +52,9 @@ export async function worktreeStartOf(folder: string): Promise<WorktreeStart> {
  * Creates the chat's worktree at `<root>/<chat id>/<the repository's folder name>`, so the checkout keeps the
  * repository's name, then copies in the ignored files named by `.worktreeinclude` (`copyIgnored`). `path` is the
  * project's folder inside it, since a project can be a folder within its repository; `branch` is the branch the project
- * was on, which the worktree starts from, and empty when it was on none. `refused` is always empty (every file Git
- * lists is copied) and kept for `notCopied`. Where Git or the copy refuses, what was made is removed and the error
- * thrown. `root` is Settings' "Worktree root" where the user set one, else `<data folder>/worktrees`.
+ * was on, which the worktree starts from, and empty when it was on none. Where Git or the copy refuses, what was made
+ * is removed and the error thrown. `root` is Settings' "Worktree root" where the user set one, else
+ * `<data folder>/worktrees`.
  *
  * `start.branch`: a local branch of the repository (`/api/git/branches` lists them); the worktree starts at that
  * branch's commit, still detached, and `branch` names it. `start.carry`: starts at the folder's HEAD and carries the
@@ -62,7 +62,7 @@ export async function worktreeStartOf(folder: string): Promise<WorktreeStart> {
  * untracked files copied into it; the source folder itself is only read. Refused before anything is created if `carry`
  * names a branch other than the one currently checked out.
  */
-export async function createWorktree(projectPath: string, chatId: string, root: string, start: { branch?: string; carry?: boolean; fetch?: boolean } = {}): Promise<{ worktree: Worktree; refused: string[]; fetchWarning?: string }> {
+export async function createWorktree(projectPath: string, chatId: string, root: string, start: { branch?: string; carry?: boolean; fetch?: boolean } = {}): Promise<{ worktree: Worktree; fetchWarning?: string }> {
   if (!/^[\w-]{1,100}$/.test(chatId)) throw new PolyError('invalid', 'That is not a chat’s id.');
   const { branch: chosen, carry } = start ?? {};
   if (chosen !== undefined && (typeof chosen !== 'string' || !chosen.trim() || chosen.length > 255)) throw new PolyError('invalid', 'Name the branch the worktree starts from.');
@@ -94,9 +94,8 @@ export async function createWorktree(projectPath: string, chatId: string, root: 
     try { fs.rmdirSync(container); } catch { /* Git left something there; it says what. */ }
     throw refusal(made);
   }
-  let refused: string[];
   try {
-    refused = await copyIgnored(top, checkout);
+    await copyIgnored(top, checkout);
     if (changes) await carryChanges(top, checkout, changes);
   } catch (error) {
     // Nothing of the user's is in it yet, only copies: remove the checkout along with what was copied and its container.
@@ -106,7 +105,7 @@ export async function createWorktree(projectPath: string, chatId: string, root: 
   }
   const folder = path.join(checkout, prefix);
   fs.mkdirSync(folder, { recursive: true });
-  return { worktree: { path: fs.realpathSync.native(folder), branch: from }, refused, ...(fetchWarning ? { fetchWarning } : {}) };
+  return { worktree: { path: fs.realpathSync.native(folder), branch: from }, ...(fetchWarning ? { fetchWarning } : {}) };
 }
 
 /**
@@ -117,7 +116,7 @@ export async function createWorktree(projectPath: string, chatId: string, root: 
  */
 export async function createPrWorktree(
   projectPath: string, chatId: string, root: string, pr: { number: number; url: string },
-): Promise<{ worktree: Worktree; refused: string[] }> {
+): Promise<{ worktree: Worktree }> {
   if (!/^[\w-]{1,100}$/.test(chatId)) throw new PolyError('invalid', 'That is not a chat’s id.');
   if (!Number.isSafeInteger(pr.number) || pr.number <= 0) throw new PolyError('invalid', 'Enter a valid pull request number.');
   const { top, head } = await startOf(projectPath);
@@ -144,7 +143,6 @@ export async function createPrWorktree(
     const headRef = await gitIn(checkout)(['symbolic-ref', '--quiet', '--short', 'HEAD']);
     return headRef.status === 0 ? out(headRef) : null;
   };
-  let refused: string[];
   try {
     let checked = await ownGh(checkout, ['pr', 'checkout', pr.url || String(pr.number), '--branch', branchName], { timeout: LONG });
     // If `pr/<number>` was created concurrently before checkout, retry on a unique per-chat branch instead of clobbering it.
@@ -153,7 +151,7 @@ export async function createPrWorktree(
       checked = await ownGh(checkout, ['pr', 'checkout', pr.url || String(pr.number), '--branch', branchName], { timeout: LONG });
     }
     if (checked.status !== 0) throw refusal(checked);
-    refused = await copyIgnored(top, checkout);
+    await copyIgnored(top, checkout);
   } catch (error) {
     const ownsBranch = (await currentBranch()) === branchName;
     await ownGit(projectPath, ['worktree', 'remove', '--force', checkout], LONG);
@@ -166,7 +164,7 @@ export async function createPrWorktree(
   }
   const folder = path.join(checkout, prefix);
   fs.mkdirSync(folder, { recursive: true });
-  return { worktree: { path: fs.realpathSync.native(folder), branch: branchName }, refused };
+  return { worktree: { path: fs.realpathSync.native(folder), branch: branchName } };
 }
 
 /**
@@ -176,7 +174,7 @@ export async function createPrWorktree(
  * output cap. Symbolic links are skipped, existing checkout files are not overwritten, and symlinked directories in the
  * worktree are not traversed. Every matching file Git lists is copied, including `.env` and keys. Any failure throws.
  */
-async function copyIgnored(top: string, root: string): Promise<string[]> {
+async function copyIgnored(top: string, root: string): Promise<void> {
   const list = async (args: string[]) => {
     const result = await ownGit(top, ['ls-files', '--others', '--ignored', ...args], LONG, { literal: false, whole: true });
     if (result.status !== 0) throw refusal(result);
@@ -191,7 +189,6 @@ async function copyIgnored(top: string, root: string): Promise<string[]> {
   }
   // Ignored symlinks are skipped here; untracked symlinks when carrying local edits are handled by copyFiles.
   copyFiles(top, root, [...files].sort().filter(file => !fs.lstatSync(path.join(top, file)).isSymbolicLink()));
-  return [];
 }
 
 /** On macOS, use APFS copy-on-write clones when supported (automatically falls back to a regular copy otherwise). */
@@ -288,12 +285,6 @@ async function carryChanges(top: string, root: string, { patch, untracked }: { p
   copyFiles(top, root, untracked);
 }
 
-/** Formats a notice for any files skipped during `.worktreeinclude` copy (currently empty, since all listed files are copied). */
-export function notCopied(refused: string[]): string {
-  const more = refused.length - 5;
-  return `Not copied from .worktreeinclude, since Poly does not read files of these names: ${refused.slice(0, 5).join(', ')}${more > 0 ? ` and ${more} more` : ''}`;
-}
-
 /**
  * Checks whether a nested Git repository exists anywhere inside the worktree — a submodule checkout, a repository
  * initialized inside a tracked folder, or one inside a gitignored folder — detected by any `.git` entry (directory or
@@ -317,25 +308,40 @@ async function nestedRepository(top: string): Promise<boolean | null> {
   return false;
 }
 
+/** A folder's real path; its name, resolved, where it is gone. */
+const realOf = (folder: string): string => { try { return fs.realpathSync.native(folder); } catch { return path.resolve(folder); } };
+
+/** A repository's working trees as `git worktree list --porcelain -z` gives them, the main one first. */
+function treesIn(list: GitResult) {
+  return list.stdout.toString('utf8').split('\0\0').filter(Boolean).map((record, at) => {
+    const fields = record.split('\0');
+    const has = (name: string) => fields.some(field => field === name || field.startsWith(`${name} `));
+    const value = (name: string) => fields.find(field => field.startsWith(`${name} `))?.slice(name.length + 1) || null;
+    return {
+      top: value('worktree')!, head: value('HEAD'), branch: value('branch')?.replace(/^refs\/heads\//, '') ?? null, primary: at === 0,
+      bare: has('bare'), prunable: has('prunable'), locked: has('locked'), lockReason: value('locked'),
+    };
+  });
+}
+
 /**
- * Tells Git to forget only the worktrees registered in `container` whose folder is gone, via `git worktree remove` on
+ * Tells Git to forget only the worktrees `chosen` names and whose folder is gone, via `git worktree remove` on
  * each (which deletes nothing when the directory is already absent). Never runs `git worktree prune`, which would
  * prune unrelated worktrees of the repository whose paths happen to be unmounted, losing their staging and detached
  * commits. Locked worktrees remain registered. Returns Git's error message on failure, or null on success.
  */
-async function forget(container: string, run: (args: string[]) => Promise<GitResult>): Promise<string | null> {
+async function forget(chosen: (top: string) => boolean, run: (args: string[]) => Promise<GitResult>): Promise<string | null> {
   const list = await run(['worktree', 'list', '--porcelain', '-z']);
   if (list.status !== 0) return refusal(list).message;
-  let real = container;
-  try { real = fs.realpathSync.native(container); } catch { /* Gone: its name as it was given. */ }
-  for (const field of listed(list)) {
-    const top = field.startsWith('worktree ') ? field.slice('worktree '.length) : null;
-    if (!top || (path.dirname(top) !== real && path.dirname(top) !== container) || fs.existsSync(top)) continue;
+  for (const { top } of treesIn(list)) {
+    if (!chosen(top) || fs.existsSync(top)) continue;
     const gone = await run(['worktree', 'remove', top]);
     if (gone.status !== 0) return refusal(gone).message;
   }
   return null;
 }
+/** The worktrees Poly made in `container` (`forget`). */
+const madeIn = (container: string) => (top: string): boolean => [container, realOf(container)].includes(path.dirname(top));
 
 // The snapshot's subject, and how Restore tells one that keeps the staging (parents HEAD, the index and the untracked
 // files, as `git stash` records a stash) from one made before it (one parent: HEAD).
@@ -355,11 +361,7 @@ export async function removeCheckout(top: string, container: string, id: string,
   const aside = path.join(container, '.removing');
   if (fs.existsSync(aside)) return CLEANUP;
   // Refuse removal of a Git-locked worktree before snapshotting or moving it to the Trash.
-  const realTop = (() => { try { return fs.realpathSync.native(top); } catch { return path.resolve(top); } })();
-  const listedTrees = await workingTrees(top).catch(() => null);
-  const lockedTree = listedTrees?.find(tree => {
-    try { return fs.realpathSync.native(tree.top) === realTop; } catch { return path.resolve(tree.top) === realTop; }
-  });
+  const lockedTree = (await workingTrees(top).catch(() => null))?.find(tree => realOf(tree.top) === realOf(top));
   if (lockedTree?.locked) {
     return lockedTree.lockReason
       ? `This worktree is locked (${lockedTree.lockReason}). Unlock it in Git before removing it.`
@@ -421,7 +423,7 @@ export async function removeCheckout(top: string, container: string, id: string,
   // `GIT_DIR` set to the shared repository). If the Trash rejects it, nothing is removed and the worktree stays.
   const trashed = await moveToTrash(top);
   if (!trashed.trashed) return trashed.reason ?? 'It couldn’t be moved to the Trash.';
-  const kept = await forget(container, args => ownGit(container, args, LONG, { env: { GIT_DIR: common } }));
+  const kept = await forget(madeIn(container), args => ownGit(container, args, LONG, { env: { GIT_DIR: common } }));
   if (kept !== null) console.error(`Poly moved the worktree of ${id} to the Trash; Git still lists it: ${kept}`);
   try { fs.rmdirSync(container); } catch { /* Not empty. */ }
   return null;
@@ -444,7 +446,7 @@ export async function finishRemoval(container: string, projectPath: string | nul
     fs.renameSync(named, aside);
     throw new Error(`it couldn't be moved to the Trash, and stays at ${aside}. ${trashed.reason ?? ''}`.trim());
   }
-  if (projectPath && isDirectory(projectPath)) await forget(container, args => ownGit(projectPath, args, LONG));
+  if (projectPath && isDirectory(projectPath)) await forget(madeIn(container), args => ownGit(projectPath, args, LONG));
   try { fs.rmdirSync(container); } catch { /* Not empty: a worktree restored there since. */ }
 }
 
@@ -463,8 +465,7 @@ function canonicalMissingPath(target: string): string {
     tail.unshift(path.basename(cur));
     cur = parent;
   }
-  try { cur = fs.realpathSync.native(cur); } catch { /* Leave as resolved. */ }
-  return tail.length ? path.join(cur, ...tail) : cur;
+  return path.join(realOf(cur), ...tail);
 }
 
 const sameMissingPath = (a: string, b: string): boolean => path.resolve(a) === path.resolve(b) || canonicalMissingPath(a) === canonicalMissingPath(b);
@@ -476,22 +477,6 @@ const insideMissingPath = (parent: string, child: string): boolean => {
   }
   return false;
 };
-
-/**
- * Tells Git to forget only the single exact missing worktree `targetTop`, never sibling worktrees and never
- * `git worktree prune`.
- */
-async function forgetExact(targetTop: string, run: (args: string[]) => Promise<GitResult>): Promise<string | null> {
-  const list = await run(['worktree', 'list', '--porcelain', '-z']);
-  if (list.status !== 0) return refusal(list).message;
-  for (const field of listed(list)) {
-    const top = field.startsWith('worktree ') ? field.slice('worktree '.length) : null;
-    if (!top || !sameMissingPath(top, targetTop) || fs.existsSync(top)) continue;
-    const gone = await run(['worktree', 'remove', top]);
-    if (gone.status !== 0) return refusal(gone).message;
-  }
-  return null;
-}
 
 /**
  * Read-only inspection of a chat's missing folder to find whether it was a Git worktree (Poly's, Codex's, or another
@@ -522,9 +507,7 @@ export async function inspectRecovery(options: {
     ]);
     if (topRes.status !== 0 || commonRes.status !== 0) continue;
     const repoTop = out(topRes);
-    const commonRaw = path.resolve(folder, out(commonRes));
-    let common = commonRaw;
-    try { common = fs.realpathSync.native(commonRaw); } catch { /* Keep resolved. */ }
+    const common = realOf(path.resolve(folder, out(commonRes)));
     if (seenCommon.has(common)) continue;
     seenCommon.add(common);
     repos.push({ top: repoTop, common });
@@ -745,7 +728,7 @@ export async function restoreRecoveredWorktree(recovery: WorktreeRecovery, folde
     createdDirs.push(cur);
   }
   fs.mkdirSync(container, { recursive: true, mode: 0o700 });
-  const forgetError = await forgetExact(top, args => ownGit(repository, args, LONG));
+  const forgetError = await forget(one => sameMissingPath(one, top), args => ownGit(repository, args, LONG));
   if (forgetError) {
     for (const dir of createdDirs) try { fs.rmdirSync(dir); } catch { /* Not empty. */ }
     throw conflict(forgetError);
@@ -753,7 +736,7 @@ export async function restoreRecoveredWorktree(recovery: WorktreeRecovery, folde
   const undo = async () => {
     if (fs.existsSync(top)) {
       fs.rmSync(top, { recursive: true, force: true });
-      await forgetExact(top, args => ownGit(repository, args, LONG));
+      await forget(one => sameMissingPath(one, top), args => ownGit(repository, args, LONG));
     }
     for (const dir of createdDirs) try { fs.rmdirSync(dir); } catch { /* Not empty. */ }
   };
@@ -775,30 +758,13 @@ export async function restoreRecoveredWorktree(recovery: WorktreeRecovery, folde
   if (!isDirectory(folder)) fs.mkdirSync(folder, { recursive: true });
 }
 
-/**
- * Where a folder's own `.git` keeps its Git files: the `.git` folder, or the folder a `.git` file names (a linked
- * worktree's, a submodule's); null where the folder holds no `.git` of its own. One small file read, no process.
- */
 export async function reviewWorktreeInfo(folder: string): Promise<{ repository: string; branch: string | null; locked: boolean }> {
   const run = gitIn(folder);
   const listed = await run(['worktree', 'list', '--porcelain', '-z']);
   if (listed.status !== 0) throw refusal(listed);
-  const fields = listed.stdout.toString('utf8').split('\0');
-  let repository: string | null = null;
-  let locked = false;
-  const realFolder = (() => { try { return fs.realpathSync.native(folder); } catch { return path.resolve(folder); } })();
-  let currentMatches = false;
-  for (const field of fields) {
-    if (!field) { currentMatches = false; continue; }
-    if (field.startsWith('worktree ')) {
-      const top = field.slice('worktree '.length);
-      if (repository === null) repository = top;
-      const realTop = (() => { try { return fs.realpathSync.native(top); } catch { return path.resolve(top); } })();
-      currentMatches = realTop === realFolder;
-    } else if (currentMatches && (field === 'locked' || field.startsWith('locked '))) {
-      locked = true;
-    }
-  }
+  const trees = treesIn(listed);
+  const repository = trees[0]?.top;
+  const locked = trees.some(tree => tree.locked && realOf(tree.top) === realOf(folder));
   if (!repository) throw conflict('Git did not identify the repository for this worktree.');
   const branch = await run(['symbolic-ref', '--quiet', '--short', 'HEAD']);
   if (branch.status !== 0 && branch.status !== 1) throw refusal(branch);
@@ -830,14 +796,7 @@ const REVIEW_SNAP_MAX_BYTES = 1024 * 1024;
 const REVIEW_SNAP_MAX_UNTRACKED = 500;
 const REVIEW_GIT_TIMEOUT = 10_000;
 const REVIEW_GIT_CONCURRENCY = 4;
-const UNMERGED_CODES = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
 const REFLOG_WORK = /^(?:commit(?:\s*\([^)]*\))?|merge\b|cherry-pick\b|revert\b|rebase\s*\(finish\))/i;
-const READONLY_ARGS = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'];
-const READONLY_ENV: Record<string, string> = {
-  GIT_OPTIONAL_LOCKS: '0',
-  GIT_CONFIG_NOSYSTEM: '1',
-  GIT_CONFIG_GLOBAL: '/dev/null',
-};
 
 type AnalysisGit = (
   folder: string,
@@ -849,11 +808,11 @@ type AnalysisGit = (
  * Lightweight read-only Git runner with bounded concurrency for bulk worktree analysis so Settings › Worktrees
  * never starves `gitIn(repository)`'s serial interactive read queue used by the Changes/Git panel.
  */
-function createAnalysisGit(concurrency = REVIEW_GIT_CONCURRENCY): AnalysisGit {
+function createAnalysisGit(): AnalysisGit {
   let active = 0;
   const queue: (() => void)[] = [];
   const acquire = () => new Promise<void>(resolve => {
-    if (active < concurrency) { active += 1; resolve(); }
+    if (active < REVIEW_GIT_CONCURRENCY) { active += 1; resolve(); }
     else queue.push(() => { active += 1; resolve(); });
   });
   const release = () => {
@@ -864,8 +823,8 @@ function createAnalysisGit(concurrency = REVIEW_GIT_CONCURRENCY): AnalysisGit {
   return async (folder, args, { env = {}, input, whole = false, extra = [] } = {}) => {
     await acquire();
     try {
-      return await ownGit(folder, [...READONLY_ARGS, ...extra, ...args], REVIEW_GIT_TIMEOUT, {
-        env: { ...READONLY_ENV, ...env },
+      return await ownGit(folder, [...SAFE_MAGIC, ...extra, ...args], REVIEW_GIT_TIMEOUT, {
+        env: { ...ISOLATED, ...env },
         whole,
         input,
       });
@@ -875,16 +834,13 @@ function createAnalysisGit(concurrency = REVIEW_GIT_CONCURRENCY): AnalysisGit {
   };
 }
 
-const defaultAnalysisGit: AnalysisGit = createAnalysisGit();
-
 interface ScratchObjectStore {
-  dir: string;
-  objects: string;
   env: Record<string, string>;
   cleanup: () => void;
 }
 
-function formatAlternateObjectDirs(commonObjects: string, existing = process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES): string {
+function formatAlternateObjectDirs(commonObjects: string): string {
+  const existing = process.env.GIT_ALTERNATE_OBJECT_DIRECTORIES;
   const quoted = commonObjects.includes(path.delimiter) || commonObjects.includes('"')
     ? `"${commonObjects.replace(/(["\\])/g, '\\$1')}"`
     : commonObjects;
@@ -901,8 +857,7 @@ async function openScratchObjectStore(repository: string, runGit: AnalysisGit): 
   if (commonRes.status !== 0) return null;
   const raw = out(commonRes);
   if (!raw) return null;
-  let commonDir = path.resolve(repository, raw);
-  try { commonDir = fs.realpathSync.native(commonDir); } catch { /* Keep resolved. */ }
+  const commonDir = realOf(path.resolve(repository, raw));
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poly-wt-obj-'));
   const objects = path.join(dir, 'objects');
   fs.mkdirSync(objects, { recursive: true });
@@ -911,8 +866,6 @@ async function openScratchObjectStore(repository: string, runGit: AnalysisGit): 
     GIT_ALTERNATE_OBJECT_DIRECTORIES: formatAlternateObjectDirs(path.join(commonDir, 'objects')),
   };
   return {
-    dir,
-    objects,
     env,
     cleanup: () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Best effort. */ } },
   };
@@ -924,7 +877,7 @@ async function openScratchObjectStore(repository: string, runGit: AnalysisGit): 
  * and preferring whichever is ahead). Returns `null` when no default/base ref exists — never falls back to an
  * arbitrary feature branch checked out at primary `HEAD`.
  */
-async function resolveBaseCommit(repository: string, runGit: AnalysisGit = defaultAnalysisGit): Promise<string | null> {
+async function resolveBaseCommit(repository: string, runGit: AnalysisGit): Promise<string | null> {
   const verify = async (ref: string): Promise<string | null> => {
     const res = await runGit(repository, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
     return res.status === 0 ? out(res) || null : null;
@@ -958,7 +911,7 @@ async function resolveBaseCommit(repository: string, runGit: AnalysisGit = defau
     const sha = await tryBranch(name);
     if (sha) return sha;
   }
-  const initBranch = await ownGit(repository, [...READONLY_ARGS, 'config', '--get', 'init.defaultBranch'], REVIEW_GIT_TIMEOUT, {
+  const initBranch = await ownGit(repository, [...SAFE_MAGIC, 'config', '--get', 'init.defaultBranch'], REVIEW_GIT_TIMEOUT, {
     env: { GIT_OPTIONAL_LOCKS: '0' },
   });
   if (initBranch.status === 0) {
@@ -981,7 +934,7 @@ async function isFirstParentAncestor(
   repository: string,
   head: string,
   base: string,
-  runGit: AnalysisGit = defaultAnalysisGit,
+  runGit: AnalysisGit,
 ): Promise<boolean> {
   if (head === base) return true;
   const parent = await runGit(repository, ['rev-parse', '--verify', '--quiet', `${head}^1`]);
@@ -1005,19 +958,18 @@ async function isFirstParentAncestor(
  * or if the worktree's HEAD reflog records actual work (`commit`/`merge`/`cherry-pick`/`revert`/`rebase (finish)`) on
  * a commit differing from the worktree's initial checkout commit that is an ancestor of `head`.
  */
-export async function isMergedIntoBase(
+async function isMergedIntoBase(
   repository: string,
   head: string | null,
   base: string | null,
-  worktreeFolder?: string,
-  options?: { runGit?: AnalysisGit; objectStore?: ScratchObjectStore | null },
+  worktreeFolder: string,
+  runGit: AnalysisGit,
+  store: ScratchObjectStore | null,
 ): Promise<boolean> {
   if (!head || !base) return false;
-  const runGit = options?.runGit ?? defaultAnalysisGit;
   const ancestor = await runGit(repository, ['merge-base', '--is-ancestor', head, base]);
   if (ancestor.status === 0) {
     if (head !== base && !(await isFirstParentAncestor(repository, head, base, runGit))) return true;
-    if (!worktreeFolder) return false;
     const reflog = await runGit(worktreeFolder, ['log', '-g', '--format=%H%x09%gs', '--max-count=64', 'HEAD']);
     if (reflog.status !== 0) return false;
     const entries = reflog.stdout.toString('utf8').split('\n').filter(Boolean).map(line => {
@@ -1058,29 +1010,22 @@ export async function isMergedIntoBase(
     const [commit, tree] = line.split(' ', 2);
     return commit && tree ? { commit, tree } : null;
   }).filter((item): item is { commit: string; tree: string } => item !== null);
-  if (!commits.length) return false;
-  const ownedStore = options?.objectStore === undefined ? await openScratchObjectStore(repository, runGit) : null;
-  const store = options?.objectStore !== undefined ? options.objectStore : ownedStore;
-  if (!store) return false;
-  try {
-    const [latest, ...older] = commits;
-    const firstMerge = await runGit(repository, ['merge-tree', '--write-tree', '--no-messages', latest.commit, head], { env: store.env });
-    if (firstMerge.status === 0 && out(firstMerge) === latest.tree) return true;
-    if (!older.length) return false;
-    const input = older.map(item => `${item.commit} ${head}\n`).join('');
-    const batch = await runGit(repository, ['merge-tree', '--write-tree', '--no-messages', '--stdin'], { env: store.env, input });
-    if (batch.status !== 0 || batch.overflow) return false;
-    const records = batch.stdout.toString('utf8').split('\0\0');
-    for (let i = 0; i < older.length && i < records.length; i += 1) {
-      const record = records[i];
-      if (!record) continue;
-      const [status, tree] = record.split('\0');
-      if (status === '1' && tree === older[i].tree) return true;
-    }
-    return false;
-  } finally {
-    ownedStore?.cleanup();
+  if (!commits.length || !store) return false;
+  const [latest, ...older] = commits;
+  const firstMerge = await runGit(repository, ['merge-tree', '--write-tree', '--no-messages', latest.commit, head], { env: store.env });
+  if (firstMerge.status === 0 && out(firstMerge) === latest.tree) return true;
+  if (!older.length) return false;
+  const input = older.map(item => `${item.commit} ${head}\n`).join('');
+  const batch = await runGit(repository, ['merge-tree', '--write-tree', '--no-messages', '--stdin'], { env: store.env, input });
+  if (batch.status !== 0 || batch.overflow) return false;
+  const records = batch.stdout.toString('utf8').split('\0\0');
+  for (let i = 0; i < older.length && i < records.length; i += 1) {
+    const record = records[i];
+    if (!record) continue;
+    const [status, tree] = record.split('\0');
+    if (status === '1' && tree === older[i].tree) return true;
   }
+  return false;
 }
 
 interface InspectedWorktree {
@@ -1124,7 +1069,7 @@ async function inspectWorktreeChanges(
         if (file) touched.add(file);
         if (orig) touched.add(orig);
         if (code === '??' && file) untracked.push(file);
-        if (UNMERGED_CODES.has(code)) unmerged = true;
+        if (UNMERGED.has(code)) unmerged = true;
       }
     }
   }
@@ -1275,12 +1220,9 @@ export async function analyzeReviewWorktrees(items: ReviewWorktreeAnalysisInput[
   const results = new Map<string, ReviewWorktreeAnalysis>();
   if (!items.length) return results;
   const runGit = createAnalysisGit();
-  const canonicalRepo = (folder: string) => {
-    try { return fs.realpathSync.native(folder); } catch { return path.resolve(folder); }
-  };
   const groups = new Map<string, { repository: string; items: ReviewWorktreeAnalysisInput[] }>();
   for (const item of items) {
-    const key = canonicalRepo(item.repository);
+    const key = realOf(item.repository);
     const group = groups.get(key) ?? { repository: item.repository, items: [] };
     group.items.push(item);
     groups.set(key, group);
@@ -1301,7 +1243,7 @@ export async function analyzeReviewWorktrees(items: ReviewWorktreeAnalysisInput[
       const inspected = await Promise.all(repoItems.map(async (item): Promise<InspectedWorktree> => {
         try {
           const changes = await inspectWorktreeChanges(item.path, base, diffBase, runGit, filterArgs);
-          const merged = await isMergedIntoBase(repository, changes.head, base, item.path, { runGit, objectStore: store }).catch(() => false);
+          const merged = await isMergedIntoBase(repository, changes.head, base, item.path, runGit, store).catch(() => false);
           return { item, ...changes, merged };
         } catch {
           return { item, head: null, uncommitted: undefined, merged: false, touched: new Set(), untracked: [], unmerged: false };
@@ -1326,6 +1268,11 @@ export async function analyzeReviewWorktrees(items: ReviewWorktreeAnalysisInput[
   }));
   return results;
 }
+
+/**
+ * Where a folder's own `.git` keeps its Git files: the `.git` folder, or the folder a `.git` file names (a linked
+ * worktree's, a submodule's); null where the folder holds no `.git` of its own. One small file read, no process.
+ */
 function gitDirOf(folder: string): string | null {
   const dotGit = path.join(folder, '.git');
   try {
@@ -1388,17 +1335,12 @@ export function treeOf(folder: string): TreeOf | null {
 }
 
 /**
- * Finds which folder among `folders` (the projects' folders) holds `folder`: the longest path matching or containing it;
+ * Finds which folder among `folders` (the projects' folders) holds each `folder` asked for: the longest path matching or containing it;
  * if none matches and `folder` is in a linked worktree, resolves the equivalent path in that worktree's main checkout so
  * worktrees created anywhere (Codex, Orca, Claude Code, `git worktree add`, Poly) map to their repository's project.
- * Compares both given and real paths. Returns null if nothing matches.
+ * Compares both given and real paths. Returns null if nothing matches. The projects' folders are resolved once
+ * (`realpathSync` each), as History's listing asks for every session (`ProjectService.holderResolver`).
  */
-export function holderFolder(folder: string, folders: readonly string[]): string | null {
-  return holderFinder(folders)(folder);
-}
-
-/** `holderFolder` for many folders against the same `folders`: those resolved once (`realpathSync` each), then one
- *  answer per folder asked. History's listing asks it for every session (`ProjectService.holderResolver`). */
 export function holderFinder(folders: readonly string[]): (folder: string) => string | null {
   const real = (value: string) => { try { return fs.realpathSync(value); } catch { return path.resolve(value); } };
   const candidates = folders.flatMap(item => { const resolved = path.resolve(item); const actual = real(item); return actual === resolved ? [[item, resolved]] : [[item, resolved], [item, actual]]; });
@@ -1439,13 +1381,12 @@ export function treeName(tree: { top: string; branch: string | null }, made?: st
  * so returned paths stay consistent with the project's configured path.
  */
 export async function workingTrees(folder: string, made: (top: string) => string | null = () => null): Promise<WorkingTree[]> {
-  const listedTrees = await gitIn(folder)(['worktree', 'list', '--porcelain', '-z']);
-  if (listedTrees.status !== 0) throw refusal(listedTrees);
+  const list = await gitIn(folder)(['worktree', 'list', '--porcelain', '-z']);
+  if (list.status !== 0) throw refusal(list);
   // Each folder from `folder` up whose real path is another, nearest first: the forms a top is written back in.
   const forms: [string, string][] = [];
   for (let at = path.resolve(folder); ; at = path.dirname(at)) {
-    let real = at;
-    try { real = fs.realpathSync.native(at); } catch { /* Not there: as named. */ }
+    const real = realOf(at);
     if (real !== at) forms.push([real, at]);
     if (at === path.dirname(at)) break;
   }
@@ -1453,35 +1394,11 @@ export async function workingTrees(folder: string, made: (top: string) => string
     const form = forms.find(([real]) => top === real || top.startsWith(`${real}/`));
     return form ? form[1] + top.slice(form[0].length) : top;
   };
-  const trees: WorkingTree[] = [];
-  let tree: Partial<WorkingTree> & { bare?: boolean } | null = null;
-  // Git lists the main working tree first (git-worktree, "list"); a bare one has no checkout, and is not a tree to show.
-  let first = true;
-  const done = () => {
-    if (tree?.top && !tree.bare) {
-      tree.top = asNamed(tree.top);
-      const named = { top: tree.top, branch: tree.branch ?? null };
-      trees.push({
-        ...named, head: tree.head ?? null, primary: first, prunable: tree.prunable === true,
-        locked: tree.locked === true, lockReason: tree.lockReason ?? null, name: treeName(named, made(tree.top)),
-      });
-    }
-    if (tree) first = false;
-    tree = null;
-  };
-  for (const field of listedTrees.stdout.toString('utf8').split('\0')) {
-    if (!field) { done(); continue; }
-    if (field.startsWith('worktree ')) { done(); tree = { top: field.slice('worktree '.length) }; continue; }
-    if (!tree) continue;
-    if (field.startsWith('HEAD ')) tree.head = field.slice('HEAD '.length);
-    else if (field.startsWith('branch ')) tree.branch = field.slice('branch '.length).replace(/^refs\/heads\//, '');
-    else if (field === 'bare') tree.bare = true;
-    else if (field === 'locked') { tree.locked = true; tree.lockReason = null; }
-    else if (field.startsWith('locked ')) { tree.locked = true; tree.lockReason = field.slice('locked '.length) || null; }
-    else if (field.startsWith('prunable')) tree.prunable = true;
-  }
-  done();
-  return trees;
+  // A bare main one has no checkout, and is not a tree to show.
+  return treesIn(list).filter(tree => !tree.bare).map(({ bare: _, ...tree }) => {
+    const named = { ...tree, top: asNamed(tree.top) };
+    return { ...named, name: treeName(named, made(named.top)) };
+  });
 }
 
 /** Whether `folder` is a linked Git worktree of another folder (its `.git` is a file pointing under `.git/worktrees/`). */
@@ -1554,13 +1471,8 @@ async function protectHandoffFiles(source: string, destination: string | null): 
 
 /** Whether `branch` is checked out in a checkout of the repository other than those of `except` (`git worktree list --porcelain`). */
 async function checkedOutElsewhere(top: string, branch: string, except: string[]): Promise<boolean> {
-  const real = (folder: string) => { try { return fs.realpathSync.native(folder); } catch { return folder; } };
-  const list = out(await gitAt(top)(['worktree', 'list', '--porcelain'], { whole: true }));
-  return list.split(/\n\n+/).some(block => {
-    const lines = block.split('\n');
-    const place = lines.find(line => line.startsWith('worktree '))?.slice('worktree '.length);
-    return place !== undefined && lines.includes(`branch refs/heads/${branch}`) && !except.includes(real(place));
-  });
+  return treesIn(await gitAt(top)(['worktree', 'list', '--porcelain', '-z'], { whole: true }))
+    .some(tree => tree.branch === branch && !except.includes(realOf(tree.top)));
 }
 
 /** Finds the stash entry (`stash@{n}`) holding `commit` via `git stash list`, or null if not found. */
@@ -1718,9 +1630,9 @@ export async function handOffToLocal(projectPath: string, worktreePath: string, 
  * (4) If the reused worktree is at a different commit, `git checkout --detach` to the local folder's commit.
  * (5) Apply the local folder's stashed changes to the worktree (`stashApply`) and drop that stash entry.
  * Any failure rolls back prior steps (restoring the reused worktree or removing a newly created one, then popping the
- * local stash). Returns the worktree, whether it was newly created, any skipped copy list, and any stashed note.
+ * local stash). Returns the worktree, whether it was newly created, and any stashed note.
  */
-export async function handOffToWorktree(projectPath: string, chatId: string, root: string, had: Worktree | null, start: { fetch?: boolean } = {}): Promise<{ worktree: Worktree; made: boolean; refused: string[]; fetchWarning?: string; stashed?: string }> {
+export async function handOffToWorktree(projectPath: string, chatId: string, root: string, had: Worktree | null, start: { fetch?: boolean } = {}): Promise<{ worktree: Worktree; made: boolean; fetchWarning?: string; stashed?: string }> {
   if (!isDirectory(projectPath)) throw new PolyError('unavailable', `The folder ${projectPath} is missing.`);
   const { top, head } = await startOf(projectPath);
   if (top === null) throw new PolyError('invalid', 'This project is not in a Git repository, so a chat cannot have its own worktree.');
@@ -1811,6 +1723,6 @@ export async function handOffToWorktree(projectPath: string, chatId: string, roo
     await stashDrop(local, stash);
   }
   fs.mkdirSync(into.folder, { recursive: true });
-  return { worktree: { path: into.folder, branch }, made: made !== null, refused: made?.refused ?? [], ...(made?.fetchWarning ? { fetchWarning: made.fetchWarning } : {}),
+  return { worktree: { path: into.folder, branch }, made: made !== null, ...(made?.fetchWarning ? { fetchWarning: made.fetchWarning } : {}),
     ...(kept !== null ? { stashed: keptWords(kept) } : {}) };
 }

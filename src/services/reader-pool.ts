@@ -1,6 +1,6 @@
 // Warm multiplexed IPC Reader Worker pool: long-lived `src/importer.ts` children, one for History's index (`INDEX_CALLS`)
-// and one for every other read, each idle-reaped after 90 s with no pending callers, backed by a 30 s read cache, 5 min
-// memory SWR, and optional 24 h disk SWR.
+// and one for every other read, each idle-reaped after 90 s with no pending callers, backed by a 30 s read cache and,
+// where a read asks for it, 24 h on disk, given at once and read again behind it.
 import { fork, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -9,6 +9,7 @@ import { PolyError } from '../contract.ts';
 import type { AcpFacts } from '../acp.ts';
 import { CUA_HELPER_APP } from '../final-machines/cua-mcp.ts';
 import type { Calls, Failure } from '../importer.ts';
+import { writeFileAtomic } from '../log.ts';
 import { killProcessGroup } from '../platform/index.ts';
 
 const IMPORTER = fileURLToPath(new URL('../importer.ts', import.meta.url));
@@ -31,54 +32,21 @@ const INDEX_CALLS: ReadonlySet<string> = new Set(['historyList', 'historyRow', '
  * (`server/stdio.ts`).
  */
 function forkReader(env: NodeJS.ProcessEnv): ChildProcess {
-  const child = fork(IMPORTER, [], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'], detached: process.platform !== 'win32', execArgv: [], env });
+  const child = fork(IMPORTER, [], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'], detached: true, execArgv: [], env });
   child.stderr?.on('data', (chunk: Buffer) => process.stderr.write(chunk));
   return child;
 }
 
-export interface DiskCacheOptions<T = unknown> {
-  file: string;
-  ttlMs: number;
-  agent?: string;
-  validate?: (value: unknown) => value is T;
-  shouldPersist?: (value: unknown) => boolean;
-}
-
-export interface CachedReadOptions<T = unknown> {
-  fresh?: boolean;
-  staleMs?: number;
-  clone?: boolean;
-  disk?: DiskCacheOptions<T>;
-}
+/** A read also kept on disk, for the next start: refused where `valid` says it is no such answer. */
+export interface DiskCache { file: string; ttlMs: number; valid: (value: unknown) => boolean }
 
 const DISK_CACHE_VERSION = 1;
-const FUTURE_SKEW_MS = 60_000;
 
-async function readDiskCache<T>(disk: DiskCacheOptions<T>): Promise<{ at: number; value: T } | null> {
-  let raw: string;
-  try {
-    raw = await fs.promises.readFile(disk.file, 'utf8');
-  } catch {
-    return null;
-  }
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Invalid cache envelope.');
-    const entry = parsed as { version?: unknown; at?: unknown; value?: unknown };
-    if (entry.version !== DISK_CACHE_VERSION || typeof entry.at !== 'number' || !Number.isFinite(entry.at)) {
-      throw new Error('Unsupported cache version.');
-    }
-    const age = Date.now() - entry.at;
-    if (age < -FUTURE_SKEW_MS || age >= disk.ttlMs) {
-      void fs.promises.unlink(disk.file).catch(() => {});
-      return null;
-    }
-    if (disk.validate && !disk.validate(entry.value)) throw new Error('Invalid cached payload.');
-    return { at: entry.at, value: entry.value as T };
-  } catch {
-    void fs.promises.unlink(disk.file).catch(() => {});
-    return null;
-  }
+function readDiskCache(disk: DiskCache): { at: number; value: unknown } | null {
+  let kept: { version?: unknown; at?: unknown; value?: unknown } | null;
+  try { kept = JSON.parse(fs.readFileSync(disk.file, 'utf8')); } catch { return null; }
+  return kept?.version === DISK_CACHE_VERSION && typeof kept.at === 'number' && Date.now() - kept.at < disk.ttlMs && disk.valid(kept.value)
+    ? { at: kept.at, value: kept.value } : null;
 }
 
 /** Reconstructs an engine-level error from a reader child's serialized failure payload. */
@@ -86,7 +54,7 @@ export const raised = ({ message, code, status }: Failure): Error =>
   (code ? new PolyError(code, message) : Object.assign(new Error(message), status === undefined ? {} : { status }));
 
 /** Terminates a detached reader child's process group immediately. */
-export function endGroup(child: ChildProcess): void {
+function endGroup(child: ChildProcess): void {
   if (!child.pid) return;
   killProcessGroup(child.pid, 'SIGKILL');
 }
@@ -94,7 +62,6 @@ export function endGroup(child: ChildProcess): void {
 export class ReaderPool {
   static readonly READER_IDLE_MS = 90_000;
   static readonly READ_CACHE_MS = 30_000;
-  static readonly READ_STALE_MS = 5 * 60_000;
   static readonly DISK_STALE_MS = 24 * 60 * 60_000;
 
   private readonly readers = new Set<ChildProcess>();
@@ -106,12 +73,8 @@ export class ReaderPool {
   };
   private readerSeq = 0;
   private readonly readerPending = new Map<number, { child: ChildProcess; resolve: (value: unknown) => void; reject: (error: Error) => void }>();
-  private readonly readCache = new Map<string, { at: number; wallAt: number; value: unknown }>();
+  private readonly readCache = new Map<string, { at: number; value: unknown }>();
   private readonly readInflight = new Map<string, Promise<unknown>>();
-  private readonly keySeq = new Map<string, number>();
-  private readonly diskWrites = new Map<string, Promise<void>>();
-  private diskWriteSeq = 0;
-  private cacheEpoch = 0;
   private closed = false;
 
   private ensureReader(role: Role): ChildProcess {
@@ -178,7 +141,7 @@ export class ReaderPool {
       if (slot.child !== target || this.busy(target)) return;
       this.retireReader(target);
     }, ReaderPool.READER_IDLE_MS);
-    slot.idle.unref?.();
+    slot.idle.unref();
   }
 
   retireReader(child: ChildProcess): void {
@@ -197,7 +160,7 @@ export class ReaderPool {
     const fallback = setTimeout(() => {
       if (this.readers.has(child)) endGroup(child);
     }, 3_000);
-    fallback.unref?.();
+    fallback.unref();
     child.once('exit', () => clearTimeout(fallback));
   }
 
@@ -205,166 +168,65 @@ export class ReaderPool {
     for (const slot of Object.values(this.roles)) if (slot.child && !this.busy(slot.child)) this.retireReader(slot.child);
   }
 
-  private nextKeySeq(key: string): number {
-    const seq = (this.keySeq.get(key) ?? 0) + 1;
-    this.keySeq.set(key, seq);
-    return seq;
-  }
-
-  private enqueueDiskWrite<T>(disk: DiskCacheOptions<T>, at: number, value: T, isStale: () => boolean): Promise<void> {
-    const previous = this.diskWrites.get(disk.file) ?? Promise.resolve();
-    const task = previous.then(async () => {
-      if (isStale()) return;
-      const tmp = `${disk.file}.${process.pid}.${++this.diskWriteSeq}.tmp`;
-      try {
-        await fs.promises.mkdir(path.dirname(disk.file), { recursive: true });
-        if (isStale()) return;
-        const envelope = disk.agent
-          ? { version: DISK_CACHE_VERSION, agent: disk.agent, at, value }
-          : { version: DISK_CACHE_VERSION, at, value };
-        const handle = await fs.promises.open(tmp, 'w', 0o600);
-        try {
-          await handle.writeFile(JSON.stringify(envelope), 'utf8');
-        } finally {
-          await handle.close();
-        }
-        if (isStale()) {
-          await fs.promises.unlink(tmp).catch(() => {});
-          return;
-        }
-        await fs.promises.rename(tmp, disk.file);
-      } catch {
-        await fs.promises.unlink(tmp).catch(() => {});
-      }
-    });
-    const tracked = task.finally(() => {
-      if (this.diskWrites.get(disk.file) === tracked) this.diskWrites.delete(disk.file);
-    });
-    this.diskWrites.set(disk.file, tracked);
-    return tracked;
-  }
-
-  currentCacheEpoch(): number {
-    return this.cacheEpoch;
-  }
-
-  invalidateReadCache(prefix?: string): void {
-    this.cacheEpoch += 1;
-    if (!prefix) {
-      this.readCache.clear();
-      this.readInflight.clear();
-      return;
-    }
+  invalidateReadCache(prefix = ''): void {
     for (const key of [...this.readCache.keys()]) if (key.startsWith(prefix)) this.readCache.delete(key);
     for (const key of [...this.readInflight.keys()]) if (key.startsWith(prefix)) this.readInflight.delete(key);
   }
 
-  private startCachedLoad<T>(
-    key: string,
-    load: () => Promise<T>,
-    options: { clone: boolean; disk?: DiskCacheOptions<T>; forceNew: boolean },
-  ): Promise<T> {
-    if (!options.forceNew) {
-      const inflight = this.readInflight.get(key);
-      if (inflight) return inflight as Promise<T>;
-    }
-    const epoch = this.cacheEpoch;
-    const seq = this.nextKeySeq(key);
-    const pending = load().then(value => {
-      if (this.readInflight.get(key) === pending) this.readInflight.delete(key);
-      const disk = options.disk;
-      const cacheable = !disk?.shouldPersist || disk.shouldPersist(value);
-      if (!this.closed && cacheable && epoch === this.cacheEpoch && this.keySeq.get(key) === seq) {
-        const at = performance.now();
-        const wallAt = Date.now();
-        this.readCache.set(key, { at, wallAt, value: options.clone ? structuredClone(value) : value });
-        if (disk) {
-          void this.enqueueDiskWrite(disk, wallAt, value, () => this.cacheEpoch !== epoch || this.keySeq.get(key) !== seq);
-        }
-      }
+  /** Starts a read, or joins the one under way unless `anew`. Its answer is kept only while it is still the key's own: a
+   *  read begun after it, an invalidation or a primed value each put it aside. */
+  private load<T>(key: string, load: () => Promise<T>, disk: DiskCache | undefined, anew: boolean): Promise<T> {
+    const inflight = anew ? undefined : this.readInflight.get(key);
+    if (inflight) return inflight as Promise<T>;
+    const current = () => this.readInflight.get(key) === pending;
+    const pending: Promise<T> = load().then(value => {
+      if (current()) this.primeCachedRead(key, value, disk);
       return value;
     }, error => {
-      if (this.readInflight.get(key) === pending) this.readInflight.delete(key);
+      if (current()) this.readInflight.delete(key);
       throw error;
     });
     this.readInflight.set(key, pending);
     return pending;
   }
 
-  async cachedRead<T>(key: string, load: () => Promise<T>, options: CachedReadOptions<T> = {}): Promise<T> {
-    const fresh = options.fresh === true;
-    const staleMs = options.staleMs ?? 0;
-    const clone = options.clone !== false;
-    const disk = options.disk;
-    const deliver = (value: T): T => (clone ? structuredClone(value) : value);
+  /** The key's answer: kept under 30 s ago, or on disk within its time while it is read again; else read now. */
+  async cachedRead<T>(key: string, load: () => Promise<T>, { fresh = false, disk }: { fresh?: boolean; disk?: DiskCache } = {}): Promise<T> {
     if (!fresh) {
-      const hit = this.readCache.get(key);
+      const hit = this.peek(key, disk);
       const age = hit ? performance.now() - hit.at : Infinity;
-      if (hit && age < ReaderPool.READ_CACHE_MS) {
-        return deliver(hit.value as T);
-      }
-      const effectiveStale = disk ? Math.max(staleMs, disk.ttlMs) : staleMs;
-      if (hit && effectiveStale > 0 && age < effectiveStale) {
-        void this.startCachedLoad(key, load, { clone, disk, forceNew: false }).catch(() => {});
-        return deliver(hit.value as T);
-      }
-      if (disk) {
-        const epochBeforeDisk = this.cacheEpoch;
-        const fromDisk = await readDiskCache(disk);
-        if (fromDisk) {
-          const newer = this.readCache.get(key);
-          if (newer && newer.wallAt >= fromDisk.at && performance.now() - newer.at < ReaderPool.READ_CACHE_MS) {
-            return deliver(newer.value as T);
-          }
-          if (!this.closed && this.cacheEpoch === epochBeforeDisk) {
-            const diskAge = Math.max(0, Date.now() - fromDisk.at);
-            this.readCache.set(key, {
-              at: performance.now() - diskAge,
-              wallAt: fromDisk.at,
-              value: clone ? structuredClone(fromDisk.value) : fromDisk.value,
-            });
-            void this.startCachedLoad(key, load, { clone, disk, forceNew: false }).catch(() => {});
-          }
-          return deliver(fromDisk.value);
-        }
+      if (hit && age < ReaderPool.READ_CACHE_MS) return hit.value as T;
+      if (hit && age < (disk?.ttlMs ?? 0)) {
+        void this.load(key, load, disk, false).catch(() => {});
+        return hit.value as T;
       }
     }
-    return deliver(await this.startCachedLoad(key, load, { clone, disk, forceNew: fresh }));
+    return this.load(key, load, disk, fresh);
   }
 
-  async peekCachedRead<T>(key: string, disk?: DiskCacheOptions<T>): Promise<T | null> {
-    const hit = this.readCache.get(key);
-    if (hit) return hit.value as T;
-    if (!disk) return null;
-    const fromDisk = await readDiskCache(disk);
-    return fromDisk ? fromDisk.value : null;
+  private peek(key: string, disk?: DiskCache): { at: number; value: unknown } | undefined {
+    const kept = this.readCache.get(key) ? null : disk && readDiskCache(disk);
+    if (kept) this.readCache.set(key, { at: performance.now() - (Date.now() - kept.at), value: kept.value });
+    return this.readCache.get(key);
+  }
+  peekCachedRead(key: string, disk: DiskCache): unknown {
+    return this.peek(key, disk)?.value;
   }
 
-  primeCachedRead<T>(key: string, value: T, options: { clone?: boolean; disk?: DiskCacheOptions<T> } = {}): Promise<void> {
-    if (this.closed) return Promise.resolve();
-    const disk = options.disk;
-    if (disk?.shouldPersist && !disk.shouldPersist(value)) return Promise.resolve();
-    const epoch = this.cacheEpoch;
-    const seq = this.nextKeySeq(key);
+  primeCachedRead(key: string, value: unknown, disk?: DiskCache): void {
     this.readInflight.delete(key);
-    const at = performance.now();
-    const wallAt = Date.now();
-    const clone = options.clone !== false;
-    this.readCache.set(key, { at, wallAt, value: clone ? structuredClone(value) : value });
-    if (disk) {
-      return this.enqueueDiskWrite(disk, wallAt, value, () => this.cacheEpoch !== epoch || this.keySeq.get(key) !== seq);
-    }
-    return Promise.resolve();
+    if (this.closed || (disk && !disk.valid(value))) return;
+    this.readCache.set(key, { at: performance.now(), value });
+    if (!disk) return;
+    try {
+      fs.mkdirSync(path.dirname(disk.file), { recursive: true });
+      writeFileAtomic(disk.file, JSON.stringify({ version: DISK_CACHE_VERSION, at: Date.now(), value }), { mode: 0o600 });
+    } catch (error) { console.error(`Poly could not keep ${disk.file}:`, (error as Error).message); }
   }
 
-  revalidateCachedRead<T>(key: string, load: () => Promise<T>, options: { clone?: boolean; disk?: DiskCacheOptions<T> } = {}): Promise<T> {
-    if (this.closed) return Promise.reject(new PolyError('unavailable', 'Poly is stopping.'));
-    return this.startCachedLoad(key, load, { clone: options.clone !== false, disk: options.disk, forceNew: true });
-  }
-
-  flushDiskWrites(): Promise<void> {
-    if (!this.diskWrites.size) return Promise.resolve();
-    return Promise.all([...this.diskWrites.values()].map(task => task.catch(() => {}))).then(() => {});
+  /** Reads the key again behind the answer kept for it. */
+  revalidateCachedRead<T>(key: string, load: () => Promise<T>, disk?: DiskCache): void {
+    if (!this.closed) void this.load(key, load, disk, true).catch(() => {});
   }
 
   read<K extends keyof Calls>(call: K, ...args: Parameters<Calls[K]>): Promise<Awaited<ReturnType<Calls[K]>>> {
@@ -392,7 +254,7 @@ export class ReaderPool {
         reject(new PolyError('unavailable', `Poly's reading of the sessions (${call}) gave no answer within ${Math.round(limit / 1000)} s.`));
         this.retireReader(child);
       }, limit);
-      timer?.unref?.();
+      timer?.unref();
       this.readerPending.set(id, {
         child,
         resolve: value => { if (timer) clearTimeout(timer); resolve(value); },
@@ -410,10 +272,7 @@ export class ReaderPool {
     });
   }
 
-  readCall(call: string, ...args: unknown[]): Promise<unknown> {
-    return this.ask(call as keyof Calls, args, null);
-  }
-
+  /** Ends every reading child; settles as each has gone. */
   close(): Promise<void>[] {
     this.closed = true;
     for (const slot of Object.values(this.roles)) {
@@ -426,12 +285,10 @@ export class ReaderPool {
     }
     this.readCache.clear();
     this.readInflight.clear();
-    const pendingDiskWrites = [...this.diskWrites.values()].map(task => task.catch(() => {}));
-    const childExits = [...this.readers].map(child => new Promise<void>(done => {
+    return [...this.readers].map(child => new Promise<void>(done => {
       if (child.exitCode !== null || child.signalCode !== null) { done(); return; }
       child.once('exit', () => done()).once('error', () => { if (!child.pid) done(); });
       endGroup(child);
     }));
-    return [...childExits, ...pendingDiskWrites];
   }
 }

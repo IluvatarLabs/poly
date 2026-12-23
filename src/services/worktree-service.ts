@@ -14,12 +14,12 @@ import { gitIn, refusal } from '../git.ts';
 import { refusedPaths } from '../../server/explorer.ts';
 import {
   CLEANUP, analyzeReviewWorktrees, createPrWorktree, createWorktree, finishRemoval, handOffToLocal, handOffToWorktree, inspectRecovery, isLinkedWorktree,
-  notCopied, readHead, removeCheckout, restoreRecoveredWorktree, reviewWorktreeInfo, worktreeStartOf,
+  readHead, removeCheckout, restoreRecoveredWorktree, reviewWorktreeInfo, treeName, treeOf, workingTrees, worktreeStartOf,
 } from '../worktree.ts';
-import * as worktreeModule from '../worktree.ts';
+import { cleanupEnvironment, readEnvironment } from '../final-projects/environments.ts';
 import {
   NEWBORN_MS, foldersOf, holdsWork, invalid, isDirectory, leftRunning, ofSession, primaryOf,
-  type ChatEntry, type Meta, type Proc, type Run, type StoredProject,
+  type ChatEntry, type Meta, type Proc, type Run,
 } from './engine-types.ts';
 import type { ProjectService } from './project-service.ts';
 import type { SettingsService } from './settings-service.ts';
@@ -113,8 +113,7 @@ export class WorktreeService {
   }
 
   guardTerminals(terminals: Terminals): Terminals {
-    const open = terminals.open.bind(terminals), write = terminals.write.bind(terminals), restart = terminals.restart.bind(terminals);
-    const restore = terminals.restore?.bind(terminals);
+    const open = terminals.open.bind(terminals), write = terminals.write.bind(terminals), restart = terminals.restart.bind(terminals), restore = terminals.restore.bind(terminals);
     terminals.open = (chat, options) => { this.checkCheckout(chat, options.cwd); return open(chat, options); };
     const check = (id: string) => {
       const terminal = terminals.info(id);
@@ -125,12 +124,10 @@ export class WorktreeService {
     };
     terminals.write = (id, data) => { check(id); write(id, data); };
     terminals.restart = id => { check(id); return restart(id); };
-    if (restore) {
-      terminals.restore = chat => {
-        if (terminals.keptCount(chat) > 0) this.checkCheckout(chat);
-        return restore(chat);
-      };
-    }
+    terminals.restore = chat => {
+      if (terminals.keptCount(chat) > 0) this.checkCheckout(chat);
+      return restore(chat);
+    };
     return terminals;
   }
 
@@ -173,16 +170,11 @@ export class WorktreeService {
 
   private treeAt(folder: string, branch: string | null): { root: string; name: string; primary: boolean } | null {
     if (this.trees.has(folder)) return this.trees.get(folder) ?? null;
-    const tree = (worktreeModule as unknown as { treeOf?: (folder: string) => { top: string; linked: boolean } | null }).treeOf?.(folder) ?? null;
+    const tree = treeOf(folder);
     const made = tree ? [...this.host.entries.values()].find(entry => entry.worktree && this.topOf(entry) === tree.top) : undefined;
-    const found = tree ? { root: tree.top, name: this.treeNameOf(tree.top, branch, made ? this.host.title(made) : null), primary: !tree.linked } : null;
+    const found = tree ? { root: tree.top, name: treeName({ top: tree.top, branch }, made ? this.host.title(made) : null), primary: !tree.linked } : null;
     this.trees.set(folder, found);
     return found;
-  }
-
-  private treeNameOf(top: string, branch: string | null, made: string | null): string {
-    const name = (worktreeModule as unknown as { treeName?: (tree: { top: string; branch: string | null }, made?: string | null) => string }).treeName;
-    return name ? name({ top, branch }, made) : branch ?? made ?? path.basename(top);
   }
 
   async worktreeStart(id: string): Promise<WorktreeStart> {
@@ -207,15 +199,14 @@ export class WorktreeService {
       if (typeof options?.folder === 'string' && options.folder.trim()) return this.createChatIn(id, options.folder.trim());
       return this.host.summary(named(this.host.newChat(folder, null, chat)));
     }
-    const environment = (await import('../final-projects/environments.ts')).readEnvironment(folder);
+    const environment = readEnvironment(folder);
     const script = environment?.setup ?? (this.host.remote !== null ? carried : project.setup) ?? '';
     this.making.add(chat);
     try {
-      const { worktree, refused, fetchWarning } = await createWorktree(folder, chat, this.worktreeRoot(), {
+      const { worktree, fetchWarning } = await createWorktree(folder, chat, this.worktreeRoot(), {
         branch: options?.branch, carry: options?.carry, fetch: this.host.settings.current.upstreamRefresh,
       });
       const entry = named(this.host.newChat(folder, worktree, chat));
-      if (refused.length) this.host.notice(entry, notCopied(refused));
       if (fetchWarning) this.host.notice(entry, fetchWarning);
       this.count(chat);
       if (script.trim() && options?.noSetup !== true) this.host.runSetup(entry, script);
@@ -241,17 +232,16 @@ export class WorktreeService {
     const folder = primaryOf(project);
     const pr = await inspectPullRequest({ id, name: project.name, path: folder }, prRef);
     const chat = randomUUID();
-    const environment = (await import('../final-projects/environments.ts')).readEnvironment(folder);
+    const environment = readEnvironment(folder);
     const script = environment?.setup ?? (this.host.remote !== null ? carried : project.setup) ?? '';
     this.making.add(chat);
     try {
-      const { worktree, refused } = await createPrWorktree(folder, chat, this.worktreeRoot(), pr);
+      const { worktree } = await createPrWorktree(folder, chat, this.worktreeRoot(), pr);
       const entry = this.host.newChat(folder, worktree, chat);
       if (this.host.projects.owning.get(folder) !== project) this.host.setMeta(entry, { projectId: this.host.projects.idOf(project) });
       const title = `PR #${pr.number}${pr.title ? `: ${pr.title}` : ''}`.slice(0, 200);
       this.host.setMeta(entry, { title: { text: title, by: 'owner' } });
       this.host.savePrLink(chat, pr.url);
-      if (refused.length) this.host.notice(entry, notCopied(refused));
       this.count(chat);
       if (script.trim() && options?.noSetup !== true) this.host.runSetup(entry, script);
       this.host.markSummaryPending(entry);
@@ -266,10 +256,8 @@ export class WorktreeService {
     const id = randomUUID();
     this.making.add(id);
     try {
-      const { worktree, refused } = await createWorktree(this.host.cwd(entry), id, this.worktreeRoot(), { carry: true });
-      const review = this.host.newChat(entry.project, worktree, id);
-      if (refused.length) this.host.notice(review, notCopied(refused));
-      return review;
+      const { worktree } = await createWorktree(this.host.cwd(entry), id, this.worktreeRoot(), { carry: true });
+      return this.host.newChat(entry.project, worktree, id);
     } finally {
       this.making.delete(id);
     }
@@ -332,7 +320,7 @@ export class WorktreeService {
         const holder = this.host.projects.holderFor(repository);
         const project = owner && this.host.projects.owning.has(owner.project) ? this.host.projects.projectOf(owner) : holder ? this.host.projects.idOf(holder) : null;
         const madeBy = owner ? { chat: owner.id, title: this.host.title(owner) } : null;
-        const name = this.treeNameOf(item.top, branch, madeBy?.title ?? null);
+        const name = treeName({ top: item.top, branch }, madeBy?.title);
         const row: ManagedReviewWorktree = { id: item.id, path: item.top, repository, branch, project, chats, name, madeBy };
         rows.push(row);
         analyzable.push({ row, top: item.top, locked });
@@ -449,7 +437,7 @@ export class WorktreeService {
 
   private async removeConfiguredReviewCheckout(top: string, id: string, reason: 'archive' | 'delete' | 'cleanup', source?: string): Promise<string | null> {
     const project = source ?? this.host.entries.get(id)?.project ?? (await reviewWorktreeInfo(top)).repository;
-    await (await import('../final-projects/environments.ts')).cleanupEnvironment(project, top);
+    await cleanupEnvironment(project, top);
     return removeCheckout(top, path.dirname(top), id, reason);
   }
 
@@ -782,8 +770,6 @@ export class WorktreeService {
   async projectTrees(projectId: string): Promise<ProjectTree[]> {
     const project = this.host.projects.project(projectId);
     if (project.connection) throw new PolyError('unavailable', 'This project is on another machine.');
-    const list = (worktreeModule as unknown as { workingTrees?: (folder: string, made: (top: string) => string | null) => Promise<ProjectTree[]> }).workingTrees;
-    if (!list) throw new PolyError('unavailable', 'This build of Poly cannot do that yet.');
     const made = (top: string) => {
       const chat = [...this.host.entries.values()].find(entry => entry.worktree && this.topOf(entry) === top);
       return chat ? this.host.title(chat) : null;
@@ -791,10 +777,10 @@ export class WorktreeService {
     const found = new Map<string, ProjectTree>();
     for (const folder of foldersOf(project)) {
       if (!isDirectory(folder)) continue;
-      const trees = await list(folder, made).catch(() => [] as ProjectTree[]);
+      const trees = await workingTrees(folder, made).catch(() => []);
       for (const tree of trees) {
         if (tree.prunable || found.has(tree.top)) continue;
-        found.set(tree.top, { ...tree, name: this.treeNameOf(tree.top, tree.branch, made(tree.top)) });
+        found.set(tree.top, tree);
       }
     }
     return [...found.values()].sort((a, b) => Number(b.primary) - Number(a.primary));
@@ -889,16 +875,14 @@ export class WorktreeService {
       await Promise.all([...ending.map(proc => proc.done), this.host.stopOfflineWork(entry.id), terminals.endFor(entry.id), ...[...this.writes.get(entry.id) ?? []].map(write => write.catch(() => {}))]);
       if (entry.run) throw new PolyError('running', 'Wait for the current response to finish before moving this chat');
       let worktree: Worktree | null = null;
-      let refused: string[] = [];
       let made = false;
       if (input.to === 'worktree') {
         this.making.add(entry.id);
         try {
           const result = await handOffToWorktree(entry.project, entry.id, root, had, { fetch: this.host.settings.current.upstreamRefresh });
-          ({ worktree, refused, made } = result);
+          ({ worktree, made } = result);
           if (result.fetchWarning) this.host.notice(entry, result.fetchWarning);
-          const stashed = (result as { stashed?: string }).stashed;
-          if (stashed) this.host.notice(entry, stashed);
+          if (result.stashed) this.host.notice(entry, result.stashed);
         } finally {
           this.making.delete(entry.id);
         }
@@ -913,7 +897,6 @@ export class WorktreeService {
           : 'Moved git state back to local, but couldn’t switch this chat to the local workspace.';
         throw Object.assign(new Error(`${words} ${(error as Error).message}`), { status: 409 });
       }
-      if (refused.length) this.host.notice(entry, notCopied(refused));
       if (made) this.count(entry.id);
     } finally {
       this.removing.delete(entry.id);

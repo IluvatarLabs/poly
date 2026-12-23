@@ -53,6 +53,8 @@ const LAST_SEEN_SAVE_INTERVAL_MS = 60_000;
 const TAILSCALE_REFRESH_COOLDOWN_MS = 15_000;
 const QUIT_TAILSCALE_TIMEOUT_MS = 3_000;
 const execFileAsync = promisify(execFile);
+// `tailscale status --json` lists every peer; a tailnet of thousands of devices runs to megabytes.
+const TAILSCALE_OUTPUT_BYTES = 64 * 1024 * 1024;
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // 32 unambiguous chars (power of 2 -> zero modulo bias)
 
 interface ClientClaimState {
@@ -91,7 +93,6 @@ interface PendingPairingApproval {
   verifyCode: string;
   deviceName: string;
   userAgent: string;
-  ip: string;
   createdAt: string;
   expiresAtMs: number;
   expiresAt: string;
@@ -149,7 +150,7 @@ export function parseHostHeader(raw: string): ParsedHost | null {
 }
 
 /** Normalizes a user-configured tunnel host (strips optional scheme, trailing slashes/dots, lowercases). */
-export function normalizeTunnelHost(raw: string): string {
+function normalizeTunnelHost(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
   return trimmed.replace(/^https?:\/\//i, '').replace(/\/+$/, '').replace(/\.+$/, '').toLowerCase();
@@ -168,13 +169,7 @@ export function matchesConfiguredHost(parsed: ParsedHost, configured: string | n
 }
 
 /** Validates an incoming HTTP `Host` header against Remote Access's strict loopback/HTTPS allowlist. */
-export function isAllowedRemoteHost(
-  parsed: ParsedHost,
-  allowed: RemoteAllowedHosts,
-  options: { isLoopback?: boolean } = {},
-): boolean {
-  const isLoopback = options.isLoopback !== false;
-  if (!isLoopback) return false;
+export function isAllowedRemoteHost(parsed: ParsedHost, allowed: RemoteAllowedHosts): boolean {
   const expectedPort = String(allowed.port);
   const portMatches = parsed.port === expectedPort || (allowed.port === 80 && parsed.port === '');
   if ((parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') && portMatches) {
@@ -191,7 +186,7 @@ export interface RemoteAccessHost {
   emit: (event: EngineEvent) => void;
   onAwake: () => void;
   onDisconnect: (deviceId?: string) => void;
-  waitingCount?: () => number;
+  waitingCount: () => number;
 }
 
 function hostDisplayName(): string {
@@ -210,6 +205,10 @@ function sha256Buf(value: string): Buffer {
 function constantTimeStringEqual(a: string, b: string): boolean {
   return crypto.timingSafeEqual(sha256Buf(a), sha256Buf(b));
 }
+
+/** The refusal of someone who has guessed too often. */
+const tooManyAttempts = (retryAfter: number) =>
+  Object.assign(new Error(`Too many invalid pairing attempts. Try again in ${retryAfter}s.`), { status: 429, retryAfter });
 
 function generatePairingCode(): { formatted: string; normalized: string } {
   const bytes = crypto.randomBytes(8);
@@ -312,7 +311,6 @@ export class RemoteAccessService {
   private server: PolyHttpServer | null = null;
   private closingServer: Promise<void> | null = null;
   private running = false;
-  private bindHost: string | null = null;
   private runningPort: number | null = null;
   private lastError: string | null = null;
   private unsavedDisable: string | null = null;
@@ -322,9 +320,7 @@ export class RemoteAccessService {
   private lastTailscaleStatus: RemoteAccessTailscaleStatus | null = null;
   private tailscaleRefreshAt = 0;
   private tailscaleRefreshInFlight = false;
-  private managedTailscalePort: number | null = null;
-  private tailscalePendingPort: number | null = null;
-  private pendingTeardownPort: number | null = null;
+  /** Loopback ports a Serve route of Poly's may point to: served, being set, or left by a failed "off". */
   private readonly ownedTailscalePorts = new Set<number>();
   private tailscaleAbort = new AbortController();
   private activeTicket: ActivePairingTicket | null = null;
@@ -480,7 +476,6 @@ export class RemoteAccessService {
 
     const { createPolyHttpServer } = await import('../../server/http-server.ts');
     if (this.closed || this.lifecycleGen !== expectedGen) return;
-    const host = '127.0.0.1';
     const port = this.settings.port;
     const server = createPolyHttpServer({
       mode: 'remote',
@@ -498,13 +493,12 @@ export class RemoteAccessService {
     });
 
     try {
-      await server.listen(port, host);
+      await server.listen();
     } catch (error) {
       await server.close();
       if (this.closed || this.lifecycleGen !== expectedGen) return;
       this.server = null;
       this.running = false;
-      this.bindHost = null;
       this.runningPort = null;
       const err = error as NodeJS.ErrnoException;
       this.lastError = err.code === 'EADDRINUSE'
@@ -521,7 +515,6 @@ export class RemoteAccessService {
 
     this.server = server;
     this.running = true;
-    this.bindHost = host;
     this.runningPort = port;
     this.lastError = null;
     this.host.onAwake();
@@ -534,7 +527,6 @@ export class RemoteAccessService {
     const current = this.server;
     this.server = null;
     this.running = false;
-    this.bindHost = null;
     this.runningPort = null;
     if (current) {
       this.host.onDisconnect();
@@ -562,11 +554,15 @@ export class RemoteAccessService {
   }
 
   private expirePendingApproval(pending: PendingPairingApproval): void {
-    if (this.pendingApproval !== pending) return;
+    if (this.pendingApproval === pending) this.settleApproval(pending, 'expired');
+  }
+
+  /** Ends a pairing request, its answer kept `APPROVAL_RESULT_TTL_MS` for the device's next poll (`pollPairing`). */
+  private settleApproval(pending: PendingPairingApproval, state: 'approved' | 'denied' | 'expired', rawToken: string | null = null, device: { id: string; name: string } | null = null): void {
     clearTimeout(pending.timer);
-    pending.state = 'expired';
-    pending.approvedRawToken = null;
-    pending.approvedDevice = null;
+    pending.state = state;
+    pending.approvedRawToken = rawToken;
+    pending.approvedDevice = device;
     pending.pickupExpiresAtMs = Date.now() + APPROVAL_RESULT_TTL_MS;
     pending.timer = setTimeout(() => {
       if (this.pendingApproval === pending) this.clearPendingApproval();
@@ -609,14 +605,14 @@ export class RemoteAccessService {
     args: string[],
     timeoutMs: number,
   ): Promise<{ stdout: string; stderr: string }> {
-    const run = execFileAsync(bin, args, { timeout: Math.max(1, timeoutMs), signal: this.tailscaleAbort.signal, maxBuffer: 1024 * 1024, killSignal: 'SIGKILL' });
+    const run = execFileAsync(bin, args, { timeout: Math.max(1, timeoutMs), signal: this.tailscaleAbort.signal, maxBuffer: TAILSCALE_OUTPUT_BYTES, killSignal: 'SIGKILL' });
     run.child.stdin?.end();
     try {
       return await run;
     } catch (error) {
       const e = error as ExecFileException;
       if (e.name === 'AbortError') throw new Error('Tailscale command aborted.');
-      if (e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('Tailscale output exceeded 1 MiB.');
+      if (e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('Tailscale output exceeded 64 MiB.');
       if (e.killed) throw new Error(`Tailscale command timed out after ${timeoutMs}ms.`);
       if (typeof e.code !== 'number' && !e.signal) throw error;
       const stdout = String(e.stdout ?? '');
@@ -635,9 +631,6 @@ export class RemoteAccessService {
 
   private collectOwnedTailscalePorts(): Set<number> {
     const ports = new Set<number>(this.ownedTailscalePorts);
-    if (this.managedTailscalePort !== null) ports.add(this.managedTailscalePort);
-    if (this.pendingTeardownPort !== null) ports.add(this.pendingTeardownPort);
-    if (this.tailscalePendingPort !== null) ports.add(this.tailscalePendingPort);
     if (this.settings.tailscale) ports.add(this.settings.port);
     return ports;
   }
@@ -709,10 +702,7 @@ export class RemoteAccessService {
     const status = await this.detectTailscale();
     if (this.closed || this.tailscaleGen !== expectedTsGen || !this.settings.tailscale || this.unsavedDisable) return;
     const dnsName = status.serving ? status.dnsName : null;
-    if (status.serving) {
-      this.managedTailscalePort = this.settings.port;
-      this.ownedTailscalePorts.add(this.settings.port);
-    }
+    if (status.serving) this.ownedTailscalePorts.add(this.settings.port);
     if (status.running && this.persistedTailscaleDns !== dnsName) this.saveSettings(this.settings, dnsName);
     this.lastTailscaleDns = dnsName;
   }
@@ -728,13 +718,7 @@ export class RemoteAccessService {
   ): Promise<void> {
     if (ports.size === 0) return;
     if (guardTsGen !== undefined && this.tailscaleGen !== guardTsGen) return;
-    const clearPorts = () => {
-      for (const port of ports) {
-        this.ownedTailscalePorts.delete(port);
-        if (this.pendingTeardownPort === port) this.pendingTeardownPort = null;
-        if (this.managedTailscalePort === port) this.managedTailscalePort = null;
-      }
-    };
+    const clearPorts = () => { for (const port of ports) this.ownedTailscalePorts.delete(port); };
     const bin = findTailscaleBin();
     if (!bin) {
       clearPorts();
@@ -762,10 +746,7 @@ export class RemoteAccessService {
 
   private scheduleTailscaleTeardown(ports: Set<number>, expectedTsGen: number): void {
     if (ports.size === 0) return;
-    for (const port of ports) {
-      this.ownedTailscalePorts.add(port);
-      this.pendingTeardownPort = port;
-    }
+    for (const port of ports) this.ownedTailscalePorts.add(port);
     void this.enqueueTailscale(async () => {
       if (this.closed || this.tailscaleGen !== expectedTsGen) return;
       try {
@@ -804,23 +785,15 @@ export class RemoteAccessService {
       if (on) {
         const expectedTarget = `http://127.0.0.1:${targetPort}`;
         if (!current.serving || current.serveTarget !== expectedTarget) {
-          this.tailscalePendingPort = targetPort;
           this.ownedTailscalePorts.add(targetPort);
-          try {
-            await this.runTailscale(bin, ['serve', '--bg', '--https=443', expectedTarget], 10_000);
-          } finally {
-            if (this.tailscalePendingPort === targetPort) this.tailscalePendingPort = null;
-          }
+          await this.runTailscale(bin, ['serve', '--bg', '--https=443', expectedTarget], 10_000);
           if (this.closed || this.tailscaleGen !== expectedTsGen) {
-            this.managedTailscalePort = targetPort;
             this.ownedTailscalePorts.add(targetPort);
             return null;
           }
         }
-        this.managedTailscalePort = targetPort;
         this.ownedTailscalePorts.clear();
         this.ownedTailscalePorts.add(targetPort);
-        this.pendingTeardownPort = null;
         this.lastTailscaleStatus = {
           ...current,
           serving: true,
@@ -831,15 +804,9 @@ export class RemoteAccessService {
       } else if (current.serving) {
         // Without --set-path, Tailscale removes every handler on the port.
         await this.runTailscale(bin, ['serve', '--https=443', '--set-path=/', 'off'], 10_000);
-        this.managedTailscalePort = null;
-        this.pendingTeardownPort = null;
-        this.ownedTailscalePorts.clear();
         this.lastTailscaleStatus = { ...current, serving: false, serveTarget: null, error: null };
-      } else {
-        this.managedTailscalePort = null;
-        this.pendingTeardownPort = null;
-        this.ownedTailscalePorts.clear();
       }
+      this.ownedTailscalePorts.clear();
       return null;
     });
   }
@@ -874,7 +841,7 @@ export class RemoteAccessService {
     return {
       settings: { ...this.settings },
       running: this.running,
-      bindHost: this.bindHost,
+      bindHost: this.running ? '127.0.0.1' : null,
       port: this.runningPort,
       error: this.unsavedDisable ?? this.lastError ?? storeError,
       urls: this.computeUrls(tailscale),
@@ -940,7 +907,7 @@ export class RemoteAccessService {
     const pushEnabled = this.pushActive;
     const vapidPublicKey = pushEnabled ? this.webPush.getPublicKey() : null;
     const hostName = hostDisplayName();
-    const waitingCount = this.host.waitingCount ? this.host.waitingCount() : 0;
+    const waitingCount = this.host.waitingCount();
     if (!deviceId) {
       return {
         remote: false,
@@ -996,8 +963,6 @@ export class RemoteAccessService {
     this.desiredTailscale = false;
     const offGen = wasActive ? ++this.lifecycleGen : this.lifecycleGen;
     const offTsGen = hadTailscale ? ++this.tailscaleGen : this.tailscaleGen;
-    this.managedTailscalePort = null;
-    this.tailscalePendingPort = null;
     this.clearPairing();
     this.clearPendingApproval();
     this.claimClients.clear();
@@ -1225,29 +1190,30 @@ export class RemoteAccessService {
     });
   }
 
-  async approvePairing(claimId: string): Promise<RemoteAccessStatus> {
-    if (typeof claimId !== 'string' || !claimId.trim()) {
-      throw new PolyError('invalid', 'Missing pairing request ID.');
+  /** The pairing request named, while it still waits for the person. */
+  private waitingApproval(claimId: string): PendingPairingApproval {
+    const pending = this.pendingApproval;
+    if (!pending || !constantTimeStringEqual(claimId.trim(), pending.claimId)) {
+      throw new PolyError('not-found', 'No matching pending pairing request.');
     }
-    const id = claimId.trim();
+    if (pending.state !== 'pending' || Date.now() >= pending.expiresAtMs) {
+      if (pending.state === 'pending') {
+        this.expirePendingApproval(pending);
+        this.host.emit({ type: 'remote-access' });
+      }
+      throw new PolyError('unavailable', 'This pairing request has expired.');
+    }
+    return pending;
+  }
+
+  async approvePairing(claimId: string): Promise<RemoteAccessStatus> {
+    if (typeof claimId !== 'string' || !claimId.trim()) throw new PolyError('invalid', 'Missing pairing request ID.');
     return this.enqueue(async () => {
       if (this.closed) throw new PolyError('unavailable', 'Poly is shutting down.');
       if (!this.settings.enabled || !this.running) {
         throw new PolyError('unavailable', 'Turn on Remote Access before approving a device.');
       }
-      const pending = this.pendingApproval;
-      if (!pending || !constantTimeStringEqual(id, pending.claimId)) {
-        throw new PolyError('not-found', 'No matching pending pairing request.');
-      }
-      const now = Date.now();
-      if (pending.state !== 'pending' || now >= pending.expiresAtMs) {
-        if (pending.state === 'pending') {
-          this.expirePendingApproval(pending);
-          this.host.emit({ type: 'remote-access' });
-        }
-        throw new PolyError('unavailable', 'This pairing request has expired.');
-      }
-
+      const pending = this.waitingApproval(claimId);
       const rawToken = crypto.randomBytes(32).toString('base64url');
       const tokenHash = sha256Hex(rawToken);
       const nowIso = new Date().toISOString();
@@ -1262,49 +1228,17 @@ export class RemoteAccessService {
       // Persist device hash synchronously BEFORE transitioning to approved or returning success.
       this.saveDevices([...this.devices, record]);
 
-      clearTimeout(pending.timer);
-      pending.state = 'approved';
-      pending.approvedRawToken = rawToken;
-      pending.approvedDevice = { id: record.id, name: record.name };
-      pending.pickupExpiresAtMs = Date.now() + APPROVAL_RESULT_TTL_MS;
-      pending.timer = setTimeout(() => {
-        if (this.pendingApproval === pending) this.clearPendingApproval();
-      }, APPROVAL_RESULT_TTL_MS);
-      pending.timer.unref();
+      this.settleApproval(pending, 'approved', rawToken, { id: record.id, name: record.name });
       this.host.emit({ type: 'remote-access' });
       return this.status();
     });
   }
 
   async denyPairing(claimId: string): Promise<RemoteAccessStatus> {
-    if (typeof claimId !== 'string' || !claimId.trim()) {
-      throw new PolyError('invalid', 'Missing pairing request ID.');
-    }
-    const id = claimId.trim();
+    if (typeof claimId !== 'string' || !claimId.trim()) throw new PolyError('invalid', 'Missing pairing request ID.');
     return this.enqueue(async () => {
       if (this.closed) throw new PolyError('unavailable', 'Poly is shutting down.');
-      const pending = this.pendingApproval;
-      if (!pending || !constantTimeStringEqual(id, pending.claimId)) {
-        throw new PolyError('not-found', 'No matching pending pairing request.');
-      }
-      const now = Date.now();
-      if (pending.state !== 'pending' || now >= pending.expiresAtMs) {
-        if (pending.state === 'pending') {
-          this.expirePendingApproval(pending);
-          this.host.emit({ type: 'remote-access' });
-        }
-        throw new PolyError('unavailable', 'This pairing request has expired.');
-      }
-
-      clearTimeout(pending.timer);
-      pending.state = 'denied';
-      pending.approvedRawToken = null;
-      pending.approvedDevice = null;
-      pending.pickupExpiresAtMs = Date.now() + APPROVAL_RESULT_TTL_MS;
-      pending.timer = setTimeout(() => {
-        if (this.pendingApproval === pending) this.clearPendingApproval();
-      }, APPROVAL_RESULT_TTL_MS);
-      pending.timer.unref();
+      this.settleApproval(this.waitingApproval(claimId), 'denied');
       this.host.emit({ type: 'remote-access' });
       return this.status();
     });
@@ -1338,11 +1272,7 @@ export class RemoteAccessService {
     if (this.globalCodeFailures.length > GLOBAL_CODE_FAILURE_LIMIT) {
       this.globalCodeFailures = this.globalCodeFailures.slice(-GLOBAL_CODE_FAILURE_LIMIT);
     }
-    if (this.globalCodeFailures.length >= GLOBAL_CODE_FAILURE_LIMIT) {
-      const oldest = this.globalCodeFailures[0];
-      return Math.max(1, Math.ceil((oldest + GLOBAL_CODE_FAILURE_WINDOW_MS - now) / 1000));
-    }
-    return null;
+    return this.globalCodeRetryAfter(now);
   }
 
   private assertClientNotLocked(clients: Map<string, ClientClaimState>, key: string, now: number): void {
@@ -1352,11 +1282,7 @@ export class RemoteAccessService {
     // Touch LRU order.
     clients.delete(key);
     clients.set(key, state);
-    const retryAfter = Math.max(1, Math.ceil((state.lockedUntil - now) / 1000));
-    throw Object.assign(new Error(`Too many invalid pairing attempts. Try again in ${retryAfter}s.`), {
-      status: 429,
-      retryAfter,
-    });
+    throw tooManyAttempts(Math.max(1, Math.ceil((state.lockedUntil - now) / 1000)));
   }
 
   private recordClientFailure(clients: Map<string, ClientClaimState>, key: string, now: number): number | null {
@@ -1413,13 +1339,13 @@ export class RemoteAccessService {
     // a valid 256-bit QR #secret claim and never cancelling the active pairing ticket.
     if (isManualAttempt) {
       const globalRetry = this.globalCodeRetryAfter(now);
-      if (globalRetry !== null) {
-        throw Object.assign(new Error(`Too many invalid pairing attempts. Try again in ${globalRetry}s.`), {
-          status: 429,
-          retryAfter: globalRetry,
-        });
-      }
+      if (globalRetry !== null) throw tooManyAttempts(globalRetry);
     }
+    // A failed guess counts against its client and the global cap; it never cancels the active code.
+    const refused = (words: string) => {
+      const retryAfter = Math.max(this.recordClientFailure(this.claimClients, clientKey, now) ?? 0, this.recordGlobalCodeFailure(now) ?? 0);
+      return retryAfter > 0 ? tooManyAttempts(retryAfter) : Object.assign(new Error(words), { status: 401 });
+    };
 
     const ticket = this.activeTicket;
     if (!ticket || now >= ticket.expiresAtMs) {
@@ -1427,40 +1353,12 @@ export class RemoteAccessService {
         this.clearPairing();
         this.host.emit({ type: 'remote-access' });
       }
-      const clientRetry = this.recordClientFailure(this.claimClients, clientKey, now);
-      const globalRetry = this.recordGlobalCodeFailure(now);
-      const retryAfter = Math.max(clientRetry ?? 0, globalRetry ?? 0);
-      if (retryAfter > 0) {
-        throw Object.assign(new Error(`Too many invalid pairing attempts. Try again in ${retryAfter}s.`), {
-          status: 429,
-          retryAfter,
-        });
-      }
-      throw Object.assign(new Error('No active pairing code. Generate a new one in Poly on your Mac.'), { status: 401 });
+      throw refused('No active pairing code. Generate a new one in Poly on your Mac.');
     }
 
-    let matched = false;
-    if (rawSecret) {
-      matched = constantTimeStringEqual(rawSecret, ticket.secret);
-    } else {
-      const normalized = rawCode.replace(/[\s-]+/g, '').toUpperCase();
-      matched = constantTimeStringEqual(normalized, ticket.codeNormalized);
-    }
-
-    if (!matched) {
-      // Never globally cancel the active pairing code on failed guesses; apply per-client backoff
-      // plus the global invalid-attempt cap instead.
-      const clientRetry = this.recordClientFailure(this.claimClients, clientKey, now);
-      const globalRetry = this.recordGlobalCodeFailure(now);
-      const retryAfter = Math.max(clientRetry ?? 0, globalRetry ?? 0);
-      if (retryAfter > 0) {
-        throw Object.assign(new Error(`Too many invalid pairing attempts. Try again in ${retryAfter}s.`), {
-          status: 429,
-          retryAfter,
-        });
-      }
-      throw Object.assign(new Error('Pairing code is invalid or expired.'), { status: 401 });
-    }
+    const matched = rawSecret ? constantTimeStringEqual(rawSecret, ticket.secret)
+      : constantTimeStringEqual(rawCode.replace(/[\s-]+/g, '').toUpperCase(), ticket.codeNormalized);
+    if (!matched) throw refused('Pairing code is invalid or expired.');
 
     const customName = typeof input.name === 'string' ? input.name.trim().replace(/[\r\n\t]+/g, ' ').slice(0, 80) : '';
     const userAgent = String(meta.userAgent || '').slice(0, 300);
@@ -1483,7 +1381,6 @@ export class RemoteAccessService {
       verifyCode,
       deviceName: name,
       userAgent,
-      ip: clientKey,
       createdAt,
       expiresAtMs,
       expiresAt,
@@ -1526,12 +1423,7 @@ export class RemoteAccessService {
     if (!matched || !pending) {
       this.assertClientNotLocked(this.pollClients, clientKey, now);
       const retryAfter = this.recordClientFailure(this.pollClients, clientKey, now);
-      if (retryAfter !== null) {
-        throw Object.assign(new Error(`Too many invalid pairing attempts. Try again in ${retryAfter}s.`), {
-          status: 429,
-          retryAfter,
-        });
-      }
+      if (retryAfter !== null) throw tooManyAttempts(retryAfter);
       // Identical message whether no approval exists or credentials mismatch (zero active-approval oracle).
       throw Object.assign(new Error('Invalid or expired pairing confirmation.'), { status: 401 });
     }
@@ -1625,11 +1517,6 @@ export class RemoteAccessService {
     return this.status();
   }
 
-  pushVapidKey(): { enabled: boolean; publicKey: string | null } {
-    if (!this.pushActive) return { enabled: false, publicKey: null };
-    return { enabled: true, publicKey: this.webPush.getPublicKey() };
-  }
-
   pushSubscribe(input: PushSubscriptionInput, deviceId: string | null): { ok: true; subscribed: boolean } {
     if (!this.pushActive) {
       throw new PolyError('unavailable', 'Enable Remote Access and Phone Push on your Mac first.');
@@ -1704,9 +1591,6 @@ export class RemoteAccessService {
     this.lifecycleGen += 1;
     this.tailscaleGen += 1;
     const cleanupPorts = this.collectOwnedTailscalePorts();
-    this.managedTailscalePort = null;
-    this.pendingTeardownPort = null;
-    this.tailscalePendingPort = null;
     this.clearPairing();
     this.clearPendingApproval();
     this.claimClients.clear();

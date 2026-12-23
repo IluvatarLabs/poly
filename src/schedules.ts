@@ -1,6 +1,7 @@
 // Scheduled work owns times and receipts; the engine's existing createChat/deliver path owns every turn.
 // Reference: Orca AutomationService.runNow/runDueAutomations; Codex automations.md, Manage scheduled tasks.
 import { randomUUID } from 'node:crypto';
+import { PolyError } from './contract.ts';
 import { readJson, writeJson } from './log.ts';
 
 export type Cadence = { kind: 'once'; at: string } | { kind: 'interval'; minutes: number }
@@ -86,18 +87,18 @@ function validate(input: ScheduleInput): void {
     || [input.model, input.effort].some(value => value !== null && (typeof value !== 'string' || value.length > 200))
     || (input.options !== undefined && (!input.options || typeof input.options !== 'object' || Array.isArray(input.options) || Object.keys(input.options).length > 50
       || !Object.entries(input.options).every(([id, value]) => id.length <= 200 && typeof value === 'string' && value.length <= 1000)))
-    || (input.approval !== undefined && input.approval !== 'full' && input.approval !== 'cli')) throw new Error('Invalid scheduled task.');
+    || (input.approval !== undefined && input.approval !== 'full' && input.approval !== 'cli')) throw new PolyError('invalid', 'Invalid scheduled task.');
   const cadence = input.cadence;
-  if (!cadence || !['once', 'interval', 'daily', 'weekly'].includes(cadence.kind)) throw new Error('Choose a schedule.');
-  if (cadence.kind === 'once' && !Number.isFinite(Date.parse(cadence.at))) throw new Error('Choose a valid date and time.');
-  if (cadence.kind === 'interval' && (!Number.isInteger(cadence.minutes) || cadence.minutes < 1 || cadence.minutes > 525600)) throw new Error('Choose an interval from 1 to 525600 minutes.');
+  if (!cadence || !['once', 'interval', 'daily', 'weekly'].includes(cadence.kind)) throw new PolyError('invalid', 'Choose a schedule.');
+  if (cadence.kind === 'once' && !Number.isFinite(Date.parse(cadence.at))) throw new PolyError('invalid', 'Choose a valid date and time.');
+  if (cadence.kind === 'interval' && (!Number.isInteger(cadence.minutes) || cadence.minutes < 1 || cadence.minutes > 525600)) throw new PolyError('invalid', 'Choose an interval from 1 to 525600 minutes.');
   if (cadence.kind === 'daily' || cadence.kind === 'weekly') {
     if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(cadence.time) || !Array.isArray(cadence.days)
       || cadence.days.some(day => !Number.isInteger(day) || day < 0 || day > 6)
-      || (cadence.kind === 'weekly' && !cadence.days.length)) throw new Error('Choose a time and at least one weekday.');
-    if (cadence.timeZone !== undefined) { try { clock(cadence.timeZone); } catch { throw new Error('Choose a valid time zone.'); } }
+      || (cadence.kind === 'weekly' && !cadence.days.length)) throw new PolyError('invalid', 'Choose a time and at least one weekday.');
+    if (cadence.timeZone !== undefined) { try { clock(cadence.timeZone); } catch { throw new PolyError('invalid', 'Choose a valid time zone.'); } }
   }
-  if (input.chatId && input.worktree) throw new Error('An existing chat keeps its current checkout.');
+  if (input.chatId && input.worktree) throw new PolyError('invalid', 'An existing chat keeps its current checkout.');
 }
 
 // A day's time and weekdays are wall-clock time in the task's time zone. The next run is the first matching time after
@@ -158,7 +159,7 @@ export class Schedules {
   }
   private task(id: string): ScheduledTask {
     const task = this.state.tasks.find(task => task.id === id);
-    if (!task) throw new Error('Scheduled task not found.');
+    if (!task) throw new PolyError('not-found', 'Scheduled task not found.');
     return task;
   }
   save(input: ScheduleInput, id?: string): ScheduledTask {
@@ -167,7 +168,7 @@ export class Schedules {
     const before = id ? this.task(id) : null;
     const next = input.paused ? null : before && !before.paused && JSON.stringify(before.cadence) === JSON.stringify(input.cadence)
       ? before.nextRunAt : nextAt(input.cadence, Date.now());
-    if (!input.paused && !next) throw new Error('Choose a future time for a one-time task.');
+    if (!input.paused && !next) throw new PolyError('invalid', 'Choose a future time for a one-time task.');
     const task = { ...structuredClone(input), id: before?.id ?? randomUUID(), createdAt: before?.createdAt ?? iso(Date.now()), nextRunAt: next };
     this.change(state => { state.tasks = [...state.tasks.filter(item => item.id !== task.id), task]; });
     return structuredClone(task);
@@ -180,7 +181,7 @@ export class Schedules {
     this.runtime.validate(input);
     if (this.state.tasks.some(item => item.id === id)) throw new Error('This scheduled task is there already.');
     const next = input.paused ? null : nextAt(input.cadence, Date.now());
-    if (!input.paused && !next) throw new Error('Choose a future time for a one-time task.');
+    if (!input.paused && !next) throw new PolyError('invalid', 'Choose a future time for a one-time task.');
     const restored = { ...structuredClone(input), id, createdAt, nextRunAt: next };
     this.change(state => { state.tasks = [...state.tasks, restored]; });
     return structuredClone(restored);
@@ -235,7 +236,7 @@ export class Schedules {
   async run(id: string, trigger: ScheduledRun['trigger'] = 'manual'): Promise<ScheduledRun> {
     if (this.stopped) throw new Error('Poly is shutting down.');
     const task = structuredClone(this.task(id));
-    if (this.state.runs.some(run => run.scheduleId === id && active(run))) throw new Error('This task already has an active run.');
+    if (this.state.runs.some(run => run.scheduleId === id && active(run))) throw new PolyError('running', 'This task already has an active run.');
     const run: ScheduledRun = { id: randomUUID(), scheduleId: id, name: task.name, chatId: task.chatId, turn: null, startedAt: iso(Date.now()), endedAt: null,
       trigger, status: 'starting', error: null, notifications: task.notifications };
     this.change(state => {

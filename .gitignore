@@ -1,7 +1,4 @@
 node_modules/
-ui/node_modules/
-src/codex-protocol/
-.data/
 
 # The macOS app
 macos/.build/

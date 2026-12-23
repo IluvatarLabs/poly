@@ -1,13 +1,13 @@
 // Plan usage, read and rendered consistently wherever shown: shared readings (`poly.state.usage`, `ask`, `refresh`,
-// initial readings), window labels/levels/bars, and per-machine agent groups rendered by `drawGroups` (shared by the
-// composer's usage popup and the right panel's lower Usage section). Each window follows `PlanUsage.windows`
+// initial readings), window labels/levels/bars, and per-machine agent groups rendered by `drawGroups` (the right panel's
+// lower Usage section). Each window follows `PlanUsage.windows`
 // (`src/contract.ts`: `used` percentage 0–100, `resetsAt` ISO timestamp or null). Healthy readings auto-refresh every
 // 2 minutes while the window is visible and online, plus on window focus / visibility return when older than 60 seconds
 // (no polling while hidden or offline). Unreachable reads preserve the last reading with its timestamp under a plain
 // error line + Retry + raw tooltip, retrying on `online` and exponential backoff while visible (30s doubling to 15m).
 // The composer ring and model menu render the tightest window using `level`, `leftText`, and `tightest`.
 import { poly, settingsForHost, shell } from './core.js';
-import { agentMark } from './marks.js';
+import { agentMark, agentName } from './marks.js';
 import { STATE_WORDS } from './projects.js';
 import { connectionMark } from './final-sidebar/shared.js';
 
@@ -50,7 +50,7 @@ export function resetCountdown(window) {
   return hours ? `${days}d ${hours}h` : `${days}d`;
 }
 // Exact human-readable reset timestamp for detail popovers and tooltips.
-export function exactResetDate(iso) {
+function exactResetDate(iso) {
   const at = new Date(iso || '');
   if (Number.isNaN(at.getTime())) return '';
   const now = new Date();
@@ -63,7 +63,7 @@ export function exactResetDate(iso) {
   return at.toLocaleString(undefined, { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
 }
 // Session/login expiry formatter (`Claude loginExpiresAt`), with severity level for UI tinting.
-export function expiryInfo(expiresAt) {
+function expiryInfo(expiresAt) {
   const ms = Date.parse(expiresAt || '');
   if (!Number.isFinite(ms)) return null;
   const at = new Date(ms);
@@ -94,14 +94,15 @@ export function reported(chat, agent, connection = null) {
   const state = chat?.agents?.[agent];
   if (!state) return null;
   const reading = state.context;
-  let left = null;
-  if (typeof reading?.used === 'number' && typeof reading?.window === 'number' && reading.window > 0) left = Math.max(0, Math.min(100, Math.round(100 - (reading.used / reading.window) * 100)));
-  else if (typeof reading?.percent === 'number' && (reading.sense === 'left' || reading.sense === 'used')) left = Math.max(0, Math.min(100, Math.round(reading.sense === 'left' ? reading.percent : 100 - reading.percent)));
+  let used = null;
+  if (typeof reading?.used === 'number' && typeof reading?.window === 'number' && reading.window > 0) used = (reading.used / reading.window) * 100;
+  else if (typeof reading?.percent === 'number' && (reading.sense === 'left' || reading.sense === 'used')) used = reading.sense === 'left' ? 100 - reading.percent : reading.percent;
+  const share = left({ used });
   const figures = reading && [typeof reading.used === 'number' && `${shortCount(reading.used)} used`, typeof reading.window === 'number' && shortCount(reading.window)].filter(Boolean).join(' / ');
   // The engine's plan for the session's model (`Spend.plan`), else the plan its machine's list names.
-  const plan = state.spend?.plan || poly.models?.provider?.(agent, state.model || null, connection)?.plan || null;
+  const plan = state.spend?.plan || poly.models.provider(agent, state.model || null, connection)?.plan || null;
   const cost = !plan && state.spend?.cost && Number(state.spend.cost.amount) > 0 ? money(state.spend.cost) : null;
-  return left !== null || plan || cost ? { left, figures: figures || '', plan, cost } : null;
+  return share !== null || plan || cost ? { left: share, figures: figures || '', plan, cost } : null;
 }
 // Duration of a quota window in ms from its label/name, or null when unknown.
 function windowDurationMs(window) {
@@ -155,18 +156,8 @@ const AUTO_REFRESH_MS = 120_000;
 const AUTO_CHECK_MS = 15_000;
 const FOCUS_STALE_MS = 60_000;
 const failures = new Map();
-const FALLBACK_NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' };
-const agentLabel = agent => (poly.state.agents || []).find(item => item.id === agent)?.name || FALLBACK_NAMES[agent] || agent;
+const agentLabel = agent => agentName(agent, (poly.state.agents || []).find(item => item.id === agent)?.name);
 const unreachableLine = agent => `Couldn't reach ${agentLabel(agent)}'s usage.`;
-const KNOWN_NON_ERRORS = new Set([
-  'Not reported',
-  'No reading yet.',
-  'This agent does not report plan usage.',
-  'Not available for this account',
-  'This Claude Code version does not report plan usage.',
-]);
-const isUnstructuredError = reason => typeof reason === 'string' && reason.trim().length > 0
-  && !KNOWN_NON_ERRORS.has(reason.trim()) && !/^Install .+ first\.$/i.test(reason.trim());
 function clearFailure(key) {
   const prev = failures.get(key);
   if (!prev) return;
@@ -210,7 +201,6 @@ function maybeAutoRetry(key, force = false) {
   }
   ask(fail.agent, fail.connection, 'refresh=1');
 }
-const leftOf = used => Math.max(0, Math.min(100, Math.round(100 - used)));
 const amount = value => (typeof value === 'number' ? value.toLocaleString(undefined, { maximumFractionDigits: 2 }) : '');
 // Format Codex credit balance using Codex's own conventions; null when no credits are present.
 function creditWords(credits) {
@@ -222,12 +212,12 @@ function creditWords(credits) {
 }
 // Non-window usage lines reported by CLIs: Claude extra usage (minor currency units converted to whole units) and Codex
 // credits.
-export function lines(agent, connection = null) {
+function lines(agent, connection = null) {
   const now = reading(agent, connection);
   const out = [];
   const extra = now?.extra;
   if (extra) {
-    const share = typeof extra.utilization === 'number' ? leftOf(extra.utilization) : null;
+    const share = left({ used: extra.utilization });
     const units = value => (typeof value === 'number' ? amount(value / 100) : '');
     const spent = units(extra.used);
     const limit = units(extra.limit);
@@ -239,15 +229,13 @@ export function lines(agent, connection = null) {
   return out;
 }
 export const checked = (agent, connection = null) => reading(agent, connection)?.at || null;
-export const isRefreshing = (agent, connection = null) => refreshing.has(keyOf(agent, connection));
+const isRefreshing = (agent, connection = null) => refreshing.has(keyOf(agent, connection));
 export const unreachable = (agent, connection = null) => {
   const fail = failures.get(keyOf(agent, connection));
   return fail ? { message: fail.message, detail: fail.detail } : null;
 };
-export const usageError = (agent, connection = null) => failures.get(keyOf(agent, connection))?.message || null;
-export const runsOn = (agent, connection = null) => answers.get(keyOf(agent, connection))?.runsOn || null;
+const runsOn = (agent, connection = null) => answers.get(keyOf(agent, connection))?.runsOn || null;
 export const offPlan = (agent, connection = null) => Boolean(answers.get(keyOf(agent, connection))?.offPlan);
-export const account = (agent, connection = null) => answers.get(keyOf(agent, connection))?.account || null;
 // Fallback status line when no windows or unreachable error are shown: "Refreshing…", "Pay per token", or the CLI's own
 // non-error reason ("Not available for this account"); null where there is nothing to say, the engine's "Not reported"
 // included, so that no line says only that.
@@ -273,11 +261,9 @@ async function ask(agent, connection, query, { resetStreak = false } = {}) {
   try {
     const result = await poly.get(`/api/providers/${enc(agent)}/usage?${query}${connection ? `&connection=${enc(connection)}` : ''}${projectId ? `&projectId=${enc(projectId)}` : ''}`);
     const prev = answers.get(key);
-    const isUnreachable = result?.errorKind === 'unreachable'
-      || (result?.available === false && !result?.offPlan && result?.errorKind !== 'account' && isUnstructuredError(result?.reason));
+    const isUnreachable = result?.errorKind === 'unreachable';
     answers.set(key, {
       reason: result?.available === false && !isUnreachable ? result.reason || null : null,
-      detail: typeof result?.detail === 'string' ? result.detail : null,
       errorKind: result?.errorKind || null,
       // What it runs on, as this answer says; an earlier answer's only where this one could not reach the CLI, so that a
       // change of provider (to a maker and back) never leaves the heading naming what it no longer runs on.
@@ -289,8 +275,7 @@ async function ask(agent, connection, query, { resetStreak = false } = {}) {
       at: Date.now(),
     });
     if (isUnreachable) {
-      const plain = result?.errorKind === 'unreachable' && result.reason ? result.reason : unreachableLine(agent);
-      scheduleFailure(agent, connection, plain, result?.detail || result?.reason || plain, resetStreak);
+      scheduleFailure(agent, connection, result.reason, result.detail, resetStreak);
     } else {
       clearFailure(key);
       if (result?.available === false && (result?.errorKind === 'account' || result?.offPlan || result?.plan)) dropReading(key);
@@ -302,8 +287,8 @@ async function ask(agent, connection, query, { resetStreak = false } = {}) {
     shell.emit('usage', told);
   }
 }
-export const refresh = (agent, connection = null) => ask(agent, connection, 'refresh=1');
-export function retry(agent, connection = null) {
+const refresh = (agent, connection = null) => ask(agent, connection, 'refresh=1');
+function retry(agent, connection = null) {
   const key = keyOf(agent, connection);
   const fail = failures.get(key);
   if (fail?.timer) clearTimeout(fail.timer);
@@ -358,7 +343,7 @@ function lastCheckedAt(agent, connection) {
   const answerMs = answers.get(keyOf(agent, connection))?.at ?? 0;
   return Math.max(Number.isFinite(readMs) ? readMs : 0, answerMs);
 }
-export function refreshStale(minAgeMs = AUTO_REFRESH_MS) {
+function refreshStale(minAgeMs = AUTO_REFRESH_MS) {
   if (document.hidden || navigator.onLine === false) return 0;
   const now = Date.now();
   let started = 0;
@@ -417,8 +402,8 @@ document.addEventListener('visibilitychange', () => {
   syncCountdownTimer();
 });
 syncAutoRefresh();
-// Shared usage helpers exposed on `poly.usage` (also read by Settings for `runsOn`).
-Object.assign(poly.usage, { lines, checked, note, error: usageError, unreachable, retry, refresh, refreshing: isRefreshing, runsOn, account, openDetail: opts => openDetail(opts), refreshEverything: () => refreshEverything() });
+// Read by Settings and the model menu.
+Object.assign(poly.usage, { refresh, runsOn, refreshEverything: () => refreshAll(usageGroups()) });
 // The engine's word that an agent's lists changed (`EngineEvent` `agent-lists`: a sign-in, a provider, its configuration):
 // its plan usage read again where it has been read.
 poly.on('agent-lists', event => {
@@ -436,7 +421,7 @@ function ranked(list, connection) {
   const rank = id => { const at = order.indexOf(id); return at < 0 ? Infinity : at; };
   return list.map((agent, at) => ({ agent, at })).sort((a, b) => (rank(a.agent.id) - rank(b.agent.id)) || (a.at - b.at)).map(({ agent }) => agent);
 }
-export function usageGroups() {
+function usageGroups() {
   const entry = (agent, machine) => ({ agent: agent.id, name: agent.name, native: reportsPlanUsage(agent), connection: machine });
   const shown = machine => agent => agent.installed && (reportsPlanUsage(agent) || (reading(agent.id, machine)?.windows || []).length > 0);
   const mac = ranked((poly.state.agents || []).filter(shown(null)), null).map(agent => entry(agent, null));
@@ -460,27 +445,13 @@ export function usageGroups() {
 // The native agents shown whose usage can be read: what Refresh asks again and "Checked" dates.
 const readable = groups => groups.flatMap(group => (group.words ? [] : group.entries.filter(entry => entry.native)));
 // "Checked {time}" of the oldest reading shown, or nothing where none has been read.
-export function checkedWords(groups) {
+function checkedWords(groups) {
   const times = readable(groups).map(entry => Date.parse(checked(entry.agent, entry.connection) || '')).filter(Number.isFinite);
   return times.length ? `Checked ${poly.ui.time(new Date(Math.min(...times)).toISOString())}` : '';
 }
-export const busy = groups => readable(groups).some(entry => isRefreshing(entry.agent, entry.connection));
-export function refreshAll(groups) {
+const busy = groups => readable(groups).some(entry => isRefreshing(entry.agent, entry.connection));
+function refreshAll(groups) {
   for (const entry of readable(groups)) if (!isRefreshing(entry.agent, entry.connection)) refresh(entry.agent, entry.connection);
-}
-// The usage half of the one refresh (`poly.models.refresh`, `model-picker.js` `refreshLists`): every plan shown, on every
-// machine. The Refresh buttons here call the one refresh, which reads every agent's providers and models again too.
-const refreshEverything = () => refreshAll(usageGroups());
-const refreshOne = () => (poly.models?.refresh ? poly.models.refresh() : refreshEverything());
-// Shared icon-only refresh button for both the usage popup and the right-panel section.
-export function refreshButton() {
-  return el('button', { type: 'button', class: 'icon-btn usage-refresh', title: 'Refresh usage, providers and models', 'aria-label': 'Refresh usage, providers and models', onclick: () => { Promise.resolve(refreshOne()).catch(() => {}); } }, icon('refresh'));
-}
-export function drawRefresh(button, groups) {
-  const working = busy(groups) || Boolean(poly.models?.busy?.());
-  button.hidden = false;
-  button.disabled = working;
-  button.setAttribute('aria-busy', String(working));
 }
 
 // ---- The rows -----------------------------------------------------------------------------------------------------------
@@ -573,17 +544,6 @@ function entryNode(entry) {
     if (expired) badge = el('span', { class: 'usage-agent-badge is-danger' }, 'Expired');
     else if (signedOut) badge = el('span', { class: 'usage-agent-badge is-warn' }, 'Signed out');
     else if (end) badge = el('span', { class: 'usage-agent-end', title: end }, end);
-    let subNode = null;
-    if (expired) subNode = el('span', { class: 'usage-agent-sub is-danger' }, 'Session expired · click to log in');
-    else if (signedOut) subNode = el('span', { class: 'usage-agent-sub is-warn' }, 'Signed out · click to sign in');
-    else if (acct?.email) {
-      const subText = [acct.email, acct.org].filter(Boolean).join(' · ');
-      subNode = el('span', { class: 'usage-agent-sub', title: subText }, subText);
-    } else if (acct?.org) {
-      subNode = el('span', { class: 'usage-agent-sub', title: acct.org }, acct.org);
-    } else if (answer?.offPlan && !answer?.runsOn) {
-      subNode = el('span', { class: 'usage-agent-sub' }, 'Pay per token');
-    }
     const expanded = Boolean(detailOpen() && detailState?.placement === 'side' && detailState.agent === entry.agent && (detailState.connection || null) === (entry.connection || null));
     head = el('button', {
       type: 'button',
@@ -597,8 +557,7 @@ function entryNode(entry) {
         agentMark(entry.agent, entry.name),
         el('span', { class: 'usage-agent-name' }, entry.name),
         badge,
-        icon('chevron-right')),
-      subNode);
+        icon('chevron-right')));
   } else {
     head = el('div', { class: 'usage-agent-head' }, agentMark(entry.agent, entry.name), el('span', { class: 'usage-agent-name' }, entry.name));
   }
@@ -687,7 +646,7 @@ function drawDetail() {
   const extraLines = lines(agent, connection);
   const hasData = windows.length > 0 || extraLines.length > 0;
   const failed = isPlanAgent ? unreachable(agent, connection) : null;
-  const spend = typeof detailState.sessionSpend === 'function' ? detailState.sessionSpend() : detailState.sessionSpend || null;
+  const spend = detailState.sessionSpend?.();
 
   detailPop.setAttribute('aria-label', `${name} account and usage`);
 
@@ -783,7 +742,7 @@ function drawDetail() {
     }
     buttons.push(el('button', {
       type: 'button',
-      class: 'usage-detail-link',
+      class: 'btn usage-detail-btn',
       dataset: { action: 'settings' },
       onclick: () => { detailPop.hidePopover(); poly.settings.openAgent(agent, connection); },
     }, 'Settings…'));
@@ -901,7 +860,7 @@ function groupNode(group, folded, onFold) {
 // changes nothing on screen moves no node and keeps the focus where it was. `folded` is the place's own record of the
 // machines it folds, `onFold(key, shut)` its keeper.
 const drawn = new WeakMap();
-export function drawGroups(container, groups, { folded = {}, onFold = () => {} } = {}) {
+function drawGroups(container, groups, { folded, onFold }) {
   const nodes = groups.length > 1 ? groups.map(group => groupNode(group, folded, onFold))
     : groups[0].words ? [el('p', { class: 'usage-note' }, groups[0].words)] : groups[0].entries.map(entryNode).filter(Boolean);
   container.classList.add('usage-list');
@@ -939,7 +898,9 @@ export function mountSection(host) {
     onclick: () => setOpen(!open),
     onkeydown: event => { if (event.key === 'ArrowLeft' && open) setOpen(false); else if (event.key === 'ArrowRight' && !open) setOpen(true); },
   }, icon('chevron-down'), el('span', { class: 'usage-foot-title' }, 'Usage remaining'), when);
-  const refreshIcon = refreshButton();
+  // The one refresh (`model-picker.js` `refreshLists`): every plan shown and every agent's providers and models.
+  const refreshIcon = el('button', { type: 'button', class: 'icon-btn usage-refresh', title: 'Refresh usage, providers and models', 'aria-label': 'Refresh usage, providers and models',
+    onclick: () => { poly.models.refresh().catch(() => {}); } }, icon('refresh'));
   const body = el('div', { class: 'usage-foot-body', hidden: !open });
   const node = el('section', { class: 'panel-foot usage-foot', 'aria-label': 'Usage remaining' }, el('div', { class: 'usage-foot-head' }, toggle, refreshIcon), body);
   host.append(node);
@@ -960,8 +921,10 @@ export function mountSection(host) {
     body.hidden = !open;
     const words = open ? checkedWords(groups) : '';
     if (when.textContent !== words) when.textContent = words;
-    drawRefresh(refreshIcon, groups);
-    if (!open) refreshIcon.hidden = true;
+    const working = busy(groups) || poly.models.busy();
+    refreshIcon.hidden = !open;
+    refreshIcon.disabled = working;
+    refreshIcon.setAttribute('aria-busy', String(working));
     if (open) drawGroups(body, groups, { folded, onFold });
   }
   for (const type of ['usage', 'agents', 'connection', 'index', 'settings', 'route', 'chat', 'layout', 'lists']) poly.on(type, draw);

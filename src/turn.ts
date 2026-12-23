@@ -110,14 +110,16 @@ const ACP_PATCH_MAX = 4 * 1024 * 1024;
  * `createTwoFilesPatch(..., { headerOptions: FILE_HEADERS_ONLY })` header and hunk format identically without Myers diff.
  */
 function wholeFilePatch(oldName: string, newName: string, text: string, sign: '+' | '-'): string {
-  const header = `--- ${oldName}\n+++ ${newName}\n`;
-  if (!text) return header;
+  return `--- ${oldName}\n+++ ${newName}\n${text ? wholeFileHunk(text, sign) : ''}`;
+}
+/** One hunk that adds or removes every line of `text`. */
+function wholeFileHunk(text: string, sign: '+' | '-'): string {
   const endsWithNewline = text.endsWith('\n');
   const lines = text.split('\n');
   if (endsWithNewline) lines.pop();
   const range = sign === '+' ? `-0,0 +1,${lines.length}` : `-1,${lines.length} +0,0`;
   const body = lines.map(line => `${sign}${line}`).join('\n');
-  return `${header}@@ ${range} @@\n${body}\n${endsWithNewline ? '' : '\\ No newline at end of file\n'}`;
+  return `@@ ${range} @@\n${body}\n${endsWithNewline ? '' : '\\ No newline at end of file\n'}`;
 }
 class AcpTurnPatch {
   private files = new Map<string, { name: string; before: string | null; after: string | null; by: string; diff: string | null }>();
@@ -224,8 +226,6 @@ function timedCommand(step: Omit<OpenStep, 'output'>): Omit<OpenStep, 'output'> 
   return step.kind === 'command' ? { ...step, since: step.since ?? Date.now() } : step;
 }
 const now = () => new Date().toISOString();
-/** The two native agents' names. An ACP agent's is the one its `AgentInfo` gives, which the engine passes in. */
-export { NATIVE_NAMES as NAMES } from './binaries.ts';
 /** How much of a running step's output is kept live (its tail); the persisted record keeps the CLI's full output. */
 const LIVE_OUTPUT = 16_000;
 /** Default Claude prompt cache lifetime when no reading provides one. */
@@ -273,7 +273,7 @@ const codexStatus = (info: unknown): number | null => {
  */
 const RECONNECTING = /^Reconnecting(?:\.\.\.)?\s+(\d+)\/(\d+)$/;
 
-// ---- Tool helpers (lineCounts, toolInput, fileChanges) --------------------------------------------------------------
+// ---- Tool helpers (lineCounts, fileChanges) --------------------------------------------------------------
 
 const lineCount = (value: unknown): number => {
   const text = String(value ?? '');
@@ -292,24 +292,11 @@ function sharedLines(a: string[], b: string[]): number {
   return row[b.length];
 }
 
-/** Lines removed and added when one text replaces another; common head and tail lines are set aside first. */
-export function lineCounts(before: unknown = '', after: unknown = ''): { added: number; removed: number } {
-  const split = (value: unknown) => (String(value ?? '') ? String(value ?? '').split('\n') : []);
-  const a = split(before);
-  const b = split(after);
-  let head = 0;
-  while (head < a.length && head < b.length && a[head] === b[head]) head++;
-  let tail = 0;
-  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
-  const kept = sharedLines(a.slice(head, a.length - tail), b.slice(head, b.length - tail));
-  return { added: b.length - head - tail - kept, removed: a.length - head - tail - kept };
-}
-
 /**
- * The same counts without the LCS (`lineCounts`): every line between the common head and tail counts as changed.
- * Cheap enough to keep a streaming call's live files current on every update; its record gets the real counts as it ends.
+ * Lines removed and added when one text replaces another; common head and tail lines are set aside first. Not `exact`:
+ * every line between them counts as changed, cheap enough for each update of a streaming call (`acpFileList`).
  */
-function simpleCounts(before: unknown, after: unknown): { added: number; removed: number } {
+function lineCounts(before: unknown, after: unknown, exact = true): { added: number; removed: number } {
   const split = (value: unknown) => (String(value ?? '') ? String(value ?? '').split('\n') : []);
   const a = split(before);
   const b = split(after);
@@ -317,7 +304,8 @@ function simpleCounts(before: unknown, after: unknown): { added: number; removed
   while (head < a.length && head < b.length && a[head] === b[head]) head++;
   let tail = 0;
   while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
-  return { added: b.length - head - tail, removed: a.length - head - tail };
+  const kept = exact ? sharedLines(a.slice(head, a.length - tail), b.slice(head, b.length - tail)) : 0;
+  return { added: b.length - head - tail - kept, removed: a.length - head - tail - kept };
 }
 
 type Input = Record<string, unknown>;
@@ -337,29 +325,6 @@ function editCounts(name: string, input: Input): { added: number; removed?: numb
 function autoReviewRecord(event: ProviderEvent, turn: string, agent: Agent): RecordBody | null {
   return event.autoReview ? { type: 'message', id: `review-${event.autoReview.id}`, turn, agent,
     role: 'notice', text: `Auto-review: ${event.autoReview.status}`, displayOnly: true, autoReview: event.autoReview } : null;
-}
-function shorten(value: unknown, limit: number): unknown {
-  if (typeof value === 'string') return value.length > limit ? `${value.slice(0, limit)}… [${value.length - limit} more characters]` : value;
-  if (Array.isArray(value)) return value.slice(0, 50).map(item => shorten(item, limit));
-  if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, shorten(item, limit)]));
-  return value;
-}
-
-/**
- * Returns a tool's input unchanged up to `max` JSON characters; over that, long strings are shortened. Persisted
- * records keep inputs whole (no cap); compact single-line displays pass an explicit `max`.
- */
-export function toolInput(name: string, input: unknown, max = Infinity): unknown {
-  if (!input || typeof input !== 'object') return input ?? null;
-  const value = input as Input;
-  if (JSON.stringify(value).length <= max) return value;
-  const counts = editCounts(name, value);
-  for (const limit of [4000, 1500, 400, 100]) {
-    const attempt = { ...(shorten(value, limit) as Input), ...(counts ? { lineCounts: counts } : {}) };
-    if (JSON.stringify(attempt).length <= max) return attempt;
-  }
-  const scalars = Object.entries(value).filter(([, item]) => typeof item !== 'object').map(([key, item]) => [key, shorten(item, 200)]);
-  return { ...Object.fromEntries(scalars.slice(0, 20)), shortened: true };
 }
 
 function diffCounts(diff: unknown, kind: string): { added: number; removed: number } | null {
@@ -403,15 +368,7 @@ const DIFF_MAX = 16_000;
  */
 function unifiedDiff(diff: string, kind: FileChange['kind']): string | undefined {
   if (!diff) return undefined;
-  let text = diff;
-  if (kind !== 'update') {
-    const lines = diff.split('\n');
-    const ends = diff.endsWith('\n');
-    if (ends) lines.pop();
-    const added = kind === 'add';
-    const range = `1,${lines.length}`;
-    text = `@@ -${added ? '0,0' : range} +${added ? range : '0,0'} @@\n${lines.map(line => `${added ? '+' : '-'}${line}`).join('\n')}\n${ends ? '' : '\\ No newline at end of file\n'}`;
-  }
+  const text = kind === 'update' ? diff : wholeFileHunk(diff, kind === 'add' ? '+' : '-');
   return text.length <= DIFF_MAX ? text : undefined;
 }
 
@@ -1296,7 +1253,7 @@ export class Turn {
           this.subStarted(String(block.id), { kind: 'agent', title: type ?? name, input: { type, task } }, { background: input.run_in_background === true, tool: String(block.id) });
           continue;
         }
-        this.start({ id: String(block.id), kind: claudeKind(name), title: name, input: toolInput(name, block.input), files: this.claudeFiles(name, input) });
+        this.start({ id: String(block.id), kind: claudeKind(name), title: name, input: block.input ?? null, files: this.claudeFiles(name, input) });
       }
       this.moved();
       return;
@@ -1564,7 +1521,7 @@ export class Turn {
           : typeof raw.commandLine === 'string' ? raw.commandLine
           : null
       );
-      return kind === 'command' ? { command: command ?? String(update.title ?? name) } : toolInput(name, update.rawInput ?? null);
+      return kind === 'command' ? { command: command ?? String(update.title ?? name) } : update.rawInput ?? null;
     };
     const located = Array.isArray(update.locations) ? (update.locations as { path?: unknown }[]).filter(item => typeof item.path === 'string').map((item): FileChange => ({ path: this.relative(item.path), kind: 'update' })) : [];
     // A read's files are the step's reads, for Sources (`sourceFiles`); a fetch's address goes with its input (`url`).
@@ -1639,7 +1596,7 @@ export class Turn {
   /**
    * A tool call's diff files, by id, from the content it last reported: ACP resends that content in full on every
    * update, so an unchanged report is not recomputed. While the call streams, its files carry cheap line counts only
-   * (`simpleCounts`); as it ends, its whole diff and LCS counts are made, once.
+   * (`lineCounts`); as it ends, its whole diff and LCS counts are made, once.
    */
   private acpFiles(id: string, items: AcpDiffItem[], ending: boolean): FileChange[] {
     const memo = this.acpDiffs.get(id);
@@ -1661,13 +1618,13 @@ export class Turn {
   private acpFileList(items: AcpDiffItem[], full: boolean): FileChange[] {
     return items.map(item => {
       const kind: FileChange['kind'] = item.oldText === null || item.oldText === undefined ? 'add' : 'update';
-      if (!full) return { path: this.relative(item.path), kind, ...simpleCounts(item.oldText ?? '', item.newText ?? '') };
+      if (!full) return { path: this.relative(item.path), kind, ...lineCounts(item.oldText, item.newText, false) };
       const diff = kind === 'add' && typeof item.newText === 'string'
         ? unifiedDiff(item.newText, 'add')
         : kind === 'update' && typeof item.oldText === 'string' && typeof item.newText === 'string'
           ? acpUpdateDiff(item.oldText, item.newText)
           : undefined;
-      return { path: this.relative(item.path), kind, ...lineCounts(item.oldText ?? '', item.newText ?? ''), ...(diff ? { diff } : {}) };
+      return { path: this.relative(item.path), kind, ...lineCounts(item.oldText, item.newText), ...(diff ? { diff } : {}) };
     });
   }
 
@@ -1740,7 +1697,7 @@ export class Turn {
  * (`Z`, `UTC`, `GMT`, `+08:00`): OpenCode passes the provider's words on as they are (`packages/ai/test/provider-error.test.ts`,
  * Z.ai's codes 1308 and 1310), and the zone of a time they do not name is unknown. Anything else: null.
  */
-export function resetInWords(text: string, now: number): string | null {
+function resetInWords(text: string, now: number): string | null {
   // "in 2 hours 30 minutes" / "in 4 hours and 59 minutes" read whole; any other unit after the first (seconds, days)
   // leaves the time unread rather than early.
   const after = /\bresets? in (\d+(?:\.\d+)?) ?(hours?|hrs?|minutes?|mins?)\b(?:,? (?:and )?(\d+) ?(\w+))?/i.exec(text);

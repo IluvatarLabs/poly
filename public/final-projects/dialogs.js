@@ -1,7 +1,7 @@
 // Dialogs and the Projects page are loaded only at their first use.
 import { poly, randomId, shell } from '../core.js';
 import { connectionLabel } from '../final-sidebar/shared.js';
-import { addFolders, addOne, addProjectMenu, afterAdding, age, agentName, baseName, cliName, folderWords, machineName, nextTagColor, notConnected, pinProject, plural, PROJECT_COLORS, projectMark, projectMenu, putProject, removeProject, sameFolder, setChatTitle, summaryOf, TAG_COLORS, tagDot, titleOf } from '../projects.js';
+import { addFolders, addOne, addProjectMenu, afterAdding, age, agentName, baseName, folderWords, machineName, nextTagColor, notConnected, pinProject, plural, PROJECT_COLORS, projectMark, projectMenu, putProject, removeProject, sameFolder, setChatTitle, summaryOf, TAG_COLORS, tagDot, titleOf } from '../projects.js';
 import { DEFAULT_PROJECT_EMOJI, EMOJI_CATALOG, isValidProjectEmoji, KNOWN_EMOJIS, matchEmojis } from './emoji-catalog.js';
 const { el, icon, menu, toast } = poly.ui;
 const enc = encodeURIComponent;
@@ -657,8 +657,8 @@ export function importProjects() {
   // other machines; each message says which, and the lead is true of both: the dialog reads projects.
   function failures(list, retry) {
     return (list || []).map(item => (item.code === 'not-installed'
-      ? el('p', { class: 'pick-state' }, `${cliName(item.agent)} is not installed`)
-      : el('div', { class: 'pick-state failed' }, el('span', { class: 'spacer' }, `Couldn't read ${cliName(item.agent)}'s projects. ${item.message || ''}`.trim()),
+      ? el('p', { class: 'pick-state' }, `${agentName(item.agent)} is not installed`)
+      : el('div', { class: 'pick-state failed' }, el('span', { class: 'spacer' }, `Couldn't read ${agentName(item.agent)}'s projects. ${item.message || ''}`.trim()),
         el('button', { type: 'button', class: 'btn', onclick: retry }, 'Retry'))));
   }
   // A group: its heading's box, checked while all its rows that can be added are ticked and mixed while some are, as
@@ -1145,52 +1145,31 @@ export async function moveChatProject(chatId, to = undefined) {
     },
   });
 }
-// "Continue in a new chat…" delegates to the unified Fork dialog in fresh-context mode.
-export const continueChat = chatId => forkChat(chatId, null, { mode: 'fresh' });
-// Unified Fork dialog offering Full history (native fork or switch note from a chosen reply) or Fresh context (an empty
-// new chat with a draft referencing this one). Defaults to the newest reply, or `from` when invoked on a specific reply.
-export async function forkChat(chatId, from = null, { mode: initialMode = null } = {}) {
+// The Fork dialog: Full history up to a reply, or Fresh context (an empty chat with a draft referencing this one). From the
+// chat's own menu, From names the reply by the message it answers, the latest first chosen. From a message's right-click or
+// hover (`conversation.js` `forkItem`) the place is chosen already: `at`, a `{ turn }` or a `{ message }` (one's own goes in the
+// new chat's box).
+export async function forkChat(chatId, at = null) {
   const source = summaryOf(chatId);
-  const points = await poly.post(`/api/chats/${enc(chatId)}/branch-points`, {});
-  const hasHistory = Array.isArray(points) && points.length > 0;
+  const points = at ? [] : (await poly.post(`/api/chats/${enc(chatId)}/branch-points`, {})).reverse();
+  const hasHistory = Boolean(at) || points.length > 0;
   if (!hasHistory && source?.empty) { toast('This chat has nothing to fork yet.'); return; }
-  const newest = [...points].reverse();
   // The source's selection: the open chat's at hand, another's read with no records (`after` past its last).
   const own = poly.state.chat?.id === chatId ? poly.state.chat.selection
     : (await poly.get(`/api/chats/${enc(chatId)}?after=${Number.MAX_SAFE_INTEGER}`).catch(() => null))?.chat?.selection;
-  const base = { agent: own?.agent || source?.agent || newest[0]?.agent || poly.state.settings?.order?.[0] || 'claude', model: own?.model ?? null, effort: own?.effort ?? null };
-  // A reply chosen by its own Fork that the source's agent cannot fork (no recorded fork point of its own) stays chosen,
-  // on the next agent of the order, which takes it with the conversation so far; the picker shows which, and can be changed.
-  const other = agent => (poly.state.settings?.order || []).find(id => id !== agent) || (agent === 'codex' ? 'claude' : 'codex');
-  const picked = from ? points.find(p => p.turn === from) : null;
-  let choice = picked && picked.agent === base.agent && picked.native === false ? { agent: other(base.agent), model: null, effort: null } : base;
-  // The reply chosen by its own Fork, else the newest the chosen agent can fork from (`drawRows`).
-  let turn = picked?.turn || null;
-  // A point the fork can start from on the chosen agent: any, on another agent; on the reply's own, a native one.
-  const usable = point => point.agent !== choice.agent || point.native !== false;
-  let mode = initialMode === 'fresh' || !hasHistory ? 'fresh' : 'full';
+  let choice = { agent: own?.agent || source?.agent || points[0]?.agent || poly.state.settings?.order?.[0] || 'claude', model: own?.model ?? null, effort: own?.effort ?? null };
+  let mode = hasHistory ? 'full' : 'fresh';
 
-  const rows = el('div', { class: 'fork-replies', role: 'radiogroup', 'aria-label': 'Reply to fork from' });
-  const empty = el('p', { class: 'dialog-body', hidden: true });
-  function drawRows() {
-    const shown = newest.filter(usable);
-    if (!shown.some(point => point.turn === turn)) turn = shown[0]?.turn || null;
-    empty.hidden = shown.length > 0;
-    empty.textContent = `No reply here has a fork point of ${agentName(choice.agent)}'s own. Choose another agent.`;
-    rows.replaceChildren(...shown.map(point => {
-      const box = el('input', { type: 'radio', name: 'fork-reply', value: point.turn, checked: point.turn === turn, onchange: () => { turn = point.turn; } });
-      return el('label', { class: 'pick-row fork-reply', title: point.text }, box,
-        el('span', { class: 'pick-text' }, el('span', { class: 'pick-name' }, point.text || 'Reply'), el('span', { class: 'pick-detail' }, agentName(point.agent))));
-    }));
-  }
+  const from = el('select', { 'aria-label': 'From' }, points.map((point, index) => {
+    const words = point.text.replace(/\s+/g, ' ');
+    return el('option', { value: point.turn }, index ? `${words.length > 60 ? `${words.slice(0, 60).trimEnd()}…` : words || 'Message'} · ${age(point.at)}` : 'Latest reply');
+  }));
+  const fromField = el('div', { class: 'field' }, el('span', null, 'From'), el('span', { class: 'select-box' }, from, icon('chevron-down')));
   const pickerHost = el('div', { class: 'fork-agent' });
   const agentField = el('div', { class: 'field' }, el('span', null, 'Continue with'), pickerHost);
-  // Keep the dialog focused on choices; explain file-handling and mode behavior via hover tooltips.
-  const fromField = el('div', { class: 'field' }, el('span', { title: 'Earlier replies keep the current files; they do not rewind code' }, 'From'), rows, empty);
   const syncMode = () => {
-    const full = mode === 'full';
-    agentField.hidden = !full;
-    fromField.hidden = !full;
+    agentField.hidden = mode !== 'full';
+    fromField.hidden = mode !== 'full' || points.length < 2;
   };
   // A mode is its name; what it makes, or why it cannot be chosen, is its tooltip (Orca `OptionChoiceSubmenu.tsx`: an
   // option's description on hover).
@@ -1205,17 +1184,14 @@ export async function forkChat(chatId, from = null, { mode: initialMode = null }
 
   const worktree = el('input', { type: 'checkbox' });
   let control = null;
-  return shell.dialog({ title: 'Fork chat', className: 'dialog-wide fork-dialog', body: [
-    el('div', { class: 'field' }, el('span', null, 'Context'), modes),
-    agentField,
+  return shell.dialog({ title: at ? 'Fork from here' : 'Fork chat', className: 'fork-dialog', body: [
+    ...(at ? [] : [el('div', { class: 'field' }, el('span', null, 'Context'), modes)]),
     fromField,
+    agentField,
     el('label', { class: 'pick-row' }, worktree, el('span', { class: 'pick-name' }, 'Create a new worktree'))],
-  submit: 'Fork chat',
+  submit: 'Fork',
   onOpen: () => {
-    if (hasHistory) {
-      drawRows();
-      control = poly.models?.control?.(pickerHost, { value: choice, onChange: value => { choice = { ...value }; drawRows(); } }) || null;
-    }
+    if (hasHistory) control = poly.models?.control?.(pickerHost, { value: choice, onChange: value => { choice = { ...value }; } }) || null;
   },
   onSubmit: async () => {
     if (mode === 'fresh') {
@@ -1224,11 +1200,12 @@ export async function forkChat(chatId, from = null, { mode: initialMode = null }
       if (made.draft) poly.composer.fill(made.draft);
       return true;
     }
-    if (!turn) throw new Error('Choose a reply to fork from.');
-    const made = await poly.post(`/api/chats/${enc(chatId)}/fork`, { turn, worktree: worktree.checked, agent: choice.agent });
+    const made = await poly.post(`/api/chats/${enc(chatId)}/fork`, { ...(at || { turn: from.value }), worktree: worktree.checked, agent: choice.agent });
     // What the control shows, "Default model" and the CLI's own effort included (null), is the new chat's selection.
     await poly.post(`/api/chats/${enc(made.id)}/select`, { agent: choice.agent, model: choice.model ?? null, effort: choice.effort ?? null });
-    await shell.readProjects(); await poly.openChat(made.id, { reveal: true }); return true;
+    await shell.readProjects(); await poly.openChat(made.id, { reveal: true });
+    if (made.prompt && poly.state.chatId === made.id) poly.composer.put(made.prompt);
+    return true;
   } }).finally(() => { control?.dispose(); control = null; });
 }
 // Rename chat dialog with the current title pre-selected.

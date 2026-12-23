@@ -4,6 +4,7 @@
 // `EngineEvent`s over Server-Sent Events with 15 s named `ping` keepalives.
 import buffer from 'node:buffer';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -19,14 +20,12 @@ import {
   type RemoteAllowedHosts,
 } from '../src/services/remote-access.ts';
 import {
-  SECURITY_HEADERS, errorReply, fail, get, isPageFile, json, post,
+  SECURITY_HEADERS, errorReply, fail, get, isPageFile, json, post, sanitizeConnectionForRemote,
   type Body, type Reply, type RequestContext,
 } from './routes.ts';
 
-export { isAllowedRemoteHost, parseHostHeader, type ParsedHost, type RemoteAllowedHosts };
-
 /** Maximum JSON body size for authenticated requests, matching Node's max string length (`server/stdio.ts` has none). */
-export const BODY_LIMIT = buffer.constants.MAX_STRING_LENGTH;
+const BODY_LIMIT = buffer.constants.MAX_STRING_LENGTH;
 /** Tighter JSON body cap for unauthenticated pairing claim & sign-out requests. */
 const AUTH_BODY_LIMIT = 16 * 1024;
 /** Maximum unsent bytes buffered on a single SSE stream before dropping it to cap engine memory. */
@@ -76,9 +75,9 @@ export type PolyHttpServerOptions =
 
 export interface PolyHttpServer {
   readonly server: http.Server;
-  listen(port: number, host: string): Promise<void>;
+  /** Binds 127.0.0.1 alone, on the port given; rejects where it cannot. */
+  listen(): Promise<void>;
   attachEngine(engine: Engine): void;
-  broadcastEvent(event: EngineEvent): void;
   disconnectDevice(deviceId: string): void;
   disconnectAll(): void;
   close(): Promise<void>;
@@ -100,7 +99,7 @@ interface TrackedConnection {
  * Writes a transport-agnostic `Reply` to an HTTP `ServerResponse`.
  * Reply headers override default `SECURITY_HEADERS` (e.g. per-load CSP nonce on HTML or `Service-Worker-Allowed` on `sw.js`).
  */
-export function sendReply(res: ServerResponse, reply: Reply): void {
+function sendReply(res: ServerResponse, reply: Reply): void {
   if (res.destroyed || res.writableEnded) {
     if (reply.body instanceof Readable) reply.body.destroy();
     return;
@@ -118,7 +117,7 @@ export function sendReply(res: ServerResponse, reply: Reply): void {
 }
 
 /** Sends a structured error reply if headers have not been written; otherwise cuts the response cleanly. */
-export function sendError(res: ServerResponse, error: unknown): void {
+function sendError(res: ServerResponse, error: unknown): void {
   if (res.destroyed) return;
   const reply = errorReply(error);
   if (res.headersSent) { res.destroy(); return; }
@@ -126,7 +125,7 @@ export function sendError(res: ServerResponse, error: unknown): void {
 }
 
 /** Reads a JSON object body up to `limit` bytes, decoding UTF-8 once after all chunks arrive. */
-export async function readJsonBody(req: IncomingMessage, limit: number = BODY_LIMIT): Promise<Body> {
+async function readJsonBody(req: IncomingMessage, limit: number): Promise<Body> {
   if (!String(req.headers['content-type'] || '').startsWith('application/json')) fail('Send JSON content.', 415);
   const chunks: Buffer[] = [];
   let size = 0;
@@ -142,7 +141,7 @@ export async function readJsonBody(req: IncomingMessage, limit: number = BODY_LI
 }
 
 /** Stages an uploaded dropped file from a browser into `<stagedDir>/<uuid>/<basename>`. */
-export async function handleFileStage(
+async function handleFileStage(
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
@@ -172,7 +171,7 @@ export async function handleFileStage(
 }
 
 /** Returns true when a socket's `remoteAddress` is a local loopback address (`127.0.0.1`, `::1`, `::ffff:127.0.0.1`). */
-export function isLoopbackAddress(remoteAddress: string | undefined): boolean {
+function isLoopbackAddress(remoteAddress: string | undefined): boolean {
   if (!remoteAddress) return false;
   const addr = remoteAddress.toLowerCase();
   return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
@@ -194,16 +193,8 @@ function normalizeHostForScheme(hostname: string, port: string, protocol: string
 }
 
 function isRequestHttps(req: IncomingMessage, parsedHost: ParsedHost, allowed: RemoteAllowedHosts): boolean {
-  const encrypted = 'encrypted' in req.socket && Boolean((req.socket as { encrypted?: boolean }).encrypted);
-  if (encrypted) return true;
-  if (!isLoopbackAddress(req.socket.remoteAddress)) return false;
-  if (isConfiguredHttpsHost(parsedHost, allowed)) return true;
-  const rawProto = req.headers['x-forwarded-proto'];
-  const headerValue = Array.isArray(rawProto) ? rawProto.join(',') : String(rawProto || '');
-  const forwarded = headerValue.split(',').map(s => s.trim().toLowerCase()).filter(Boolean).at(-1);
-  if (forwarded === 'https') return true;
-  if (forwarded === 'http') return false;
-  return false;
+  return isConfiguredHttpsHost(parsedHost, allowed)
+    || String(req.headers['x-forwarded-proto'] ?? '').split(',').map(proto => proto.trim().toLowerCase()).filter(Boolean).at(-1) === 'https';
 }
 
 function isOriginValidForRemote(req: IncomingMessage, parsedHost: ParsedHost, allowed: RemoteAllowedHosts): boolean {
@@ -243,24 +234,15 @@ function buildDeviceCookie(value: string, maxAge: number, secure: boolean): stri
 }
 
 function clientIpOf(req: IncomingMessage, parsedHost: ParsedHost, allowed: RemoteAllowedHosts): string {
-  const remoteAddr = req.socket.remoteAddress || '';
-  if (isLoopbackAddress(remoteAddr) && isConfiguredHttpsHost(parsedHost, allowed)) {
-    const rawXff = req.headers['x-forwarded-for'];
-    const headerValue = Array.isArray(rawXff) ? rawXff.join(',') : (typeof rawXff === 'string' ? rawXff : '');
-    if (headerValue) {
-      const parts = headerValue.split(',').map(part => part.trim()).filter(Boolean);
-      const rightmost = parts.at(-1);
-      if (rightmost) return rightmost.slice(0, 128);
-    }
-  }
-  return (remoteAddr || 'unknown').slice(0, 128);
+  const forwarded = isConfiguredHttpsHost(parsedHost, allowed)
+    ? String(req.headers['x-forwarded-for'] ?? '').split(',').map(part => part.trim()).filter(Boolean).at(-1) : undefined;
+  return (forwarded || req.socket.remoteAddress || 'unknown').slice(0, 128);
 }
 
 export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpServer {
   let engine: Engine | null = options.mode === 'remote' ? options.engine : null;
   let unsubscribeEngine: (() => void) | null = null;
   let closing = false;
-  let started = false;
   let closePromise: Promise<void> | null = null;
   const streams = new Set<TrackedStream>();
   const deviceConnections = new Map<string, Set<TrackedConnection>>();
@@ -338,18 +320,7 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
         && !event.chat
       ) return;
       if (event.type === 'connection') {
-        const s = event.status;
-        const sanitized = {
-          type: 'connection',
-          status: {
-            id: s.id,
-            name: s.name,
-            state: s.state,
-            on: s.on,
-            ...(s.color ? { color: s.color } : {}),
-          },
-        };
-        broadcastRaw(`event: connection\ndata: ${JSON.stringify(sanitized)}\n\n`);
+        broadcastRaw(`event: connection\ndata: ${JSON.stringify({ type: 'connection', status: sanitizeConnectionForRemote(event.status) })}\n\n`);
         return;
       }
     }
@@ -419,7 +390,7 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
         openSse(req, res, null);
         return;
       }
-      const reply = await get(poly, url, typeof req.headers.range === 'string' ? { range: req.headers.range } : {});
+      const reply = await get(poly, url, typeof req.headers.range === 'string' ? { range: req.headers.range } : {}, { backup: true });
       return sendReply(res, reply);
     }
     if (req.method !== 'POST') return sendReply(res, json(405, { error: 'Use GET or POST.' }));
@@ -440,7 +411,7 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
       options.remoteAuth.maybeRefreshTailscale?.();
     }
     const allowed = options.remoteAuth.allowedHosts();
-    if (!isLoopback || !parsedHost || !isAllowedRemoteHost(parsedHost, allowed, { isLoopback })) {
+    if (!isLoopback || !parsedHost || !isAllowedRemoteHost(parsedHost, allowed)) {
       return sendReply(res, json(403, { error: 'Host not allowed.' }));
     }
     if (!isOriginValidForRemote(req, parsedHost, allowed)) {
@@ -474,16 +445,7 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
         ip: clientIpOf(req, parsedHost, allowed),
         userAgent: String(req.headers['user-agent'] || ''),
       });
-      return sendReply(res, json(202, {
-        ok: true,
-        status: 'pending',
-        claimId: pending.claimId,
-        pollSecret: pending.pollSecret,
-        verifyCode: pending.verifyCode,
-        deviceName: pending.deviceName,
-        hostName: pending.hostName,
-        expiresAt: pending.expiresAt,
-      }));
+      return sendReply(res, json(202, { ok: true, status: 'pending', ...pending }));
     }
     if (req.method === 'POST' && pathname === '/api/remote-access/claim/poll') {
       const body = await readJsonBody(req, AUTH_BODY_LIMIT);
@@ -587,21 +549,10 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
     deviceConnections.clear();
   };
 
-  const listen = (port: number, host: string): Promise<void> => new Promise((resolve, reject) => {
-    const bindHost = options.mode === 'remote' ? '127.0.0.1' : host;
-    const onError = (error: Error) => {
-      server.off('listening', onListening);
-      reject(error);
-    };
-    const onListening = () => {
-      server.off('error', onError);
-      started = true;
-      resolve();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(port, bindHost);
-  });
+  const listen = async (): Promise<void> => {
+    server.listen(options.port, '127.0.0.1');
+    await once(server, 'listening');
+  };
 
   const close = (): Promise<void> => {
     if (closePromise) return closePromise;
@@ -610,13 +561,10 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
     unsubscribeEngine?.();
     unsubscribeEngine = null;
     disconnectAll();
-    if (!started && !server.listening) {
-      closePromise = Promise.resolve();
-      return closePromise;
-    }
+    // One that never bound calls back with an error, which is no matter here.
     closePromise = new Promise<void>(resolve => {
       server.close(() => resolve());
-      server.closeAllConnections?.();
+      server.closeAllConnections();
     });
     return closePromise;
   };
@@ -625,7 +573,6 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
     server,
     listen,
     attachEngine,
-    broadcastEvent,
     disconnectDevice,
     disconnectAll,
     close,

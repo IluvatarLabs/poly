@@ -52,9 +52,9 @@
   font-size: var(--text-sm); font-weight: var(--weight-medium); line-height: 1; white-space: nowrap;
   cursor: pointer; transition: background var(--basic) ease, color var(--basic) ease, border-color var(--basic) ease;
 }
-.bar-end .bar-compare:hover { background: var(--active); color: var(--fg-strong); border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong, var(--border))); }
+.bar-end .bar-compare:is(:hover, [aria-pressed="true"]) { background: var(--active); color: var(--fg-strong); border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong, var(--border))); }
 .bar-end .bar-compare .icon { width: 15px; height: 15px; flex: none; color: var(--fg-muted); }
-.bar-end .bar-compare:hover .icon { color: var(--fg-strong); }
+.bar-end .bar-compare:is(:hover, [aria-pressed="true"]) .icon { color: var(--fg-strong); }
 @media (max-width: 760px) {
   .bar-end .bar-compare { width: var(--control); padding: 0; }
   .bar-end .bar-compare-label { display: none; }
@@ -68,14 +68,12 @@
 }
 .header-badge[hidden] { display: none; }
 .header-badge[data-tone="warn"] { background: var(--warn); color: #1a1a1a; }
-.pane-row { gap: var(--space-1); }
-.pane-row { container: panerow / inline-size; }
+.pane-row { gap: var(--space-1); container: panerow / inline-size; }
 .pane-row:not(.pane-row-last) { padding-right: var(--space-2); }
 /* Keep `+` as the strip's last child immediately after the final tab (matching VS Code's sticky add-tab button) so
    tabs take the full strip width before truncating, and when tabs overflow `+` stays pinned at the right edge. */
 .pane-tabs > .pane-new { position: sticky; right: 0; margin-left: 6px; background: var(--bg); }
 .pane-tabs > .pane-new:hover:enabled { background: linear-gradient(var(--hover), var(--hover)), var(--bg); }
-.pane-end { padding: 0; }
 
 .pane-row-top { height: var(--top); container: bar panerow / inline-size; }
 /* Progressive collapse for narrow panes to keep tab titles readable: below 300 px hide Split, Restore, and non-CLI
@@ -94,13 +92,6 @@
 .shell.alt-held .pane-split .icon { transform: rotate(90deg); }
 
 /* ---- The tabs: every tab drawn alike --------------------------------------------------------------------------------- */
-/* A tab is a 28 px chip inside its row, on the radius scale, with space between: no block flush to the corner. Its name
-   in the text colour; the tab in front filled. Width fits its name up to 240 px, so one long chat title does not take
-   half a narrow pane; tabs short of room shrink to 144 px (keeping typical filenames like "README.md" or "Terminal 10"
-   legible beside mark and × at 13 px); then the row scrolls sideways (trackpad, wheel, or pane ⋯ tab list) with the
-   active tab revealed (`core.js` `revealTab`). Never wider than the row minus the pinned `+` so the active tab and its
-   × stay visible. */
-.pane-tabs { align-items: center; gap: 2px; padding: 0 0 0 var(--space-1); }
 /* Fade overflowing strip edges while keeping the pinned `+` button (`--held`, `core.js` `markEnds`) crisp. */
 .pane-tabs.fade-start { -webkit-mask-image: linear-gradient(to right, transparent, #000 24px); mask-image: linear-gradient(to right, transparent, #000 24px); }
 .pane-tabs.fade-end {
@@ -111,14 +102,6 @@
   -webkit-mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - var(--held, 0px) - 30px), transparent calc(100% - var(--held, 0px) - 6px), transparent calc(100% - var(--held, 0px)), #000 calc(100% - var(--held, 0px)));
   mask-image: linear-gradient(to right, transparent, #000 24px, #000 calc(100% - var(--held, 0px) - 30px), transparent calc(100% - var(--held, 0px) - 6px), transparent calc(100% - var(--held, 0px)), #000 calc(100% - var(--held, 0px)));
 }
-.pane-tab {
-  flex: 0 1 auto; width: max-content; min-width: min(144px, calc(100% - var(--held, 0px))); max-width: min(240px, calc(100% - var(--held, 0px) - 48px));
-  height: var(--control); padding: 0 var(--space-1) 0 var(--space-2); border-radius: var(--radius-md, 8px);
-  color: var(--fg); font-size: var(--text-sm);
-}
-.pane-tab[aria-selected="true"] { background: var(--active); color: var(--fg-strong); }
-.pane-tab:not(:has(.pane-tab-close)) { padding-right: var(--space-2); }
-.pane-tab-mark { color: var(--fg-muted); }
 .pane-tab-mark img, .pane-tab-mark svg { width: 16px; height: 16px; }
 .pane-tab[data-kind="chat"] .pane-tab-mark { color: var(--fg); }
 /* VS Code's preview editor: its name in italics until it is kept. */
@@ -128,7 +111,6 @@
 .pane-tab-description { flex: 0 10000 auto; min-width: 0; margin-left: calc(-1 * var(--space-2)); text-indent: var(--space-1); overflow: hidden; text-overflow: ellipsis; color: var(--fg-muted); }
 /* A terminal's program waiting on the person (OSC 7501's `blocked`, terminals.js): the unread dot's shape in the warning colour. */
 .attention-dot { width: 8px; height: 8px; border-radius: 9999px; background: var(--warn); }
-.pane-tab-close { visibility: hidden; color: var(--fg-muted); }
 .pane-tab:hover .pane-tab-close, .pane-tab[aria-selected="true"] .pane-tab-close, .pane-tab-close:focus-visible { visibility: visible; }
 .pane-tab-close:hover { background: var(--hover); color: var(--fg); }
 /* Unsaved file tabs (`final-files/pane.js` `edited`) show a dot in place of `×`, swapping back to `×` on hover/focus. */
@@ -176,7 +158,6 @@ body.tab-dragging .poly-tooltip { visibility: hidden; }
 
 /* ---- The right panel's tabs by their names (the Codex app's side panel; Codeshi's), each with its count; those that
    do not fit the panel's width under More (Orca's bar) --------------------------------------------------------------- */
-.panel-tabs { gap: 2px; }
 .panel-tab.is-over { display: none; }
 .panel-more { position: relative; flex: none; }
 .panel-more[hidden] { display: none; }
@@ -196,13 +177,7 @@ body.tab-dragging .poly-tooltip { visibility: hidden; }
 /* ---- An item's tab: a sub-agent's session with its box under it; a command's output ---------------------------------- */
 .item-host { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .item-host > .item-tab { flex: 1 1 auto; height: auto; min-height: 0; }
-.item-tab .item-kind { flex: none; color: var(--fg-muted); font-size: var(--text-sm); white-space: nowrap; }
 .item-tab .item-tools { display: flex; align-items: center; gap: var(--space-1); flex: none; }
-.item-message { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-2); flex: none; padding: var(--space-2) var(--space-4) var(--space-3); border-top: 1px solid var(--border); background: var(--bg); }
-.item-message textarea { flex: 1; min-width: 0; min-height: 36px; max-height: 160px; padding: var(--space-2) var(--space-3); border-radius: var(--radius-lg, 10px); resize: none; font: var(--weight) var(--text-base)/20px var(--font); }
-.item-message .item-send { flex: none; width: 32px; height: 32px; }
-.item-message-status { flex: 1 0 100%; margin: 0; color: var(--fg-muted); font-size: var(--text-sm); }
-.item-message-status:empty { display: none; }
 
 /* ---- A shell's failed command: its line under the shell, Ask the agent in it ----------------------------------------- */
 .wb-term-failed .icon-btn { flex: none; }
@@ -236,13 +211,6 @@ body.tab-dragging .poly-tooltip { visibility: hidden; }
 .brief-tab .brief-from { color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-medium); }
 .brief-tab .brief-aside { color: var(--fg-muted); }
 .brief-tab .brief-apart { width: 100%; margin: var(--space-1) 0; border: 0; border-top: 1px solid var(--border); }
-
-/* ---- The right panel beside the middle, never over it: its width as `fit` gives it ----------------------------------- */
-.panel-right { width: var(--right-fit, var(--right-w)); }
-/* Claude Code's task notification in a sub-agent's steps: a line of the session. */
-.item-tab .item-notice { display: flex; align-items: flex-start; gap: var(--space-2); margin: 0; color: var(--fg); font-size: var(--text-sm); }
-.item-tab .item-notice > .icon { flex: none; width: 14px; height: 14px; margin-top: 3px; color: var(--success); }
-.item-tab .item-notice.is-failed > .icon { color: var(--danger); }
 
 /* ---- A session's trace from SITREP under its row in Agents ----------------------------------------------------------- */
 .wb-trace { display: flex; flex-direction: column; gap: var(--space-1); margin: 0 0 var(--space-2) calc(var(--space-2) + 24px); padding: var(--space-2) var(--space-3); border-left: 2px solid var(--border); }
@@ -289,7 +257,6 @@ body.tab-dragging .poly-tooltip { visibility: hidden; }
 .toasts .notice-error .notice-text { color: var(--danger); }
 .toasts .notice .icon-btn { align-self: flex-start; }
 @keyframes toast-in { from { opacity: 0; transform: translateY(8px); } }
-@media (prefers-reduced-motion: reduce) { .toast { animation: none; } }
 
 /* ---- Plan usage at the right panel's foot (`usage.js` `mountSection`): set apart from the tab above by a full-width
    line and its heading row, with the line in the strong border colour and the name in the strong text colour. Its heading
@@ -317,9 +284,9 @@ body.tab-dragging .poly-tooltip { visibility: hidden; }
 .usage-foot-checked { min-width: 0; margin-left: auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
 .usage-foot-head .usage-refresh { flex: none; width: 24px; height: 24px; opacity: .55; transition: opacity var(--basic) ease, background var(--basic) ease; }
 .usage-foot-head:hover .usage-refresh, .usage-foot-head:focus-within .usage-refresh, .usage-foot-head .usage-refresh[aria-busy="true"] { opacity: 1; }
+.usage-foot-head:not(:hover) .usage-refresh[aria-busy="true"] { transition-delay: 1s; }
 .usage-foot-body { flex: 0 1 auto; min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; padding: 8px 12px 12px; border-top: 1px solid var(--border); }
 .usage-foot-body[hidden] { display: none; }
-@media (prefers-reduced-motion: reduce) { .usage-foot-toggle > .icon { transition: none; } }
 /* Hide inactive chat tabs from layout, paint, and animations; scroll position restores on return (`conversation.js`). */
 .tab-body.behind { display: none; }
 /* A panel tab while it is dragged to a new place along the row (core.js `makePanel`, `moveTab`). */

@@ -1,6 +1,6 @@
 // Lazy-loaded menus for the model picker: the effort/speed menu, recent models (⌃⌘M), and `@` model mentions.
 // `model-picker.js` imports this module on first use.
-export function pickerParts({ view, composer, heading, effort, levels, speeds, poly, agents, show, trigger, ordered, rowsOf, rowFor, nameOf, idOf, choose, wordsOf, effortName }) {
+export function pickerParts({ view, composer, heading, effort, levels, speeds, poly, agents, show, trigger, ordered, rowsOf, nameOf, idOf, choose, wordsOf, effortName }) {
   // Effort and speed menu (pointer or keyboard): Default first, then each effort level (current ticked), followed by
   // available service tiers (Standard with `Selection.speed` null, then each CLI-advertised speed). Anchored at the
   // effort button, or at the target element when opened via `/reasoning`.

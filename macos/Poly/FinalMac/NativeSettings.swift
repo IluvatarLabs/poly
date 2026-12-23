@@ -4,18 +4,6 @@ import ServiceManagement
 
 @MainActor
 final class ClosePolicy: NSObject, NSWindowDelegate {
-    // AppKit's synchronous Objective-C forwarding cannot cross an actor-return boundary.
-    // Assigned once at installation; the window calls its delegate on the main thread.
-    nonisolated(unsafe) weak var original: (any NSWindowDelegate)?
-    init(original: (any NSWindowDelegate)?) { self.original = original }
-
-    override func responds(to selector: Selector!) -> Bool {
-        if super.responds(to: selector) { return true }
-        return original?.responds(to: selector) == true
-    }
-
-    override func forwardingTarget(for selector: Selector!) -> Any? { original }
-
     /// A close waiting on the page's saving: another close meanwhile does nothing.
     private var saving = false
 
@@ -26,7 +14,7 @@ final class ClosePolicy: NSObject, NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         let choice = UserDefaults.standard.string(forKey: "confirmClose") ?? "never"
         let confirm = choice == "always" || (choice == "shortcut" && AppDelegate.current?.closingByShortcut == true)
-        guard let app = AppDelegate.current else { return original?.windowShouldClose?(sender) ?? true }
+        guard let app = AppDelegate.current else { return true }
         guard !saving else { return false }
         saving = true
         Task {
@@ -43,19 +31,16 @@ final class ClosePolicy: NSObject, NSWindowDelegate {
                 alert.addButton(withTitle: "Close Window")
                 guard alert.runModal() == .alertSecondButtonReturn else { return }
             }
-            guard original?.windowShouldClose?(sender) ?? true else { return }
             sender.close()
         }
         return false
     }
 
     func windowWillClose(_ notification: Notification) {
-        original?.windowWillClose?(notification)
         Task { @MainActor in AppDelegate.current?.updateActivationPolicy() }
     }
 
     func windowDidExitFullScreen(_ notification: Notification) {
-        original?.windowDidExitFullScreen?(notification)
         Task { @MainActor in AppDelegate.current?.updateActivationPolicy() }
     }
 }
@@ -145,14 +130,6 @@ extension AppDelegate {
         case "show":
             show()
             return (true, nil)
-        case "withdrawNotification":
-            await WebView.Coordinator.withdrawNotifications(
-                id: fields["id"] as? String,
-                identifiers: fields["identifiers"] as? [String],
-                chat: fields["chat"] as? String,
-                scope: fields["scope"] as? String
-            )
-            return (true, nil)
         case "copyDiagnostics":
             return (await copyDiagnosticsAsync(), nil)
         case "reloadWindow":
@@ -162,11 +139,8 @@ extension AppDelegate {
         }
     }
 
-    func clearNotificationClaims(id: String?, identifiers: [String]?, chat: String?, scope: String? = nil) {
+    func clearNotificationClaims(id: String?, chat: String?, scope: String?) {
         if let id, !id.isEmpty { notificationClaims.removeValue(forKey: id) }
-        if let identifiers {
-            for entry in identifiers where !entry.isEmpty { notificationClaims.removeValue(forKey: entry) }
-        }
         guard let chat, !chat.isEmpty else { return }
         let prefix = "chat:\(chat):"
         let turnId = "chat:\(chat):turn"

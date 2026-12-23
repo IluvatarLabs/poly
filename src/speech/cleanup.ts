@@ -3,8 +3,10 @@ import { execFile, type ExecFileException } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import { promisify } from 'node:util';
-import { findCommand, resolveBinary, withBinaryPath } from '../binaries.ts';
+import { resolveBinary, withBinaryPath } from '../binaries.ts';
+import { endChild } from '../platform/index.ts';
 import { PolyError } from '../contract.ts';
 import { cleanupCloudLlm, type SpeechKeyStore } from './cloud.ts';
 import type { DictionaryEntry, SpeechContext, SpeechKeyProvider, SpeechSettings } from './types.ts';
@@ -175,6 +177,36 @@ function sanitizeCleanedOutput(raw: string): string {
   return text;
 }
 
+const start = (command: string, args: string[], cwd: string, env: NodeJS.ProcessEnv = process.env, timeout = 0) =>
+  execFileAsync(command, args, { cwd, env, maxBuffer: MAX_OUTPUT_BYTES, killSignal: 'SIGKILL', timeout });
+
+/**
+ * Claude Code for one cleanup, its message still to come on its input. Started as a recording starts, it is ready when the
+ * words are: starting it is most of a cleanup's time. Unused, it ends after 10 minutes. Null where it is not the cleanup
+ * in use or not installed.
+ */
+export function startClaude(settings: SpeechSettings, programs?: Record<string, string>): ReturnType<typeof start> | null {
+  const { cleanup } = settings;
+  if (!cleanup.enabled || cleanup.provider !== 'claude') return null;
+  const bin = resolveBinary('claude', programs?.claude);
+  if (!bin) return null;
+  const env = { ...withBinaryPath(bin, process.env) };
+  delete env.CLAUDECODE;
+  const run = start(bin, [
+    '-p',
+    '--tools', '',
+    '--strict-mcp-config',
+    '--disable-slash-commands',
+    '--no-session-persistence',
+    '--input-format', 'stream-json',
+    '--output-format', 'stream-json', '--verbose',
+    '--system-prompt', cleanup.instructions.trim() || DEFAULT_CLEANUP_INSTRUCTIONS,
+    '--model', cleanup.model.trim() || 'haiku',
+  ], os.tmpdir(), env, 600_000);
+  run.catch(() => { /* told where it is used (`spawnWithStdin`) */ });
+  return run;
+}
+
 async function spawnWithStdin(
   command: string,
   args: string[],
@@ -184,23 +216,38 @@ async function spawnWithStdin(
     env?: NodeJS.ProcessEnv;
     signal?: AbortSignal;
     timeoutMs: number;
+    /** The command, started ahead (`startClaude`). */
+    run?: ReturnType<typeof start>;
   },
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
   if (options.signal?.aborted) throw new PolyError('cancelled', 'Dictation cleanup skipped.');
-  const run = execFileAsync(command, args, {
-    cwd: options.cwd, env: options.env ?? process.env, signal: options.signal, timeout: options.timeoutMs, maxBuffer: MAX_OUTPUT_BYTES, killSignal: 'SIGKILL',
-  });
+  // A timeout or Skip ends the command with its descendants (a shell's children, an agent CLI's tool servers).
+  let ended: 'timeout' | 'skip' | null = null;
+  const run = options.run ?? start(command, args, options.cwd, options.env);
+  const end = (why: 'timeout' | 'skip') => {
+    if (ended) return;
+    ended = why;
+    void endChild(run.child);
+  };
+  const timer = setTimeout(() => end('timeout'), options.timeoutMs);
+  const onSkip = () => end('skip');
+  options.signal?.addEventListener('abort', onSkip, { once: true });
   run.child.stdin?.on('error', () => { /* child may exit before reading stdin */ });
   run.child.stdin?.end(options.stdin);
   try {
-    return { ...(await run), code: 0 };
+    const output = await run;
+    options.signal?.throwIfAborted();
+    return { ...output, code: 0 };
   } catch (error) {
+    if (ended === 'skip') throw new PolyError('cancelled', 'Dictation cleanup skipped.');
+    if (ended === 'timeout') throw new Error(`Cleanup timed out after ${Math.round(options.timeoutMs / 1000)}s.`);
     const e = error as ExecFileException;
-    if (e.name === 'AbortError') throw new PolyError('cancelled', 'Dictation cleanup skipped.');
     if (e.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('Cleanup output exceeded maximum allowed size (256 KiB).');
-    if (e.killed) throw new Error(`Cleanup timed out after ${Math.round(options.timeoutMs / 1000)}s.`);
     if (typeof e.code === 'number' || e.signal) return { stdout: String(e.stdout ?? ''), stderr: String(e.stderr ?? ''), code: typeof e.code === 'number' ? e.code : null };
     throw error;
+  } finally {
+    clearTimeout(timer);
+    options.signal?.removeEventListener('abort', onSkip);
   }
 }
 
@@ -212,6 +259,7 @@ export async function runAiCleanup(
   keys: SpeechKeyStore,
   signal: AbortSignal | undefined,
   programs?: Record<string, string>,
+  ready?: ReturnType<typeof startClaude>,
 ): Promise<string> {
   const { cleanup } = settings;
   const model = cleanup.model.trim();
@@ -223,29 +271,29 @@ export async function runAiCleanup(
   const userPrompt = buildCleanupUserPrompt(rawText, settings, context);
 
   if (cleanup.provider === 'claude') {
-    const bin = resolveBinary('claude', { override: programs?.claude }) ?? findCommand('claude');
-    if (!bin) throw new PolyError('not-installed', 'Claude CLI not found on PATH.');
-    const env = { ...withBinaryPath(bin, process.env) };
-    delete env.CLAUDECODE;
-    const args = [
-      '-p',
-      '--tools', '',
-      '--strict-mcp-config',
-      '--disable-slash-commands',
-      '--no-session-persistence',
-      '--output-format', 'text',
-      '--system-prompt', instructions,
-      '--model', model || 'haiku',
-    ];
-    const res = await spawnWithStdin(bin, args, {
-      stdin: userPrompt,
+    const run = ready ?? startClaude(settings, programs);
+    if (!run) throw new PolyError('not-installed', 'Claude CLI not found on PATH.');
+    type Answer = { type?: string; is_error?: boolean; result?: string };
+    // Taken as it is given: Claude Code then still runs its closing hooks, and ends by itself.
+    const given = new Promise<Answer>(resolve => {
+      readline.createInterface({ input: run.child.stdout! }).on('line', line => {
+        if (!line.startsWith('{') || !line.includes('"type":"result"')) return;
+        const message = JSON.parse(line) as Answer;
+        if (message.type === 'result') resolve(message);
+      });
+    });
+    const ended = spawnWithStdin('claude', [], {
+      stdin: `${JSON.stringify({ type: 'user', message: { role: 'user', content: userPrompt } })}\n`,
       cwd: os.tmpdir(),
-      env,
       signal,
       timeoutMs,
+      run,
     });
-    if (res.code !== 0) {
-      const stdoutErr = res.stdout.trim();
+    ended.catch(() => { /* a stop after the answer */ });
+    const answer = await Promise.race([given, ended.then(() => null)]);
+    const res = answer && !answer.is_error ? { code: 0, stderr: '' } : await ended;
+    if (res.code !== 0 || answer?.is_error) {
+      const stdoutErr = String(answer?.result ?? '').trim();
       const stderrErr = res.stderr
         .split(/\r?\n/)
         .map(line => line.trim())
@@ -254,13 +302,13 @@ export async function runAiCleanup(
       const detail = (stdoutErr || stderrErr || res.stderr.trim()).slice(0, 240);
       throw new Error(detail || `Claude cleanup exited with status ${res.code}.`);
     }
-    const cleaned = sanitizeCleanedOutput(res.stdout);
+    const cleaned = sanitizeCleanedOutput(String(answer?.result ?? ''));
     if (!cleaned) throw new Error('Claude cleanup returned empty output.');
     return cleaned;
   }
 
   if (cleanup.provider === 'codex') {
-    const bin = resolveBinary('codex', { override: programs?.codex }) ?? findCommand('codex');
+    const bin = resolveBinary('codex', programs?.codex);
     if (!bin) throw new PolyError('not-installed', 'Codex CLI not found on PATH.');
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'poly-cleanup-'));
     try { fs.chmodSync(tmpDir, 0o700); } catch { /* mkdtempSync already uses 0700 on POSIX */ }

@@ -216,7 +216,7 @@ actor CuaEngine {
             return try await snapshot(params: params, caller: caller)
         case "act":
             return try await act(params: params, caller: caller)
-        case "state", "status":
+        case "state":
             return statusDictionary()
         case "frame":
             return await currentFrame()
@@ -263,9 +263,7 @@ actor CuaEngine {
 
     nonisolated static func isScreenLocked() -> Bool {
         guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
-        if let locked = dict["CGSSessionScreenIsLocked"] as? Bool { return locked }
-        if let locked = (dict["CGSSessionScreenIsLocked"] as? NSNumber)?.boolValue { return locked }
-        return false
+        return dict["CGSSessionScreenIsLocked"] as? Bool ?? false
     }
 
     /// Lightweight non-prompting startup settling poll for Accessibility trust propagation (up to 1.5 s).
@@ -447,7 +445,7 @@ actor CuaEngine {
     func control(params: [String: Any], fromApp: Bool) async throws -> [String: Any] {
         guard let action = params["action"] as? String else {
             throw CuaError.invalidArgument(
-                "Control action is required (pause, resume, takeover, kill, open-permissions).")
+                "Control action is required (pause, resume, takeover, kill).")
         }
         let reason = (params["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         switch action {
@@ -482,10 +480,6 @@ actor CuaEngine {
             notifyStatusChange()
         case "kill":
             await applyKill(reason: (reason?.isEmpty == false ? reason : nil) ?? "Stopped by kill switch")
-        case "open-permissions":
-            let kind = (params["kind"] as? String) ?? "accessibility"
-            try await openPermissions(kind: kind)
-            notifyStatusChange()
         default:
             throw CuaError.invalidArgument("Unknown control action: \(action).")
         }
@@ -995,14 +989,7 @@ actor CuaEngine {
         }
         try await ensureAccessibilityTrusted()
 
-        // Refuse synthetic input whenever any macOS process holds Secure Event Input (password or auth prompt).
-        let secureInput = await MainActor.run { IsSecureEventInputEnabled() }
-        if secureInput {
-            throw CuaError.deniedApp(
-                "Refused: macOS Secure Event Input is active (a password or authentication prompt is focused), "
-                    + "so computer use synthetic input is blocked."
-            )
-        }
+        try await Self.refuseSecureInput()
 
         // Terminal/iTerm security prompt guard before any synthetic input or wait.
         if CuaDenyList.isTerminalApp(bundleId: app.bundleId) {
@@ -1012,7 +999,7 @@ actor CuaEngine {
                 (requestedWindowId.flatMap { wid in appWindows.first(where: { $0.windowId == wid })?.title })
                 ?? appWindows.first?.title
             if let refusal = CuaDenyList.terminalPromptRefusal(
-                windowTitle: windowTitle, textSample: nil, secureInputActive: secureInput)
+                windowTitle: windowTitle, textSample: nil, secureInputActive: false)
             {
                 throw CuaError.deniedApp(refusal)
             }
@@ -1166,7 +1153,7 @@ actor CuaEngine {
                     let button: CGMouseButton = action == "rightClick" ? .right : .left
                     let clickCount = action == "doubleClick" ? 2 : 1
                     return try await transport.click(
-                        at: startPoint, button: button, clickCount: clickCount, flags: [], checkpoint: checkpoint)
+                        at: startPoint, button: button, clickCount: clickCount, checkpoint: checkpoint)
                 case "drag":
                     guard let dest = dragDestination else {
                         throw CuaError.invalidArgument("drag requires destination coordinates (toX, toY) or toRef.")

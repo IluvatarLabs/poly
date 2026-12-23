@@ -44,15 +44,16 @@
   const root = document.documentElement;
   // A font size the person chose: whole or half pixels (`pages.js` `pixels`), so that 15.5 is kept and 15.3 is not.
   const half = value => Number.isFinite(value) && Math.round(value * 2) === value * 2;
-  const system = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
-  const moreContrast = window.matchMedia ? window.matchMedia('(prefers-contrast: more)') : null;
+  const system = matchMedia('(prefers-color-scheme: dark)');
+  const moreContrast = matchMedia('(prefers-contrast: more)');
+  const lessMotion = matchMedia('(prefers-reduced-motion: reduce)');
   const read = key => { try { return localStorage.getItem(key); } catch { return null; } };
   const write = (key, value) => { try { localStorage.setItem(key, value); } catch { /* the choice holds until the page closes */ } };
   const remove = key => { try { localStorage.removeItem(key); } catch { /* ignore */ } };
   const stored = key => { try { return JSON.parse(read(key)); } catch { return null; } };
   const fail = detail => document.dispatchEvent(new CustomEvent('poly-appearance-error', { detail }));
-  // Today's page stored Dark as "graphite", its palette's name.
-  const choiceOf = value => (value === 'graphite' || value === 'dark' ? 'dark' : value === 'light' ? 'light' : 'system');
+  // "graphite" and `poly:theme`: Dark and a palette chosen before 0.2.0, which stand until chosen again.
+  const choiceOf = value => (value === 'graphite' ? 'dark' : value === 'dark' || value === 'light' ? value : 'system');
   const linked = new Set(['poly-light', 'poly-dark']);
   let painting = 0;
   function sheet(id, then) {
@@ -83,7 +84,7 @@
   // without touching already-loaded snippet `<link>` elements.
   let headObserver = null;
   function watchHead() {
-    if (headObserver || !document.head || typeof MutationObserver !== 'function') return;
+    if (headObserver) return;
     headObserver = new MutationObserver(records => {
       const firstSnippet = document.head.querySelector('link[data-poly-snippet]');
       if (!firstSnippet) return;
@@ -101,7 +102,6 @@
   }
   let snippetSeq = 0;
   function syncSnippets({ reload = false } = {}) {
-    if (!document.head) return;
     watchHead();
     const raw = NO_SNIPPETS ? [] : stored(PAGE.snippets);
     const wanted = Array.isArray(raw) ? [...new Set(raw.filter(name => typeof name === 'string' && SNIPPET_NAME.test(name)))] : [];
@@ -135,7 +135,7 @@
   }
   function paint(value) {
     const choice = choiceOf(value);
-    const mode = choice === 'system' ? (system && system.matches === false ? 'light' : 'dark') : choice;
+    const mode = choice === 'system' ? (system.matches ? 'dark' : 'light') : choice;
     const rawTheme = stored(PAGE[mode]) || stored('poly:theme');
     const palette = THEMES[mode].includes(rawTheme) ? rawTheme : THEMES[mode][0];
     const ticket = ++painting;
@@ -189,7 +189,6 @@
   const quantize8 = rgb => rgb.map(c => Math.round(Math.min(1, Math.max(0, c)) * 255) / 255);
   function tokenRgb(name, override) {
     if (override) return parseRgb(override);
-    if (typeof getComputedStyle !== 'function') return null;
     const raw = getComputedStyle(root).getPropertyValue(name).trim();
     const direct = parseRgb(raw);
     if (direct || !raw || !document.body) return direct;
@@ -283,7 +282,7 @@
   // contrast, followed as it changes, as VS Code follows it by default (`window.autoDetectHighContrast`, on).
   function moreWanted() {
     const choice = stored('poly:increase-contrast');
-    return typeof choice === 'boolean' ? choice : moreContrast?.matches === true;
+    return typeof choice === 'boolean' ? choice : moreContrast.matches;
   }
   // The person's own line colours (`customColors`) follow it as it changes, so that it takes effect over them too.
   function contrast() {
@@ -309,7 +308,6 @@
     // Settings › Appearance › Mark agents by: Logo, Color (`styles.css`), Tag (chat-list pie), or None (hidden in chat lists).
     const marksChoice = stored('poly:agent-marks');
     root.dataset.agentMarks = marksChoice === 'color' || marksChoice === 'tag' || marksChoice === 'none' ? marksChoice : 'logo';
-    root.style.setProperty('-webkit-font-smoothing', 'antialiased');
     // UI font size moves the whole scale (styles.css): captions two under the body, secondary text one under, the
     // headings one, two and four over; none under 12 px, whatever is chosen, in whole or half pixels. Chat font size sets
     // the conversation's reading text alone (`--text-reading`); none chosen, it stays the body's, which the scale sets.
@@ -333,7 +331,6 @@
     root.dataset.chatStyle = styleChoice === 'plain' || styleChoice === 'terminal' ? styleChoice : 'bubbles';
     root.dataset.jumpRail = stored('poly:show-message-rail') === false ? 'off' : 'on';
     root.dataset.statusBar = stored('poly:status-bar') === false ? 'hidden' : 'shown';
-    root.style.removeProperty('--text-xl');
     for (const kind of ['ui', 'content']) {
       const font = stored(`poly:${kind}-font`);
       const property = kind === 'ui' ? '--font' : '--content-font';
@@ -353,17 +350,24 @@
       }
     }
     for (const rule of motionRules) rule.media.mediaText = choice === 'on' ? 'all' : choice === 'off' ? 'not all' : '(prefers-reduced-motion: reduce)';
+    // For what a script moves (`final-sidebar/glide.js`, an image's arrow keys).
+    root.toggleAttribute('data-reduce-motion', choice === 'on' || (choice !== 'off' && lessMotion.matches));
   }
   const refreshColors = () => { if (root.dataset.theme) customColors(root.dataset.theme); };
-  document.addEventListener('DOMContentLoaded', () => { appearance(); refreshColors(); syncSnippets(); }, { once: true });
+  document.addEventListener('DOMContentLoaded', () => {
+    appearance(); refreshColors(); syncSnippets();
+    // A sheet linked later (a pane's) takes Reduce motion's choice as it loads.
+    document.addEventListener('load', event => { if (event.target.localName === 'link') motion(); }, true);
+  }, { once: true });
   window.addEventListener('load', refreshColors, { once: true });
   document.addEventListener('poly-snippets', event => syncSnippets(event.detail || {}));
   paint(read(KEY));
   code();
   appearance();
   if (document.readyState !== 'loading') syncSnippets();
-  if (system && system.addEventListener) system.addEventListener('change', () => paint(read(KEY)));
-  if (moreContrast && moreContrast.addEventListener) moreContrast.addEventListener('change', contrast);
+  system.addEventListener('change', () => paint(read(KEY)));
+  moreContrast.addEventListener('change', contrast);
+  lessMotion.addEventListener('change', motion);
   window.addEventListener('storage', event => {
     appearance();
     if (event.key === KEY || event.key === PAGE.light || event.key === PAGE.dark || event.key?.startsWith('poly:colors-')) paint(read(KEY));

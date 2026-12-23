@@ -14,14 +14,6 @@ import type {
   AdapterControls, ApprovalAnswer, ChildMessage, EventItem, ParentMessage, ProviderEvent, RunMetadata, TurnInput, WorkerCallbacks, WorkerConfig,
 } from './worker-types.ts';
 
-function composeGoalControl(handlers: AdapterControls, arg: string | undefined): Promise<unknown> {
-  if (!handlers.composeGoal) return Promise.reject(new Error('This agent has no native goal mode.'));
-  return handlers.composeGoal(JSON.parse(arg || '{}'));
-}
-function autonomousEnded(failure: Error | null): void {
-  active = false; cancelled = false; release();
-  send({ type: 'turn-end', self, failure: failure ? reported(failure) : null });
-}
 let started = false;
 /** Which agent this worker runs, set on `start`. */
 let provider = '';
@@ -46,18 +38,6 @@ let steer: ((text: string, id: string, joined?: boolean, images?: string[]) => P
 const unanswered = new Set<string>();
 let heldTaken: string[] = [];
 /** What the engine can ask the live adapter for; null while it can take none. */
-function reviewHooks(handlers: AdapterControls, value?: string): Promise<unknown> {
-  if (!handlers.reviewHooks) throw new Error('This agent has no hook approval interface.');
-  return handlers.reviewHooks(value ? JSON.parse(value) : undefined);
-}
-function messageSubagent(handlers: AdapterControls, id: string, text: string, images?: string[]): Promise<unknown> {
-  if (!handlers.messageSubagent) throw new Error('This agent has no direct sub-agent messaging interface.');
-  return handlers.messageSubagent(id, text, images);
-}
-function approveDenied(handlers: AdapterControls, value: string | undefined, threadId?: string): Promise<unknown> {
-  if (!handlers.approveDenied) throw new Error('This agent has no automatic-review retry.');
-  return handlers.approveDenied(JSON.parse(value || '{}'), threadId);
-}
 let controls: AdapterControls | null = null;
 /** What the adapter does the moment Stop arrives for the running turn, so that none wakes on a timer to ask. */
 let onStop: (() => void) | null = null;
@@ -185,16 +165,24 @@ const note = async (text: string, id: string, joined = false, images: string[] =
 // The engine's request of the live adapter (`AdapterControls`), by its `op`.
 const control = (handlers: AdapterControls, message: Extract<ParentMessage, { type: 'control' }>): Promise<unknown> => {
   switch (message.op) {
-    case 'review-hooks': return reviewHooks(handlers, message.value);
+    case 'review-hooks':
+      if (!handlers.reviewHooks) throw new Error('This agent has no hook approval interface.');
+      return handlers.reviewHooks(message.value ? JSON.parse(message.value) : undefined);
     case 'reload-hooks':
       if (!handlers.reloadHooks) throw new Error('This agent cannot reload hook approvals.');
       return handlers.reloadHooks(message.ids ?? []);
-    case 'message-subagent': return messageSubagent(handlers, message.arg || '', message.value || '', message.images);
+    case 'message-subagent':
+      if (!handlers.messageSubagent) throw new Error('This agent has no direct sub-agent messaging interface.');
+      return handlers.messageSubagent(message.arg || '', message.value || '', message.images);
     case 'remote-control':
       if (!handlers.remoteControl) throw new Error('Remote Control is Claude Code\'s.');
       return handlers.remoteControl(message.value === 'on');
-    case 'approve-denied': return approveDenied(handlers, message.value, message.sub);
-    case 'compose-goal': return composeGoalControl(handlers, message.arg);
+    case 'approve-denied':
+      if (!handlers.approveDenied) throw new Error('This agent has no automatic-review retry.');
+      return handlers.approveDenied(JSON.parse(message.value || '{}'), message.sub);
+    case 'compose-goal':
+      if (!handlers.composeGoal) throw new Error('This agent has no native goal mode.');
+      return handlers.composeGoal(JSON.parse(message.arg || '{}'));
     case 'memory-mode':
       if (!handlers.memoryMode) throw new Error('Memories are Codex’s.');
       return handlers.memoryMode(message.value === 'enabled' ? 'enabled' : 'disabled');
@@ -241,7 +229,7 @@ onAcpFacts((agent, facts) => send({ type: 'facts', agent, facts }));
 
 // A parent that goes away takes the process's whole group with it.
 process.on('disconnect', () => {
-  if (!finished && process.platform !== 'win32') {
+  if (!finished) {
     try { process.kill(-process.pid, 'SIGTERM'); } catch { /* Already gone. */ }
   }
   process.exit(finished ? process.exitCode || 0 : 1);
@@ -288,9 +276,21 @@ const forwardMetadata = (metadata: RunMetadata) => {
   send({ type: 'metadata', metadata });
 };
 
+function autonomousEnded(failure: Error | null): void {
+  active = false; cancelled = false; release();
+  send({ type: 'turn-end', self, failure: failure ? reported(failure) : null });
+}
+function waitTurn(): Promise<TurnInput | null> {
+  active = false;
+  return new Promise(resolve => {
+    if (closing) resolve(null);
+    else next = resolve;
+  });
+}
+
 async function runProcess(config: WorkerConfig): Promise<void> {
   const callbacks: WorkerCallbacks = {
-    goal: goal => send({ type: 'compose-goal', goal }), autonomousEnded,
+    autonomousEnded,
     event: forwardEvent,
     metadata: forwardMetadata,
     cancelled: () => cancelled,
@@ -319,14 +319,8 @@ async function runProcess(config: WorkerConfig): Promise<void> {
     },
     // No turn is active, and the adapter waits for the next prompt, from one step on: a later `turn` starts its own turn.
     turnEnded: failure => {
-      active = false;
-      cancelled = false;
-      release();
-      send({ type: 'turn-end', self, failure: failure ? reported(failure) : null });
-      return new Promise<TurnInput | null>(resolve => {
-        if (closing) resolve(null);
-        else next = resolve;
-      });
+      autonomousEnded(failure);
+      return waitTurn();
     },
     // Reported before anything of that turn, so the engine can take it as a turn before its first event. A turn of
     // Poly's whose prompt waits while the adapter gives the CLI a change is running already: the work joins it.
@@ -350,13 +344,7 @@ async function runProcess(config: WorkerConfig): Promise<void> {
     server: report => send({ type: 'server', report }),
     folder: folder => send({ type: 'folder', folder }),
     remote: remote => send({ type: 'remote', remote }),
-    waitTurn: () => {
-      active = false;
-      return new Promise<TurnInput | null>(resolve => {
-        if (closing) resolve(null);
-        else next = resolve;
-      });
-    },
+    waitTurn,
     commands: list => send({ type: 'commands', list }),
     // An id whose `steer-result` is still to go waits for it (`unanswered`).
     taken: ids => {

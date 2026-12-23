@@ -1,14 +1,14 @@
 // Git review, PR checks/actions, PR link persistence, and file-inspection tool helpers.
 import fs from 'node:fs';
 import path from 'node:path';
-import { actOnPr, readChecks, readComments, sayReadFailure } from '../checks.ts';
+import { actOnPr, createPr, prBases, prContext, readChecks, readComments, reviewDetail, sayReadFailure, writeReview } from '../checks.ts';
 import {
   PolyError, type ChecksReading, type Engine, type GitContents, type GitPatch, type GitPatchSource, type HunkInput,
-  type PrAction, type PrActionResult, type PrComment, type PrInput, type ReviewWrite, type WorkFolder,
+  type PrAction, type PrActionResult, type PrInput, type ReviewWrite, type WorkFolder,
 } from '../contract.ts';
 import {
   fileBlame, fileGithub, gitApplyCommand, gitContents as readContents, gitHunk as applyHunk, gitInit,
-  gitPatch as readPatch, gitReviewCommit, gitReviewDisplay, gitReviewPdf, gitReviewRemote, repositoryPath,
+  gitPatch as readPatch, gitReviewCommit, gitReviewDisplay, gitReviewPdf, gitReviewRemote, preparePr, repositoryPath,
 } from '../git.ts';
 import { readJson, writeJson } from '../log.ts';
 import { openEditorCommand, terminalShells } from '../terminal.ts';
@@ -35,11 +35,11 @@ export class GitReviewService {
   }
 
   async reviewDetail(folder: WorkFolder, url: string) {
-    return (await import('../checks.ts')).reviewDetail(folder, url);
+    return reviewDetail(folder, url);
   }
 
   async writeReview(folder: WorkFolder, input: ReviewWrite) {
-    return (await import('../checks.ts')).writeReview(folder, input);
+    return writeReview(folder, input);
   }
 
   reviewInstructions(): string {
@@ -117,7 +117,7 @@ export class GitReviewService {
   }
 
   async prContext(folder: WorkFolder, url: string) {
-    return (await import('../checks.ts')).prContext(folder, url);
+    return prContext(folder, url);
   }
 
   async actPr(folder: WorkFolder, input: PrAction & { deleteWorkspace?: boolean }, chatId: string | null): Promise<PrActionResult> {
@@ -139,13 +139,13 @@ export class GitReviewService {
   }
 
   async prBases(folder: WorkFolder) {
-    return (await import('../checks.ts')).prBases(folder);
+    return prBases(folder);
   }
 
   async createPr(folder: WorkFolder, input: PrInput & { includeLocal?: boolean; message?: string }) {
     if (typeof input.title !== 'string' || !input.title.trim() || typeof input.body !== 'string') throw invalid('Write a title and description.');
-    if (input.includeLocal) await (await import('../git.ts')).preparePr(folder, input.message || '');
-    const made = await (await import('../checks.ts')).createPr(folder, input);
+    if (input.includeLocal) await preparePr(folder, input.message || '');
+    const made = await createPr(folder, input);
     void readChecks(folder, { refresh: true }).catch(error => sayReadFailure(folder.path, error));
     return made;
   }
@@ -184,10 +184,6 @@ export class GitReviewService {
 
   gitHunk(folder: WorkFolder, input: HunkInput): Promise<void> {
     return applyHunk(folder, input);
-  }
-
-  prComments(folder: WorkFolder): Promise<{ comments: PrComment[] }> {
-    return readComments(folder);
   }
 
   async fileBlame(folder: WorkFolder, relative: string) {

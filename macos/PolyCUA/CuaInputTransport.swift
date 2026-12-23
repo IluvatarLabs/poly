@@ -80,13 +80,14 @@ enum InputTransport {
         }
 
         func postMouse(
-            _ type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64, flags: CGEventFlags
+            _ type: CGEventType, at point: CGPoint, button: CGMouseButton, clickState: Int64
         ) throws {
             guard
                 let event = CGEvent(
                     mouseEventSource: nil, mouseType: type, mouseCursorPosition: point, mouseButton: button)
             else { throw CuaError.actionFailed("Could not create mouse event.") }
-            event.flags = flags
+            // None of the modifier keys the person may be holding.
+            event.flags = []
             if clickState > 0 { event.setIntegerValueField(.mouseEventClickState, value: clickState) }
             post(event, at: point, trackCursor: true)
         }
@@ -129,13 +130,12 @@ enum InputTransport {
             at point: CGPoint,
             endPoint: CGPoint? = nil,
             button: CGMouseButton = .left,
-            flags: CGEventFlags = [],
             checkpoint: Checkpoint
         ) async throws {
             guard isForeground else { return }
             try await guardMousePoint(point)
             if let endPoint { try await guardMousePoint(endPoint, useDestinationOwner: true) }
-            try postMouse(.mouseMoved, at: point, button: button, clickState: 0, flags: flags)
+            try postMouse(.mouseMoved, at: point, button: button, clickState: 0)
             try? await Task.sleep(nanoseconds: InputTransport.fgMovePauseNanos)
             try await checkpoint()
             try await guardMousePoint(point)
@@ -144,14 +144,7 @@ enum InputTransport {
 
         func guardKeyboard() async throws {
             switch self {
-            case .background:
-                let secureInput = await MainActor.run { IsSecureEventInputEnabled() }
-                if secureInput {
-                    throw CuaError.deniedApp(
-                        "Refused: macOS Secure Event Input is active (a password or authentication prompt is focused), "
-                            + "so computer use synthetic input is blocked."
-                    )
-                }
+            case .background: try await CuaEngine.refuseSecureInput()
             case .foreground(let ctx, _):
                 try await InputTransport.verifyForegroundKeyboard(context: ctx)
             }
@@ -176,12 +169,11 @@ enum InputTransport {
     private static let windowIDField = CGEventField(rawValue: 51)!
 
     func click(
-        at point: CGPoint, button: CGMouseButton, clickCount: Int, flags: CGEventFlags,
-        checkpoint: @escaping Checkpoint
+        at point: CGPoint, button: CGMouseButton, clickCount: Int, checkpoint: @escaping Checkpoint
     ) async throws -> (point: CGPoint, endPoint: CGPoint?) {
         try await run(point: point, needsKeyScope: backgroundNeedsKeyScope, checkpoint: checkpoint) { mode, live, _ in
             try await Self.deliverClick(
-                mode: mode, at: live, button: button, clickCount: clickCount, flags: flags, checkpoint: checkpoint)
+                mode: mode, at: live, button: button, clickCount: clickCount, checkpoint: checkpoint)
         }
     }
 
@@ -194,7 +186,7 @@ enum InputTransport {
             let finalEnd = liveEnd ?? endPoint
             try await checkpoint()
             try await mode.prepareForegroundMouse(at: liveStart, endPoint: finalEnd, checkpoint: checkpoint)
-            try mode.postMouse(.leftMouseDown, at: liveStart, button: .left, clickState: 1, flags: [])
+            try mode.postMouse(.leftMouseDown, at: liveStart, button: .left, clickState: 1)
             var currentPoint = liveStart
             var mouseDown = true
             do {
@@ -205,14 +197,14 @@ enum InputTransport {
                     currentPoint = CGPoint(
                         x: liveStart.x + (finalEnd.x - liveStart.x) * progress,
                         y: liveStart.y + (finalEnd.y - liveStart.y) * progress)
-                    try mode.postMouse(.leftMouseDragged, at: currentPoint, button: .left, clickState: 1, flags: [])
+                    try mode.postMouse(.leftMouseDragged, at: currentPoint, button: .left, clickState: 1)
                 }
                 try? await Task.sleep(nanoseconds: Self.dragStepPauseNanos)
-                try mode.postMouse(.leftMouseUp, at: finalEnd, button: .left, clickState: 1, flags: [])
+                try mode.postMouse(.leftMouseUp, at: finalEnd, button: .left, clickState: 1)
                 mouseDown = false
             } catch {
                 if mouseDown {
-                    try? mode.postMouse(.leftMouseUp, at: currentPoint, button: .left, clickState: 1, flags: [])
+                    try? mode.postMouse(.leftMouseUp, at: currentPoint, button: .left, clickState: 1)
                 }
                 throw error
             }
@@ -226,7 +218,7 @@ enum InputTransport {
         return try await run(point: point, needsKeyScope: true, checkpoint: checkpoint) { mode, livePoint, _ in
             if clickFirst {
                 try await Self.deliverClick(
-                    mode: mode, at: livePoint, button: .left, clickCount: 1, flags: [], checkpoint: checkpoint)
+                    mode: mode, at: livePoint, button: .left, clickCount: 1, checkpoint: checkpoint)
                 try? await Task.sleep(nanoseconds: mode.clickBeforeTypePauseNanos)
             }
             for utf16 in chunks {
@@ -289,27 +281,19 @@ enum InputTransport {
         }
     }
 
-    private static func mouseTypes(for button: CGMouseButton) -> (down: CGEventType, up: CGEventType) {
-        switch button {
-        case .right: (.rightMouseDown, .rightMouseUp)
-        case .center: (.otherMouseDown, .otherMouseUp)
-        default: (.leftMouseDown, .leftMouseUp)
-        }
-    }
-
     private static func deliverClick(
-        mode: Mode, at point: CGPoint, button: CGMouseButton, clickCount: Int, flags: CGEventFlags,
-        checkpoint: Checkpoint
+        mode: Mode, at point: CGPoint, button: CGMouseButton, clickCount: Int, checkpoint: Checkpoint
     ) async throws {
-        let (downType, upType) = mouseTypes(for: button)
+        let (downType, upType): (CGEventType, CGEventType) =
+            button == .right ? (.rightMouseDown, .rightMouseUp) : (.leftMouseDown, .leftMouseUp)
         // A click, or a double-click, is one gesture: posted whole, so a stop never turns it into a single click.
         try await checkpoint()
-        try await mode.prepareForegroundMouse(at: point, button: button, flags: flags, checkpoint: checkpoint)
+        try await mode.prepareForegroundMouse(at: point, button: button, checkpoint: checkpoint)
         let count = max(1, min(clickCount, 3))
         for state in 1...count {
-            try mode.postMouse(downType, at: point, button: button, clickState: Int64(state), flags: flags)
+            try mode.postMouse(downType, at: point, button: button, clickState: Int64(state))
             try? await Task.sleep(nanoseconds: mode.clickHoldNanos)
-            try mode.postMouse(upType, at: point, button: button, clickState: Int64(state), flags: flags)
+            try mode.postMouse(upType, at: point, button: button, clickState: Int64(state))
             if !mode.isForeground {
                 try? await Task.sleep(nanoseconds: bgPressPauseNanos)
             } else if state < count {
@@ -379,15 +363,8 @@ enum InputTransport {
     }
 
     private static func verifyForegroundKeyboard(context: ForegroundContext) async throws {
-        let (frontPid, secureInput): (pid_t?, Bool) = await MainActor.run {
-            (NSWorkspace.shared.frontmostApplication?.processIdentifier, IsSecureEventInputEnabled())
-        }
-        if secureInput {
-            throw CuaError.deniedApp(
-                "Refused: macOS Secure Event Input is active (a password or authentication prompt is focused), "
-                    + "so computer use synthetic input is blocked."
-            )
-        }
+        try await CuaEngine.refuseSecureInput()
+        let frontPid = await MainActor.run { NSWorkspace.shared.frontmostApplication?.processIdentifier }
         if let frontPid {
             try CuaEngine.validatePidAllowed(frontPid)
         }

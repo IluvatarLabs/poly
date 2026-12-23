@@ -1,5 +1,6 @@
-// Poly's one window, AppKit's own: a plain `NSWindow` whose content view is a plain `NSView` holding the page's web view
-// (`WebView.swift`), or, while the engine starts or after it failed, "Starting Poly…" and the failure view (SwiftUI's).
+// Poly's one window, AppKit's own (an `NSWindow`, `PolyWindow` in `Browser.swift`) whose content view is a plain
+// `NSView` holding the page's web view (`WebView.swift`), or, while the engine starts or after it failed, "Starting
+// Poly…" and the failure view (SwiftUI's).
 // Why not SwiftUI's `Window` scene: under the hidden title bar AppKit keeps the 32 pt band out of the window server's
 // own drag only over views that refuse to move the window, and a WKWebView refuses (`mouseDownCanMoveWindow`, WebKit's
 // `WebViewImpl.h`); inside SwiftUI's hosting view only the traffic lights counted, so a press on a tab in the top row
@@ -34,7 +35,7 @@ final class MainWindow {
         let minSize = NSSize(width: 480, height: 632)
         let defaultSize = Self.defaultContentSize(minSize: minSize)
         let size = NSRect(origin: .zero, size: defaultSize)
-        window = NSWindow(
+        window = PolyWindow(
             contentRect: size, styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered, defer: false)
         // No title bar: the page's top row holds the traffic lights.

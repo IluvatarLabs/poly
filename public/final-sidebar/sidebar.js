@@ -1,7 +1,7 @@
 // Lazy-loaded sidebar actions for multi-selection (selection bar, bulk Tag, Remove from project) and ⇧Esc Clear all
 // unreads. Loaded by `sidebar.js` on first use.
 import { poly, shell } from '../core.js';
-import { editTags, historySummaries, isSideChat, newTagOn, summaryOf, tagDot } from '../projects.js';
+import { editTags, historySummaries, isSideChat, newTagOn, plural, summaryOf, tagDot } from '../projects.js';
 import { anyUnread, markAllRead } from '../sidebar.js';
 
 const { el, icon } = poly.ui;
@@ -108,7 +108,7 @@ export async function removeSelectedFromProjects({ selection, render }) {
     };
     entry = poly.undo.push({ label: 'Project assignments restored', undo: () => again(true), redo: () => again(false) });
   }
-  poly.ui.toast(`Removed ${result.done.length} chats from projects${result.errors.length ? `; ${result.errors.length} failed: ${result.errors.join('; ')}` : ''}`, {
+  poly.ui.toast(`Removed ${plural(result.done.length, 'chat', 'chats')} from projects${result.errors.length ? `; ${result.errors.length} failed: ${result.errors.join('; ')}` : ''}`, {
     error: result.errors.length > 0, ...(entry ? { action: 'Undo', run: () => Promise.resolve(entry.undo()).catch(shell.fail) } : {}),
   });
   render();

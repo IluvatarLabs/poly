@@ -10,18 +10,17 @@
 // default to Local unless Worktree is explicitly chosen. While a turn runs, Return and Tab steer or queue follow-ups
 // according to Settings' "Follow-up behavior", and ↑ recalls pending follow-ups in Claude chats. Exposes
 // `poly.worktree.mode` and `.options`.
-import { baseName, isGenericAcp as coreIsGenericAcp, quotePathForPrompt, randomId, rememberHostSettings, settingsForHost, shell } from './core.js';
+import { baseName, icon, isGenericAcp as coreIsGenericAcp, keepSame, quotePathForPrompt, randomId, rememberHostSettings, settingsForHost, shell } from './core.js';
 import { subagentName } from './final-frame/agents.js';
-import { confirmFull, createPicker, effortWord } from './model-picker.js';
+import { acpPermissionItems, confirmFull, createPicker, optionName } from './model-picker.js';
+import { createPlaceChip, secondAgentFor, startCompare } from './final-conversation/compare.js';
 import * as usage from './usage.js';
 import { treeDetail } from './projects.js';
 import { agentMakers, makersOf } from './final-settings/provider-catalogue.js';
 import {
-  AGENT_MODES, CHOICE_WORD, CLI_SETTINGS, chosenWord, cliEntry, fullAccessConfirmed, getCliPermissions, isCliFull,
+  CHOICE_WORD, CLI_SETTINGS, chosenWord, fullAccessConfirmed, getCliPermissions, isCliFull,
   modeRow, nextMode, onCliPermissions, ownPlanPicked, permissionItems, planIsMode, profileId, reportedWord,
 } from './final-compose/permissions.js';
-
-export { AGENT_MODES, baseName, chosenWord, cliEntry, modeRow, nextMode, ownPlanPicked, permissionItems, quotePathForPrompt, reportedWord };
 
 // Agent task list (Claude TodoWrite/task tools, Codex plan updates, Antigravity `update_steps`, ACP `plan`: `PlanStep`),
 // rendered above the composer while live (`createTaskList`) and inside the turn's fold once finished (`conversation.js`,
@@ -102,23 +101,22 @@ export function settingsDefaultsFor(connection, agent) {
     options: Object.keys(options).length ? options : null,
   };
 }
-export function acpSelectorsFor(view, picker, agent, live) {
+function acpSelectorsFor(view, picker, agent, live) {
   if (!view.isAcp?.(agent)) return [];
   if (live.length || agent === 'antigravity') return live;
   return picker?.acpSettings(agent)?.selectors || [];
 }
-export function renderAcpSelectors(container, { view, poly, picker, agent, options, liveSelectors, disabled, optionName, onPick }) {
+export function renderAcpSelectors(container, { view, poly, picker, agent, options, liveSelectors, disabled, onPick }) {
   const covered = agent === 'antigravity' ? ['model', 'thought_level', 'mode'] : ['model', 'mode'];
   const all = acpSelectorsFor(view, picker, agent, liveSelectors);
   const effort = coreIsGenericAcp(agent, view.agents?.()) ? all.find(item => item.category === 'thought_level') : null;
-  const labelOf = optionName || ((raw, name) => picker.optionName(raw, name));
   container.replaceChildren(...all.filter(item => !covered.includes(item.category) && item !== effort).map(selector => {
     const value = options?.[selector.id] || selector.current;
-    const name = value ? labelOf(selector.options.find(option => option.value === value)?.name || value, selector.name) : 'Default';
+    const name = value ? optionName(selector.options.find(option => option.value === value)?.name || value, selector.name) : 'Default';
     const chip = view.button('composer-chip', '', () => {
       if (disabled()) return;
       poly.ui.menu(chip, selector.options.map(option => ({
-        label: labelOf(option.name, selector.name), detail: option.description || '', checked: option.value === value,
+        label: optionName(option.name, selector.name), detail: option.description || '', checked: option.value === value,
         run: () => onPick(selector.id, option.value),
       })));
     });
@@ -128,30 +126,6 @@ export function renderAcpSelectors(container, { view, poly, picker, agent, optio
     chip.disabled = disabled();
     return chip;
   }));
-}
-export function acpPermissionItems(own, { sel, agentName, fullModes, launchFull, launchBarred, launchOn, carried = null, pickMode, setLaunchFull, setReadOnly = null, setPlan = null }) {
-  const picked = sel.options?.[own.selector.id] || null;
-  const checked = carried?.over || picked || own.standard;
-  const items = own.choices(picked).filter(item => item.value !== null || !own.standard).map(item => ({
-    label: item.label, detail: item.detail, checked: checked === item.value,
-    run: async () => {
-      if (fullModes.includes(item.value) && item.value !== picked && !(await confirmFull(agentName))) return;
-      pickMode(own, item.value);
-    },
-  }));
-  const barred = sel.approval === 'full' ? launchBarred : null;
-  const back = own.standard && own.standard !== barred ? ` · back on when ${own.word(own.standard)} is picked` : '';
-  const full = launchFull ? [{
-    label: CHOICE_WORD.full,
-    detail: barred ? `Off in ${own.word(barred)} mode${back}` : 'Every tool runs without asking',
-    checked: launchOn, disabled: Boolean(barred),
-    run: async () => { if (!launchOn && !(await confirmFull(agentName))) return; setLaunchFull(own, !launchOn); },
-  }] : [];
-  const on = [
-    ...(carried?.read && setReadOnly ? [{ label: 'Read only', checked: true, run: () => setReadOnly(false) }] : []),
-    ...(carried?.plan && setPlan ? [{ label: 'Plan', checked: true, run: () => setPlan(false) }] : []),
-  ];
-  return [...items, ...(full.length ? ['-', ...full] : []), ...(on.length ? ['-', ...on] : [])];
 }
 export function computeModelSelectPatch({ view, picker, sel, chat, nextAgent, model, applyDefaults, defaults, keepNonAcpDefaults = false }) {
   const agents = view.agents?.() || [];
@@ -257,7 +231,7 @@ export function createRichBinding({ poly, view, input, resize, onChange, mountOp
 }
 export function createOnChip(view, className, iconName, word, label, off) {
   const chip = view.button(`composer-chip on-chip ${className}`, '', () => { if (!chip.disabled) off(); });
-  chip.append(view.svg(iconName), view.make('span', 'on-chip-word', word), view.svg('close'));
+  chip.append(...(iconName ? [view.svg(iconName)] : []), view.make('span', 'on-chip-word', word), view.svg('close'));
   chip.title = label;
   chip.setAttribute('aria-label', label);
   chip.hidden = true;
@@ -293,21 +267,8 @@ export const wentBack = count => (count === 1 ? 'Your waiting message went back 
 // after it, and Tab performs the opposite action once.
 export const followUpMode = store => (store.get('follow-up', 'steer') === 'queue' ? 'queue' : 'steer');
 
-// Remote Control icon (Lucide `smartphone`, matching `sidebar.js` `phoneIcon`), used in the composer footer and on
-// messages sent from another device (`conversation.js`).
-export function phoneIcon() {
-  const ns = 'http://www.w3.org/2000/svg';
-  const icon = document.createElementNS(ns, 'svg');
-  icon.setAttribute('viewBox', '0 0 24 24');
-  icon.setAttribute('class', 'icon icon-phone');
-  icon.setAttribute('aria-hidden', 'true');
-  for (const [tag, attrs] of [['rect', { x: 7, y: 2, width: 10, height: 20, rx: 2 }], ['path', { d: 'M11 18h2' }]]) {
-    const node = document.createElementNS(ns, tag);
-    for (const [name, value] of Object.entries({ ...attrs, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round' })) node.setAttribute(name, String(value));
-    icon.append(node);
-  }
-  return icon;
-}
+// Remote Control's mark: the composer's footer, a message sent from another device (`conversation.js`), a chat's row.
+export const phoneIcon = () => icon('phone');
 // Context-window usage indicator in the composer toolbar (shared by main and side chats). Rendered as a static 16 px
 // pie-slice gauge inside a faint ring (rather than an arc over a track, which resembles a loading spinner at low usage),
 // turning amber at ≤25% remaining and red at ≤10%, with exact details in its tooltip. Displays each CLI's own reported
@@ -406,15 +367,19 @@ export function fitBar(bar, controls) {
   }
 }
 
+export const readAsUrl = blob => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => resolve(reader.result);
+  reader.onerror = () => reject(reader.error);
+  reader.readAsDataURL(blob);
+});
+// An image the engine already keeps for the chat, as a box holds one: its copy's address, and its file name for the send.
+const keptImage = (view, chatId, file, name) => ({ name: name || 'image', type: '', path: '', url: view.poly.url(`${view.chatPath(chatId, 'images')}/${view.enc(file)}`), file, saved: Promise.resolve(file), savedFor: chatId });
+export const keptImages = (view, chatId, files, names) => (files || []).map((file, at) => keptImage(view, chatId, file, names?.[at]));
+
 export function createIntake(view, { items, setItems, strip, form, dropHint, insert, saveDraft, drawAction, chatOf, remoteOf = () => null, agent, off = () => false, blocked = () => false }) {
   const { poly, make, button, svg, enc } = view;
   // ---- Images and files --------------------------------------------------------------------------------------------
-  const readAsUrl = blob => new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(blob);
-  });
   // An agent that takes no images (`AgentInfo.prompt.image` false, from its last `initialize`): an image is refused as it
   // comes, in the box, rather than by the agent after a send (`src/acp.ts`); null for any other.
   const imageless = () => {
@@ -723,6 +688,7 @@ export function createComposer(view) {
   const pendingByChat = new Map();
   const flightByChat = new Map();
   let retry = null;
+  let unsent = null;
   let refusal = null;
   let attachments = [];
   // The user's last message loaded into the composer for editing: `{ chat, turn, before, text, items }`, where `before`
@@ -737,6 +703,11 @@ export function createComposer(view) {
 
   const node = make('div', 'composer');
   const chatKeyOf = (chatId = poly.state.chatId, projectId = poly.state.project?.id) => chatId || (projectId ? `new:${projectId}` : '');
+  // Retry pressed with another chat on screen opens its own chat first, and acts only there.
+  const retryIn = (key, act) => async () => {
+    if (chatKeyOf() !== key) await (key.startsWith('new:') ? poly.newChat(key.slice(4)) : poly.openChat(key));
+    if (chatKeyOf() === key) return act();
+  };
   const currentPending = () => pendingByChat.get(chatKeyOf()) || null;
   const pendingKind = () => currentPending()?.kind || null;
   const canCancelSend = () => {
@@ -762,6 +733,8 @@ export function createComposer(view) {
   const launchBarred = () => (launchFull() ? ownPlanPicked(infoOf(sel.agent)?.modes, sel.options) : null);
   const launchOn = () => launchFull() && sel.approval === 'full' && sel.access !== 'read' && !sel.plan && !launchBarred();
   const running = () => view.chat()?.status === 'running';
+  // A message was taken and the chat not read since, a round trip on another machine: its turn runs, not drawn yet.
+  const starting = () => { const sent = view.sendingFor(); return Boolean(sent?.taken) && !sent.turnless && !running(); };
   const locked = () => Boolean(currentPending()) || saving > 0;
   // Disable the composer when the active project's remote machine is disconnected or the chat failed to load.
   const away = () => Boolean(view.away() || view.failed());
@@ -821,17 +794,28 @@ export function createComposer(view) {
     const agent = saved || view.connection() || poly.state.connections.length ? named : installedHere(named);
     const fromStart = Boolean(start) && start.agent === agent;
     const defaults = !saved && useSettingsDefaults() ? settingsDefaultFor(agent) : null;
-    // An ACP agent's picks: the chat's; a new chat's, "New chats start with"'s over its own default's, whose effort, for
-    // its own default model, goes where the new chat starts on "New chats start with"'s model instead, as Claude's and
-    // Codex's (its effort's id known once its list is read, which adopts again: `models` below).
+    // A new chat on "New chats start with"'s agent: its model and effort where it names them, else the agent's own default's
+    // (Settings › Agents), whose effort goes with its own model alone (the engine's `pick` alike).
+    const ownDefault = fromStart && defaults ? settingsForHost(view.connection())?.agentDefaults?.[agent] : null;
+    const startModel = fromStart ? start.model ?? ownDefault?.model ?? null : null;
+    const ownModel = startModel === (ownDefault?.model ?? null);
+    // "New chats start with"'s effort goes on the agent's own default model only where that model has the level (its list
+    // read), else that default's own.
+    const levels = fromStart && !start.model && startModel ? picker.supportedEfforts(agent, startModel) : null;
+    const offered = value => Boolean(value) && (!Array.isArray(levels) || levels.includes(value));
+    // An ACP agent's picks: the chat's; a new chat's, "New chats start with"'s over its own default's, whose effort goes
+    // where the new chat starts on its own default's model alone, as Claude's and Codex's (its effort's id known once its
+    // list is read, which adopts again: `models` below).
     const own = fromStart && defaults?.options ? { ...defaults.options } : defaults?.options;
-    const ownEffort = fromStart && own ? picker.effortKey(agent, start.model) : null;
-    if (ownEffort && settingsForHost(view.connection())?.agentDefaults?.[agent]?.model !== start.model) delete own[ownEffort];
-    const startOptions = !saved && (fromStart || defaults) ? { ...own, ...(fromStart ? start.options : null) } : null;
+    const picks = fromStart ? { ...start.options } : null;
+    const effortId = fromStart ? picker.effortKey(agent, startModel) : null;
+    if (effortId && own && !ownModel) delete own[effortId];
+    if (effortId && !offered(picks[effortId])) delete picks[effortId];
+    const startOptions = !saved && (fromStart || defaults) ? { ...own, ...picks } : null;
     sel = {
       agent,
-      model: (saved ? saved.model : fromStart ? start.model : (chat?.agents?.[agent]?.model ?? defaults?.model)) ?? null,
-      effort: (saved ? saved.effort : fromStart ? start.effort : (chat?.agents?.[agent]?.effort ?? defaults?.effort)) ?? null,
+      model: (saved ? saved.model : fromStart ? startModel : (chat?.agents?.[agent]?.model ?? defaults?.model)) ?? null,
+      effort: (saved ? saved.effort : fromStart ? (offered(start.effort) ? start.effort : ownModel ? ownDefault?.effort : null) : (chat?.agents?.[agent]?.effort ?? defaults?.effort)) ?? null,
       // Read only stays only for an ACP agent whose modes are its own, which runs it as its read-only mode (`acpCarried`);
       // the engine reads any other agent's older Read only as its own nearest mode (`src/permission-modes.ts` `settled`).
       access: saved?.access === 'read' ? 'read' : 'edit',
@@ -1014,19 +998,18 @@ export function createComposer(view) {
   const action = make('button', 'round-btn');
   action.type = 'submit';
 
-  const self = { node, selection, selectionBody, unsettled, locked, off: away, selectModel, setEffort, setOption, setSpeed, setPlan, cliDefaults: agent => cliPermissions(agent), focus: () => focus() };
-  // Compare from this box (its model menu, `/compare`, Send while its menu compares): this box's own chat, or none for
-  // its new chat, whose first agent is the one picked in this box (`compare.js` `defaultTargetsFor`); the box itself, its
-  // menu's ticks the dialog's rows (`picker.comparePicks`). Captures project, selection, pickKey and draft synchronously
-  // so async imports or reads never target a newer active chat.
-  const compareFrom = () => {
+  const self = { node, selection, selectionBody, unsettled, locked, off: away, selectModel, setEffort, setSpeed, setPlan, cliDefaults: agent => cliPermissions(agent), focus: () => focus() };
+  // What Send in compare mode starts from (`sendCompare`): this box's own chat, or none for its new chat, its selection,
+  // its menu's ticks' key and its draft, the box itself. Captured synchronously so async imports or reads never target a
+  // newer active chat.
+  const compareContext = () => {
     const project = poly.state.project || null;
     const pickKey = picker.compareKey();
     const draft = exportDraft();
     selection();
     return { chatId: poly.state.chatId || null, project, selection: selectionBody(), pickKey, draft, box: self };
   };
-  const picker = createPicker(view, self, { compare: () => poly.commands.run('chat.compare', compareFrom()) });
+  const picker = createPicker(view, self, { compare: true });
   poly.commands.register('composer.openRecentModels', { title: 'Recent models', key: '⌃⌘M', run: () => picker.recent() });
   poly.commands.register('composer.openProjectPicker', { title: 'Choose chat project', key: '⌥⇧⌘O', run: () => projectChoosable() ? openProjects() : false });
   for (const [id, title, direction] of [['increaseReasoningEffort', 'Increase reasoning effort', 1], ['decreaseReasoningEffort', 'Decrease reasoning effort', -1], ['cycleReasoningEffort', 'Cycle reasoning effort', 0]]) {
@@ -1046,10 +1029,11 @@ export function createComposer(view) {
   form.append(dropHint, mentionList, trustBar, strip, input, hint, bar, files);
   // Footer environment chip ("Local ⌄" / "Worktree ⌄"): chooses Local vs. Worktree for new chats, or displays the run
   // location and Move to worktree/local hand-off menu for existing chats, followed by the branch chip.
-  const whereWord = make('span', 'where-word');
   const whereChip = button('composer-chip where', '', () => openWhere());
   whereChip.setAttribute('aria-haspopup', 'menu');
   whereChip.hidden = true;
+  // In its place while comparing (`drawCompare`): where the compared agents run.
+  const placeChip = createPlaceChip(view, picker, { locked: () => locked(), update: () => update() });
   const branchWord = make('span', 'branch-word');
   const branchChip = button('composer-chip start-branch', '', () => openBranches());
   branchChip.append(svg('branch'), branchWord, svg('chevron-down'));
@@ -1062,7 +1046,7 @@ export function createComposer(view) {
   remoteChip.setAttribute('aria-haspopup', 'menu');
   remoteChip.hidden = true;
   const footer = make('div', 'composer-footer');
-  footer.append(whereChip, branchChip, remoteChip);
+  footer.append(...placeChip.nodes, whereChip, branchChip, remoteChip);
   footer.hidden = true;
   // Pins for agent switch: a chip after Remote Control's while the chat has any, with their list
   // (`final-compose/pins.js`, loaded with the first chat that has pins; none, no node).
@@ -1079,7 +1063,7 @@ export function createComposer(view) {
   let compareFooterNode = null;
   let broadcast = null;
   const syncFooterVisibility = () => {
-    footer.hidden = whereChip.hidden && branchChip.hidden && remoteChip.hidden && !pins?.shown() && (!compareFooterNode || compareFooterNode.hidden);
+    footer.hidden = whereChip.hidden && placeChip.nodes.every(node => node.hidden) && branchChip.hidden && remoteChip.hidden && !pins?.shown() && (!compareFooterNode || compareFooterNode.hidden);
   };
   function setCompareFooter(node) {
     if (compareFooterNode && compareFooterNode !== node && compareFooterNode.parentNode === footer) compareFooterNode.remove();
@@ -1089,9 +1073,6 @@ export function createComposer(view) {
   }
   function setBroadcastHandler(handler) {
     broadcast = handler || null;
-    update();
-  }
-  function refreshBroadcast() {
     update();
   }
   // Missing-folder / restore banner directly above the composer.
@@ -1108,11 +1089,17 @@ export function createComposer(view) {
   // Banner shown above the composer with a Cancel button while editing the last message.
   const editBar = make('div', 'edit-bar');
   editBar.hidden = true;
+  // Comparing from an earlier message (`compareOn`): "From earlier ✕" just above the box, its click back to the latest reply.
+  const fromChip = createOnChip(view, 'compare-from', null, 'From earlier', 'From earlier: back to the latest reply', () => picker.setCompareStart(null));
+  fromChip.hidden = false;
+  const fromRow = make('div', 'compare-from-row');
+  fromRow.append(fromChip);
+  fromRow.hidden = true;
   // The hand-off's asks, a queued message's Edit, Delete and Steer, and a new branch's arrive from `final-compose/dialogs.js`.
   let dialogsLoad = null;
   function later(name, args) {
     dialogsLoad ||= import('./final-compose/dialogs.js')
-      .then(module => module.composerDialogs({ view, poly, running, handoff, onFollowUp, backInto, keptImages, focus, followUpPath, setKept, keptOf, branchMoved }))
+      .then(module => module.composerDialogs({ view, poly, running, handoff, onFollowUp, backInto, focus, followUpPath, setKept, keptOf, branchMoved }))
       .catch(error => { dialogsLoad = null; throw error; });
     return dialogsLoad.then(parts => parts[name](...args), error => view.fail(error));
   }
@@ -1121,7 +1108,7 @@ export function createComposer(view) {
   function editFollowUp(...args) { return later('editFollowUp', args); }
   function deleteFollowUp(...args) { return later('deleteFollowUp', args); }
   function sendFollowUp(...args) { return later('sendFollowUp', args); }
-  node.append(plan, limitRow, worktreeBar, accessBar, followUpList, editBar, form, footer);
+  node.append(plan, limitRow, worktreeBar, accessBar, followUpList, editBar, fromRow, form, footer);
 
   // ---- Live task list (`ChatState.plan`): `createTaskList` -----------------------------------------------------------
   const drawPlan = () => tasks.draw();
@@ -1170,6 +1157,11 @@ export function createComposer(view) {
   // Pre-limit 90% offer: surfaces when the target agent's window is ≥90% used (not yet exhausted), idle, and another
   // agent has headroom; dismissing suppresses it until that window resets. Returns null when inapplicable.
   const dismissedNear = new Set();
+  // The limit row is drawn again at each of the chat's events, what reads the same staying in the page, and with it a
+  // press under way (`keepSame`). A kept button runs what the latest drawing gave its part of the row (`acts`), never
+  // what its first drawing knew.
+  const acts = new Map();
+  const act = (part, run) => { acts.set(part, run); return event => acts.get(part)(event); };
   function nearLimit() {
     const chat = view.chat();
     if (unsettled() || !poly.state.project || chat?.status === 'running' || !hasNativeControls(sel.agent)) return null;
@@ -1188,17 +1180,17 @@ export function createComposer(view) {
     // maker's model it would run named on it.
     const model = view.chat()?.agents?.[to]?.model || null;
     const maker = picker.makerName(to, model);
-    const go = button('btn', '', async () => {
+    const go = button('btn', '', act('switch', async () => {
       try { await selectModel(to, model); } catch (error) { view.fail(error.message); return; }
       focusBox();
-    });
+    }));
     go.append(view.mark(to), make('span', '', `Switch to ${view.agentName(to)}${maker ? ` on ${maker}` : ''}`));
     go.disabled = Boolean(currentPending()) || locked();
-    const dismiss = button('icon-btn', '', () => { dismissedNear.add(key); drawLimit(); });
+    const dismiss = button('icon-btn', '', act('dismiss', () => { dismissedNear.add(key); drawLimit(); }));
     dismiss.append(svg('close'));
     dismiss.setAttribute('aria-label', 'Dismiss');
     dismiss.title = 'Dismiss';
-    limitRow.replaceChildren(view.mark(agent), told, limitActions(go, dismiss));
+    keepSame(limitRow, [view.mark(agent), told, limitActions(go, dismiss)]);
   }
   // The row's actions together, at its end; where they and its words do not fit on one line, on a second line together,
   // so that the words are never cut (`chat.css` `.limit-actions`). Its quiet links, last, stay together, so that a narrow
@@ -1360,9 +1352,9 @@ export function createComposer(view) {
     // Waiting for the reset: the line says when it goes on, and Cancel takes it back.
     if (chat.resumeAt) {
       const told = make('span', 'limit-words', `${name} stopped: ${what} limit reached · continues at ${atText(chat.resumeAt)}`);
-      const cancel = button('btn', 'Cancel', () => continueAtReset(false));
+      const cancel = button('btn', 'Cancel', act('cancel', () => continueAtReset(false)));
       cancel.disabled = busy;
-      limitRow.replaceChildren(view.mark(agent), told, limitActions(cancel));
+      keepSame(limitRow, [view.mark(agent), told, limitActions(cancel)]);
       return;
     }
     // One line, as figures 5 and 6 of the approved design: "<Agent> stopped: <plan or provider> limit reached · resets <time>".
@@ -1391,13 +1383,13 @@ export function createComposer(view) {
       const first = siblings[0];
       const theirs = isGenericAcp(agent) ? poly.models.provider?.(agent, first.id, connection) : null;
       const onOther = theirs && ranOn && theirs.name !== ranOn.name;
-      primary = button('btn btn-primary', continuing ? 'Continuing…' : `Continue with ${onOther ? theirs.plan || theirs.name : picker.modelName(agent, first.id, true)}`, () => sameRun(agent)(first.id));
+      primary = button('btn btn-primary', continuing ? 'Continuing…' : `Continue with ${onOther ? theirs.plan || theirs.name : picker.modelName(agent, first.id, true)}`, act('primary', () => sameRun(agent)(first.id)));
       primary.title = `Continue with ${name} · ${first.name}`;
     } else if (offer) {
-      primary = button('btn btn-primary', '', () => send({ continuing: true, offer }));
+      primary = button('btn btn-primary', '', act('primary', () => send({ continuing: true, offer })));
       primary.append(view.mark(offer), make('span', '', continuing ? 'Continuing…' : `Continue with ${view.agentName(offer)}${offerMaker ? ` on ${offerMaker}` : ''}`));
     } else if (later) {
-      primary = button('btn btn-primary', '', () => continueAtReset(true));
+      primary = button('btn btn-primary', '', act('primary', () => continueAtReset(true)));
       primary.append(make('span', '', 'Continue when it resets'));
       primary.title = `Continue with ${name} when it resets, ${time}`;
     }
@@ -1405,7 +1397,9 @@ export function createComposer(view) {
     const waitsAsPrimary = Boolean(primary) && !ref?.button && !siblings.length && !offer;
     // The ▾ menu: "On <Agent>" its other providers' models, "Other agents" each with the model it would go on with,
     // Choose a model…, then waiting for the reset, the "Always switch automatically" setting, and the referral.
-    const choose = button('btn continue-choose', primary ? '' : 'Continue with…', () => {
+    // Its menu opens at the button pressed, the one on screen (a kept one), not this drawing's.
+    const choose = button('btn continue-choose', primary ? '' : 'Continue with…', act('choose', event => {
+      const anchor = event.currentTarget;
       // The other agents, past any whose only way on is a maker or plan this chat's limits spent, each with the model it
       // would go on with (`ChatState.limit.ways`, the engine's `takesOverWith`).
       const ways = limit?.ways || null;
@@ -1440,7 +1434,7 @@ export function createComposer(view) {
         ...(siblings.length ? [{ heading: `On ${name}` }, ...siblings.map(sibling)] : []),
         ...(others.length ? [{ heading: 'Other agents' }, ...others.sort((a, b) => rank(a) - rank(b)).map(other)] : []),
         '-',
-        { label: 'Choose a model…', run: () => picker.openFor(choose, { title: 'Continue with…', first: room, onChoose: () => send({ continuing: true }) }) },
+        { label: 'Choose a model…', run: () => picker.openFor(anchor, { title: 'Continue with…', first: room, onChoose: () => send({ continuing: true }) }) },
         ...((later && !waitsAsPrimary) || !isRemoteClient ? ['-'] : []),
         ...(later && !waitsAsPrimary ? [{ label: siblings.length ? 'Continue here when it resets' : 'Continue when it resets', detail: time, run: () => continueAtReset(true) }] : []),
         // A setting, its checkbox empty while off (figures 5 and 6). Turned on with the next agent offered, it goes on with
@@ -1452,9 +1446,10 @@ export function createComposer(view) {
         ...(!isRemoteClient && ref && !ref.button ? ['-', { label: ref.label, run: ref.run }] : []),
       ];
       // As wide as its words (figures 5 and 6): "Set up Z.AI Coding Plan for Claude Code…" whole, never cut.
-      poly.ui.menu(choose, items, { whole: true });
-    });
+      poly.ui.menu(anchor, items, { whole: true });
+    }));
     choose.setAttribute('aria-haspopup', 'menu');
+    choose.setAttribute('aria-expanded', 'false');
     choose.title = 'Continue with…';
     choose.disabled = busy;
     const parts = [];
@@ -1465,7 +1460,7 @@ export function createComposer(view) {
       split.append(primary, choose);
       parts.push(split);
     } else parts.push(choose);
-    limitRow.replaceChildren(view.mark(agent), told, limitActions(...parts));
+    keepSame(limitRow, [view.mark(agent), told, limitActions(...parts)]);
   }
   // "At a usage limit" (`Settings.atLimit`), set from the limit row's menu: `switch` goes on by itself from the next limit.
   async function saveAtLimit(value) {
@@ -1511,11 +1506,11 @@ export function createComposer(view) {
     if (!project || off()) return null;
     if (!poly.state.chatId) {
       const answer = poly.worktree.start();
-      if (answer?.available) return { made: false, mode: startMode(project), answer, project };
+      if (answer?.available) return { made: false, mode: startMode(), answer, project };
       return project.repo ? { made: false, mode: 'local', answer: null, project } : null;
     }
     const chatId = poly.state.chatId;
-    const summary = view.chat() ? shell.chatSummary(chatId) : null;
+    const summary = shell.chatSummary(chatId);
     if (!summary?.checkout || summary.checkout.removed || !project.repo || missing()) return null;
     const isWorktree = summary.checkout.kind === 'worktree' || summary.checkout.tree?.primary === false;
     return { made: true, mode: isWorktree ? 'worktree' : 'local', summary, project };
@@ -1523,7 +1518,7 @@ export function createComposer(view) {
   const WHERE_ICON = { local: 'folder', worktree: 'branch' };
   let whereDrawn = '';
   function drawWhere() {
-    const where = whereState();
+    const where = picker.comparePicks() ? null : whereState();
     whereChip.hidden = !where;
     if (!where) { whereDrawn = ''; return; }
     let words;
@@ -1542,7 +1537,7 @@ export function createComposer(view) {
       const waits = followUps().length > 0;
       const folder = where.summary.checkout?.folder || '';
       whereChip.title = handingOff || (waits ? 'Send or remove queued messages before switching worktree' : `${where.mode === 'worktree' ? words : 'Primary checkout (Local)'}${folder ? `\n${folder}` : ''}\nClick to switch worktree`);
-      whereChip.disabled = Boolean(handingOff) || locked() || running() || waits;
+      whereChip.disabled = Boolean(handingOff) || locked() || running() || where.summary.status === 'running' || waits;
     } else {
       whereChip.title = where.mode === 'local'
         ? `Primary checkout (Local)\n${where.project?.path || ''}\nClick to pick or create a worktree`
@@ -1678,6 +1673,58 @@ export function createComposer(view) {
     enabled: () => Boolean(whereState() && !whereChip.disabled),
     run: () => { openWhere(); return true; },
   });
+
+  // ---- Compare mode -------------------------------------------------------------------------------------------------
+  // Ticking 2–3 agents in the model menu (`picker.comparePicks`); Send starts the comparison (`sendCompare`). It starts
+  // from the latest reply, or an earlier one a message's right-click chose (`picker.compareStart`, "From earlier ✕"), and
+  // runs where the footer's place chip says (`compare.js` `createPlaceChip`).
+  function drawCompare() {
+    const picks = picker.comparePicks();
+    fromRow.hidden = !picks || !picker.compareStart();
+    fromChip.disabled = locked();
+    placeChip.draw(picks);
+  }
+  // Compare mode on (⌥⌘C, the header's Compare, the chat menus, `/compare`, the model menu's switch, a message's
+  // Compare items): the box's own pick and the first other installed agent in Settings order ticked (`compare.js`
+  // `secondAgentFor`), else the model menu opened to tick a second; ticks already there kept. `start` where given (`{ turn }`
+  // a reply, `{ before }` the reply before a message, null the latest), `prompt` (`{ text, images, imageNames }`) put in
+  // the box (`putPrompt`); an edit of the last message is left first, as its Cancel does. False where compare mode is not
+  // offered, said in a notice (a disconnected machine, an archived chat).
+  async function compareOn({ start, prompt = null } = {}) {
+    const machine = view.away();
+    if (machine || view.chat()?.archived) { poly.ui.toast(machine ? `${machine.name} is disconnected.` : 'This chat is archived.'); return false; }
+    if (unsettled() && !(await selectionReady(unsettled))) return false;
+    if (!picker.comparePicks()) {
+      const second = secondAgentFor(poly.state.project, sel.agent);
+      if (!picker.compareWith(second)) return false;
+      if (!second) picker.open();
+    }
+    leaveEdit();
+    if (start !== undefined) picker.setCompareStart(start);
+    if (prompt) putPrompt(prompt);
+    update();
+    focus();
+    return true;
+  }
+  // A message put in the box to compare on, ahead of what the box holds, as Edit puts a message back (`putBack`): in place
+  // of the one put there last (`putForCompare`: its words as the box holds them, null where they cannot be told from the
+  // draft's, and its images) while those words still head the box. What else the box holds always stays.
+  let putForCompare = null;
+  function putPrompt({ text = '', images = [], imageNames = [] }) {
+    const chat = poly.state.chatId;
+    const was = putForCompare?.chat === chat ? putForCompare : null;
+    if (was && was.text !== null && (!was.text || `${input.value}\n`.startsWith(`${was.text}\n`))) {
+      if (was.text) input.value = input.value.slice(was.text.length + 1);
+      rich?.setText(input.value);
+      attachments = attachments.filter(item => !(item.savedFor === chat && was.files.includes(item.file)));
+      drawAttachments();
+    }
+    const draft = input.value;
+    const items = keptImages(view, chat, images, imageNames);
+    putBack(text ? [text] : [], items);
+    const put = !text ? '' : !draft ? input.value : input.value.endsWith(`\n${draft}`) ? input.value.slice(0, -draft.length - 1) : null;
+    putForCompare = { chat, text: put, command: commandName(text), files: items.map(item => item.file) };
+  }
   function drawStart() {
     const project = poly.state.project;
     // While the restore bar is shown, the chat's worktree is absent: hide the branch control and skip querying branches
@@ -1686,7 +1733,8 @@ export function createComposer(view) {
     branchChip.hidden = !project?.repo || off() || Boolean(missing()) || place?.kind === 'asking';
     if (branchChip.hidden) return;
     const making = Boolean(currentPending()) || Boolean(poly.worktree.place()?.making);
-    if (!poly.state.chatId && startMode(project) === 'worktree' && poly.worktree.start()?.available) { drawBranch(project, making); return; }
+    // A new worktree's starting branch, but while comparing: the comparison's worktrees start from the folder's own.
+    if (!poly.state.chatId && startMode() === 'worktree' && poly.worktree.start()?.available && !picker.comparePicks()) { drawBranch(project, making); return; }
     const key = poly.state.chatId || project.id;
     // A failed read is kept and drawn by `readBranches`.
     if (branchesAsked !== key) readBranches(project).catch(() => {});
@@ -1699,7 +1747,7 @@ export function createComposer(view) {
     branchWord.textContent = words;
     branchChip.setAttribute('aria-label', `Branch: ${words}`);
     branchChip.title = failed || (detached ? `No branch yet: at ${String(checkout.commit).slice(0, 7)}` : 'Switch branch');
-    branchChip.disabled = locked() || running();
+    branchChip.disabled = locked() || running() || (!view.chat() && shell.chatSummary(poly.state.chatId)?.status === 'running');
   }
 
   // ---- Starting branch for a new worktree ----------------------------------------------------------------------------
@@ -1753,7 +1801,7 @@ export function createComposer(view) {
     let known;
     try { known = await readBranches(project); } catch (error) { view.fail(error); return; }
     if (!known || branchChip.hidden) return;
-    if (poly.state.chatId || startMode(project) === 'local' || !poly.worktree.start()?.available) {
+    if (poly.state.chatId || startMode() === 'local' || !poly.worktree.start()?.available || picker.comparePicks()) {
       // Include "Create and checkout new branch…" below the branch list (disabled with explanation only in a repo with
       // no commits yet), opening `createBranch`.
       const empty = !known.names.length;
@@ -1822,7 +1870,7 @@ export function createComposer(view) {
   let restored = null;
   function restoreMessage({ chatId, rewind = null, text, images, imageNames }) {
     const before = input.value;
-    const items = keptImages(chatId, images, imageNames);
+    const items = keptImages(view, chatId, images, imageNames);
     take({ text: text || '', items });
     restored = { chatId, rewind, before, value: input.value, items };
     focusBox();
@@ -1848,14 +1896,7 @@ export function createComposer(view) {
   // confirmation modal (prompting for a branch name when needed and warning if a turn is running), then calls
   // `POST …/handoff` (`HandoffInput`) and displays the result toast. Disabled while follow-ups are queued.
   let handingOff = null;
-  function handoffSummary() {
-    const chatId = poly.state.chatId;
-    const summary = chatId && view.chat() ? shell.chatSummary(chatId) : null;
-    if (!summary?.checkout || summary.checkout.removed || summary.empty || !poly.state.project?.repo || off() || missing()) return null;
-    return summary;
-  }
-  async function handoff(body, words) {
-    const chatId = poly.state.chatId;
+  async function handoff(chatId, body, words) {
     if (!chatId || handingOff) return;
     handingOff = words.going;
     update();
@@ -1875,27 +1916,7 @@ export function createComposer(view) {
   // ---- Missing-folder / restore banner -------------------------------------------------------------------------------
   // For any chat whose folder is missing (Poly worktree, external worktree, or local folder), draws a high-contrast card
   // above the composer naming the missing path and offering Restore worktree (when restorable, with hover details) and
-  // Choose folder…. Nothing is recreated or moved until clicked. Styles live in one lazy nonced <style> so normal chats
-  // pay zero cost and CSP stays strict. Styled consistently with `.chat-plan` (raised surface without an outline, using
-  // `--warning-bg` tint with strong text; failed checks keep error text on the plain surface to preserve ≥4.5:1 contrast
-  // across all themes including Dracula).
-  function ensureMissingBarStyle() {
-    if (document.getElementById('poly-missing-folder-style')) return;
-    const style = document.createElement('style');
-    style.id = 'poly-missing-folder-style';
-    if (poly.nonce) style.nonce = poly.nonce;
-    style.textContent = [
-      '.missing-folder-card{display:flex;flex-direction:column;gap:8px;padding:12px;border-radius:var(--radius-xl);background:linear-gradient(var(--warning-bg),var(--warning-bg)),var(--surface-raised,var(--bg-raised));color:var(--fg);font-size:var(--text-sm);line-height:1.45;}',
-      '.missing-folder-card.is-error{background:var(--surface-raised,var(--bg-raised));}',
-      '.missing-folder-row{display:flex;flex-wrap:wrap;align-items:flex-start;justify-content:space-between;gap:10px 14px;}',
-      '.missing-folder-copy{flex:1 1 280px;min-width:0;display:flex;flex-direction:column;gap:5px;}',
-      '.missing-folder-title{font-size:var(--text-base);font-weight:var(--weight-bold);color:var(--fg-strong);line-height:1.3;}',
-      '.missing-folder-card.is-error .missing-folder-title{color:var(--danger);}',
-      '.missing-folder-path{display:inline-block;align-self:flex-start;max-width:100%;padding:2px 7px;border-radius:var(--radius-sm);background:var(--code-inline-bg);color:var(--fg-strong);font-family:var(--mono);font-size:var(--text-sm);line-height:1.4;word-break:normal;overflow-wrap:anywhere;}',
-      '.missing-folder-actions{display:flex;flex-wrap:wrap;align-items:center;gap:8px;flex:none;padding-top:2px;}',
-    ].join('');
-    document.head.append(style);
-  }
+  // Choose folder…. Nothing is recreated or moved until clicked.
   let restoring = false;
   let choosing = false;
   let barKey = '';
@@ -1932,7 +1953,6 @@ export function createComposer(view) {
     barKey = key;
     worktreeBar.hidden = !gone;
     if (!gone) { worktreeBar.replaceChildren(); return; }
-    ensureMissingBarStyle();
     const focused = worktreeBar.contains(document.activeElement);
     const isError = gone.state === 'unavailable';
     const title = gone.state === 'restorable'
@@ -2000,9 +2020,8 @@ export function createComposer(view) {
     const ownFull = Boolean(own) && fullMode(ownPick) && (!carried?.over || carried.over === carried.approval?.mode);
     const launch = launchOn();
     const chosen = ownFull || launch || (hasNativeControls(sel.agent) && sel.approval === 'full' && !blockedByMode);
-    const comparePicks = comparing();
-    const excludedByCompare = Boolean(comparePicks) && !comparePicks.some(pick => pick.agent === sel.agent);
-    const on = !unsettled() && !excludedByCompare && !accessDismissed && Number(poly.store.get('full-access-warning-until', 0)) <= Date.now() && chosen && !off();
+    // Comparing, the box's own permissions are not the compared agents' (each starts on its CLI's own).
+    const on = !unsettled() && !comparing() && !accessDismissed && Number(poly.store.get('full-access-warning-until', 0)) <= Date.now() && chosen && !off();
     const key = on ? `${sel.agent}:${ownFull ? ownPick : launch ? 'launch' : ''}` : '';
     if (key === accessKey) return;
     accessKey = key;
@@ -2098,7 +2117,7 @@ export function createComposer(view) {
   function draftImages(key) {
     const list = poly.store.get(`${key}:images`, []);
     return (Array.isArray(list) ? list : []).map(entry => {
-      if (typeof entry?.file === 'string' && entry.chat === poly.state.chatId) return keptImage(entry.chat, entry.file, entry.name);
+      if (typeof entry?.file === 'string' && entry.chat === poly.state.chatId) return keptImage(view, entry.chat, entry.file, entry.name);
       if (typeof entry?.path === 'string' && entry.path) {
         const item = { name: entry.name || baseName(entry.path), path: entry.path, url: '' };
         if (poly.state.chatId) keep(item);
@@ -2152,70 +2171,33 @@ export function createComposer(view) {
   // Auto-grow the composer from two lines up to 40% of window height before scrolling, restoring the conversation's scroll
   // position across the temporary `height: auto` measurement so the log does not jump.
   const resize = () => autoResizeInput(input, view.scroller);
-  function edited() { resize(); saveDraft(); drawAction(); drawHint(); }
-  function exportDraft() {
-    return {
-      key: draftKey(),
-      text: input.value,
-      composedText: composedText(),
-      attachments: attachments.map(item => ({ ...item })),
-    };
+  function edited() {
+    // Words typed are a new message, the same ones too.
+    if (unsent) { unsent = null; poly.store.set(`${draftKey()}:unsent`, undefined); }
+    if (!input.value && !attachments.length) putForCompare = null;
+    resize(); saveDraft(); drawAction(); drawHint();
   }
-  function sameAttachment(a, b) {
-    if (!a || !b) return false;
-    if (typeof a.text === 'string' || typeof b.text === 'string') {
-      return typeof a.text === 'string' && typeof b.text === 'string' && a.name === b.name && a.text === b.text;
-    }
-    if (a.path && b.path) return a.path === b.path;
-    if (a.file && b.file) return a.file === b.file && a.savedFor === b.savedFor;
-    if (a.url && b.url) return a.url === b.url && a.name === b.name;
-    return false;
+  // A message that went after the page was read again (`unsent`), its turn in the chat now: its words leave the box.
+  function dropSent() {
+    if (!unsent || !poly.state.records?.some(record => record.type === 'turn' && record.requestId === unsent.id)) return;
+    const { text } = unsent;
+    unsent = null;
+    poly.store.set(`${draftKey()}:unsent`, undefined);
+    const draft = exportDraft();
+    if (draft.prompt === text) clearDraft(draft);
   }
-  function sameStoredImage(a, b) {
-    if (!a || !b) return false;
-    if (a.file && b.file) return a.file === b.file && a.chat === b.chat;
-    if (a.path && b.path) return a.path === b.path;
-    if (a.url && b.url) return a.url === b.url && a.name === b.name;
-    return false;
-  }
-  function clearDraftIfMatches(snapshot) {
-    if (!snapshot || typeof snapshot !== 'object') return false;
-    const snapItems = Array.isArray(snapshot.attachments) ? snapshot.attachments : [];
-    if (snapshot.key && snapshot.key !== draftKey()) {
-      const key = snapshot.key;
-      if (flightFor(key)) return false;
-      const storedText = String(poly.store.get(key, '') || '');
-      if (storedText !== (snapshot.text ?? '')) return false;
-      const storedTextsRaw = poly.store.get(`${key}:texts`, []);
-      const storedTexts = Array.isArray(storedTextsRaw) ? storedTextsRaw.filter(item => typeof item?.text === 'string') : [];
-      const snapTexts = snapItems.filter(item => typeof item?.text === 'string');
-      if (storedTexts.length !== snapTexts.length) return false;
-      for (let i = 0; i < storedTexts.length; i += 1) {
-        if (!sameAttachment(storedTexts[i], snapTexts[i])) return false;
-      }
-      const storedImagesRaw = poly.store.get(`${key}:images`, []);
-      const storedImages = Array.isArray(storedImagesRaw) ? storedImagesRaw : [];
-      const snapImages = snapItems.filter(item => typeof item?.text !== 'string' && !item?.refused).map(keptForm).filter(Boolean);
-      if (storedImages.length !== snapImages.length) return false;
-      for (let i = 0; i < storedImages.length; i += 1) {
-        if (!sameStoredImage(storedImages[i], snapImages[i])) return false;
-      }
-      poly.store.set(key, '');
-      poly.store.set(`${key}:texts`, []);
-      poly.store.set(`${key}:images`, undefined);
-      return true;
-    }
-    if (input.value !== (snapshot.text ?? '')) return false;
-    if (attachments.length !== snapItems.length) return false;
-    for (let i = 0; i < attachments.length; i += 1) {
-      if (!sameAttachment(attachments[i], snapItems[i])) return false;
-    }
-    input.value = '';
-    rich?.setText('');
-    attachments = [];
-    drawAttachments();
-    edited();
-    return true;
+  const exportDraft = () => ({ key: draftKey(), text: input.value, prompt: composedText().trim(), items: attachments.slice() });
+  // The draft a comparison took (`exportDraft`), cleared once it has started: from the box, or from its chat's saved draft
+  // where another chat is on screen by then. One changed since stays.
+  function clearDraft({ key, text, items }) {
+    const here = key === draftKey();
+    const now = here ? attachments : [`${key}:texts`, `${key}:images`].flatMap(name => poly.store.get(name, []));
+    const same = (a, b) => ['text', 'path', 'file', 'url'].some(field => a[field] && a[field] === b[field]);
+    const pictures = list => [...list.filter(item => typeof item.text === 'string'), ...list.filter(item => typeof item.text !== 'string')];
+    const were = pictures(items);
+    if ((here ? input.value : poly.store.get(key, '')) !== text || now.length !== were.length || !pictures(now).every((item, at) => same(item, were[at]))) return;
+    if (here) { input.value = ''; rich?.setText(''); attachments = []; drawAttachments(); edited(); }
+    else { poly.store.set(key, ''); poly.store.set(`${key}:texts`, []); poly.store.set(`${key}:images`, undefined); }
   }
   // Prepend recalled follow-ups, unqueued items, or an edited message ahead of current draft text (with their images),
   // placing the caret right after the restored block.
@@ -2239,9 +2221,6 @@ export function createComposer(view) {
     const key = `draft:${chatId}`;
     poly.store.set(key, joined(texts.join('\n'), String(poly.store.get(key, '') || '')));
   }
-  // An image the engine already keeps for the chat, as the box holds one: its copy's address, and its file name for the send.
-  const keptImage = (chatId, file, name) => ({ name: name || 'image', type: '', path: '', url: poly.url(`${view.chatPath(chatId, 'images')}/${enc(file)}`), file, saved: Promise.resolve(file), savedFor: chatId });
-  const keptImages = (chatId, files, names) => (Array.isArray(files) ? files : []).map((file, at) => (typeof file === 'string' && file ? keptImage(chatId, file, names?.[at]) : null)).filter(Boolean);
   // Insert text at the caret (after a space for paths/selections, or on its own line for diff comments) as an undoable
   // step (`insertText` for plain textarea, transaction for ProseMirror).
   function typeInto(start, end, text) {
@@ -2249,8 +2228,9 @@ export function createComposer(view) {
     input.setSelectionRange(start, end);
     if (!document.execCommand?.('insertText', false, text)) input.setRangeText(text, start, end, 'end');
   }
-  function insert(text, ownLine = false) {
-    if (rich) { rich.insert(text, ownLine); rich.focus(); return; }
+  // `focused` false: the keyboard stays where it is (dictation landing here while the person types in another chat).
+  function insert(text, ownLine = false, focused = true) {
+    if (rich) { rich.insert(text, ownLine); if (focused) rich.focus(); return; }
     const start = input.selectionStart ?? input.value.length;
     const end = input.selectionEnd ?? start;
     const before = input.value.slice(0, start);
@@ -2266,6 +2246,8 @@ export function createComposer(view) {
     edited();
     focusBox();
   }
+  // A message put back in the box of the chat on screen, its images already that chat's (`dialogs.js` `forkChat`).
+  function put({ text = '', images = [], imageNames = [] }) { putBack(text ? [text] : [], keptImages(view, poly.state.chatId, images, imageNames)); focus(); }
   function focus() { if (!input.disabled) focusBox(); }
 
   // ---- Unified caret completion list (`@`, `/`, `$`, `#`, `!`) -------------------------------------------------------
@@ -2360,15 +2342,12 @@ export function createComposer(view) {
     // Offered for ACP chats too: Fork chat's dialog lets the user pick the target agent, copying history and preparing a
     // switch brief when forking across agents (`src/engine.ts` `forkChat`).
     add('fork', 'Fork this conversation', () => poly.commands.run('chat.fork'), !made || stuck);
-    list.push({ name: 'compare', description: 'Compare 2–3 agents side by side', hint: '[prompt]', aliases: [], app: true, takesWords: true, disabled: !poly.state.project || away(), run: words => poly.commands.run('chat.compare', { ...compareFrom(), prompt: words }) });
-    return [...list, ...frameSideCommands()];
+    list.push({ name: 'compare', description: 'Compare 2–3 agents side by side', hint: '[prompt]', aliases: [], app: true, takesWords: true, disabled: !poly.state.project || away(), run: words => compareOn(words ? { prompt: { text: words } } : {}).catch(view.fail) });
+    // Offered in every chat (`conversation.js` `openSideChat` says why where it cannot open); a question after it is asked at once.
+    list.push({ name: 'side', description: 'Start a side chat', hint: '[question]', aliases: [], app: true, takesWords: true, run: words => chooseSide(words) });
+    return list;
   }
-  // `/side`: offered in every chat (explaining why when unavailable via `conversation.js` `openSideChat`). With multiple
-  // agents installed, opens a picker at the composer (active agent first); `/side <question>` opens and asks immediately.
-  function frameSideCommands() {
-    return [{ name: 'side', description: 'Start a side chat', hint: '[question]', aliases: [], app: true, disabled: false, takesWords: true, run: words => chooseSide(words) }];
-  }
-  // Agent list comes from `view.sideAgents`, each shown with its logo. When invoked with an inline question, sends
+  // `/side`: the agent list comes from `view.sideAgents`, each shown with its logo. When invoked with an inline question, sends
   // directly to the chat's own agent without a picker, restoring the text to the box if it cannot be asked yet.
   function chooseSide(question = '') {
     const asked = String(question || '').trim();
@@ -2482,9 +2461,11 @@ export function createComposer(view) {
       catch (error) { view.fail(error); }
     }
   }
+  const commandName = text => /^\/([^\s/]+)(?:\s|$)/.exec(text.trim())?.[1]?.toLowerCase() || null;
+  const appCommandOf = name => appCommands().find(command => command.name === name || command.aliases?.includes(name));
   function dispatchAppCommand(text) {
-    const name = /^\/([^\s/]+)(?:\s|$)/.exec(text)?.[1]?.toLowerCase();
-    const entry = name && appCommands().find(command => command.name === name || command.aliases?.includes(name));
+    const name = commandName(text);
+    const entry = name && appCommandOf(name);
     if (!entry) return false;
     closeMention();
     if (!entry.disabled) { input.value = ''; rich?.setText(''); edited(); }
@@ -2566,7 +2547,7 @@ export function createComposer(view) {
   }
 
   // ---- Images and files (`createIntake`, above, wired to this composer) ----------------------------------------------
-  const { addImages, addImage, drawAttachments, keep, takePaths, takeFiles, pickFiles, boxPaste, mentionOf, dragOver, dragEnd, drop, upload } = createIntake(view, {
+  const { drawAttachments, keep, takeFiles, pickFiles, boxPaste, mentionOf, dragOver, dragEnd, drop, upload } = createIntake(view, {
     items: () => attachments, setItems: list => { attachments = list; }, strip, form, dropHint,
     insert: (...args) => insert(...args), saveDraft: () => saveDraft(), drawAction: () => drawAction(),
     chatOf: () => poly.state.chatId, remoteOf: () => poly.state.project?.connection || null, agent: () => selection().agent,
@@ -2592,12 +2573,13 @@ export function createComposer(view) {
   const commandTurn = () => { const turn = view.chat()?.turn?.id; return Boolean(turn) && (poly.state.records || []).some(record => record.type === 'message' && record.turn === turn && record.shell && !record.steer); };
   const returnQueues = () => { const chat = view.chat(); return chat?.status === 'running' && !runsNow() && (followUpMode(poly.store) === 'queue' || !chat.turn?.steerable || commandTurn() || commandWaits()); };
   const shellMode = () => {
+    if (picker.comparePicks()) return false;
     const agent = unsettled() ? shell.chatSummary(poly.state.chatId)?.agent : sel?.agent;
     return opensCommand() && (runsNow() || ((agent === 'codex' || agent === 'claude') && (view.chat()?.status !== 'running' || returnQueues())));
   };
   function canTab() {
     const chat = view.chat();
-    if (chat?.status !== 'running' || off() || missing() || !(input.value.trim() || attachments.length) || runsNow() || commandTurn() || commandWaits() || comparing()) return false;
+    if (chat?.status !== 'running' || off() || missing() || !(input.value.trim() || attachments.length) || runsNow() || commandTurn() || commandWaits() || picker.comparePicks()) return false;
     return Boolean(chat.turn?.steerable);
   }
   // The words Tab's choice is named by, in the round button's tooltip and the box's hint for a screen reader.
@@ -2629,6 +2611,7 @@ export function createComposer(view) {
     return [...names];
   }
   const listNames = names => (names.length < 3 ? names.join(' and ') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
+  const broadcastRefusal = names => `${listNames(names)} ${names.length === 1 ? 'doesn’t' : 'don’t'} accept images — remove the image or turn off All ${broadcast.peerCount()}`;
   async function sendBroadcast() {
     if (held() && !(await selectionReady())) return;
     const startKey = chatKeyOf();
@@ -2637,8 +2620,7 @@ export function createComposer(view) {
     if (!text && !attachments.length) return;
     const blocked = blockedBroadcastImages();
     if (blocked.length) {
-      const count = broadcast?.peerCount?.() || '';
-      poly.ui.toast(`${listNames(blocked)} ${blocked.length === 1 ? 'doesn’t' : 'don’t'} accept images — remove the image or turn off All ${count}`.trim(), { error: true });
+      poly.ui.toast(broadcastRefusal(blocked), { error: true });
       return;
     }
     const sending = attachments.slice();
@@ -2658,9 +2640,9 @@ export function createComposer(view) {
       if (chatKeyOf() === startKey) focus();
     }
   }
-  // Send while this box's model menu compares (`picker.comparePicks`): the comparison the Compare dialog starts with these
-  // agents and its defaults (`compare.js` `startCompare`, through the dialog's own send); the draft goes and the ticks end
-  // once it has started; a refusal leaves both, said in a notice.
+  // Send while this box compares (`picker.comparePicks`): the comparison of the ticked agents from the start and in the
+  // place the box shows (`compare.js` `startCompare`); the draft goes and the ticks end once it has started; a refusal
+  // leaves both, said in a notice.
   async function sendCompare() {
     if (held() && !(await selectionReady())) return;
     const currentPicks = comparing();
@@ -2668,13 +2650,14 @@ export function createComposer(view) {
     const startKey = chatKeyOf();
     if (!startKey || pendingByChat.has(startKey) || off() || noAgent() || missing()) return;
     if (!composedText().trim() && !attachments.length) return;
-    const from = compareFrom();
+    const from = { ...compareContext(), picks: currentPicks, start: picker.compareStart() };
     const entry = { kind: 'send' };
     pendingByChat.set(startKey, entry);
     update();
     try {
-      const { startCompare } = await import('./final-conversation/compare.js');
-      await startCompare({ ...from, picks: currentPicks });
+      const now = await placeChip.settled(currentPicks);
+      if (!now) throw new Error('Open a project to compare agents.');
+      await startCompare({ ...from, place: now.place });
     } catch (error) {
       poly.ui.toast(error?.message || 'Could not start the comparison.', { error: true });
     } finally {
@@ -2682,15 +2665,23 @@ export function createComposer(view) {
       update();
     }
   }
-  // The menu's ticks Send compares, where it would send this box's words (not a slash or shell command, nor an edit).
-  function comparing() { return broadcastLocalReason() ? null : picker.comparePicks(); }
+  // The menu's ticks Send compares, whatever the box's words ("/", "!" and a path are text to the compared agents); null
+  // for one of Poly's own commands typed there, which runs instead (the box drawn as for a command, `drawAction`). A
+  // prompt put there to compare on (`putPrompt`) is never one.
+  function comparing() {
+    const picks = picker.comparePicks();
+    if (!picks) return null;
+    const name = commandName(composedText());
+    const put = name && putForCompare?.chat === poly.state.chatId && putForCompare.command === name;
+    return name && !put && appCommandOf(name) ? null : picks;
+  }
   // Return, the round button and Tab: a comparison while the model menu compares; broadcast when Compare broadcast
   // applies; else to the queue or `send`. `queueing` decides as the message goes: a chat drawn from what was kept of it
   // goes once read (`held`), queued only where it still runs then.
   const submit = (queueing = returnQueues, { broadcastOverride = null } = {}) => {
     if (view.unconfirmed?.()) return selectionReady().then(ready => (ready ? submit(queueing, { broadcastOverride }) : undefined));
-    const picks = comparing();
-    if (picks) return sendCompare();
+    if (comparing()) return sendCompare();
+    if (picker.comparePicks()) return dispatchAppCommand(composedText().trim());
     if (shouldBroadcast(broadcastOverride)) return sendBroadcast();
     return queueing() ? queue() : send();
   };
@@ -2808,11 +2799,8 @@ export function createComposer(view) {
       if (at < 0) continue;
       const text = row.text;
       const normalized = text.replace(/\s+/g, ' ').trim();
-      // Keep only the result list and short deduplication keys while scanning large pastes.
-      const key = normalized.length <= 1024 ? normalized : globalThis.crypto?.subtle
-        ? new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(normalized))).join(',') : row.seq;
-      if (seen.has(key)) continue;
-      seen.add(key);
+      if (seen.has(normalized)) continue;
+      seen.add(normalized);
       const start = Math.max(0, at - 100);
       const excerpt = Array.from(text.slice(start, start + 400)).join('');
       const preview = (start ? '…' : '') + excerpt + (text.length > start + 400 ? '…' : '');
@@ -3068,7 +3056,9 @@ export function createComposer(view) {
     const sending = fromBox ? attachments.slice() : [];
     const fingerprintBody = { ...body };
     const fingerprint = JSON.stringify([project.id, startChatId, fingerprintBody, sending.map(item => item.text ?? item.path ?? item.url)]);
-    const requestId = retry?.key === fingerprint ? retry.id : randomId();
+    // The same message sent again keeps its id, so the engine sends it once: pressed again here, or after a reload while
+    // it waited for its machine (`unsent`, kept beside its draft until it is taken, refused or cancelled).
+    const requestId = retry?.key === fingerprint ? retry.id : fromBox && unsent?.text === body.text ? unsent.id : randomId();
     retry = { key: fingerprint, id: requestId };
     const name = view.agentName(offer || (busyTurn ? chat.turn.agent : body.agent));
     const after = poly.state.records?.at(-1)?.seq ?? 0;
@@ -3084,6 +3074,8 @@ export function createComposer(view) {
     let activeKey = startKey;
     const WITHDRAWN = Symbol('withdrawn');
     const flightEntry = fromBox ? takeOff(startDraftKey) : null;
+    const keepUnsent = on => { if (flightEntry) { if (draftKey() === startDraftKey) unsent = null; poly.store.set(`${startDraftKey}:unsent`, on && body.text ? { text: body.text, id: requestId } : undefined); } };
+    keepUnsent(true);
     const sendingEntry = text ? { text, after, chat: startChatId || null, taken: false, cancel: null, cancelling: false } : null;
     const pendingEntry = { kind: continuing ? 'continue' : 'send', cancel: null, cancelling: false };
     const clearPending = () => {
@@ -3103,6 +3095,7 @@ export function createComposer(view) {
       }
       if (edits && editing?.turn === edits) editing = null;
       retry = null;
+      keepUnsent(false);
       view.announce('Cancelled.');
       if (made && (chatKeyOf() === startKey || poly.state.chatId === made)) {
         const kept = sel;
@@ -3215,6 +3208,7 @@ export function createComposer(view) {
       }
       if (result?.steered && result.message && text) setKept(chatId, [...keptOf(chatId), { id: result.message, text, turn: result.turn, after }]);
       if (flightEntry) landed(flightEntry);
+      keepUnsent(false);
       if (edits && editing?.turn === edits) editing = null;
       refusal?.();
       refusal = null;
@@ -3235,6 +3229,7 @@ export function createComposer(view) {
       settled = true;
       pendingEntry.cancel = null;
       const uncertain = error?.code === 'uncertain';
+      if (error?.status > 0 && !uncertain) keepUnsent(false);
       if (made && (chatKeyOf() === startKey || poly.state.chatId === made)) {
         const kept = sel;
         await Promise.resolve(poly.openChat(made)).catch(() => {});
@@ -3250,7 +3245,7 @@ export function createComposer(view) {
       if (error.code === 'unavailable' && poly.state.chatId) poly.worktree.check();
       if (edits && error.status > 0 && !uncertain && editing?.turn === edits) editing = null;
       refusal = fromBox && error.status > 0 && !uncertain ? poly.ui.toast(error.message, { error: true })
-        : view.fail(error.message, () => send({ continuing, offer, text: given, selection: chosen, plan, clearContext }));
+        : view.fail(error.message, retryIn(made || startKey, () => send({ continuing, offer, text: given, images: again, imageNames: againNames, selection: chosen, background, plan, clearContext })));
     } finally {
       settled = true;
       pendingEntry.cancel = null;
@@ -3278,19 +3273,18 @@ export function createComposer(view) {
   // Stop interrupts the active CLI turn or cancels an in-flight POST /send (button, ⌘., and Esc).
   async function stop() {
     if (canCancelSend()) { currentPending().cancel(); return; }
-    const chat = view.chat();
     const stopKey = chatKeyOf();
     // A turn drawn as running from what was kept of the chat is stopped once its read finds it still running (`core.js`
     // `heldForRead`).
-    if (chat?.status !== 'running' || !stopKey || pendingByChat.has(stopKey)) return;
+    if (!(running() || starting()) || !stopKey || pendingByChat.has(stopKey)) return;
     const entry = { kind: 'stop' };
     pendingByChat.set(stopKey, entry);
     drawAction();
     try {
-      await poly.post(view.chatPath(chat.id, 'stop'), {});
+      await poly.post(view.chatPath(stopKey, 'stop'), {});
       view.announce('Stop requested. Waiting for the agent to finish stopping.');
     } catch (error) {
-      view.fail(error, stop);
+      view.fail(error, retryIn(stopKey, stop));
     } finally {
       if (pendingByChat.get(stopKey) === entry) pendingByChat.delete(stopKey);
       update();
@@ -3368,7 +3362,7 @@ export function createComposer(view) {
   // Because `ChatSummary.queued` clears when a turn ends without returning untaken messages (`src/engine.ts` `finish`),
   // each steered message is tracked locally alongside the chat draft (`{ id, text, turn, after }`) until its `message`
   // record arrives or its turn ends without taking it (at which point it restores to the composer). Before the send
-  // responds, the text stays in the draft (`flight`); legacy entries without an id are left untouched.
+  // responds, the text stays in the draft (`flight`).
   const keptKey = chatId => `waiting:${chatId}`;
   function keptOf(chatId) { const list = poly.store.get(keptKey(chatId), []); return Array.isArray(list) ? list.filter(entry => typeof entry?.text === 'string' && entry.text && typeof entry.id === 'string' && entry.id) : []; }
   const setKept = (chatId, list) => poly.store.set(keptKey(chatId), list.length ? list : undefined);
@@ -3621,7 +3615,9 @@ export function createComposer(view) {
     }
     if (!messages.length) return false;
     const texts = messages.map(message => message.text).filter(Boolean);
-    const items = messages.flatMap(message => keptImages(chat.id, message.images, message.imageNames));
+    const items = messages.flatMap(message => keptImages(view, chat.id, message.images, message.imageNames));
+    // Send now replaces this message: a comparison set up here ends, as with another model picked.
+    picker.endCompare();
     const before = { text: input.value, items: attachments.slice() };
     putBack(texts, items);
     editing = { chat: chat.id, turn: messages[0].turn, before, text: input.value, items: attachments.slice() };
@@ -3629,7 +3625,7 @@ export function createComposer(view) {
     focus();
     return true;
   }
-  function cancelEdit() {
+  function leaveEdit() {
     if (!editing) return;
     const { before, text, items } = editing;
     editing = null;
@@ -3640,11 +3636,16 @@ export function createComposer(view) {
       drawAttachments();
       edited();
     }
+  }
+  function cancelEdit() {
+    leaveEdit();
     update();
     focus();
   }
   function drawEdit() {
     const chat = view.chat();
+    // Compare turned on in the model menu: the box compares, so the edit is left (`compareOn` leaves it alike).
+    if (picker.comparePicks()) leaveEdit();
     if (editing && pendingKind() !== 'send' && (editing.chat !== chat?.id || chat.status === 'running' || chat.last?.turn !== editing.turn)) editing = null;
     editBar.hidden = !editing;
     if (!editing) { editBar.replaceChildren(); return; }
@@ -3798,7 +3799,7 @@ export function createComposer(view) {
   function drawCarried(chip, carried, { word, none, own, native }) {
     const name = view.agentName(sel.agent);
     const label = !carried ? native
-      : carried.mode ? `${word}: ${name}’s ${own ? own.word(carried.mode) : picker.optionName(carried.mode, '')} mode · turn off`
+      : carried.mode ? `${word}: ${name}’s ${own ? own.word(carried.mode) : optionName(carried.mode, '')} mode · turn off`
         : `${word} isn’t applied: ${name} has no ${none} mode · turn off`;
     chip.classList.toggle('unmet', Boolean(carried) && !carried.mode);
     if (chip.title !== label) { chip.title = label; chip.setAttribute('aria-label', label); }
@@ -3918,11 +3919,13 @@ export function createComposer(view) {
     const hasMessage = Boolean(input.value.trim()) || attachments.length > 0;
     const pKind = pendingKind();
     const cancellingSend = canCancelSend();
-    const stopping = cancellingSend || (Boolean(turn) && !hasMessage);
-    // Style the composer and Send button distinctly for `!` shell commands before execution, or Compare broadcast.
-    const shell = !stopping && shellMode();
+    const stopping = cancellingSend || ((Boolean(turn) || starting()) && !hasMessage);
+    // Style the composer and Send button distinctly for `!` shell commands before execution (and, while comparing, one of
+    // Poly's own commands typed, which Send runs instead of comparing), or Compare broadcast.
     const localReason = broadcastLocalReason();
     const comparePicks = comparing();
+    const command = Boolean(picker.comparePicks()) && !comparePicks;
+    const shell = !stopping && (command || shellMode());
     const picks = stopping || shell ? null : comparePicks;
     const canCast = Boolean(broadcast?.canBroadcast?.());
     const effectiveBroadcast = !comparePicks && Boolean(broadcast?.isActive?.()) && canCast && !localReason;
@@ -3938,39 +3941,25 @@ export function createComposer(view) {
     } else if (stopping) {
       action.title = pKind === 'stop' ? 'Stopping…' : stopWords();
       action.disabled = Boolean(pKind) || Boolean(view.unconfirmed?.());
-    } else if (picks) {
-      // Send starts the comparison (VS Code's "Run N Attempts"); a pick that takes no images keeps it off while one is in.
-      const command = sendKey() === 'cmd' || (sendKey() === 'cmd-multiline' && multiline());
-      const gone = missing();
-      const blocked = hasImages ? [...new Set(picks.map(pick => imagelessName(pick.agent)).filter(Boolean))] : [];
-      const imagelessMsg = blocked.length ? `${listNames(blocked)} ${blocked.length === 1 ? 'doesn’t' : 'don’t'} take images` : null;
-      action.title = pKind === 'send' ? 'Sending…' : gone ? gone.words : imagelessMsg
-        || `Compare ${picks.length} agents ${command ? '⌘⏎' : '⏎'}${turn ? ' · forks from the last completed reply' : ''}`;
-      action.disabled = off() || Boolean(pKind) || !hasMessage || Boolean(gone) || noAgent() || Boolean(imagelessMsg);
-    } else if (effectiveBroadcast) {
-      const command = sendKey() === 'cmd' || (sendKey() === 'cmd-multiline' && multiline());
-      const gone = missing();
-      const blocked = blockedBroadcastImages();
-      const imagelessMsg = blocked.length
-        ? `${listNames(blocked)} ${blocked.length === 1 ? 'doesn’t' : 'don’t'} accept images — remove the image or turn off All ${peerCount}`
-        : null;
-      action.title = pKind === 'send'
-        ? 'Sending…'
-        : gone ? gone.words
-        : imagelessMsg || `Send to all ${peerCount} compare panes (${command ? '⌘⏎' : '⏎'}) · Send to this pane only (⇧⌘⏎)`;
-      action.disabled = off() || Boolean(pKind) || !hasMessage || Boolean(gone) || noAgent() || Boolean(imagelessMsg);
     } else {
-      const command = sendKey() === 'cmd' || (sendKey() === 'cmd-multiline' && multiline());
+      const keys = sendKey() === 'cmd' || (sendKey() === 'cmd-multiline' && multiline()) ? '⌘⏎' : '⏎';
       const gone = missing();
-      const queueing = returnQueues();
-      const other = tabWords();
-      const verb = shell ? (turn && queueing ? 'Queue command' : 'Run command') : !turn ? 'Send' : queueing ? 'Queue' : 'Steer';
       // Images in the box for an agent that takes none (`AgentInfo.prompt.image`): nothing goes until they are removed,
       // as the agent would refuse the whole message.
-      const imageless = !unsettled() && hasImages ? imagelessName(sel.agent) : null;
-      const castHint = canCast && !localReason && !imageless ? ` · All ${peerCount} (⇧⌘⏎)` : '';
-      action.title = pKind === 'send' ? 'Sending…' : gone ? gone.words : imageless ? `${imageless} doesn’t take images` : `${verb} ${command ? '⌘⏎' : '⏎'}${other ? ` · ${other} ⇥` : ''}${castHint}`;
-      action.disabled = off() || Boolean(pKind) || !hasMessage || Boolean(gone) || noAgent() || Boolean(imageless);
+      const blocked = !hasImages ? [] : picks ? [...new Set(picks.map(pick => imagelessName(pick.agent)).filter(Boolean))]
+        : effectiveBroadcast ? blockedBroadcastImages() : unsettled() ? [] : [imagelessName(sel.agent)].filter(Boolean);
+      const refused = !blocked.length ? '' : effectiveBroadcast ? broadcastRefusal(blocked) : `${listNames(blocked)} ${blocked.length === 1 ? 'doesn’t' : 'don’t'} take images`;
+      const words = () => {
+        // Send starts the comparison (VS Code's "Run N Attempts").
+        if (picks) return `Compare ${picks.length} agents ${keys}${turn && !picker.compareStart() ? ' · forks from the last completed reply' : ''}`;
+        if (effectiveBroadcast) return `Send to all ${peerCount} compare panes (${keys}) · Send to this pane only (⇧⌘⏎)`;
+        const queueing = returnQueues();
+        const other = tabWords();
+        const verb = shell ? (keys === '⏎' && turn && queueing ? 'Queue command' : 'Run command') : !turn ? 'Send' : queueing ? 'Queue' : 'Steer';
+        return `${verb} ${keys}${other ? ` · ${other} ⇥` : ''}${canCast && !localReason ? ` · All ${peerCount} (⇧⌘⏎)` : ''}`;
+      };
+      action.title = pKind === 'send' ? 'Sending…' : gone ? gone.words : refused || words();
+      action.disabled = off() || Boolean(pKind) || !hasMessage || Boolean(gone) || noAgent() || Boolean(refused);
     }
     action.setAttribute('aria-label', action.title);
     stopButton.hidden = !turn || !hasMessage || cancellingSend;
@@ -4001,7 +3990,9 @@ export function createComposer(view) {
     lastFitSig = fitSignature();
   }
   // The row's end too: plan usage's share coming or going beside its ring changes what the controls have.
-  if (typeof ResizeObserver === 'function') { const watch = new ResizeObserver(fit); watch.observe(bar); watch.observe(actions); }
+  const watch = new ResizeObserver(fit);
+  watch.observe(bar);
+  watch.observe(actions);
 
   // Adopt the chat's persisted selection (e.g. when switching chats or when plan approval leaves plan mode) unless a local
   // selection save is in flight. Invoked by `conversation.js` `render` before drawing turns so Continue/fork controls
@@ -4011,12 +4002,11 @@ export function createComposer(view) {
     if (!sel || (chat && (selOf !== chat.id || (saving === 0 && JSON.stringify(chat.selection || null) !== seen)))) adopt();
   }
   function update() {
-    const chat = view.chat();
+    dropSent();
     syncSelection();
     settle();
     drawEdit();
     const project = poly.state.project;
-    const turn = chat?.status === 'running' ? chat.turn : null;
     const machine = view.away();
     input.disabled = off();
     // Refresh an open `/` menu whenever a turn starts/ends or the selected agent changes.
@@ -4034,7 +4024,7 @@ export function createComposer(view) {
     // selection's controls are drawn blank: the box holds no selection of this chat to show.
     const waiting = unsettled();
     const named = waiting ? shell.chatSummary(poly.state.chatId)?.agent || sel.agent : sel.agent;
-    for (const node of [picker.trigger, picker.effort, selectors, permissions, readOnly, planMode, ring, figure]) node.toggleAttribute('data-unsettled', waiting);
+    for (const node of [picker.trigger, picker.effort, selectors, permissions, readOnly, planMode, context.node, ring, figure]) node.toggleAttribute('data-unsettled', waiting);
     const ordinary = `Ask ${view.agentName(named)} to do anything`;
     if (machine) input.placeholder = ordinary;
     else if (!poly.state.chatId && project?.available === false) input.placeholder = 'This project folder was deleted or moved';
@@ -4108,8 +4098,9 @@ export function createComposer(view) {
       planMode.disabled = locked() || away();
       drawCarried(planMode, carried?.plan, { word: 'Plan', none: 'plan', own, native: 'Plan mode: turn off' });
       drawSelectors();
-      // While the model menu compares without this box's agent, its permissions and choices name none of the comparison's.
-      if (picker.comparePicks()?.every(pick => pick.agent !== sel.agent)) {
+      // Comparing: each compared agent starts on its own Settings defaults and its CLI's permissions, so the box's own
+      // permissions and choices are hidden, as its effort is (`model-picker.js` `update`).
+      if (picker.comparePicks()) {
         permissions.hidden = true;
         readOnly.hidden = true;
         planMode.hidden = true;
@@ -4120,6 +4111,7 @@ export function createComposer(view) {
     drawHint();
     drawStart();
     drawWhere();
+    drawCompare();
     drawRemote();
     drawPins();
     syncFooterVisibility();
@@ -4130,7 +4122,7 @@ export function createComposer(view) {
     drawFollowUps();
     drawPlan();
     drawLimit();
-    drawContext();
+    if (!waiting) drawContext();
     drawAction();
     picker.update();
     if (fitSignature() !== lastFitSig) fit();
@@ -4154,24 +4146,17 @@ export function createComposer(view) {
     drawAttachments();
     closeMention();
     retry = null;
+    unsent = poly.store.get(`${draftKey()}:unsent`, null);
     editing = null;
     watched = poly.state.chatId;
     followUpsDrawn = null;
-    // Migrate any legacy client-side `held:` drafts back into the composer once and clear them.
-    const held = watched ? poly.store.get(`held:${watched}`, null) : null;
-    if (Array.isArray(held)) {
-      poly.store.set(`held:${watched}`, undefined);
-      const entries = held.filter(entry => typeof entry?.text === 'string' && entry.text);
-      const items = entries.flatMap(entry => (Array.isArray(entry.attachments) ? entry.attachments : []).map(item => ({ name: item?.name || 'image', type: item?.type || '', url: item?.url || '', path: item?.path || '' })));
-      if (entries.length) { putBack(entries.map(entry => entry.text), items); poly.ui.toast(wentBack(entries.length)); }
-    }
     picker.close();
     update();
   }
 
   return Object.assign(self, {
-    picker, update, syncSelection, route, send, submit: trySubmit, stop, fill, insert, comment, dragOver, drop, dragEnd, edit, moveChat, take, restoreMessage, unrestoreMessage, resize,
-    exportDraft, clearDraftIfMatches, setCompareFooter, setBroadcastHandler, refreshBroadcast,
+    picker, update, syncSelection, route, send, submit: trySubmit, stop, fill, put, insert, comment, dragOver, drop, dragEnd, edit, compareOn, moveChat, take, restoreMessage, unrestoreMessage, resize,
+    exportDraft, clearDraft, setCompareFooter, setBroadcastHandler,
     busy: () => Boolean(currentPending()),
     pending: () => pendingKind(),
     canCancelSend,

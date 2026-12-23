@@ -60,7 +60,7 @@ const CLEANUP_CLOUD_PROVIDERS = {
   groq: { label: 'Groq', placeholder: 'llama-3.1-8b-instant', keyHint: 'gsk_…' },
   openai: { label: 'OpenAI', placeholder: 'gpt-4.1-nano', keyHint: 'sk-…' },
   gemini: { label: 'Google Gemini', placeholder: 'gemini-2.5-flash-lite', keyHint: 'AIza…' },
-  anthropic: { label: 'Anthropic', placeholder: 'claude-haiku-4-5-20251001', keyHint: 'sk-ant-…' },
+  anthropic: { label: 'Anthropic', placeholder: 'claude-haiku-5-5', keyHint: 'sk-ant-…' },
   openrouter: { label: 'OpenRouter', placeholder: 'google/gemini-2.5-flash-lite', keyHint: 'sk-or-…' },
   custom: {
     label: 'Custom / Local Ollama',
@@ -145,16 +145,6 @@ function downloadMapOf(currentStatus) {
     }
   }
   return map;
-}
-
-function shortcutHint(mode) {
-  const key = poly.commands.keyLabel?.('media.dictation') || '';
-  const desc = mode === 'hold'
-    ? 'Hold to talk, release to transcribe'
-    : mode === 'toggle'
-      ? 'Press once to start, press again to stop'
-      : 'Quick tap for hands-free, hold to talk';
-  return key ? `${desc} · Shortcut: ${key}` : desc;
 }
 
 export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisible = () => false }) {
@@ -576,27 +566,18 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     }
   }
 
-  async function cancelTest() {
-    testGen += 1;
-    const ctrl = testController;
-    const skip = testSkipFn;
-    testController = null;
-    testSkipFn = null;
-    testLevels = [];
-    testPreview = '';
-    testState = 'idle';
-    syncTestEscape();
+  function cancelTest() {
+    stopTestQuietly();
     redraw({ force: true });
-    if (skip) skip();
-    if (ctrl) await ctrl.cancel().catch(() => {});
   }
 
   // ---- Helper builders for text/key inputs ---------------------------------------------------------------------------
-  function textInputRow({ id, title, hint, keywords, value, placeholder, onCommit, className = 'voice-text-input' }) {
+  function textInputRow({ id, title, hint, tip, keywords, value, placeholder, onCommit, className = 'voice-text-input' }) {
     return {
       id,
       title,
       hint,
+      tip,
       keywords,
       controls: () => {
         const input = el('input', {
@@ -622,20 +603,19 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     };
   }
 
-  function apiKeyRow({ id, title, hint, keywords, provider, saved, placeholder }) {
+  function apiKeyRow({ id, title, keywords, provider, saved, placeholder }) {
     return {
       id,
       label: title,
       title: el('span', { class: 'voice-row-title' },
         title,
         saved ? el('span', { class: 'badge voice-badge-ok' }, 'Saved') : null),
-      hint,
       keywords,
       controls: () => {
         const input = el('input', {
           type: 'password',
           class: 'input voice-key-input',
-          placeholder: saved ? 'Saved — enter new key to replace' : (placeholder || 'API key'),
+          placeholder: saved ? 'Saved · type to replace' : (placeholder || 'API key'),
           autocomplete: 'off',
           spellcheck: 'false',
           'aria-label': title,
@@ -719,7 +699,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     inputRows.push({
       id: 'voice-shortcut-mode',
       title: 'Shortcut behavior',
-      hint: shortcutHint(currentMode),
+      hint: poly.commands.keyLabel('media.dictation'),
       keywords: 'voice dictation shortcut hold tap toggle auto push to talk keybinding',
       controls: () => [
         select(SHORTCUT_MODES, currentMode, value => {
@@ -733,8 +713,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     inputRows.push({
       id: 'voice-auto-send',
       title: 'Auto-send after dictation',
-      tip: 'Automatically submits the message when dictation finishes (after any AI cleanup). Never sends on cancel, error, empty result, or in Test dictation.',
-      hint: 'Send the message automatically when dictation finishes (after any AI cleanup)',
+      tip: 'Sends the message once dictation, and any AI cleanup, is done; never after a cancel or an error',
       keywords: 'voice dictation auto send submit enter message automatically',
       controls: () => toggle(
         poly.store.get('voice-auto-send', false) === true,
@@ -749,7 +728,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     inputRows.push({
       id: 'voice-language',
       title: 'Language',
-      hint: 'Auto-detect works across languages; picking one improves accuracy and speed',
+      tip: 'Picking one is faster and more accurate than Auto-detect',
       keywords: 'voice dictation speech language locale auto-detect',
       controls: () => select(langOptions, s.language || '', value => {
         void patchSettings('voice-language', { language: value });
@@ -760,8 +739,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       inputRows.push({
         id: 'voice-noise-reduction',
         title: 'Reduce background noise',
-        tip: 'Apple neural voice isolation (Apple Speech only). Off by default; turn on only in noisy rooms, as it can soften speech on quiet microphones.',
-        hint: 'Apple neural voice isolation (Apple Speech only) — off by default; enable only in noisy rooms',
+        tip: 'Apple Speech only. For noisy rooms: it can soften speech on a quiet microphone.',
         keywords: 'voice noise reduction cancellation isolation microphone dictation apple',
         controls: () => toggle(
           poly.store.get('media-noise-reduction', false) === true,
@@ -779,13 +757,8 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     engineRows.push({
       id: 'voice-engine',
       title: 'Engine',
-      hint: currentEngine === 'local'
-        ? 'Runs privately on this Mac with Metal GPU or CPU'
-        : currentEngine === 'apple'
-          ? (hasApple ? 'Uses macOS on-device SpeechAnalyzer' : 'Only available in the Poly Mac app — choose Local or Cloud in the browser')
-          : currentEngine === 'cloud'
-            ? 'Sends audio to your chosen cloud transcription API'
-            : 'Runs your own CLI transcription command',
+      hint: currentEngine === 'cloud' ? 'Audio is sent to this provider'
+        : currentEngine === 'apple' && !hasApple ? 'Works only in the Mac app' : '',
       keywords: 'voice transcription engine stt local whisper parakeet apple speech cloud api byok custom command',
       controls: () => select(engineOptions, currentEngine, nextEngine => {
         const patch = { engine: nextEngine };
@@ -799,7 +772,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     engineRows.push({
       id: 'voice-fallback',
       title: 'Fallback engine',
-      hint: 'Used automatically if the primary engine fails or has no model installed',
+      tip: 'Used when the engine fails or has no model',
       keywords: 'voice fallback backup engine apple local none',
       controls: () => select(fallbackOptions, currentFallback, nextFallback => {
         void patchSettings('voice-fallback', { fallback: nextFallback });
@@ -825,7 +798,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       engineRows.push(apiKeyRow({
         id: 'voice-cloud-key',
         title: 'API key',
-        hint: providerId === 'custom' ? 'Optional for local OpenAI-compatible servers' : `Stored locally for ${meta.label}`,
         keywords: `voice cloud api key secret ${providerId}`,
         provider: providerId,
         saved: Boolean(keys[providerId]),
@@ -835,7 +807,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       engineRows.push(textInputRow({
         id: 'voice-cloud-model',
         title: 'Model',
-        hint: meta.hint || `Leave blank to use ${meta.placeholder}`,
+        hint: meta.hint,
         keywords: 'voice cloud stt model name',
         value: s.cloudModel || '',
         placeholder: meta.placeholder,
@@ -846,7 +818,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         engineRows.push(textInputRow({
           id: 'voice-cloud-url',
           title: 'Base URL',
-          hint: 'OpenAI-compatible endpoint ending in /v1',
           keywords: 'voice cloud custom base url endpoint',
           value: s.cloudBaseUrl || '',
           placeholder: 'https://api.example.com/v1',
@@ -872,7 +843,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       engineRows.push({
         id: 'voice-custom-timeout',
         title: 'Timeout',
-        hint: 'Maximum time to wait for the transcription command',
         keywords: 'voice custom command timeout seconds',
         controls: () => {
           const currentSec = Number(s.customTimeoutSec) || 30;
@@ -900,9 +870,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       engineRows.push({
         id: 'voice-local-models',
         title: 'Local speech models',
-        hint: anyInstalled
-          ? 'Models run completely on-device with no cloud requests'
-          : 'Download a model below to run local speech recognition',
         keywords: 'voice local speech model gguf whisper parakeet download delete active streaming',
         body: () => {
           if (!models.length) return el('p', { class: 'settings-empty' }, 'No local models are cataloged.');
@@ -960,10 +927,9 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
             return el('div', { class: `voice-model-row${isActive ? ' is-active' : ''}` },
               el('div', { class: 'voice-model-info' },
                 el('div', { class: 'voice-model-head' },
-                  el('span', { class: 'voice-model-name' }, model.name || model.id),
+                  el('span', { class: 'voice-model-name', title: model.description || null }, model.name || model.id),
                   ...badgeItems),
                 metaParts.length ? el('div', { class: 'voice-model-meta' }, metaParts.join(' · ')) : null,
-                model.description ? el('div', { class: 'voice-model-desc' }, model.description) : null,
                 dlError ? el('div', { class: 'setting-error' }, dlError) : null),
               rightNode);
           }));
@@ -973,7 +939,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       engineRows.push({
         id: 'voice-local-link',
         title: 'Use existing GGUF model',
-        hint: 'Link an existing .gguf speech model on disk without re-downloading',
         keywords: 'voice link existing gguf local model file path handy huggingface',
         body: () => {
           const input = el('input', {
@@ -1019,45 +984,20 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
           const details = el('details', { class: 'voice-advanced', open: localAdvancedOpen });
           details.addEventListener('toggle', () => { localAdvancedOpen = details.open; });
 
+          const line = (name, tip, control, hint = '') => el('div', { class: 'voice-subrow' },
+            el('div', { class: 'setting-text' }, el('span', { class: 'setting-name', title: tip }, name), hint ? el('span', { class: 'setting-hint' }, hint) : null),
+            el('div', { class: 'setting-control' }, control));
+          const save = patch => void patchSettings('voice-local-advanced', patch);
           const inner = el('div', { class: 'voice-advanced-list' },
-            el('div', { class: 'voice-subrow' },
-              el('div', { class: 'setting-text' },
-                el('span', { class: 'setting-name' }, 'Filter silence (Silero VAD)'),
-                el('span', { class: 'setting-hint' }, vadInstalled
-                  ? 'Skips silence before transcription to prevent hallucinated words · Installed'
-                  : 'Skips silence before transcription to prevent hallucinated words')),
-              el('div', { class: 'setting-control' },
-                toggle(s.vad !== false, 'Filter silence (Silero VAD)', checked => {
-                  void patchSettings('voice-local-advanced', { vad: checked });
-                }))),
-            el('div', { class: 'voice-subrow' },
-              el('div', { class: 'setting-text' },
-                el('span', { class: 'setting-name' }, 'Live preview while speaking'),
-                el('span', { class: 'setting-hint' }, 'Streams partial words while you speak on streaming-capable models')),
-              el('div', { class: 'setting-control' },
-                toggle(s.streaming !== false, 'Live preview while speaking', checked => {
-                  void patchSettings('voice-local-advanced', { streaming: checked });
-                }))),
-            el('div', { class: 'voice-subrow' },
-              el('div', { class: 'setting-text' },
-                el('span', { class: 'setting-name' }, 'Hardware'),
-                el('span', { class: 'setting-hint' }, hwDetected ? `Detected: ${hwDetected}` : 'Choose Metal GPU acceleration or CPU fallback')),
-              el('div', { class: 'setting-control' },
-                select([
-                  ['auto', 'Auto (Metal GPU → CPU)'],
-                  ['gpu', 'Metal GPU'],
-                  ['cpu', 'CPU only'],
-                ], s.hardware || 'auto', value => {
-                  void patchSettings('voice-local-advanced', { hardware: value });
-                }, 'Hardware acceleration'))),
-            el('div', { class: 'voice-subrow' },
-              el('div', { class: 'setting-text' },
-                el('span', { class: 'setting-name' }, 'Unload idle model'),
-                el('span', { class: 'setting-hint' }, 'Frees memory when dictation is not in use')),
-              el('div', { class: 'setting-control' },
-                select(UNLOAD_OPTIONS, String(s.unloadMinutes ?? 5), value => {
-                  void patchSettings('voice-local-advanced', { unloadMinutes: Number(value) });
-                }, 'Unload idle model'))));
+            line('Filter silence (Silero VAD)', 'Skips silence, which can make a model invent words',
+              toggle(s.vad !== false, 'Filter silence (Silero VAD)', checked => save({ vad: checked })), vadInstalled ? 'Installed' : ''),
+            line('Live preview while speaking', 'With models marked Live',
+              toggle(s.streaming !== false, 'Live preview while speaking', checked => save({ streaming: checked }))),
+            line('Hardware', null,
+              select([['auto', 'Auto (Metal GPU → CPU)'], ['gpu', 'Metal GPU'], ['cpu', 'CPU only']], s.hardware || 'auto',
+                value => save({ hardware: value }), 'Hardware acceleration'), hwDetected ? `Detected: ${hwDetected}` : ''),
+            line('Unload idle model', 'Frees its memory between dictations',
+              select(UNLOAD_OPTIONS, String(s.unloadMinutes ?? 5), value => save({ unloadMinutes: Number(value) }), 'Unload idle model')));
 
           details.append(el('summary', { class: 'voice-advanced-summary' }, 'Advanced local options'), inner);
           return details;
@@ -1074,8 +1014,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     recognitionRows.push({
       id: 'voice-remove-fillers',
       title: 'Remove filler words',
-      tip: 'Instantly strips um, uh, ah, hmm, and repeated stutters before inserting text.',
-      hint: 'Instantly strips um, uh, ah, hmm, and repeated stutters before inserting text',
+      tip: 'Strips um, uh, ah, hmm and repeated stutters',
       keywords: 'voice filler words um uh ah hmm stutters clean strip',
       controls: () => toggle(s.removeFillers !== false, 'Remove filler words', checked => {
         void patchSettings('voice-remove-fillers', { removeFillers: checked });
@@ -1085,8 +1024,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     recognitionRows.push({
       id: 'voice-project-context',
       title: 'Use active project context',
-      tip: 'Biases transcription and cleanup with your open project name, open tabs, modified filenames, and surrounding draft.',
-      hint: 'Biases transcription and cleanup with open tabs, modified files, and your draft',
+      tip: 'Helps it spell the names of your project, open tabs and changed files, and follow your draft',
       keywords: 'voice project context biasing files tabs draft symbols',
       controls: () => toggle(s.includeProjectContext !== false, 'Use active project context', checked => {
         void patchSettings('voice-project-context', { includeProjectContext: checked });
@@ -1097,7 +1035,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     recognitionRows.push({
       id: 'voice-dictionary',
       title: 'Personal dictionary',
-      hint: 'Keep product names, acronyms, and jargon spelled the way you write them',
       keywords: 'voice dictionary vocabulary custom words terms aliases spelling jargon',
       body: () => {
         const termInput = el('input', {
@@ -1166,8 +1103,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     recognitionRows.push({
       id: 'voice-cleanup-enabled',
       title: 'AI cleanup',
-      tip: 'Fixes punctuation, numbers, self-corrections, and misheard terms using an LLM before inserting into the composer. Raw text is kept if skipped or on error.',
-      hint: 'Opt-in LLM polish for punctuation, self-corrections, and technical terms',
+      tip: 'A model fixes punctuation, numbers, self-corrections and misheard terms before the text goes in. Skipped or failed, the words go in as heard.',
       keywords: 'voice ai cleanup llm polish grammar punctuation self-corrections opt-in',
       controls: () => toggle(Boolean(cleanup.enabled), 'AI cleanup', checked => {
         void patchSettings('voice-cleanup-enabled', { cleanup: { enabled: checked } });
@@ -1180,8 +1116,8 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       const claudeInstalled = agentInfo('claude')?.installed;
       const codexInstalled = agentInfo('codex')?.installed;
       const cleanupProviderOptions = [
-        ['claude', `Claude Code (free)${claudeInstalled === false ? ' — not installed' : ''}`],
-        ['codex', `Codex (free)${codexInstalled === false ? ' — not installed' : ''}`],
+        ['claude', `Claude Code${claudeInstalled === false ? ' — not installed' : ''}`],
+        ['codex', `Codex${codexInstalled === false ? ' — not installed' : ''}`],
         ['cloud', 'Cloud / Local API'],
         ['command', 'Custom command'],
       ];
@@ -1201,7 +1137,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         recognitionRows.push(textInputRow({
           id: 'voice-cleanup-model',
           title: 'Cleanup model',
-          hint: 'Leave blank for the fast default model',
           keywords: 'voice cleanup model claude haiku codex',
           value: cleanup.model || '',
           placeholder,
@@ -1228,7 +1163,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         recognitionRows.push(apiKeyRow({
           id: 'voice-cleanup-cloud-key',
           title: 'Cleanup API key',
-          hint: cProv === 'custom' ? 'Optional for local Ollama / OpenAI-compatible servers' : `Stored locally for ${cMeta.label}`,
           keywords: `voice cleanup api key secret ${cProv}`,
           provider: cleanupKeyProvider,
           saved: Boolean(keys[cleanupKeyProvider]),
@@ -1238,7 +1172,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         recognitionRows.push(textInputRow({
           id: 'voice-cleanup-model',
           title: 'Cleanup model',
-          hint: cMeta.hint || `Leave blank to use ${cMeta.placeholder}`,
+          hint: cMeta.hint,
           keywords: 'voice cleanup cloud model',
           value: cleanup.model || '',
           placeholder: cMeta.placeholder,
@@ -1249,7 +1183,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
           recognitionRows.push(textInputRow({
             id: 'voice-cleanup-cloud-url',
             title: 'Base URL',
-            hint: 'OpenAI-compatible endpoint (e.g. local Ollama)',
             keywords: 'voice cleanup custom base url ollama endpoint',
             value: cleanup.cloudBaseUrl || '',
             placeholder: 'http://127.0.0.1:11434/v1',
@@ -1275,7 +1208,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       recognitionRows.push(textInputRow({
         id: 'voice-cleanup-cue',
         title: 'Correction cue',
-        hint: 'Optional spoken phrase that discards the previous clause',
+        tip: 'Said aloud, drops the clause before it',
         keywords: 'voice cleanup correction cue scratch that undo phrase',
         value: cleanup.correctionCue || '',
         placeholder: 'scratch that',
@@ -1328,8 +1261,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
               textarea),
             el('div', { class: 'voice-subrow' },
               el('div', { class: 'setting-text' },
-                el('span', { class: 'setting-name' }, 'Timeout'),
-                el('span', { class: 'setting-hint' }, 'Raw text is inserted automatically if AI cleanup times out')),
+                el('span', { class: 'setting-name', title: 'Past it, the words go in as heard' }, 'Timeout')),
               el('div', { class: 'setting-control' },
                 el('span', { class: 'settings-number' }, timeoutInput, el('span', { class: 'settings-unit' }, 'sec')))));
 
@@ -1348,7 +1280,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       rows: [{
         id: 'voice-test',
         title: 'Test dictation',
-        hint: 'Record a short sample using your active engine and cleanup settings without touching any chat',
         keywords: 'voice test dictation microphone sample latency preview check',
         controls: () => {
           if (testState === 'recording') {

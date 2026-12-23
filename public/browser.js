@@ -14,8 +14,7 @@
 import { poly, shell } from './core.js';
 
 const { el } = poly.ui;
-const native = window.webkit?.messageHandlers?.browser || null;
-const call = (action, fields = {}) => native.postMessage({ action, ...fields });
+const call = (action, fields = {}) => window.webkit.messageHandlers.browser.postMessage({ action, ...fields });
 const tabs = new Map();
 const ZOOM_MIN = 50;
 const ZOOM_MAX = 300;
@@ -74,13 +73,15 @@ function titleOf(tab) {
 
 // ---- Kept per chat ------------------------------------------------------------------------------------------------------
 // Each chat's browser tabs, by its key, as Files keeps its tabs (`final-files/pane.js`, `saveTabs`): what each shows,
-// opened again when the chat is on screen again (`setScope`) or the page loads again.
-const scopeKey = () => (poly.state.chatId ? `chat:${poly.state.chatId}` : poly.state.project ? `project:${poly.state.project.id}` : null);
-export const storeKey = key => `browser.tabs.${key}`;
-let current = null;
-function save(key = current) {
-  if (!key) return;
-  const list = [...tabs.values()].filter(tab => tab.key === key && !tab.gone && shown(tab))
+// opened again when the page loads again. A tab stays the chat's it was opened for: two chats side by side each have
+// their own, and the focus going to the other gives none away. While Poly runs, a tab that leaves with its chat keeps its
+// page loaded, only hidden (`away`), and shows it as it was when the chat is back (`setScope`), as VS Code's browser does
+// for its sessions (`sessionBrowserView.ts`, `_attachLifecycle`), T3 Code's for its threads (`ElectronBrowserHost.tsx`) and
+// Orca's for its worktrees; it ends with its tab, or once its chat is deleted or archived (`endGone`).
+const keyOf = ({ chatId, project }) => (chatId ? `chat:${chatId}` : project ? `project:${project.id}` : null);
+const storeKey = key => `browser.tabs.${key}`;
+function save(key) {
+  const list = [...tabs.values()].filter(tab => tab.key === key && shown(tab))
     .map(tab => ({
       id: tab.id,
       ...(tab.remote?.file ? { remote: tab.remote } : tab.file ? { file: tab.file, root: tab.root || null } : { url: tab.url }),
@@ -127,7 +128,7 @@ function tabMenuItems(tab) {
   if (tab.file) {
     return [
       { label: 'Edit source', key: '⇧⌘V', run: () => editSource(tab) },
-      { label: 'Open in default browser', run: () => external(where(tab)).catch(shell.fail) },
+      { label: 'Open in default browser', run: () => poly.browser.external(where(tab)).catch(shell.fail) },
       { label: 'Reveal in Finder', run: () => poly.open('finder', { path: tab.file }).catch(shell.fail) },
       '-',
       { label: 'Copy path', run: () => navigator.clipboard.writeText(tab.file).then(() => poly.ui.toast('Copied'), shell.fail) },
@@ -135,7 +136,7 @@ function tabMenuItems(tab) {
   }
   if (tab.url) {
     return [
-      { label: 'Open in default browser', run: () => external(where(tab)).catch(shell.fail) },
+      { label: 'Open in default browser', run: () => poly.browser.external(where(tab)).catch(shell.fail) },
       '-',
       { label: 'Copy address', run: () => navigator.clipboard.writeText(tab.url).then(() => poly.ui.toast('Copied'), shell.fail) },
     ];
@@ -194,7 +195,7 @@ function mount(tab, host) {
     title: 'Edit source (⇧⌘V)', 'aria-label': 'Edit source',
     onclick: () => { editSource(tab); },
   }, poly.ui.icon('code'), el('span', null, 'Edit source'));
-  const outside = iconButton('external', 'Open in default browser', () => (shown(tab) && !tab.remote?.file ? external(where(tab)) : null));
+  const outside = iconButton('external', 'Open in default browser', () => (shown(tab) && !tab.remote?.file ? poly.browser.external(where(tab)) : null));
   const toolbar = el('div', { class: 'browser-toolbar', role: 'toolbar', 'aria-label': 'Browser' },
     tab.back, tab.forward, tab.reload, el('div', { class: 'browser-address-box' }, tab.address, tab.progress),
     tab.zoomBadge, tab.editSource, outside);
@@ -209,8 +210,8 @@ function mount(tab, host) {
     if (event.key === 'Enter') { event.preventDefault(); find(tab, event.shiftKey).catch(shell.fail); }
     else if (event.key === 'Escape') { event.preventDefault(); hideFind(tab); }
   });
-  // The stage the app's view is laid over; under it, a still picture of the page while something is drawn over it
-  // (`freeze`), and a load's failure.
+  // The stage the app's view is laid over; under it, a still picture of the page, kept ready for when something is drawn
+  // over it (`takePicture`), and a load's failure.
   tab.picture = el('img', { class: 'browser-picture', alt: '', hidden: true });
   tab.failTitle = el('h2', { class: 'browser-fail-title' });
   tab.failText = el('p', { class: 'browser-fail-text' });
@@ -222,20 +223,30 @@ function mount(tab, host) {
   host.append(tab.page);
   tab.watch = new ResizeObserver(schedule);
   tab.watch.observe(tab.stage);
+  Object.assign(tab, { geometry: null, pictureAt: null, pictured: false, blocked: false, input: false });
   watch();
   draw(tab);
-  // A new tab waits for an address, its field taking the focus, as a browser's new tab does (⌘T).
-  if (shown(tab)) start(tab); else requestAnimationFrame(() => tab.address?.focus());
+  // A new tab waits for an address, its field taking the focus, as a browser's new tab does (⌘T). A page kept while its
+  // chat was away is there already.
+  if (!shown(tab)) requestAnimationFrame(() => tab.address?.focus()); else if (!tab.opened) start(tab);
   return () => {
     tab.watch.disconnect();
+    clearTimeout(tab.pictureTimer);
     tab.page = null;
-    if (tab.opened) call('close', { id: tab.id }).catch(() => {});
-    tab.opened = false;
+    tab.visible = false;
     if (lastFocusedId === tab.id) lastFocusedId = null;
-    tabs.delete(tab.id);
-    if (!tab.leaving) save(tab.key);
     watch();
+    // Off screen with its chat, its page stays loaded; one that failed is loaded again when the chat is back.
+    if (tab.away && !tab.error && !tab.failure) { if (tab.opened) call('layout', { id: tab.id, visible: false }).catch(() => {}); } else end(tab);
+    if (tab.away && shown(tab)) return;
+    tabs.delete(tab.id);
+    if (!tab.away) save(tab.key);
   };
+}
+// Ends a tab's page: the tab, if it is still kept for its chat, loads it again as it is next shown.
+function end(tab) {
+  if (tab.opened) call('close', { id: tab.id }).catch(() => {});
+  Object.assign(tab, { opened: false, loading: false, canBack: false, canForward: false, error: null, failure: null, asked: null });
 }
 
 // Its first address loads its page; the app makes its view then.
@@ -301,10 +312,6 @@ async function reload(tab) {
   if (!tab.opened) { if (shown(tab)) start(tab); return; }
   if (tab.failure) { tab.failure = null; await call('navigate', { id: tab.id, ...where(tab) }).catch(error => { tab.failure = { text: error.message, url: shown(tab) }; }); draw(tab); return; }
   await call('reload', { id: tab.id });
-}
-async function external(place) {
-  if (native) await call('external', place);
-  else if (place.url) await poly.open('browser', { url: place.url });
 }
 function showFind(tab) {
   if (!tab.findBar) return;
@@ -441,9 +448,11 @@ function remoteFromEvent(event, fallback = null) {
   };
 }
 function heard(raw) {
-  const event = typeof raw === 'string' ? JSON.parse(raw) : raw;
+  const event = JSON.parse(raw);
   if (event.kind === 'open') {
     const from = tabs.get(event.from);
+    if (from?.away) return;
+    if (from) takeFocus(from);
     if (event.remoteFile) {
       const remote = remoteFromEvent(event, from?.remote);
       if (remote?.scopeParam && remote?.scopeValue) return openBrowser({ remote, beside: from?.id });
@@ -452,8 +461,17 @@ function heard(raw) {
   }
   const tab = tabs.get(event.id);
   if (!tab) return;
-  if (event.kind === 'focus') { lastFocusedId = tab.id; return; }
-  if (event.kind === 'key') return keyed(tab, event.key);
+  if (event.kind === 'focus') { lastFocusedId = tab.id; tab.focusThen = document.activeElement; tab.pressed = false; return; }
+  if (event.kind === 'input') {
+    tab.input = Boolean(event.on);
+    // The picture shows the page before this scroll, click or key: what covers the page now waits for a new one. A
+    // scroll's last momentum reaching a view already covered never brings it back over what covers it.
+    if (!tab.input) pictureIn(tab, 0);
+    else if (!tab.blocked) { tab.pictured = false; clearTimeout(tab.pictureTimer); }
+    return;
+  }
+  if (event.kind === 'press') { takeFocus(tab); return; }
+  if (event.kind === 'key') { takeFocus(tab); return keyed(tab, event.key); }
   const url = String(event.url || '');
   if (event.remoteFile) {
     Object.assign(tab, {
@@ -464,10 +482,22 @@ function heard(raw) {
     try { Object.assign(tab, { file: decodeURIComponent(new URL(url).pathname), root: event.root || tab.root, remote: null, url: '' }); } catch { /* kept */ }
   } else if (/^https?:/i.test(url)) Object.assign(tab, { url, file: null, root: null, remote: null });
   if (event.kind === 'visited') { save(tab.key); return; }
+  if (tab.loading !== Boolean(event.loading)) { pictureIn(tab, event.loading ? PICTURE_WAIT : 0); schedule(); }
   Object.assign(tab, { loading: Boolean(event.loading), progressValue: Number(event.progress) || 0, canBack: Boolean(event.back), canForward: Boolean(event.forward), error: event.error || null });
   if (event.loading) tab.failure = null;
   if (typeof event.title === 'string') tab.title = event.title;
+  // Its load failed, or macOS ended its process, while its chat was away: loaded again when the chat is back.
+  if (tab.away && tab.error) end(tab);
   draw(tab);
+}
+// A press in a page gives its chat the focus, as one anywhere in a chat's tabs does (`core.js` `beginScopes`), so that
+// what the page opens and its keys are that chat's. The app's view takes the press, so Poly's page is given one, as T3
+// Code's is (`HostedBrowserWebview.tsx`, `dismissHostPopups`); the other chat's message box lets go of its caret.
+function takeFocus(tab) {
+  if (poly.tabs.isShown(tab.id) || !inView(tab.id)) return;
+  document.activeElement?.blur();
+  tab.page.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+  tab.pressed = false;
 }
 // A key the app's view had (`Browser.swift`, `key`): the address, find, a new tab beside it, its close, zoom, toggle preview.
 function keyed(tab, key) {
@@ -484,8 +514,8 @@ function keyed(tab, key) {
 // ---- The view over the stage --------------------------------------------------------------------------------------------
 // The app's view is drawn over Poly's page, so nothing of the page can be drawn over it. While something is (a menu, a
 // tooltip, a toast, ⌘K or any dialog, Settings, the sidebar's drawer, a tab being dragged to a pane, a drag of the
-// page's own), and only where it covers this tab's stage, the view is hidden and a still picture of it stands in its
-// place, under what is drawn there. The top layer (every menu and popover, every dialog) is taken whole, whatever
+// page's own), and only where it covers this tab's stage, the view is hidden and the still picture kept under it stands in
+// its place, under what is drawn there. The top layer (every menu and popover, every dialog) is taken whole, whatever
 // draws it; the rest are the page's own floating layers.
 const FLOATING = 'dialog[open], :popover-open, .poly-tooltip:not([hidden]), .toast, .tab-drop-zone:not([hidden]), .tab-drop-line:not([hidden]), .settings-page, .sidebar-scrim, .shell.sidebar-drawer > .sidebar';
 let dragging = false;
@@ -498,67 +528,117 @@ function covered(rect) {
   }
   return false;
 }
+// The view takes every press over it, and a divider's 7 px grab strip lies 3 or 4 px over the pane beside it
+// (`styles.css` `.divider`; between panes, by the sidebar and by the right panel): the view is laid over the stage clear
+// of each divider it meets, its edge pulled back to the strip's, so that a press anywhere on a divider moves it.
+function clearOfDividers(stage) {
+  let { left, top, right, bottom } = stage;
+  for (const node of document.querySelectorAll('.divider')) {
+    const box = node.getBoundingClientRect();
+    if (box.width <= 0 || box.height <= 0 || box.left >= right || box.right <= left || box.top >= bottom || box.bottom <= top) continue;
+    if (node.classList.contains('divider-x')) {
+      if (box.left + box.right < left + right) left = box.right; else right = box.left;
+    } else if (box.top + box.bottom < top + bottom) top = box.bottom; else bottom = box.top;
+  }
+  return new DOMRect(left, top, right - left, bottom - top);
+}
+// Whether a tab is in front of a pane on screen, whichever of two chats side by side has the focus: `poly.tabs.isShown`
+// answers for the tabs of the chat in focus alone, and hid the page beside it.
+const inView = id => poly.tabs.list().some(item => item.id === id && item.shown);
 let frame = 0;
-function schedule() { if (!frame && tabs.size) frame = requestAnimationFrame(layout); }
+function schedule() { if (!frame && watching) frame = requestAnimationFrame(layout); }
 function layout() {
   frame = 0;
   for (const tab of tabs.values()) {
     if (!tab.page || !tab.opened) continue;
-    const rect = tab.stage.getBoundingClientRect();
-    const wanted = poly.tabs.isShown(tab.id) && rect.width > 1 && rect.height > 1 && !tab.failure && !tab.error;
+    const stage = tab.stage.getBoundingClientRect();
+    const rect = clearOfDividers(stage);
+    // The still picture stands where the view does.
+    const place = `left:${rect.left - stage.left}px;top:${rect.top - stage.top}px;width:${rect.width}px;height:${rect.height}px`;
+    if (tab.pictureAt !== place) { tab.pictureAt = place; tab.picture.style.cssText = place; }
+    const wanted = inView(tab.id) && rect.width > 1 && rect.height > 1 && !tab.failure && !tab.error;
     const blocked = wanted && covered(rect);
-    if (blocked && !tab.frozen && !tab.freezing) freeze(tab);
-    if (!blocked && (tab.frozen || tab.freezing)) thaw(tab);
-    // While its picture is being taken, the view stays: what covers it shows the moment the picture is in.
-    const visible = wanted && !tab.frozen;
-    const geometry = { id: tab.id, visible, x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+    // A last look at the page as it is covered, asked for before the view is hidden: it takes the kept one's place.
+    if (blocked && !tab.blocked) takePicture(tab);
+    tab.blocked = blocked;
+    // Written only as it changes: WebKit tells the watcher below of `hidden` written again too, which would lay out for ever.
+    const away = !wanted || !tab.picture.getAttribute('src');
+    if (tab.picture.hidden !== away) tab.picture.hidden = away;
+    // While a page loads, a picture kept from before may be the last page's: what covers it waits for a new one.
+    if (!blocked && tab.loading) tab.pictured = false;
+    // With a picture ready the view goes in this same frame; with none, or one from before the person's last input, as
+    // soon as the new one is in.
+    const visible = wanted && !(blocked && tab.pictured);
+    const geometry = { id: tab.id, visible, covered: blocked, inFocus: poly.tabs.isShown(tab.id), x: rect.x, y: rect.y, width: rect.width, height: rect.height };
     const key = JSON.stringify(geometry);
     if (key === tab.geometry) continue;
     tab.geometry = key;
-    call('layout', geometry).catch(shell.fail);
+    // `keep`: since the site took the keys the person pressed something in Poly's page, or its focus moved, so the keys
+    // stay here. The message box is still the page's focus while the site has them, so that alone says nothing.
+    const at = document.activeElement;
+    call('layout', { ...geometry, keep: tab.pressed || (at !== document.body && at !== tab.focusThen) }).catch(shell.fail);
+    if (visible !== tab.visible) {
+      tab.visible = visible;
+      if (visible) pictureIn(tab, tab.pictured ? PICTURE_WAIT : 0); else clearTimeout(tab.pictureTimer);
+    }
   }
 }
-function freeze(tab) {
-  const token = {};
-  tab.freezing = token;
-  call('freeze', { id: tab.id }).then(async answer => {
-    if (tab.freezing !== token) return;
-    tab.picture.src = answer.image;
-    await tab.picture.decode().catch(() => {});
-  }, () => {}).finally(() => {
-    if (tab.freezing !== token) return;
-    tab.freezing = null;
-    tab.frozen = true;
-    tab.picture.hidden = false;
-    schedule();
-  });
+// The picture is taken ahead of time, as VS Code's browser takes its own (`webContentsViewHost.ts`, `_captureScreenshot`),
+// but not every second as there: each costs a heavy page a frame, 5 late ones in 10 s of scrolling. It is taken as a load
+// ends, once input in the page has paused (`Browser.swift`, `input`), and every 5 s for what changes by itself; it stands
+// in only until the last look (`layout`) is in, 2 or 3 frames later.
+const PICTURE_WAIT = 5000;
+async function takePicture(tab) {
+  clearTimeout(tab.pictureTimer);
+  if (tab.taking) { tab.next = 0; return; }
+  tab.taking = true;
+  tab.next = null;
+  // A page busy in a script of its own answers once that ends: past half a second what covers it shows over the picture
+  // kept, and the one asked for is waited for, not asked for again.
+  tab.asked ||= call('picture', { id: tab.id }).then(answer => answer.image, () => null).finally(() => { tab.asked = null; });
+  const image = await Promise.race([tab.asked, new Promise(resolve => setTimeout(resolve, 500, null))]);
+  const changed = Boolean(image) && image !== tab.picture.getAttribute('src');
+  if (changed) {
+    // Put in only once decoded, so that the stage never shows a picture half drawn.
+    const next = el('img', { class: 'browser-picture', alt: '', decoding: 'sync', src: image });
+    await next.decode().catch(() => {});
+    next.hidden = tab.picture.hidden;
+    next.style.cssText = tab.picture.style.cssText;
+    tab.picture.replaceWith(next);
+    tab.picture = next;
+  }
+  tab.taking = false;
+  if (!tab.page) return;
+  // One that could not be taken still lets what covers the view show, over an empty stage.
+  if (tab.blocked || (image && !tab.input)) tab.pictured = true;
+  pictureIn(tab, tab.next ?? PICTURE_WAIT);
+  schedule();
 }
-function thaw(tab) {
-  tab.freezing = null;
-  if (!tab.frozen) return;
-  tab.frozen = false;
-  // The picture goes once the view is back over it.
-  requestAnimationFrame(() => requestAnimationFrame(() => {
-    if (tab.frozen) return;
-    tab.picture.hidden = true;
-    tab.picture.removeAttribute('src');
-  }));
+// The next picture, `wait` ms from now, or from the end of the one being taken; none while the view or Poly is hidden
+// or the person is scrolling or typing in it.
+function pictureIn(tab, wait) {
+  if (tab.taking) { tab.next = Math.min(wait, tab.next ?? wait); return; }
+  clearTimeout(tab.pictureTimer);
+  if (tab.visible && !tab.input && !document.hidden) tab.pictureTimer = setTimeout(takePicture, wait, tab);
 }
 // What moves or covers a stage: the panes' own changes, the window's size, a node shown, hidden, added or taken out,
-// a popover or a dialog opened or shut, a drag of the page's own. Watched only while a browser tab is open.
+// a popover or a dialog opened or shut, a transition's end (the right panel slides in, its divider with it), a drag of
+// the page's own. Watched only while a browser tab is on screen or behind another there.
 const changes = new MutationObserver(schedule);
 let watching = false;
 function watch() {
-  const want = tabs.size > 0;
+  const want = [...tabs.values()].some(tab => tab.page);
   if (want === watching) return;
   watching = want;
   if (want) changes.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'open', 'class', 'style'] });
   else changes.disconnect();
 }
-for (const type of ['toggle', 'close']) document.addEventListener(type, schedule, true);
+for (const type of ['toggle', 'close', 'transitionend']) document.addEventListener(type, schedule, true);
+document.addEventListener('pointerdown', () => { for (const tab of tabs.values()) tab.pressed = true; }, true);
 document.addEventListener('dragstart', () => { dragging = true; schedule(); }, true);
 for (const type of ['dragend', 'drop']) document.addEventListener(type, () => { dragging = false; schedule(); }, true);
 window.addEventListener('resize', schedule);
+document.addEventListener('visibilitychange', () => { for (const tab of tabs.values()) pictureIn(tab, 0); });
 poly.on('layout', schedule);
 poly.on('tabs', schedule);
 
@@ -566,29 +646,18 @@ poly.on('tabs', schedule);
 // `{ url }` a web address, `{ file, root? }` a file of this Mac, `{ remote }` a file on a connected SSH host, or nothing
 // for a new tab waiting for its address; `pane`, the pane whose + asked; `beside`, the tab whose page asked (a link to
 // a new window, ⌘T in its page): in its pane. Answers the tab's id, or null where no project is on screen to hold a tab.
-export async function openBrowser({ url = null, file = null, root = null, remote = null, pane = null, beside = null, kept = null, front = true } = {}) {
-  const key = scopeKey();
-  if (!key) { if (url || file) await external(url ? { url } : { file }); return null; }
-  if (current !== key) setScope();
-  if (remote?.file && !kept && !beside) {
-    const normalized = trimmed(remote.file);
-    const conn = remote.connection || null;
-    const existing = normalized ? [...tabs.values()].find(item =>
-      item.key === key && !item.gone && item.remote?.file && trimmed(item.remote.file) === normalized && (item.remote.connection || null) === conn) : null;
+export async function openBrowser({ url = null, file = null, root = null, remote = null, pane = null, beside = null, front = true } = {}) {
+  const key = keyOf(poly.state);
+  if (!key) { if (url || file) await poly.browser.external(url ? { url } : { file }); return null; }
+  setScope();
+  // A file open already comes to the front and loads as it is now.
+  const wanted = trimmed(remote?.file || file);
+  if (wanted && !beside) {
+    const existing = [...tabs.values()].find(item => item.key === key && trimmed(item.remote?.file || item.file) === wanted
+      && (item.remote?.connection || null) === (remote?.connection || null));
     if (existing) {
-      const wasMounted = Boolean(existing.page);
       if (front) poly.tabs.front(existing.id);
-      if (wasMounted && !existing.loading && (existing.opened || existing.failure)) reload(existing).catch(shell.fail);
-      return existing.id;
-    }
-  }
-  if (file && !kept && !beside) {
-    const normalized = trimmed(file);
-    const existing = normalized ? [...tabs.values()].find(item => item.key === key && !item.gone && item.file && trimmed(item.file) === normalized) : null;
-    if (existing) {
-      const wasMounted = Boolean(existing.page);
-      if (front) poly.tabs.front(existing.id);
-      if (wasMounted && !existing.loading && (existing.opened || existing.failure)) reload(existing).catch(shell.fail);
+      if (!existing.loading && (existing.opened || existing.failure)) reload(existing).catch(shell.fail);
       return existing.id;
     }
   }
@@ -603,7 +672,7 @@ export async function openBrowser({ url = null, file = null, root = null, remote
     connection: remote.connection || null,
     hostName: remote.hostName || null,
   } : null;
-  const tab = kept ? { ...kept, key, zoom: clampZoom(kept.zoom) } : {
+  const tab = {
     id: `browser-${crypto.randomUUID()}`, key,
     url: (file || cleanRemote) ? '' : url ? (target(url)?.url || url) : '',
     file: cleanRemote ? null : file || null,
@@ -612,43 +681,85 @@ export async function openBrowser({ url = null, file = null, root = null, remote
     title: '', zoom: 100,
   };
   tabs.set(tab.id, tab);
-  poly.tabs.open({
-    id: tab.id, kind: 'browser', title: titleOf(tab), tooltip: tooltipOf(tab), pane, ...(splitBeside ? { beside: splitBeside } : {}), front,
+  put(tab, { pane, ...(splitBeside ? { beside: splitBeside } : {}), front });
+  if (shown(tab)) save(key);
+  return tab.id;
+}
+// Puts a tab in the panes as its own chat's, whichever has the focus: a new one, or one back with its chat.
+function put(tab, place) {
+  shell.chatTabs.all().find(chat => keyOf(chat.own) === tab.key).tabs.open({
+    id: tab.id, kind: 'browser', title: titleOf(tab), tooltip: tooltipOf(tab), ...place,
     mount: host => mount(tab, host),
-    closing: () => { tab.gone = true; return true; },
+    // Ended here, not as its body goes: one back with its chat behind another tab has a page loaded and no body yet.
+    closing: () => { end(tab); tabs.delete(tab.id); save(tab.key); return true; },
     menu: () => tabMenuItems(tab),
     reopen: () => openBrowser(tab.remote?.file ? { remote: tab.remote } : tab.file ? { file: tab.file, root: tab.root } : tab.url ? { url: tab.url } : {}),
     focus: () => { if (tab.opened && !tab.error && !tab.failure) call('focus', { id: tab.id }).catch(shell.fail); else tab.address?.focus(); },
     split: side => openBrowser({ beside: { tab: tab.id, side } }),
   });
-  if (shown(tab)) save(key);
-  return tab.id;
 }
 
-// Another chat on screen: this chat's tabs go, their places kept, and that chat's come back where they stood, as Files'
-// tabs do (`final-files/pane.js`, `setScope`). A tab the frame lists for the chat now on screen (a new chat made from
-// the project's screen) stays, kept under the chat's own key.
+// The tabs in the panes are those of the chats there, the middle's own and each beside it: a chat that goes takes its tabs,
+// their places and their pages kept, and one that comes has them back where they stood, as Files' tabs do
+// (`final-files/pane.js`, `setScope`). `chats`: their keys as this last found them.
+let chats = new Set();
 function setScope() {
-  const key = scopeKey();
-  if (key === current) return;
-  const listed = new Set(key ? poly.tabs.list().map(item => item.id) : []);
-  if (current) save(current);
-  for (const tab of [...tabs.values()]) {
-    if (listed.has(tab.id)) { tab.key = key; continue; }
-    tab.leaving = true;
+  const before = chats;
+  chats = new Set(shell.chatTabs.all().map(chat => keyOf(chat.own)).filter(Boolean));
+  const listed = new Set(poly.tabs.list().map(item => item.id));
+  for (const tab of tabs.values()) {
+    const open = poly.tabs.has(tab.id);
+    if (tab.away) {
+      if (chats.has(tab.key) && !open) { tab.away = false; put(tab, { front: false }); }
+    } else if (!chats.has(tab.key) || !listed.has(tab.id)) {
+      tab.away = true;
+      if (open) Promise.resolve(poly.tabs.close(tab.id)).catch(shell.fail);
+    }
+  }
+  // A page's own moves (`pushState`) and an address that never loaded are kept as its chat goes.
+  for (const key of before) if (!chats.has(key)) save(key);
+  for (const key of chats) {
+    if (before.has(key)) continue;
+    let shared = false;
+    for (const kept of poly.store.get(storeKey(key), []) || []) {
+      const other = tabs.get(kept?.id);
+      if (!kept?.id || !(kept.url || kept.file || kept.remote?.file) || other?.key === key) continue;
+      // Saved by an earlier version for both of two chats side by side: with the other on screen it is that one's; else
+      // this chat has one of its own.
+      if (other) shared = true;
+      if (other && !other.away) continue;
+      const tab = { id: other ? `browser-${crypto.randomUUID()}` : kept.id, key, url: kept.url || '', file: kept.file || null, root: kept.root || null, remote: kept.remote?.file ? kept.remote : null, title: kept.title || '', zoom: clampZoom(kept.zoom) };
+      tabs.set(tab.id, tab);
+      put(tab, { front: false });
+    }
+    if (shared) save(key);
+  }
+  endGone();
+}
+// The pages kept for a chat deleted or archived, or a project removed, end with it.
+function endGone() {
+  for (const tab of tabs.values()) {
+    const [kind, id] = tab.key.split(/:(.*)/);
+    if (!tab.away || (kind === 'chat' ? shell.chatSummary(id) : shell.projectById(id))) continue;
+    end(tab);
     tabs.delete(tab.id);
-    if (poly.tabs.has(tab.id)) Promise.resolve(poly.tabs.close(tab.id)).catch(shell.fail);
   }
-  current = key;
-  if (!key) return;
-  for (const kept of poly.store.get(storeKey(key), []) || []) {
-    if (!kept?.id || tabs.has(kept.id) || !(kept.url || kept.file || kept.remote?.file)) continue;
-    openBrowser({ kept: { id: kept.id, url: kept.url || '', file: kept.file || null, root: kept.root || null, remote: kept.remote?.file ? kept.remote : null, title: kept.title || '', zoom: clampZoom(kept.zoom) }, front: false }).catch(shell.fail);
-  }
-  save(key);
 }
 export function restore() { setScope(); }
+// As a chat opens, before it is drawn, so that it is laid out once, beside its tabs. One beside it comes or goes with no
+// route: then once that is done, as a tab being opened may be in no pane yet.
 poly.on('route', () => setScope());
+poly.on('tabs', () => queueMicrotask(setScope));
+poly.on('index', endGone);
+poly.on('summary', endGone);
+// A new chat's first message makes the chat, and the tabs opened on its screen go with it, as its panes do (`core.js`,
+// `ensureChat`). Where that screen had been left by then nothing is told, and they stay the project's.
+poly.on('chat-made', ({ projectId, chatId }) => {
+  const from = `project:${projectId}`, to = `chat:${chatId}`;
+  const moved = [...tabs.values()].filter(tab => tab.key === from && !tab.away);
+  for (const tab of moved) tab.key = to;
+  if (moved.length) { save(from); save(to); }
+});
 
 // ---- Keys -------------------------------------------------------------------------------------------------------------
 // While the focus is in a browser tab's own controls (its address, its find): ⌘L its address, ⌘R reload, ⌘[ and ⌘]
@@ -674,20 +785,14 @@ function activeBrowserTab() {
   if (front) return front;
   return lastVisible;
 }
-export function zoom(step) {
+poly.browser.zoom = step => {
   const tab = activeBrowserTab();
-  if (!tab) return false;
-  return zoomTab(tab, step);
-}
-export function togglePreview() {
+  return tab ? zoomTab(tab, step) : false;
+};
+poly.browser.togglePreview = () => {
   const tab = activeBrowserTab();
-  if (!tab || !(tab.file || tab.remote?.file)) return false;
-  return editSource(tab);
-}
-if (poly.browser) {
-  poly.browser.zoom = zoom;
-  poly.browser.togglePreview = togglePreview;
-}
+  return tab ? editSource(tab) : false;
+};
 poly.commands.register('browser.address', { key: '⌘L', run: () => { const tab = here(); if (!tab) return false; tab.address.focus(); tab.address.select(); return true; } });
 poly.commands.register('browser.reload', { key: '⌘R', run: () => { const tab = here() || inFront(); if (!tab) return false; reload(tab).catch(shell.fail); return true; } });
 poly.commands.register('browser.back', { key: '⌘[', run: () => { const tab = here(); if (!tab?.opened) return false; call('back', { id: tab.id }).catch(shell.fail); return true; } });

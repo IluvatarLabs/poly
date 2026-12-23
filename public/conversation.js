@@ -334,6 +334,56 @@ export function anchorScrollOffset(scroller, node, place) {
   const max = scroller.scrollHeight - scroller.clientHeight;
   return Math.max(0, Math.min(max, scroller.scrollTop + placeTop(node, place) - scroller.getBoundingClientRect().top));
 }
+// Scrolls on by what the text in sight has moved, never to a place: a trackpad goes on scrolling while the page draws (WebKit
+// scrolls on a thread of its own), and a place set (`scrollTop`) takes that back: up to 395 px, as a page of earlier turns
+// came. By whole pixels, as the thread and the page round the rest apart.
+function scrollOn(scroller, by) {
+  const top = Math.round(by);
+  if (top) scroller.scrollBy({ top, behavior: 'instant' });
+  return top;
+}
+// Keeps the text in sight where it is when what is above it changes size after it was drawn (an image or a diagram come, a
+// step's output), as T3 Code's list does (`maintainVisibleContentPosition`): the first piece that starts in sight is read
+// at every scroll, and what it has moved on the page by the next drawing is scrolled, before that drawing. The browser's
+// own scroll anchoring is off (`chat.css`, `overflow-anchor`): WebKit's forgets its piece at every move a script makes, so
+// it missed what a page of earlier turns just put in still grew by. A drawing of the page's own calls `keep` before it
+// measures anything, or what has grown since the last frame passes for where the text was; `read` once it has placed the
+// reader, as any move of its own does.
+export function holdSight(scroller, content, onMove = null) {
+  let held = null;
+  const placeOf = node => node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
+  // The first of a box's children that reaches below the view's top; never one stuck there (a running turn's line).
+  const firstIn = (parent, top) => {
+    for (const child of parent.children) {
+      const box = child.getBoundingClientRect();
+      if (!box.height && getComputedStyle(child).display === 'contents') { const inside = firstIn(child, top); if (inside) return inside; }
+      if (box.height && box.bottom > top && child.checkVisibility() && getComputedStyle(child).position !== 'sticky') return child;
+    }
+    return null;
+  };
+  function read() {
+    held = null;
+    if (!scroller.clientHeight) return;
+    const { top, bottom } = scroller.getBoundingClientRect();
+    let node = content;
+    // Down to a piece that starts in sight, or the last one lying across the view's top (a code block is one piece).
+    for (let next = firstIn(node, top); next && next.getBoundingClientRect().top < bottom; next = firstIn(node, top)) {
+      node = next;
+      if (node.localName === 'pre' || node.getBoundingClientRect().top >= top) break;
+    }
+    held = { node, at: placeOf(node) };
+  }
+  function keep() {
+    const moved = held?.node.isConnected && held.node.getBoundingClientRect().height ? placeOf(held.node) - held.at : 0;
+    if (scrollOn(scroller, moved)) onMove?.();
+    read();
+  }
+  scroller.addEventListener('scroll', keep, { passive: true });
+  new ResizeObserver(keep).observe(content);
+  // What a click opens or shuts is placed by the click's own drawing.
+  content.addEventListener('click', () => { held = null; }, true);
+  return { keep, read };
+}
 export function createScrollSettler(scroller, { maxFrames = 60, onScroll = null, onEnd = null, onState = null } = {}) {
   let active = null;
   const setActive = run => { active = run; onState?.(run); };
@@ -415,6 +465,13 @@ const openConversationImage = (view, ...rest) => later().then(module => module.o
 // Rewind, checkpoint timeline, and Redo, loaded on first use (`final-conversation/rewind.js`).
 let rewindLoad;
 const rewinding = () => (rewindLoad ||= import('./final-conversation/rewind.js').catch(error => { rewindLoad = null; throw error; }));
+// "Compare from here" on a finished reply (its hover button, its right-click): compare mode on in the chat's box, started
+// from that reply, or from the latest where it is the latest (`composer.js` `compareOn`).
+async function compareFromReply(view, composer, chatId, turn) {
+  const points = await view.poly.post(view.chatPath(chatId, 'branch-points'), {});
+  if (view.chat()?.id !== chatId) return;
+  await composer.compareOn({ start: Array.isArray(points) && points.at(-1)?.turn === turn ? null : { turn } });
+}
 function deferMarkdown(parent, text, draw, load = loadMarked) {
   const pending = make('span', '', text);
   parent.append(pending);
@@ -472,10 +529,8 @@ const editableMessage = (records, chat = null) => {
   if (last?.cause !== 'send' || records.find(record => record.type === 'message' && record.role === 'user' && record.turn === last.turn)?.from) return null;
   return records.findLast(record => record.type === 'message' && record.role === 'user' && record.turn === last.turn) || null;
 };
-// Whether a menu, popover, or dialog is open and should consume Esc first (`:popover-open` guarded for older engines).
-const covered = () => {
-  try { return Boolean(document.querySelector('dialog[open], :popover-open:not(#toasts)')); } catch { return Boolean(document.querySelector('dialog[open]')); }
-};
+// Whether a menu, popover, or dialog is open and should consume Esc first.
+const covered = () => Boolean(document.querySelector('dialog[open], :popover-open:not(#toasts)'));
 
 // ---- Text: safe Markdown subset built directly as DOM nodes --------------------------------------------------------
 const KEYWORDS = {
@@ -558,7 +613,6 @@ const NON_PATH_LEAD = /^(?:node|python3?|ruby|perl|php|bash|sh|zsh|fish|env|sudo
 const PLAIN_THREAD_RE = /poly:\/\/threads\/[A-Za-z0-9._%-]+(?:[/?#][^\s<>"'`[\]{}]*)?/gi;
 const PLAIN_PATH_RE = /@"([^"\n]+)"|"((?:\/(?:Users|Volumes|tmp|var|opt|etc|home|mnt|private|Applications)\/|~\/)[^"\n]+)"|(?:\/(?:Users|Volumes|tmp|var|opt|etc|home|mnt|private|Applications)\/[^\s<>"'`[\]{}]*|~\/[^\s<>"'`[\]{}]+)/g;
 const PATH_BOUNDARY_BEFORE = /[\s(\[{"'<:=,;]/;
-const PATH_TRAILING_PUNCT = /[.,;:!?'")\]}>]+$/;
 const SPACED_PATH_STOP = /[\r\n"'`<>[\]{};,?!]|  |: |\. |\s+(?:\/|~\/|https?:\/\/)|\s--?[A-Za-z0-9]/i;
 const SPACED_PATH_PROSE_STOP = /\s(?:for|to|in|on|at|by|as|or|vs|and|is|are|was|were|be|has|have|had|will|would|should|can|could|may|might|must|contains|holds|includes|shows|returns|opens|reads|writes|creates|runs|uses|with|without|from|about|through|between|that|this|the|a|an|see|open|check|read|edit|view|find|call|run|use|set|like|into|onto|under|over|before|after|because|since|until|then|not|but|if|when|where|which|while|via|of)\s/;
 
@@ -1020,7 +1074,6 @@ function createText(view, base = '', place = null) {
       view.fail(off ? `${off.name} is not connected.` : 'This project folder was deleted or moved');
       return;
     }
-    if (!view.openFolder && !poly.workbench?.openFolder) { view.fail('Folder navigation is unavailable.'); return; }
     Promise.resolve(openFolder(resolved, { mode: 'auto' })).catch(error => view.fail(error));
   }
   function explain(where) {
@@ -1048,7 +1101,7 @@ function createText(view, base = '', place = null) {
     const target = parseTarget(raw);
     if (!target || target.kind === 'invalid' || target.kind === 'unsupported') { view.fail('That link can’t be opened'); return; }
     if (target.kind === 'thread') {
-      Promise.resolve(poly.openThread ? poly.openThread(target.id) : poly.openChat(target.id, { reveal: true, focus: true })).catch(error => view.fail(error));
+      poly.openThread(target.id).catch(error => view.fail(error));
       return;
     }
     if (target.kind === 'conversation') {
@@ -1087,10 +1140,13 @@ function createText(view, base = '', place = null) {
     const clean = String(raw || '').trim();
     const target = parseTarget(clean);
     const fail = error => view.fail(error);
+    // A link in a message has the message's Fork from here after its own items.
+    const fork = view.forkItem?.(event.target);
+    const show = (at, items) => poly.ui.menu(at, fork ? [...items, '-', fork] : items);
     if (target?.kind === 'thread') {
       event.preventDefault();
-      poly.ui.menu(event, [
-        { label: 'Open thread', run: () => Promise.resolve(poly.openThread ? poly.openThread(target.id) : poly.openChat(target.id, { reveal: true, focus: true })).catch(fail) },
+      show(event, [
+        { label: 'Open thread', run: () => poly.openThread(target.id).catch(fail) },
         '-',
         { label: 'Copy link', run: () => copied(target.url) },
       ]);
@@ -1098,7 +1154,7 @@ function createText(view, base = '', place = null) {
     }
     if (target?.kind === 'web') {
       event.preventDefault();
-      poly.ui.menu(event, [
+      show(event, [
         ...(poly.browser?.available ? [{ label: 'Open in browser tab', run: () => Promise.resolve(poly.browser.open({ url: target.url })).catch(fail) }] : []),
         { label: 'Open in default browser', run: () => Promise.resolve(poly.open('browser', { url: target.url })).catch(fail) },
         '-',
@@ -1110,17 +1166,8 @@ function createText(view, base = '', place = null) {
       const resolved = folderPathOf(clean);
       if (!resolved) return;
       const at = { clientX: event.clientX, clientY: event.clientY };
-      const menuFn = view.folderMenu || poly.workbench?.folderMenu;
       event.preventDefault();
-      if (menuFn) {
-        Promise.resolve(menuFn(resolved)).then(items => { if (items?.length) poly.ui.menu(at, items); }, fail);
-      } else {
-        const remote = Boolean(view.connection?.() || poly.state.project?.connection);
-        poly.ui.menu(at, [
-          ...(!remote ? [{ label: 'Reveal in Finder', run: () => Promise.resolve(poly.open('finder', { path: resolved })).catch(fail) }] : []),
-          { label: 'Copy path', run: () => copied(resolved) },
-        ]);
-      }
+      Promise.resolve((view.folderMenu || poly.workbench.folderMenu)(resolved)).then(items => { if (items?.length) show(at, items); }, fail);
       return;
     }
     const menuOf = view.fileMenu || poly.workbench?.fileMenu;
@@ -1130,7 +1177,7 @@ function createText(view, base = '', place = null) {
     const answer = menuOf(file.path, file.line ? { line: file.line } : {});
     if (!answer) return;
     event.preventDefault();
-    Promise.resolve(answer).then(items => { if (items) poly.ui.menu(at, items); }, fail);
+    Promise.resolve(answer).then(items => { if (items) show(at, items); }, fail);
   }
   function clickable(node, action) {
     node.setAttribute('role', 'button');
@@ -1245,10 +1292,7 @@ function createText(view, base = '', place = null) {
       const p = parsed.path;
       let isFolder = false;
       if (parsed.line === null) {
-        if (p.endsWith('/')) {
-          const base = (trimSlashes(p).split('/').pop() || '').toLowerCase();
-          isFolder = !hasEarlierHtmlSegment(p) && !(FILE_NAMES.has(base) || ABS_FILE_NAMES.has(base) || isKnownFileExt(fileExtOf(base), true));
-        } else if (quotedMention !== undefined) {
+        if (quotedMention !== undefined && !p.endsWith('/')) {
           isFolder = !looksLikeFile(raw) && looksLikeFolder(raw);
         } else {
           const base = (trimSlashes(p).split('/').pop() || '').toLowerCase();
@@ -1307,11 +1351,6 @@ function createText(view, base = '', place = null) {
     image.src = address;
     parent.append(image);
   }
-  const decode = text => {
-    const node = document.createElement('textarea');
-    node.innerHTML = String(text || '').replaceAll('<', '&lt;');
-    return node.value;
-  };
   let lexer, richLexer;
   const getLexer = () => {
     const options = { gfm: true, breaks: true, tokenizer: { del(source) { if (!source.startsWith('~~')) return undefined; return false; } } };
@@ -1326,12 +1365,12 @@ function createText(view, base = '', place = null) {
     for (const token of tokens || []) {
       if (token.type === 'mathInline') {
         const node = make('span', 'md-math'); rich.renderMath(node, token.text, token.display); parent.append(node);
-      } else if (token.type === 'image') appendImage(parent, decode(token.text), token.href, insideLink);
+      } else if (token.type === 'image') appendImage(parent, plainDecode(token.text), token.href, insideLink);
       else if (token.type === 'link') {
         if (insideLink) inlineTokens(parent, token.tokens, true);
         else appendLink(parent, token.text, token.href);
       } else if (token.type === 'codespan') {
-        const text = decode(token.text);
+        const text = plainDecode(token.text);
         const node = make('code', '', text);
         if (!insideLink) {
           if (parseTarget(text)?.kind === 'thread') {
@@ -1355,7 +1394,7 @@ function createText(view, base = '', place = null) {
         inlineTokens(node, token.tokens, insideLink); parent.append(node);
       } else if (token.type === 'br') parent.append(make('br'));
       else if (token.type === 'html') parent.append(token.raw);
-      else appendPlainText(parent, decode(token.text ?? token.raw), insideLink);
+      else appendPlainText(parent, plainDecode(token.text ?? token.raw), insideLink);
     }
   }
   function codeBlock(parent, text, language = '') {
@@ -1433,18 +1472,17 @@ function createText(view, base = '', place = null) {
       // (`renderMarkdown`'s `document`), `#` an h1, as GitHub and VS Code draw a README.
       const node = make(token.type === 'heading' ? `h${view.document ? token.depth : Math.min(6, token.depth + 2)}` : token.type === 'text' && !loose ? 'span' : 'p');
       if (token.tokens) inlineTokens(node, token.tokens);
-      else node.textContent = decode(token.text ?? token.raw);
+      else node.textContent = plainDecode(token.text ?? token.raw);
       parent.append(node);
     }
   }
-  // Third argument is retained for caller compatibility; all messages render as Markdown.
   // With `firstLine` (the file's line `text` starts on), each top-level block carries the line it starts on
   // (`data-line`), as VS Code's preview marks its blocks for scroll sync (`markdown-it` `token.map`).
-  function markdown(body, text, _plain = false, live = false, firstLine = null) {
+  function markdown(body, text, live = false, firstLine = null) {
     const source = encodeSpacedLinkTargets(String(text || ''));
-    if (!globalThis.marked) { deferMarkdown(body, source, node => markdown(node, source, false, live, firstLine)); return; }
+    if (!globalThis.marked) { deferMarkdown(body, source, node => markdown(node, source, live, firstLine)); return; }
     if (!rich && /[$\\]|(?:^|\n)\s*(?:`{3,}|~{3,})(?:mermaid|math|latex)\b/i.test(source)) {
-      deferMarkdown(body, source, node => markdown(node, source, false, live, firstLine), loadRich); return;
+      deferMarkdown(body, source, node => markdown(node, source, live, firstLine), loadRich); return;
     }
     writing = live;
     try {
@@ -1478,7 +1516,7 @@ function createText(view, base = '', place = null) {
       cache.groups = [];
       cache.totalChars = 0;
       body.replaceChildren();
-      markdown(body, source, false, true);
+      markdown(body, source, true);
       return { changed: true, addedNodes: [...body.childNodes], prefixChars: 0 };
     }
     const lex = getLexer();
@@ -1596,25 +1634,23 @@ const loadFront = () => {
   frontLoad.catch(() => { frontLoad = null; });
   return frontLoad;
 };
-export function renderMarkdown(text, { cwd = '', document: whole = false } = {}) {
+export function renderMarkdown(text, { cwd = '', document: whole = false, imageAddress = null } = {}) {
   const poly = mounted ? mounted.poly.root || mounted.poly : page;
   const copyButton = mounted ? mounted.copyButton : copyButtonOf(page.ui.icon, () => {});
   const fail = failIn(poly);
   const preview = { poly, svg: page.ui.icon, copyButton, fail, away: () => null, document: whole };
   const node = make('div', 'md-preview');
   const body = make('div', 'markdown');
-  // Optional `{ imageAddress }` resolver passed from `files.js` (`markdownOptions`) for local preview images.
-  const place = typeof arguments[1]?.imageAddress === 'function' ? arguments[1].imageAddress : null;
-  const view = createText(preview, String(cwd || '') || '/', place);
+  const view = createText(preview, String(cwd || '') || '/', imageAddress);
   const source = String(text ?? '');
   if (/^[^\n]*---/.test(source)) {
     deferMarkdown(body, source, content => {
       const found = front.frontMatter(source);
       if (found) { const meta = make('div', 'wb-doc-meta'); front.drawMetadata(meta, found.entries, { all: false }); node.prepend(meta); }
       const shown = found ? found.body : source;
-      view.markdown(content, shown, false, false, 1 + (source.endsWith(shown) ? (source.slice(0, source.length - shown.length).match(/\n/g) || []).length : 0));
+      view.markdown(content, shown, false, 1 + (source.endsWith(shown) ? (source.slice(0, source.length - shown.length).match(/\n/g) || []).length : 0));
     }, loadFront);
-  } else view.markdown(body, source, false, false, 1);
+  } else view.markdown(body, source, false, 1);
   node.append(body);
   return node;
 }
@@ -1991,7 +2027,7 @@ export function createSteps(view) {
       const follow = tail && atEnd();
       output.replaceChildren();
       if (shown.image) { view.appendImage(output, 'Inspected image', shown.image, false); return; }
-      if (shown.thought) { view.markdown(output, text, false, step.status === 'running'); return; }
+      if (shown.thought) { view.markdown(output, text, step.status === 'running'); return; }
       const part = all ? null : boundOf(text, tail);
       const body = part ?? text;
       if (part !== null && tail) output.append(cutLine('Earlier output not shown'));
@@ -2096,6 +2132,14 @@ export function createSteps(view) {
   return { stepView, stepLine, drawStepLine, liveLine, agentLine, tasksLine, editDiff };
 }
 
+// Puts each message sent while a reply was written (`during`) right after that reply (`turnsOf`).
+function placeDuring(turn) {
+  const replies = new Set(turn.items.filter(item => item.type === 'message' && item.role === 'assistant').map(item => item.id));
+  const moves = item => item.type === 'message' && typeof item.during === 'string' && replies.has(item.during);
+  const after = new Map();
+  for (const item of turn.items) if (moves(item)) after.set(item.during, [...(after.get(item.during) || []), item]);
+  if (after.size) turn.items = turn.items.flatMap(item => (moves(item) ? [] : [item, ...((item.type === 'message' && after.get(item.id)) || [])]));
+}
 // Shared turn renderer used by both the main chat (`mount`) and agent-session tabs (side chats, History sessions, and
 // sub-agents in `final-conversation/side.js`). `view` provides `{ poly, chat, ...textHelpers }`; `deps` supplies
 // `steps`, `composer` (or a model-name-only stub for sessions), `brief`, `cards`, `render`, `openSummary`, and
@@ -2246,13 +2290,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     // ends) comes right after that reply, drawn whole, as T3 Code places a steer after the reply in flight
     // (`provider-acp` `appendText`, `Orchestrator.ts` `nextTurnItemOrdinal`); the engine's note tells it so too
     // (`brief.ts` `drawnOrder`). A reply never written leaves it where it was sent; one being written, `drawTurn`.
-    for (const turn of turns.values()) {
-      const replies = new Set(turn.items.filter(item => item.type === 'message' && item.role === 'assistant').map(item => item.id));
-      const moves = item => item.type === 'message' && typeof item.during === 'string' && replies.has(item.during);
-      const after = new Map();
-      for (const item of turn.items) if (moves(item)) after.set(item.during, [...(after.get(item.during) || []), item]);
-      if (after.size) turn.items = turn.items.flatMap(item => (moves(item) ? [] : [item, ...((item.type === 'message' && after.get(item.id)) || [])]));
-    }
+    for (const turn of turns.values()) placeDuring(turn);
     // Render a switch divider whenever the agent or provider changes between turns (`log-derive.ts` `sessionFor`).
     let previous = null;
     for (const entry of order) {
@@ -2476,7 +2514,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     // Render user messages with the shared Markdown renderer so code blocks, lists, and links match the composer.
     const body = make('div', 'message-text markdown');
     const plan = !user && record.plan ? planParts(record.text) : null;
-    view.markdown(body, plan ? plan.body : (user ? chatsByTitle(words) : record.text) || (user ? '' : 'No text response.'), false, writing);
+    view.markdown(body, plan ? plan.body : (user ? chatsByTitle(words) : record.text) || (user ? '' : 'No text response.'), writing);
     // Wrap user text in a collapsible bubble ("Show more"); omit the bubble for image-only messages.
     const bubble = user && words ? make('div', 'message-bubble') : null;
     if (bubble) { bubble.append(body); row.append(bubble); } else if (plan) row.append(planCard(plan, body, record)); else if (!user) row.append(body);
@@ -2802,17 +2840,11 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   }
   function applyLiveTail(state, text, phase) {
     const { node, body, md, id } = state;
-    if (view.patchLiveMarkdown) {
-      const patched = view.patchLiveMarkdown(body, md, text);
-      if (patched.changed) arriveNodes(patched.addedNodes, id, patched.prefixChars);
-      else {
-        const now = performance.now();
-        arriving.runs = arriving.runs.filter(run => now - run.at < FADE_MS);
-      }
-    } else {
-      body.replaceChildren();
-      view.markdown(body, text, false, true);
-      arriveNodes([...body.childNodes], id, 0);
+    const patched = view.patchLiveMarkdown(body, md, text);
+    if (patched.changed) arriveNodes(patched.addedNodes, id, patched.prefixChars);
+    else {
+      const now = performance.now();
+      arriving.runs = arriving.runs.filter(run => now - run.at < FADE_MS);
     }
     // Show the typing cursor (`.message.writing`) only while chunks arrived within `FADE_MS` so it disappears when the
     // agent pauses or runs a tool.
@@ -3122,12 +3154,6 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       body: [line, hint] });
     if (ok) await poly.workbench.terminal({ command: way.command });
   }
-  // Settings' key window at an agent's provider (`poly.settings.editKey`), else Settings' Providers page.
-  async function changeKey(agent, provider) {
-    const connection = view.connection?.() || null;
-    if (poly.settings?.editKey) await poly.settings.editKey(agent, provider, connection);
-    else await poly.settings.open('providers');
-  }
   function drawTurn(turn, chat, live, isLast) {
     const running = live?.id === turn.id;
     const idle = chat?.status !== 'running';
@@ -3146,7 +3172,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     // key window at it (`poly.settings.editKey`), never the agent's whole login.
     const keyed = refused && KEYED.has(turn.agent) ? poly.models?.provider?.(turn.agent, turn.model || turn.end?.effectiveModel || null, view.connection?.() || null) || null : null;
     const signIn = refused && !keyed ? view.agents?.().find(agent => agent.id === turn.agent)?.signIn || null : null;
-    const signInActions = keyed?.id ? [{ label: 'Change key…', run: () => changeKey(turn.agent, keyed.id).catch(view.fail) }]
+    const signInActions = keyed?.id ? [{ label: 'Change key…', run: () => poly.settings.editKey(turn.agent, keyed.id, view.connection?.() || null).catch(view.fail) }]
       : signIn?.command ? [{ label: 'Sign in…', run: () => signInTo(turn.agent, signIn).catch(view.fail) }] : [];
     // Keep sub-agent rows updated in place as their task state changes after the parent turn finishes.
     const agentStates = turn.items.filter(item => item.type === 'step' && item.kind === 'agent').map(item => chat?.background?.find(task => task.id === item.id)?.state || '');
@@ -3370,33 +3396,23 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       if (running || inside.length || completed || userStopped) parts.push(fold);
       parts.push(...drawItems(shownBefore, null, actionAt, actions, diagnosed));
       if (shownReply) parts.push(cached(shownReply, () => messageNode(shownReply)));
-      // Offer "Fork chat from here" ("Branch in new chat") on every agent's finished reply; where its agent has no fork
-      // point of its own there, the Fork dialog continues it on another agent (`dialogs.js` `forkChat`).
+      // Fork from here on every agent's finished reply (`dialogs.js` `forkChat`), as its right-click has it.
       const replyActions = !session && completed && shownReply && turn.agent ? parts.at(-1).querySelector(':scope > .message-actions') : null;
       if (replyActions && !replyActions.querySelector('.fork-btn')) {
-        const fork = button('copy-btn fork-btn', '', () => import('./projects.js').then(m => m.forkChat(chat.id, turn.id)).catch(error => view.fail(error)));
+        const fork = button('copy-btn fork-btn', '', () => import('./projects.js').then(m => m.forkChat(chat.id, { turn: turn.id })).catch(error => view.fail(error)));
         fork.append(svg('branch'));
-        fork.title = 'Branch in new chat';
-        fork.setAttribute('aria-label', 'Fork chat from here');
+        fork.title = 'Fork from here';
+        fork.setAttribute('aria-label', 'Fork from here');
         replyActions.append(fork);
       }
       // Offer "Compare agents from here" beside Fork on completed non-archived main-chat replies, toggling `.hidden`
-      // on cached message nodes if archive state changes.
+      // on cached message nodes if archive state changes: compare mode on in the box, from this reply.
       if (replyActions) {
         const canCompareFrom = !session && !chat?.archived && !shell.chatSummary(chat.id)?.sideParent;
         let compareBtn = replyActions.querySelector('.compare-from-btn');
         if (!compareBtn && canCompareFrom) {
-          compareBtn = button('copy-btn compare-from-btn', '', () => {
-            poly.commands.run('chat.compare', { chatId: chat.id, turn: turn.id });
-          });
-          const iconSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-          iconSvg.setAttribute('viewBox', '0 0 24 24');
-          iconSvg.setAttribute('class', 'icon');
-          iconSvg.setAttribute('aria-hidden', 'true');
-          const iconPath = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-          iconPath.setAttribute('d', 'M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5zM12 4v16M7 9h2.5M14.5 9H17M7 13h2.5M14.5 13H17');
-          iconSvg.append(iconPath);
-          compareBtn.append(iconSvg);
+          compareBtn = button('copy-btn compare-from-btn', '', () => compareFromReply(view, composer, chat.id, turn.id).catch(view.fail));
+          compareBtn.append(svg('compare'));
           compareBtn.title = 'Compare agents from here';
           compareBtn.setAttribute('aria-label', 'Compare agents from here');
           replyActions.append(compareBtn);
@@ -3748,6 +3764,9 @@ export function createRail(view, { scroller, log, rows, reveal }) {
   let failed = false;
   // The rows of a rail put back (`show`), drawn once the frame that shows its chat is drawn (`place`).
   let waiting = null;
+  // Before a chat's rows are read, the messages it is known to have, so that its text is laid out once; null while the
+  // chat itself is read, the room then standing as it is.
+  let expected = 0;
   const nodeOf = id => {
     if (traceMode) return scroller.querySelector(`[data-trace-msg="${CSS.escape(id)}"]`);
     const target = document.getElementById(`message-${id}`);
@@ -3779,9 +3798,9 @@ export function createRail(view, { scroller, log, rows, reveal }) {
       const rows = waiting;
       setTimeout(() => { if (waiting === rows && !disposed) draw(rows); });
     }
-    if (disposed || failed) return;
+    if (disposed || failed || expected === null) return;
     const height = scroller.scrollHeight;
-    const wanted = (waiting ? waiting.filter(r => !r.turnOnly) : items).length >= 2 && scroller.clientHeight > 0 && (traceMode || height > scroller.clientHeight + 40) && document.documentElement.dataset.jumpRail !== 'off';
+    const wanted = ((waiting ? waiting.filter(r => !r.turnOnly) : items).length || expected) >= 2 && scroller.clientHeight > 0 && (traceMode || height > scroller.clientHeight + 40) && document.documentElement.dataset.jumpRail !== 'off';
     const roomy = wanted && scroller.getBoundingClientRect().width >= RAIL_PANE;
     const host = hostOf();
     if (host && host.classList.contains('rail-room') !== roomy) host.classList.toggle('rail-room', roomy);
@@ -3868,6 +3887,7 @@ export function createRail(view, { scroller, log, rows, reveal }) {
   // card and focus with it.
   function draw(list) {
     waiting = null;
+    expected = 0;
     lastRows = Array.isArray(list) ? list : [];
     const was = railMarks.get(railHover.mark);
     const before = new Map(items.map(item => [item.id, item.mark]));
@@ -3887,7 +3907,7 @@ export function createRail(view, { scroller, log, rows, reveal }) {
         const target = await reveal(row.message, row.seq);
         if (!target) return;
         const far = Math.abs(target.getBoundingClientRect().top - scroller.getBoundingClientRect().top) > scroller.clientHeight;
-        target.scrollIntoView({ block: 'start', behavior: far || matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+        target.scrollIntoView({ block: 'start', behavior: far || document.documentElement.hasAttribute('data-reduce-motion') ? 'instant' : 'smooth' });
       });
       // Trace View's marks (its rows carry these only while it is on); none on the rail at rest.
       if (traceMode) {
@@ -3963,8 +3983,8 @@ export function createRail(view, { scroller, log, rows, reveal }) {
     },
     // The marks put again where the conversation's drawing moved them.
     place: schedule,
-    // No marks until the next `update` (another chat on screen).
-    clear() { readId += 1; dropCard(); waiting = null; items = []; lastRows = []; causalFocus = null; failed = false; node.replaceChildren(); node.hidden = true; hostOf()?.classList.remove('rail-room'); },
+    // No marks until the next `update` (another chat on screen, of `next` messages: `expected`).
+    clear(next) { readId += 1; dropCard(); waiting = null; items = []; lastRows = []; causalFocus = null; failed = false; node.replaceChildren(); node.hidden = true; expected = next; schedule(); },
     dispose() { dropCard(); disposed = true; cancelAnimationFrame(frame); sizes.disconnect(); setting.disconnect(); scroller.removeEventListener('scroll', schedule); },
   };
 }
@@ -4020,16 +4040,9 @@ export function mount(poly) {
     announce: text => { announcer.textContent = ''; announcer.textContent = text; },
     fail: failIn(poly),
     copyButton: copyButtonOf(svg, text => view.announce(text)),
-    // Plan usage readings from `poly.state.usage` (keyed as `{agent}@{connection}` for remotes) or explicit refreshes;
-    // `used` is a percentage (`src/contract.ts`, `PlanUsage`), defaulting to the active project's machine.
-    readings: {},
-    usage(agent, connection = view.connection()) {
-      const key = connection ? `${agent}@${connection}` : agent;
-      const live = poly.state.usage?.[key] || null;
-      const asked = view.readings[key] || null;
-      if (!live || !asked) return live || asked;
-      return Date.parse(asked.at) > Date.parse(live.at) ? asked : live;
-    },
+    // An agent's plan usage reading (`src/contract.ts`, `PlanUsage`; `used` is a percentage), on the active project's
+    // machine unless another is named.
+    usage: (agent, connection = view.connection()) => poly.state.usage?.[connection ? `${agent}@${connection}` : agent] || null,
     // Filter quota windows applicable to a specific model (model-specific limits apply only to that model).
     // Antigravity splits quota into Gemini vs Claude/GPT pools; its default model is Gemini when none is chosen.
     // None of the account's windows applies on a maker: Codex on a maker's model (`<model>@<provider id>`, read at the last
@@ -4116,9 +4129,9 @@ export function mount(poly) {
   toBottom.title = 'Scroll to bottom';
   toBottom.setAttribute('aria-label', 'Scroll to bottom');
   toBottom.hidden = true;
-  // The pinned message reserves its own space above the scroller; it never overlays a reply.
+  // The pinned message lies over the top of the view and takes no room, as the loading mark above does: in a row of its
+  // own over the area, it pushed the text down as it came and pulled it up as it went, twice in every turn scrolled past.
   const pinHolder = make('div', 'pin-holder');
-  pinHolder.hidden = true;
   pinHolder.setAttribute('aria-hidden', 'true');
   const bar = make('div', 'pin-bar');
   const barColumn = make('div', 'pin-bar-column');
@@ -4132,7 +4145,7 @@ export function mount(poly) {
   const traceHost = make('div', 'trace-host');
   traceHost.hidden = true;
   column.append(log, tail);
-  scroller.append(loadingTop, empty, column);
+  scroller.append(pinHolder, loadingTop, empty, column);
   view.log = log;
   view.searchRoot = () => (traceView?.isShown?.() ? traceHost : log);
   view.scroller = scroller;
@@ -4166,16 +4179,74 @@ export function mount(poly) {
   const cards = createCards(view);
   const composer = createComposer(view);
   view.composer = composer;
+  // Right-click in a turn. Words selected under the pointer, of one message or across several: Copy, a reply's Add to chat
+  // and Ask in side chat, and Fork from here. Else a message's own menu (`messageItems`), or Fork from here alone on the
+  // rest of its turn.
   log.addEventListener('contextmenu', event => {
     if (event.defaultPrevented) return;
-    const reply = event.target instanceof Element ? event.target.closest('.message-reply') : null;
-    if (!reply) return;
-    const text = shell.rightClickSelection(event, reply);
-    if (!text.trim()) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target || target.closest('img, input, textarea')) return;
+    const message = target.closest('.message-user, .message-reply');
+    const fork = forkItem(target);
+    const text = shell.rightClickSelection(event, log);
+    const items = text.trim() ? [copySelection(text),
+      ...(message?.classList.contains('message-reply') ? ['-', { label: 'Add to chat', run: () => composer.insert(text, true) },
+        { label: 'Ask in side chat', run: () => side().then(module => module.askInSideConversation(view, text)).catch(view.fail) }] : []),
+      ...(fork ? ['-', fork] : [])]
+      : message ? messageItems(message, { x: event.clientX, y: event.clientY }) : fork ? [fork] : [];
+    if (!items.length) return;
     event.preventDefault();
-    poly.ui.menu(event, [copySelection(text), '-', { label: 'Add to chat', run: () => composer.insert(text, true) },
-      { label: 'Ask in side chat', run: () => side().then(module => module.askInSideConversation(view, text)).catch(view.fail) }]);
+    poly.ui.menu(event, items);
   });
+  // Fork from here, on anything in a turn: at the message there (a reply with it, one's own before it), else at the turn's
+  // end. Null outside a turn.
+  function forkItem(target) {
+    const chat = view.chat();
+    const turn = target instanceof Element && log.contains(target) ? target.closest('section.turn')?.dataset.turn : null;
+    if (!chat || !turn) return null;
+    const id = target.closest('.message-user, .message-reply')?.id.replace(/^message-/, '');
+    const at = id && (id.startsWith('continue-') || currentPage().records.some(item => item.type === 'message' && item.id === id)) ? { message: id } : { turn };
+    if (at.turn && chat.turn?.id === turn) return { label: 'Fork from here', reason: 'Wait for this reply to finish' };
+    return { label: 'Fork from here', run: () => import('./projects.js').then(module => module.forkChat(chat.id, at)).catch(view.fail) };
+  }
+  view.forkItem = forkItem;
+  // A prompt: Copy message, Edit message (the last), Rewind to here, Fork from here, then Compare on this prompt (that
+  // prompt in the box, compared from the reply before it). A reply: Copy message, Fork from here, then Compare from here.
+  // Fork is on every message; the rest where its hover button is, and the Compare items where a reply offers Compare
+  // (`compare-from-btn`).
+  function messageItems(message, at) {
+    const chat = view.chat();
+    const section = message.closest('section.turn');
+    const turn = section?.dataset.turn || null;
+    const actions = message.querySelector(':scope > .message-actions');
+    const forked = forkItem(message);
+    if (!chat || !turn || !actions) return forked ? [forked] : [];
+    const items = [];
+    const copy = actions.querySelector(':scope > .copy-btn[aria-label="Copy message"]');
+    if (copy) items.push({ label: 'Copy message', run: () => copy.click() });
+    if (message.classList.contains('message-reply')) {
+      if (forked) items.push(forked);
+      const compareFrom = actions.querySelector(':scope > .compare-from-btn:not([hidden])');
+      if (compareFrom) items.push('-', { label: 'Compare from here', run: () => compareFrom.click() });
+      return items;
+    }
+    if (editButton.parentNode === actions) items.push({ label: 'Edit message', run: () => composer.edit() });
+    if (actions.querySelector(':scope > .rewind-btn')) items.push({ label: 'Rewind to here', run: () => rewinding().then(module => module.openRewind(view, at, turn)).catch(view.fail) });
+    if (forked) items.push(forked);
+    const head = message.parentElement?.classList.contains('prompt-pin') && message.parentElement.parentElement === section;
+    if (head && poly.state.project && !chat.archived && !shell.chatSummary(chat.id)?.sideParent) {
+      items.push('-', { label: 'Compare on this prompt', run: () => compareOnPrompt(chat.id, turn, message.id.replace(/^message-/, '')).catch(view.fail) });
+    }
+    return items;
+  }
+  // "Compare on this prompt": the prompt's words and images in the box (as shown, as Copy message copies them), compare
+  // mode on, from the reply before it (`composer.js` `compareOn`, `src/compare.ts` `before`).
+  async function compareOnPrompt(chatId, turn, id) {
+    const find = rows => rows.find(item => item.type === 'message' && item.id === id);
+    const record = find(currentPage().records) || find((await view.turnRecords(chatId, turn, 'prompts')).rows);
+    if (!record || view.chat()?.id !== chatId) return;
+    await composer.compareOn({ start: { before: turn }, prompt: { text: record.from?.text ?? record.text ?? '', images: record.images, imageNames: record.imageNames } });
+  }
   // Edit button moved onto the last editable user message's action row on each render (`composer.edit`).
   const editButton = button('icon-btn', '', () => composer.edit());
   let editTarget = null;
@@ -4291,7 +4362,7 @@ export function mount(poly) {
         if (railRows.size > 12) railRows.delete(railRows.keys().next().value);
       }
       railDrawn = null;
-      messageRail.clear();
+      messageRail.clear(chat ? poly.state.records.filter(record => record.type === 'message' && record.role === 'user').length : poly.state.chatId ? null : 0);
     }
     railKey = key;
     if (!chat) return;
@@ -4311,7 +4382,7 @@ export function mount(poly) {
       if (traceView?.isShown()) render({ full: true });
     }, error => { if (railKey === key) { railDrawn = null; view.fail(error); } });
   }
-  host.replaceChildren(find.bar, archived, pinHolder, scroller, away, rail, toBottom, announcer);
+  host.replaceChildren(find.bar, archived, scroller, away, rail, toBottom, announcer);
 
   // ---- Deterministic Causality Focus & Lazy-Loaded Trace View (`final-conversation/trace.js`) -----------------------
   let causalFocus = null;
@@ -4376,7 +4447,6 @@ export function mount(poly) {
         traceHost.replaceChildren(traceView.node);
         // Into the column only now: a chat never put in Trace View has no node of it.
         column.insertBefore(traceHost, tail);
-        contentResize.observe(traceHost);
         return traceView;
       }).catch(error => { traceLoading = null; traceModule = null; view.fail(error); return null; });
     }
@@ -4423,7 +4493,7 @@ export function mount(poly) {
 
   // Shared turn renderer (`createTurns`) wired to this chat's composer, Brief, cards, and render callback.
   const turns = createTurns(view, { steps, composer, brief, cards, render: () => render({ full: true }), openSummary });
-  const { opened, folds, turnsOf, drawTurn, failedTurn, noteNode, keyLine, handoffNode, messageNode, cached, tick } = turns;
+  const { opened, folds, turnsOf, drawTurn, failedTurn, noteNode, keyLine, handoffNode, cached, tick } = turns;
   document.addEventListener('visibilitychange', tick);
 
   // Inline notice after a rewind ("Rewound to before “{message}”") with a Redo action until another message is sent.
@@ -4589,16 +4659,16 @@ export function mount(poly) {
   let settling = null;
   const endOffset = () => scroller.scrollHeight - scroller.clientHeight;
   const settler = createScrollSettler(scroller, {
-    onScroll: top => { lastTop = top; },
+    // Each move of its own is the reader's place as it is made (`notePlace`), as a scroll of the person's is: the scroll
+    // event comes only at the browser's next drawing, and a chat left before it (a send, then another chat at once) kept
+    // the place it had before the move (WebKit drew nothing in the 29 ms between a send's move to the end and the switch).
+    onScroll: top => { lastTop = top; notePlace(); sight.read(); },
     onEnd: () => readEarlierAtTop(),
     onState: run => { settling = run; },
   });
   const settle = (target, hold = false) => settler.settle(target, hold);
-  // T3's list keeps the visible content's place as content changes size after its restore (`MessagesTimeline.tsx`,
-  // `maintainVisibleContentPosition`): here the message a chat was put back at is held, the same settle run again
-  // whenever the log changes size (a diagram or maths drawn after the settle ended), until the person navigates.
-  let holding = null;
-  const stopSettling = () => { holding = null; settler.cancel(); };
+  const stopSettling = () => settler.cancel();
+  const sight = holdSight(scroller, column, () => { lastTop = scroller.scrollTop; });
   // Another part of the page moving the view (find's jump to a match) is the person's navigation, as T3's `navigate`.
   view.navigate = () => { stopSettling(); stick.letGo(); };
   function toEnd() {
@@ -4651,13 +4721,11 @@ export function mount(poly) {
     // put where it was, as the text wraps now (`placeTop`).
     const at = node => (node ? anchorScrollOffset(scroller, node, saved) : undefined);
     // The end is held by following new text (`follow`), which puts a long reply's first line at the stop line.
-    holding = target() ? () => at(target()) : null;
-    if (holding) stick.leave(); else stick.take();
-    settle(holding || endOffset, true);
+    const held = Boolean(target());
+    if (held) stick.leave(); else stick.take();
+    settle(held ? () => at(target()) : endOffset, true);
   }
-  const contentResize = new ResizeObserver(() => { if (holding && !settling) settle(holding, true); });
-  contentResize.observe(log);
-  // Fill the pinned message even while its holder is hidden. One another chat sent shows its sender and its words, as the
+  // Fill the pinned message even while it is not shown. One another chat sent shows its sender and its words, as the
   // message itself is drawn (`messageNode`: "From <chat> (<agent>)"), never its record's header for the agent.
   let barFrom = null;
   function barFor(section) {
@@ -4675,12 +4743,13 @@ export function mount(poly) {
     const turn = [...log.children].findLast(node => node.classList.contains('turn'));
     return (turn && [...turn.children].findLast(node => node.classList.contains('message-reply'))) || null;
   }
-  // Stop line for long replies: bottom of the pinned message bar when shown, otherwise the top of the scroll viewport.
+  // Stop line for long replies: the foot of the pinned message, which shows there for the reply's turn, else the view's top.
   function startOf(reply) {
     const first = reply.querySelector('.message-text > *') || reply;
     // Under its turn's line while the turn runs, which stands over the top of the scroll area then (`chat.css`, `.turn-live`).
     const line = reply.parentElement?.classList.contains('turn-live') ? reply.parentElement.querySelector(':scope > .turn-fold > summary') : null;
-    return scroller.scrollTop + first.getBoundingClientRect().top - scroller.getBoundingClientRect().top - (line?.offsetHeight ?? 0);
+    const pinned = barFor(reply.closest('.turn')) ? bar.offsetHeight : 0;
+    return scroller.scrollTop + first.getBoundingClientRect().top - scroller.getBoundingClientRect().top - (line?.offsetHeight ?? 0) - pinned;
   }
   // Follow incoming text when within 110 px of the end: scroll to bottom, or stop at the first line of a reply taller
   // than the viewport unless the reader has already scrolled past its stop line.
@@ -4709,14 +4778,21 @@ export function mount(poly) {
     }
     return null;
   };
-  // Pin the active turn's prompt once its bubble scrolls above the bar's position while >60 px of the turn remains visible.
+  // After a drawing: the message that was at the top of the view, back where it stood. Whether it is still there.
+  function stay(held) {
+    const kept = held && anchorTarget(held);
+    const by = kept ? kept.getBoundingClientRect().top - scroller.getBoundingClientRect().top - held.offset : 0;
+    scrollOn(scroller, by);
+    lastTop = scroller.scrollTop;
+    return Boolean(kept);
+  }
+  // Pin the active turn's prompt once its bubble has scrolled up to where the pinned copy of it stands, while >60 px of the
+  // turn remains visible. A running turn's line, stuck at the view's top, then stands under it.
   let pinFrame = 0;
   function pin() {
     pinFrame = 0;
-    if (traceView?.isShown?.()) { pinHolder.hidden = true; bar.classList.remove('shown'); return; }
-    // Measure relative to the bar's fixed origin rather than `scroller`'s shifting top so toggling the bar never oscillates
-    // with browser scroll anchoring.
-    const top = (pinHolder.hidden ? scroller : pinHolder).getBoundingClientRect().top;
+    if (traceView?.isShown?.()) { bar.classList.remove('shown'); return; }
+    const top = scroller.getBoundingClientRect().top;
     let section = null;
     for (const node of log.children) {
       const box = node.getBoundingClientRect();
@@ -4724,9 +4800,10 @@ export function mount(poly) {
       if (box.top >= top) break;
     }
     const bubble = barFor(section) ? section.querySelector(':scope > .prompt-pin .message-bubble') : null;
-    const shown = Boolean(bubble) && bubble.getBoundingClientRect().bottom <= top;
-    pinHolder.hidden = !shown;
+    const shown = Boolean(bubble) && bubble.getBoundingClientRect().bottom <= barBubble.getBoundingClientRect().bottom;
     bar.classList.toggle('shown', shown);
+    const line = section?.classList.contains('turn-live') ? section.querySelector(':scope > .turn-fold > summary') : null;
+    if (line) line.style.top = shown ? `${bar.offsetHeight - 16}px` : '';
   }
   let shownChat = null;
   let restoreFor = null;
@@ -4743,14 +4820,12 @@ export function mount(poly) {
   let lastTailSig = '';
   // Fold newly appended records belonging solely to the active turn into `liveEntry` for the incremental streaming path.
   function foldLiveRecords(turn, list) {
-    let hasDuring = turn.items.some(item => item.type === 'message' && typeof item.during === 'string');
     for (const record of list) {
       if (record.type === 'message') {
         if (record.generated) { (turn.generated ||= []).push(record); continue; }
         if (record.hook || record.hooks) { (turn.hooks ||= []).push(record); if (hookShown(record)) turn.items.push(hookItem(record)); continue; }
         turn.items.push(record);
         if (record.role === 'error') turn.reported = true;
-        if (typeof record.during === 'string' || record.role === 'assistant') hasDuring = true;
       } else if (record.type === 'step') {
         if (record.status === 'ok') for (const file of record.files || []) turn.files.set(file.to || file.path, file);
         if (!(record.sub && record.kind !== 'agent')) turn.items.push(record);
@@ -4758,13 +4833,7 @@ export function mount(poly) {
         turn.items.push(record);
       }
     }
-    if (hasDuring) {
-      const replies = new Set(turn.items.filter(item => item.type === 'message' && item.role === 'assistant').map(item => item.id));
-      const moves = item => item.type === 'message' && typeof item.during === 'string' && replies.has(item.during);
-      const after = new Map();
-      for (const item of turn.items) if (moves(item)) after.set(item.during, [...(after.get(item.during) || []), item]);
-      if (after.size) turn.items = turn.items.flatMap(item => (moves(item) ? [] : [item, ...((item.type === 'message' && after.get(item.id)) || [])]));
-    }
+    placeDuring(turn);
   }
   function tailSignature(chat, own, currentSending) {
     const q = own?.queued;
@@ -4846,6 +4915,7 @@ export function mount(poly) {
       const current = liveEntry && !liveEntry.loose && liveEntry.id === live.id;
       const liveNode = current && !inTrace ? turns.blocks().get(live.id)?.node : null;
       if (current && simpleAppend && (inTrace || (liveNode && log.contains(liveNode)))) {
+        sight.keep();
         const selectionHeld = Boolean(inTrace && traceView.hasSelectionBar?.());
         const nearEnd = !selectionHeld && atEnd(fromEnd());
         const top = scroller.scrollTop;
@@ -4867,16 +4937,13 @@ export function mount(poly) {
         if (settling) { /* settle places it at its next frame */ }
         else if (nearEnd) { follow(past); lastTop = scroller.scrollTop; }
         else {
-          const prev = scroller.scrollTop;
-          scroller.scrollTop = top;
-          const kept = held && anchorTarget(held);
-          if (kept) scroller.scrollTop += kept.getBoundingClientRect().top - scroller.getBoundingClientRect().top - held.offset;
-          lastTop = scroller.scrollTop;
+          stay(held);
           if (inTrace && traceView.hasSelectionBar?.()) {
-            if (scroller.scrollTop !== prev || scroller.scrollTop !== top) traceView.noteProgrammaticScroll?.(scroller);
+            if (scroller.scrollTop !== top) traceView.noteProgrammaticScroll?.(scroller);
             traceView.syncSelectionBar?.();
           }
         }
+        sight.read();
         placedFor = scroller.clientHeight;
         toBottom.hidden = fromEnd() < 240;
         if (!turns.ticking()) tick();
@@ -4904,6 +4971,7 @@ export function mount(poly) {
     }
     // Prepend the remote machine's colour dot (`connectionMark`) whenever the disconnected title updates.
     if (off && !awayTitle.querySelector('[data-connection-color]')) awayTitle.prepend(connectionMark(off.id));
+    sight.keep();
     const selectionHeld = Boolean(traceActive && traceView?.isShown() && traceView.hasSelectionBar?.());
     const nearEnd = !keepAnchor && !selectionHeld && atEnd(fromEnd());
     const top = scroller.scrollTop;
@@ -5018,20 +5086,17 @@ export function mount(poly) {
     else if (nearEnd && opts?.kept && !stick.released()) settle(endOffset, true);
     else if (nearEnd) { follow(past); lastTop = scroller.scrollTop; }
     else if (held) {
-      const prev = scroller.scrollTop;
-      scroller.scrollTop = top;
-      const kept = anchorTarget(held);
-      if (kept) scroller.scrollTop += kept.getBoundingClientRect().top - scroller.getBoundingClientRect().top - held.offset;
-      else if (first !== null && firstSeq !== null && first < firstSeq) scroller.scrollTop = top + (scroller.scrollHeight - height);
+      if (!stay(held) && first !== null && firstSeq !== null && first < firstSeq) scroller.scrollTop = top + (scroller.scrollHeight - height);
       lastTop = scroller.scrollTop;
       if (showingTrace && traceView.hasSelectionBar?.()) {
-        if (scroller.scrollTop !== prev || scroller.scrollTop !== top) traceView.noteProgrammaticScroll?.(scroller);
+        if (scroller.scrollTop !== top) traceView.noteProgrammaticScroll?.(scroller);
         traceView.syncSelectionBar?.();
       }
     } else if (first !== null && firstSeq !== null && first < firstSeq) {
       scroller.scrollTop = top + (scroller.scrollHeight - height);
       lastTop = scroller.scrollTop;
     }
+    sight.read();
     placedFor = scroller.clientHeight;
     firstSeq = first;
     cachedRecLen = records.length;
@@ -5064,16 +5129,25 @@ export function mount(poly) {
     render({ full: true, keepAnchor: true, preserveWindow: true });
   }
   const shortView = () => scroller.scrollHeight <= scroller.clientHeight + 1 && view.searchRoot().getBoundingClientRect().height > 0;
-  async function movePage(older, automatic = false) {
+  // The last turn in sight, by its place in `winEntries`.
+  function lastInSight() {
+    const foot = scroller.getBoundingClientRect().bottom;
+    return Math.min(winEnd - 1, winStart + [...log.children].findLastIndex(node => node.getBoundingClientRect().top < foot));
+  }
+  // `ahead`: read before the reader is at the edge, and only where the far end this lets go of is not in sight.
+  async function movePage(older, automatic = false, ahead = false) {
     if (reading || settling || restoreFor || !view.chat() || !poly.tabs.isShown('chat')) return;
     if (automatic && traceView?.isShown() && traceView.filtered()) return;
-    if (older ? winStart > 0 : winEnd < winTotal) { grow(older, winTotal); return; }
+    if (older ? winStart > 0 : winEnd < winTotal) {
+      if (!ahead || lastInSight() < Math.max(0, winStart - WINDOW_CHUNK) + WINDOW_MAX) grow(older, winTotal);
+      return;
+    }
     if (older ? !hasEarlierServer() : !hasNewer()) return;
     const chatId = poly.state.chatId;
     const page = currentPage();
     const cursor = page.records.at(older ? 0 : -1)?.seq;
     if (!cursor || (automatic && failedBefore === cursor)) return;
-    if (automatic && pausedFill?.cursor === cursor && pausedFill.older === older && shortView()) return;
+    if (pausedFill?.cursor === cursor && pausedFill.older === older && (ahead || (automatic && shortView()))) return;
     const mine = ++generation;
     reading = mine;
     loadingTop.hidden = !older;
@@ -5088,10 +5162,15 @@ export function mount(poly) {
       }
       const base = currentPage();
       const rows = older ? fresh.concat(base.records) : base.records.concat(fresh);
-      const records = trimChatRecords(rows, older ? 'older' : 'newer');
-      // Auto-fill short views without paging the visible reply away under a collapsed fold.
-      // A deliberate scroll can always continue in either direction.
-      if (automatic && records !== rows && shortView()) {
+      let records = trimChatRecords(rows, older ? 'older' : 'newer');
+      // Read ahead, what is in sight is never let go of: all of it is kept, up to twice the usual count.
+      const seqs = new Set();
+      if (ahead && records !== rows) collectEntrySeqs(winEntries[lastInSight()], seqs);
+      const cuts = Math.max(...seqs) > records.at(-1).seq;
+      if (cuts && rows.length <= 2048) records = rows;
+      // Auto-fill short views, and read ahead, without paging the visible reply away under a collapsed fold.
+      // A deliberate scroll to the edge can always continue in either direction.
+      if (records !== rows && (cuts || (automatic && shortView()))) {
         pausedFill = { cursor, older };
         return;
       }
@@ -5176,6 +5255,10 @@ export function mount(poly) {
     }
   }
   const nearTop = () => !settling && !reading && scroller.clientHeight > 0 && scroller.scrollTop < 120;
+  // Whether the first turn drawn is four views above the reader or nearer, what a hard flick passes while a page is read and
+  // drawn (0.2 s). Read only at the top, a flick reached it before the page was there and stopped as at a wall; and a page
+  // can cut that turn in two, whose files and steps then change as its earlier half comes: not where they are in sight.
+  const nearFirst = () => !traceView?.isShown() && log.firstElementChild?.getBoundingClientRect().bottom > scroller.getBoundingClientRect().top - 4 * scroller.clientHeight;
   const readable = () => winStart > 0 || (hasEarlierServer() && currentPage().records[0]?.seq !== failedBefore);
   let topFrame = 0;
   function readEarlierAtTop() {
@@ -5344,6 +5427,16 @@ export function mount(poly) {
     if (left) poly.store.set(`scroll:${left.chat}`, left.place);
     left = null;
   }
+  // The reader's place, read now and kept shortly after, at a scroll or at a move of the page's own settle. Not while a
+  // chat is put back where it was left (`restoreFor`, a holding settle), nor at a width the observer below has not seen
+  // yet: that scroll is the browser's, clamping a text the new width made shorter, and the place is the one read before
+  // it (`placedWidth`, below).
+  function notePlace() {
+    clearTimeout(saving);
+    if (restoreFor || settling?.hold || !shownChat || scroller.clientWidth !== placedWidth) return;
+    left = { chat: shownChat, place: placeNow() };
+    saving = setTimeout(keepPlace, 300);
+  }
   scroller.addEventListener('scroll', () => {
     const moved = scroller.scrollTop !== lastTop;
     if (moved) goingUp = scroller.scrollTop < lastTop && fromEnd() > 1;
@@ -5352,15 +5445,10 @@ export function mount(poly) {
     // A move up tries again a place whose read failed (`failedBefore`); a scroll of the page's own, following new text
     // down, does not.
     if (goingUp) failedBefore = null;
-    if (moved && goingUp && nearTop() && readable()) loadEarlier();
+    if (moved && goingUp && readable()) { if (nearTop()) loadEarlier(); else if (nearFirst()) movePage(true, false, true); }
     if (moved && !goingUp && hasLater() && fromEnd() < Math.max(240, scroller.clientHeight * 0.5)) readLaterAtBottom();
     if (!pinFrame) pinFrame = requestAnimationFrame(pin);
-    clearTimeout(saving);
-    // Nor at a width the observer below has not seen yet: that scroll is the browser's, clamping a text the new width made
-    // shorter, and the place is the one read before it (`placedWidth`, below).
-    if (restoreFor || settling?.hold || !shownChat || scroller.clientWidth !== placedWidth) return;
-    left = { chat: shownChat, place: placeNow() };
-    saving = setTimeout(keepPlace, 300);
+    notePlace();
   }, { passive: true });
   // Keep scroll position stable across viewport resizes (composer growth, banners, window/pane resize, Maximize/Restore,
   // and `.tab-body.behind` `display: none` hide/show):
@@ -5392,7 +5480,7 @@ export function mount(poly) {
     }
     // Follow only when the viewport shrinks for a reader following the end (`stickToEnd`) and not scrolling upward:
     // growing viewports self-clamp at the end, and following during an upward rail jump near the bottom would yank the
-    // reader back down when the pinned bar toggles.
+    // reader back down.
     const shorter = scroller.clientHeight < placedFor;
     const before = fromEnd() + scroller.clientHeight - placedFor;
     placedFor = scroller.clientHeight;
@@ -5537,28 +5625,10 @@ export function mount(poly) {
   poly.commands.register('chat.find-next', { title: 'Find Next', key: '⌘G', run: () => (find.isOpen() ? find.step(1) : stepsRelated() ? (traceView.stepRelated(1), true) : false) });
   poly.commands.register('chat.find-prev', { title: 'Find Previous', key: '⇧⌘G', run: () => (find.isOpen() ? find.step(-1) : stepsRelated() ? (traceView.stepRelated(-1), true) : false) });
   poly.commands.register('chat.stop', { title: 'Stop', key: '⌘.', run: () => (view.chat()?.status === 'running' || composer.canCancelSend?.() ? composer.stop() : false) });
-  function lastCodeInTokens(tokens) {
-    let last = null;
-    const walk = list => {
-      if (!Array.isArray(list)) return;
-      for (const token of list) {
-        if (!token || typeof token !== 'object') continue;
-        if (token.type === 'code' && typeof token.text === 'string') last = token.text;
-        if (Array.isArray(token.tokens)) walk(token.tokens);
-        if (Array.isArray(token.items)) walk(token.items);
-      }
-    };
-    walk(tokens);
-    return last;
-  }
   function lastCodeInMarkdown(text) {
-    const source = String(text || '');
-    if (globalThis.marked?.lexer) {
-      return lastCodeInTokens(globalThis.marked.lexer(source, { gfm: true, breaks: true }));
-    }
     let last = null;
-    const re = /(?:^|\n)[ \t]*(`{3,}|~{3,})[^\n]*\r?\n([\s\S]*?)(?:\r?\n[ \t]*\1[ \t]*(?=\r?\n|$)|$)/g;
-    for (const match of source.matchAll(re)) last = match[2];
+    const { marked } = globalThis;
+    marked.walkTokens(marked.lexer(text, { gfm: true, breaks: true }), token => { if (token.type === 'code') last = token.text; });
     return last;
   }
   poly.commands.register('copyLastCodeBlock', {
@@ -5568,7 +5638,7 @@ export function mount(poly) {
       const id = view.chat()?.id;
       const writing = view.chat()?.turn?.text;
       try {
-        if (!globalThis.marked) await loadMarked().catch(() => {});
+        await loadMarked();
         let code = writing?.text ? lastCodeInMarkdown(writing.text) : null;
         if (id && code === null) {
           code = await scan(id, -1, tip() + 1, 0, item => item.type === 'message' && item.role === 'assistant' && item.text
@@ -5611,22 +5681,23 @@ export function mount(poly) {
   });
   poly.commands.register('model.pick', { title: 'Select Model', key: '⌃⇧M', run: () => (here() ? composer.picker.open() : false) });
   poly.composer = {
-    insert: text => composer.insert(text),
+    insert: (...args) => composer.insert(...args),
     submit: () => composer.submit(),
     fill: text => composer.fill(text),
+    put: message => composer.put(message),
     comment: note => composer.comment(note),
     focus: () => composer.focus(),
     take: moving => composer.take(moving),
     holds: chatId => composer.holds(chatId),
     exportDraft: () => composer.exportDraft(),
-    clearDraftIfMatches: snapshot => composer.clearDraftIfMatches(snapshot),
+    clearDraft: draft => composer.clearDraft(draft),
     setCompareFooter: node => composer.setCompareFooter(node),
     setBroadcastHandler: handler => composer.setBroadcastHandler(handler),
-    refreshBroadcast: () => composer.refreshBroadcast(),
+    update: () => composer.update(),
     picker: composer.picker,
     memories: chatId => composer.memories(chatId),
-    // The pick in this box, as a new chat's first send names it (`compare.js`: Compare from a new chat).
-    pick: () => { composer.selection(); return composer.selectionBody(); },
+    // Compare mode on in this box (`compare.js` `compareInBox`: ⌥⌘C, the header's Compare, the chat menus).
+    compareOn: options => composer.compareOn(options),
   };
 
   // Export shared page controls (model/effort pickers used in Settings, and `poly.usage` from the composer).
@@ -5673,10 +5744,9 @@ export function mount(poly) {
   poly.on('prefs', ({ key } = {}) => { if (key === 'prompts') render({ full: true }); });
   // Refresh the composer's worktree/restore controls on worktree updates (viewport ResizeObserver maintains scroll position).
   poly.on('worktree', () => composer.update());
-  // `usage-view`: refresh usage visibility when the sidebar's Agents section enters or leaves view.
   // Update the no-agent onboarding panel first so composer layout reflects its current visibility.
   poly.on('agents', updateNoAgent);
-  for (const type of ['settings', 'agents', 'usage', 'usage-view', 'keys']) poly.on(type, () => composer.update());
+  for (const type of ['settings', 'agents', 'usage', 'keys']) poly.on(type, () => composer.update());
   // A failed turn's Sign in… waits for its agent's entry (`AgentInfo.signIn`).
   poly.on('agents', () => render({ full: true }));
   route();

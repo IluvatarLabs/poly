@@ -3,7 +3,7 @@
 import type { Access, Agent, AgentCommand as Command, AgentSelector, Approval, ApprovalChoice, OwnSettings, PlanUsage, SubagentRecord } from './contract.ts';
 import type { ReviewTarget, ServerAuth, SubagentProgress } from './contract.ts';
 
-import type { ComposeGoal, ComposeGoalInput } from './contract.ts';
+import type { ComposeGoalInput } from './contract.ts';
 export interface WorkerConfig { nativeGoal?: Omit<ComposeGoalInput, 'action'> }
 export interface AdapterControls { composeGoal?(input: ComposeGoalInput): Promise<unknown> }
 /** Codex's `/memories`: the thread's memory mode, by `thread/memoryMode/set` on the app-server that holds it (`src/engine.ts`, `setCodexMemories`). */
@@ -11,10 +11,8 @@ export interface AdapterControls { memoryMode?(mode: 'enabled' | 'disabled'): Pr
 /** The person's rename of the chat, given to a thread as Codex's own rename gives it: `thread/name/set` on the app-server that holds it (`src/engine.ts`, `nameSessions`). */
 export interface AdapterControls { setName?(threadId: string, name: string): Promise<unknown> }
 export interface WorkerCallbacks {
-  goal?(goal: ComposeGoal | null): void;
   autonomousEnded?(failure: Error | null): void;
 }
-export type ComposeWorkerMessage = { type: 'compose-goal'; goal: ComposeGoal | null };
 export interface WorkerConfig {
   bin: string;
   /** For an ACP agent: the arguments after its command. Empty for Claude and Codex. */
@@ -109,6 +107,7 @@ export interface McpStatus { name: string; status: string }
  * `AvailableCommand` (its `input.hint`), and for Codex its `/compact` and each skill `skills/list` names enabled
  * (`codexCommands`, `src/providers.ts`).
  */
+export type AgentCommand = Omit<Command, 'disabled'>;
 export interface ProviderEvent { tool_use_result?: unknown }
 /** Who sent a `relay.remote-message` that is not the user's (`LogRecord`'s `from`). */
 export interface ProviderEvent { from?: { name: string; text: string } }
@@ -201,7 +200,6 @@ export interface WorkerCallbacks {
   /** Waits for the engine's first turn without a turn's end, for a `bare` process. */
   waitTurn(): Promise<TurnInput | null>;
 }
-export type AgentCommand = Omit<Command, 'disabled'>;
 
 export interface QuestionOption { label: string; description: string; recommended: boolean }
 export interface Question {
@@ -232,7 +230,6 @@ export interface ContextObservation {
   note?: string;
 }
 
-/** What an adapter reports about the running turn besides events. */
 export interface Question { field?: { schema: import('./questions.ts').FieldSchema; required: boolean } }
 /** An MCP form's server and its own words (`questions.ts` `elicitationQuestions`), on its first field: the card's lead. */
 export interface Question { intro?: { server: string; message: string } }
@@ -251,6 +248,7 @@ export interface AdapterControls {
   reloadHooks?(keys: string[]): Promise<void>;
 }
 export interface TaskInfo { canMessage?: boolean }
+/** What an adapter reports about the running turn besides events. */
 export interface RunMetadata {
   effectiveModel?: string;
   effectiveEffort?: string | null;
@@ -520,7 +518,6 @@ export type ParentMessage =
  * the turn that started it has ended). `tasks`, `mode`, `selectors`, `usage` and `title` are sent whenever they come.
  */
 export type ChildMessage =
-  | ComposeWorkerMessage
   | { type: 'event'; event: ProviderEvent; idle?: true }
   | { type: 'metadata'; metadata: RunMetadata }
   | { type: 'approval'; request: ApprovalAsk; idle?: true }

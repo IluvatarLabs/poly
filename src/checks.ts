@@ -11,7 +11,7 @@ import path from 'node:path';
 import type { ChatPr, CheckRun, ChecksReading, PrAction, PrComment, PrInput, ReviewDetail, ReviewWrite } from './contract.ts';
 import { github } from './final-checks/github.ts';
 import { gitlab } from './final-checks/gitlab.ts';
-import { gitIn, type GitFolder } from './git.ts';
+import { failure, gitIn, type GitFolder } from './git.ts';
 
 /** One host of pull or merge requests, each answer in its own tool's words; `url` names one, else the folder's branch's. */
 export interface Provider {
@@ -60,9 +60,6 @@ async function providerFor(folder: GitFolder, url?: string): Promise<Provider> {
   for (const provider of PROVIDERS) if (url ? provider.owns(url) : await provider.serves(folder)) return provider;
   return github;
 }
-
-// As `src/git.ts`'s: an error with the HTTP status the server returns for it.
-const failure = (message: string, status: number) => Object.assign(new Error(message), { status });
 
 // In-memory cache of each folder's most recent check reading for the current engine run (resets to "Not read yet" on restart).
 const kept = new Map<string, ChecksReading>();

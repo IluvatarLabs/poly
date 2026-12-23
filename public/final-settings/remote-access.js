@@ -264,56 +264,37 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     }
   }
 
-  async function approvePair(claimId) {
-    if (!claimId || confirmingClaimId === claimId) return;
+  // Approve or Deny: `answer` is the engine's own word for it (`/api/remote-access/pair/<answer>`).
+  async function answerPair(claimId, answer) {
+    if (confirmingClaimId === claimId) return;
     rowOf('remote-access-pair')?.showError('');
     confirmingClaimId = claimId;
     redraw({ force: true });
-    let err = null;
     try {
-      const next = await poly.post('/api/remote-access/pair/approve', { claimId });
-      if (next && typeof next === 'object') {
-        status = next;
-        syncSelectedBaseUrl(status);
-      }
+      status = await poly.post(`/api/remote-access/pair/${answer}`, { claimId });
+      syncSelectedBaseUrl(status);
+      confirmingClaimId = null;
+      redraw({ force: true });
+      tell(answer === 'approve' ? 'Device approved and paired' : 'Pairing request denied');
     } catch (error) {
-      err = error;
-    } finally {
-      if (confirmingClaimId === claimId) confirmingClaimId = null;
-    }
-    if (err) {
+      confirmingClaimId = null;
       await read();
-      rowOf('remote-access-pair')?.showError(err?.message || String(err));
-      return;
+      rowOf('remote-access-pair')?.showError(error?.message || String(error));
     }
-    redraw({ force: true });
-    tell('Device approved and paired');
   }
-
-  async function denyPair(claimId) {
-    if (!claimId || confirmingClaimId === claimId) return;
-    rowOf('remote-access-pair')?.showError('');
-    confirmingClaimId = claimId;
-    redraw({ force: true });
-    let err = null;
-    try {
-      const next = await poly.post('/api/remote-access/pair/deny', { claimId });
-      if (next && typeof next === 'object') {
-        status = next;
-        syncSelectedBaseUrl(status);
-      }
-    } catch (error) {
-      err = error;
-    } finally {
-      if (confirmingClaimId === claimId) confirmingClaimId = null;
+  // "Expires in 4:59", counted down while the row is in sight; at its end the page reads again.
+  function expiry(expiresAt) {
+    const node = el('span', { class: 'ra-expiry' }, formatCountdown(expiresAt));
+    if (isVisible()) {
+      const timer = setInterval(() => {
+        node.textContent = formatCountdown(expiresAt);
+        if (node.textContent !== 'Expired') return;
+        clearInterval(timer);
+        void read();
+      }, 1000);
+      addDisposer(() => clearInterval(timer));
     }
-    if (err) {
-      await read();
-      rowOf('remote-access-pair')?.showError(err?.message || String(err));
-      return;
-    }
-    redraw({ force: true });
-    tell('Pairing request denied');
+    return node;
   }
 
   async function revokeDevice(device) {
@@ -377,13 +358,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     try {
       if (poly.app.ios && typeof window.polyIOS?.registerPush === 'function') {
         if (checked) {
-          let publicKey = session?.vapidPublicKey || null;
-          if (!publicKey) {
-            const keyRes = await poly.get('/api/push/vapid-key');
-            if (!keyRes?.enabled || !keyRes?.publicKey) throw new Error('Phone push notifications are off on your Mac.');
-            publicKey = keyRes.publicKey;
-          }
-          const sub = await window.polyIOS.registerPush(publicKey);
+          const sub = await window.polyIOS.registerPush(session.vapidPublicKey);
           if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) {
             throw new Error('iOS returned an incomplete push subscription.');
           }
@@ -417,13 +392,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         }
         const reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
         await navigator.serviceWorker.ready;
-        let publicKey = session?.vapidPublicKey || null;
-        if (!publicKey) {
-          const keyRes = await poly.get('/api/push/vapid-key');
-          if (!keyRes?.enabled || !keyRes?.publicKey) throw new Error('Phone push notifications are off on your Mac.');
-          publicKey = keyRes.publicKey;
-        }
-        const expectedKey = urlBase64ToUint8Array(publicKey);
+        const expectedKey = urlBase64ToUint8Array(session.vapidPublicKey);
         let sub = await reg.pushManager.getSubscription();
         if (sub) {
           const existingRaw = sub.options?.applicationServerKey;
@@ -516,8 +485,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
       pushHint = 'Notifications are blocked for this site. Allow them in your browser or system settings.';
     } else {
       pushHint = subscribed
-        ? (iosNative ? 'Receiving end-to-end encrypted lock-screen alerts on this iPhone.' : 'Receiving content-free lock-screen alerts on this device.')
-        : (iosNative ? 'Get end-to-end encrypted lock-screen alerts when an agent needs approval or finishes.' : 'Get content-free lock-screen alerts when an agent needs approval or finishes.');
+        ? '' : 'When an agent needs approval or finishes';
       canTogglePush = true;
     }
 
@@ -526,7 +494,6 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         {
           id: 'remote-device-identity',
           title: `Connected as ${session.deviceName || 'Paired device'}`,
-          hint: iosNative ? 'Paired iOS app session' : 'Paired remote browser session',
           keywords: 'remote access device phone sign out disconnect session',
           controls: () => el('button', {
             type: 'button',
@@ -575,7 +542,6 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         {
           id: 'remote-access-enabled',
           title: 'Enable Remote Access',
-          hint: status?.error ? '' : 'Access Poly from your phone or another browser.',
           warning: status?.error || null,
           keywords: 'remote access mobile phone enable server listen port qr pair',
           controls: () => [
@@ -589,7 +555,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         {
           id: 'remote-access-port',
           title: 'Port',
-          hint: 'Default 4681 (1024–65535)',
+          tip: 'Default 4681',
           keywords: 'remote access port tcp listen 4681',
           controls: () => {
             const input = el('input', {
@@ -637,10 +603,9 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         },
         {
           id: 'remote-access-keep-awake',
-          title: 'Keep Mac awake while Remote Access is on',
-          tip: 'Prevents idle sleep while Remote Access is enabled so paired devices stay connected.',
+          title: 'Keep Mac awake',
           keywords: 'remote access keep awake sleep caffeinate mac',
-          controls: () => toggle(Boolean(settings.keepAwake), 'Keep Mac awake while Remote Access is on', (checked, node) => {
+          controls: () => toggle(Boolean(settings.keepAwake), 'Keep Mac awake', (checked, node) => {
             node.disabled = true;
             void updateSettings('remote-access-keep-awake', { keepAwake: checked });
           }),
@@ -649,15 +614,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     };
 
     // ---- Section 2: Connection ----
-    const tsHint = !ts.installed
-      ? 'Install Tailscale for away-from-home HTTPS access.'
-      : !ts.running
-        ? 'Tailscale is installed, not running.'
-        : ts.serving && urls.tailscale
-          ? el('span', { class: 'ra-url-mono' }, urls.tailscale)
-          : ts.dnsName
-            ? `${ts.dnsName} ready`
-            : 'Tailscale running';
+    const tsHint = !ts.installed || !ts.running ? '' : ts.serving && urls.tailscale ? el('span', { class: 'ra-url-mono' }, urls.tailscale) : ts.dnsName || '';
 
     const connectionSection = {
       heading: 'Connection',
@@ -667,6 +624,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
           label: 'Tailscale',
           title: el('span', { class: 'ra-row-title' }, 'Tailscale', el('span', { class: 'badge ra-badge-rec' }, 'Recommended')),
           hint: tsHint,
+          tip: 'HTTPS to this Mac from any of your Tailscale devices, at home or away',
           warning: ts.error || null,
           keywords: 'remote access tailscale serve https vpn magicdns ts.net',
           controls: () => {
@@ -686,7 +644,8 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         {
           id: 'remote-access-tunnel',
           title: 'Custom HTTPS tunnel',
-          hint: `cloudflared tunnel run → http://127.0.0.1:${port} (Quick Tunnels are not supported because they break SSE & push).`,
+          hint: `Point it at http://127.0.0.1:${port}`,
+          tip: 'A named cloudflared tunnel, or any other of your own. Cloudflare’s Quick Tunnels carry no live updates.',
           keywords: 'remote access custom https tunnel cloudflare cloudflared hostname domain',
           controls: () => {
             const input = el('input', {
@@ -744,11 +703,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         rows: [{
           id: 'remote-access-pair',
           title: 'Pair a phone or browser',
-          hint: pendingApproval
-            ? 'Verify that the 6-digit code matches the one shown on your device before approving.'
-            : loopbackOnly
-              ? 'Turn on Tailscale or configure a Custom HTTPS tunnel above to connect from a phone.'
-              : 'Scan the QR code with your phone camera, or enter the code on /pair.',
+          hint: pendingApproval ? '' : loopbackOnly ? 'A phone needs Tailscale or a custom HTTPS tunnel, above' : '',
           keywords: 'remote access pair qr code scan phone link approve confirm verify',
           controls: () => {
             if (pendingApproval) return [];
@@ -774,39 +729,17 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
           },
           ...(pendingApproval ? {
             body: () => {
-              const expiryNode = el('span', { class: 'ra-expiry' }, formatCountdown(pendingApproval.expiresAt));
-              if (isVisible()) {
-                let expiredRefresh = false;
-                const timer = setInterval(() => {
-                  if (!isVisible() || !expiryNode.isConnected) {
-                    clearInterval(timer);
-                    return;
-                  }
-                  const label = formatCountdown(pendingApproval.expiresAt);
-                  expiryNode.textContent = label;
-                  if (label === 'Expired' && !expiredRefresh) {
-                    expiredRefresh = true;
-                    clearInterval(timer);
-                    void read();
-                  }
-                }, 1000);
-                addDisposer(() => clearInterval(timer));
-              }
-
               const busy = confirmingClaimId === pendingApproval.claimId;
-              const approveBtn = el('button', { type: 'button', class: 'btn btn-primary', disabled: busy }, 'Approve');
-              const denyBtn = el('button', { type: 'button', class: 'btn btn-danger', disabled: busy }, 'Deny');
-              approveBtn.addEventListener('click', () => { void approvePair(pendingApproval.claimId); });
-              denyBtn.addEventListener('click', () => { void denyPair(pendingApproval.claimId); });
-
+              const answers = [['approve', 'Approve', 'btn-primary'], ['deny', 'Deny', 'btn-danger']].map(([answer, word, tone]) =>
+                el('button', { type: 'button', class: `btn ${tone}`, disabled: busy, onclick: () => answerPair(pendingApproval.claimId, answer) }, word));
               return el('div', { class: 'ra-confirm-box', role: 'region', 'aria-label': 'Pairing confirmation' },
                 el('div', { class: 'ra-confirm-head' },
                   el('span', { class: 'ra-confirm-title' }, `${pendingApproval.deviceName || 'A device'} wants to pair`),
-                  expiryNode),
-                el('p', { class: 'ra-confirm-desc' }, 'Confirm this 6-digit code matches the code shown on the device.'),
+                  expiry(pendingApproval.expiresAt)),
+                el('p', { class: 'ra-confirm-desc' }, 'Approve only if the device shows this code.'),
                 el('div', { class: 'ra-confirm-row' },
                   el('code', { class: 'ra-code ra-confirm-code' }, pendingApproval.verifyCode || ''),
-                  el('div', { class: 'ra-confirm-actions' }, approveBtn, denyBtn)));
+                  el('div', { class: 'ra-confirm-actions' }, ...answers)));
             },
           } : activePairing ? {
             body: () => {
@@ -817,25 +750,6 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
                 qrWrap.append(el('span', { class: 'setting-error' }, error?.message || 'QR code unavailable'));
               }
 
-              const expiryNode = el('span', { class: 'ra-expiry' }, formatCountdown(activePairing.expiresAt));
-              if (isVisible()) {
-                let expiredRefresh = false;
-                const timer = setInterval(() => {
-                  if (!isVisible() || !expiryNode.isConnected) {
-                    clearInterval(timer);
-                    return;
-                  }
-                  const label = formatCountdown(activePairing.expiresAt);
-                  expiryNode.textContent = label;
-                  if (label === 'Expired' && !expiredRefresh) {
-                    expiredRefresh = true;
-                    clearInterval(timer);
-                    void read();
-                  }
-                }, 1000);
-                addDisposer(() => clearInterval(timer));
-              }
-
               const rawBase = String(activePairing.baseUrl || String(activePairing.url || '').split('#')[0]).replace(/\/+$/, '');
               const pairDisplay = rawBase ? (/\/pair$/i.test(rawBase) ? rawBase : `${rawBase}/pair`) : '';
               return el('div', { class: 'ra-pair-box' },
@@ -844,7 +758,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
                   el('span', { class: 'ra-pair-label' }, 'Fallback code'),
                   el('code', { class: 'ra-code' }, activePairing.code || ''),
                   el('div', { class: 'ra-pair-meta' },
-                    expiryNode,
+                    expiry(activePairing.expiresAt),
                     pairDisplay ? el('span', { class: 'ra-url-mono', title: pairDisplay }, pairDisplay) : null),
                   el('div', { class: 'ra-pair-actions' },
                     el('button', {
@@ -862,9 +776,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     // ---- Section 4: Phone notifications (Web Push) ----
     const hasHttps = Boolean(urls.tailscale || urls.tunnel);
     const subCount = Number(push.subscriptionCount || 0);
-    const pushHint = push.enabled
-      ? `Content-free lock-screen alerts via Apple/Google/Mozilla push · ${subCount} subscribed${hasHttps ? '' : ' · Requires HTTPS via Tailscale or Custom Tunnel'}`
-      : 'Content-free lock-screen alerts via Apple/Google/Mozilla push · Requires HTTPS via Tailscale or Custom Tunnel';
+    const pushHint = [push.enabled ? `${subCount} subscribed` : '', hasHttps ? '' : 'Needs Tailscale or a custom HTTPS tunnel'].filter(Boolean).join(' · ');
 
     sectionsOut.push({
       heading: 'Phone notifications',
@@ -872,6 +784,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         id: 'remote-access-push',
         title: 'Phone push notifications',
         hint: pushHint,
+        tip: 'Through Apple’s, Google’s or Mozilla’s push service, with nothing of a chat’s in them',
         keywords: 'remote access phone push notifications web push vapid ios home screen lock screen test',
         controls: () => {
           const controls = [];

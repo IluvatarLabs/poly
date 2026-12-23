@@ -5,7 +5,7 @@
 import { poly, shell, start } from './core.js';
 import { mount as mountKeys, sendMenuKeys } from './keys.js';
 import { mount as mountSidebar } from './sidebar.js';
-import { addFolders, agentName, agentOn, chatMenu, importProjects, mount as mountProjects, notConnected, openChatInTerminal, resumeRefusal, resumesInTerminal, runAction, setChatTitle } from './projects.js';
+import { addFolders, agentMark, agentName, agentOn, chatMenu, importProjects, mount as mountProjects, notConnected, openChatInTerminal, resumeRefusal, resumesInTerminal, runAction, setChatTitle } from './projects.js';
 import { mount as mountPalette } from './palette.js';
 import { mount as mountSettings } from './settings.js';
 import { mount as mountNotify } from './notify.js';
@@ -252,9 +252,7 @@ async function openInItem({ chatId = null, projectId = null } = {}) {
   return { label: 'Open in', items: [choice('Finder', ''), ...(others.length ? ['-'] : []), ...others] };
 }
 shell.openInItem = openInItem;
-const headers = [];
 function makeHeader(node) {
-  const shown = () => poly.state;
   // While the sidebar is hidden: its toggle, New chat, and Back and Forward, as Orca keeps its titlebar's left controls
   // whether its sidebar shows or not (`app-shell/chrome/TitlebarLeftControls.tsx`); with the sidebar shown, its own top
   // row holds them (`sidebar.js` `mount`).
@@ -271,7 +269,7 @@ function makeHeader(node) {
   // What runs in the chat on screen (its sub-agents and the commands left in the background, as the right panel's
   // Agents lists them): how many, and whether one waits for the person.
   const running = () => {
-    const own = shown();
+    const own = poly.state;
     const chat = own.chat && own.chat.id === own.chatId ? own.chat : null;
     const live = (chat?.background || []).filter(task => task.state === 'running' || task.state === 'waiting');
     return { count: live.length, waiting: live.some(task => task.state === 'waiting') };
@@ -290,14 +288,14 @@ function makeHeader(node) {
   const actionButton = el('button', { type: 'button', class: 'icon-btn bar-action', hidden: true }, icon('run'));
   // Show each action's shell command in its tooltip rather than a second line.
   // Its click and its right-click alike.
-  const actionsMenu = anchor => poly.ui.menu(anchor, (shown().project?.actions || []).map(action => ({ label: action.name, title: action.command, run: () => runAction(action) })));
+  const actionsMenu = anchor => poly.ui.menu(anchor, (poly.state.project?.actions || []).map(action => ({ label: action.name, title: action.command, run: () => runAction(action) })));
   const actionList = el('button', { type: 'button', class: 'icon-btn bar-actions', hidden: true, title: 'Project actions', 'aria-label': 'Project actions', 'aria-haspopup': 'menu',
     onclick: event => actionsMenu(event.currentTarget), oncontextmenu: event => { event.preventDefault(); actionsMenu(event.currentTarget); } }, icon('chevron-down'));
   // Per-chat-tab button to resume the chat's CLI session in a Poly terminal (distinct from the terminal pane toggle >_).
   const cliButtons = new Set();
   const drawCli = ({ button, chatOf }) => {
     const id = chatOf();
-    const own = shown();
+    const own = poly.state;
     const summary = id ? shell.chatSummary(id) : null;
     const live = own.chat && own.chat.id === id ? own.chat : null;
     const chat = live ? { ...(summary || {}), ...live, empty: summary?.empty ?? !live.last } : summary;
@@ -344,12 +342,11 @@ function makeHeader(node) {
   // panel's toggle stands against the window's corner whatever is open (frame.css, fixed), the others against the grid.
   node.closest('.center').prepend(lead, end, corner);
   shell.tabs.setBar({ lead, end, corner });
-  const chatTitle = () => { const own = shown(); return own.chatId ? own.chat?.title || shell.chatSummary(own.chatId)?.title || 'New chat' : 'New chat'; };
   // The window's groups' controls shown, hidden or given words only where that changes: the panes measure the groups at
   // every such write (`core.js` `watchBar`).
   const hide = (node, hidden) => { if (node.hidden !== hidden) node.hidden = hidden; };
-  function render() {
-    const own = shown();
+  return function render() {
+    const own = poly.state;
     hide(lead, !frame.classList.contains('sidebar-hidden'));
     // With no project the right panel and the terminal have nothing to show: their controls wait for one, the right
     // one kept while its panel is open so that it can be closed.
@@ -362,17 +359,15 @@ function makeHeader(node) {
     const count = badged ? String(work.count) : '';
     if (rightBadge.textContent !== count) rightBadge.textContent = count;
     rightBadge.dataset.tone = work.waiting ? 'warn' : 'busy';
-    const ariaWords = badged ? `Agents · ${work.count} running${work.waiting ? ', one waiting for you' : ''}` : 'Toggle right panel';
-    const tipWords = ariaWords;
-    rightToggle.setAttribute('aria-label', ariaWords);
-    rightToggle.title = badged ? tipWords : titleOf(tipWords, poly.commands.keyLabel('view.right'));
+    const words = badged ? `Agents · ${work.count} running${work.waiting ? ', one waiting for you' : ''}` : 'Toggle right panel';
+    rightToggle.setAttribute('aria-label', words);
+    rightToggle.title = badged ? words : titleOf(words, poly.commands.keyLabel('view.right'));
     hide(terminalToggle, !own.project);
     terminalToggle.setAttribute('aria-pressed', String(poly.tabs.kindInView('terminal')));
     for (const item of traceButtons) drawTrace(item);
     for (const item of cliButtons) drawCli(item);
     const project = own.project;
-    const title = chatTitle();
-    document.title = project && own.chatId ? title : 'Poly';
+    document.title = project && own.chatId ? own.chat?.title || shell.chatSummary(own.chatId)?.title || 'New chat' : 'Poly';
     const first = project?.actions?.[0] || null;
     hide(actionButton, !first);
     hide(actionList, (project?.actions?.length || 0) < 2);
@@ -382,10 +377,7 @@ function makeHeader(node) {
       actionButton.title = `${titleOf(words, poly.commands.keyLabel('project.action'))}\n${first.command}`;
       actionButton.onclick = () => runAction(first);
     }
-  }
-  const header = { node, render };
-  headers.push(header);
-  return header;
+  };
 }
 // Holding Option switches a pane's Split button from Split right to Split down; its tooltip still says where its menu is
 // (`core.js` `SPLIT_HINT`).
@@ -405,10 +397,7 @@ window.addEventListener('blur', () => holdAlt(false));
 function drawTitles() {
   for (const { node, label, command } of titled) node.title = titleOf(label, poly.commands.keyLabel(command));
 }
-function renderHeader() { for (const header of headers) header.render(); }
-const header = document.getElementById('header');
-
-makeHeader(header);
+const renderHeader = makeHeader(document.getElementById('header'));
 // ---- A chat beside the middle's own (core.js `chatTabs`) --------------------------------------------------------------
 // Open to the side: ⌥-click on a chat row (sidebar, Agents, or History) or choose "Open to the side" from a chat menu
 // to open that chat in an adjacent pane tab. Unlisted chats (such as archived chats in History) open normally.
@@ -440,9 +429,8 @@ function makeChatTab() {
 shell.chatTabs.use(makeChatTab);
 // Side chat menu entries for the active chat: lazily loads `final-conversation/side.js` to list available agents with
 // their logos; before loading completes, opens a side chat using the active chat's agent (same as ⌥⌘S).
-let sideParts = null;
-const loadSideParts = () => (sideParts ||= Promise.all([import('./final-conversation/side.js'), import('./marks.js').catch(() => null)])
-  .then(([side, marks]) => (sideParts = { side, marks }), () => (sideParts = null)));
+let sideModule = null;
+const loadSide = () => (sideModule ||= import('./final-conversation/side.js').then(module => (sideModule = module), () => (sideModule = null)));
 // Target placement for new side chats: explicit pane/split targets (or lazy resolvers) always win; otherwise Option forces right and default respects Settings.
 const sideWhere = where => {
   const resolved = typeof where === 'function' ? where() : where;
@@ -460,25 +448,24 @@ const sideItem = (chatId, where = null) => {
     detail: String(sides.length),
     items: sides.map(side => ({
       label: side.title || 'Side chat',
-      mark: side.agent && sideParts?.marks?.agentMark ? sideParts.marks.agentMark(side.agent) : undefined,
+      mark: side.agent ? agentMark(side.agent) : undefined,
       detail: side.status === 'running' ? 'Working' : poly.tabs?.has?.(`side:${chatId}:${side.id}`) ? 'Open' : 'Reopen',
       run: () => poly.background?.open?.({ ...side, kind: 'side' }),
     })),
   }] : [];
-  if (!sideParts?.side) { loadSideParts(); return [item, ...existingItem]; }
-  let agents = [];
-  try { agents = sideParts.side.sideAgents?.(chatId) || []; } catch { agents = []; }
-  if (agents.length < 2 || !sideParts.side.openSideConversation) return [item, ...existingItem];
+  if (!sideModule?.sideAgents) { loadSide(); return [item, ...existingItem]; }
+  const agents = sideModule.sideAgents(chatId) || [];
+  if (agents.length < 2) return [item, ...existingItem];
   // Keep the ⌥⌘S shortcut label on the submenu trigger (pressing ⌥⌘S opens a side chat with the current chat's agent).
   return [{ label: 'New side chat', key: poly.commands.keyLabel('openSideChat'), title: aside, disabled: !command.enabled, items: agents.map(agent => ({
-    label: agent.name, mark: sideParts.marks?.agentMark?.(agent.id, agent.name) || undefined,
-    run: () => Promise.resolve(sideParts.side.openSideConversation(chatId, agent.id, sideWhere(where))).catch(shell.fail),
+    label: agent.name, mark: agentMark(agent.id, agent.name),
+    run: () => Promise.resolve(sideModule.openSideConversation(chatId, agent.id, sideWhere(where))).catch(shell.fail),
   })) }, ...existingItem];
 };
 shell.sideItem = sideItem;
 
 // ---- Chat content width (Standard / Wide / Full) and message jump rail visibility ------------------------------------
-const CHAT_WIDTHS = [['standard', 'Standard'], ['wide', 'Wide'], ['full', 'Full']];
+const CHAT_WIDTHS = [['standard', 'Standard', 'Standard (768px)'], ['wide', 'Wide', 'Wide (1040px)'], ['full', 'Full', 'Full width']];
 const validChatWidth = value => (value === 'wide' || value === 'full' ? value : 'standard');
 const readChatWidths = () => {
   const saved = poly.store.get('chat-widths', {});
@@ -541,10 +528,10 @@ shell.chatWidthItem = (chatId, body = null) => {
   if (body && chatId) body.dataset.chatId = chatId;
   return {
     label: 'Content width',
-    detail: labelOf(active),
+    value: labelOf(active),
     items: [
-      ...CHAT_WIDTHS.map(([key, label]) => ({
-        label: key === 'standard' ? 'Standard (768px)' : key === 'wide' ? 'Wide (1040px)' : 'Full width',
+      ...CHAT_WIDTHS.map(([key, , label]) => ({
+        label,
         checked: active === key,
         run: () => (chatId ? setPerChatWidth(chatId, key === def ? null : key, body) : setGlobalChatWidth(key)),
       })),
@@ -554,7 +541,7 @@ shell.chatWidthItem = (chatId, body = null) => {
     ],
   };
 };
-poly.on('route', () => { if (poly.state.chatId && !sideParts) loadSideParts(); });
+poly.on('route', () => { if (poly.state.chatId && !sideModule) loadSide(); });
 shell.columns.items = chatId => (shell.chatTabs.onScreen(chatId) || !shell.chatSummary(chatId) ? []
   : [{ label: 'Open to the side', run: () => shell.chatTabs.openToSide(chatId) }]);
 
@@ -593,10 +580,8 @@ let cuaModule = null;
 let cuaStyle = null;
 function loadCuaViewer() {
   cuaStyle ||= new Promise((resolve, reject) => {
-    const existing = document.getElementById('poly-cua-style');
-    if (existing) { resolve(); return; }
     const link = el('link', {
-      id: 'poly-cua-style', rel: 'stylesheet', href: './final-machines/cua-viewer.css',
+      rel: 'stylesheet', href: './final-machines/cua-viewer.css',
       onload: resolve,
       onerror: () => { link.remove(); cuaStyle = null; reject(new Error('Live CUA Viewer styles could not be loaded.')); },
     });
@@ -827,10 +812,7 @@ poly.on('connection', () => renderHeader());
 // A chat tab's resume button waits for its machine's agents (`AgentInfo.resume`).
 poly.on('agents', () => renderHeader());
 poly.on('tabs', () => { renderEmpty(); renderHeader(); fit(); });
-poly.on('cua', event => {
-  const status = event?.status || event;
-  if (status && typeof status === 'object') followCua(status);
-});
+poly.on('cua', event => followCua(event.status));
 // A session already running as the page loads is followed as one that starts now.
 shell.ready.then(() => (poly.state.remoteSession?.remote === true ? null : poly.get('/api/cua/status')))
   .then(status => { if (status && typeof status === 'object' && !cuaStatus) followCua(status); }, () => {});

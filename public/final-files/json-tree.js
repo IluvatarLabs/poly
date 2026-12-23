@@ -21,7 +21,7 @@ const btn = (text, className, onclick) => poly.ui.el('button', { type: 'button',
  * `['dependencies', '@types/node']` -> `.dependencies["@types/node"]`,
  * `[0, 'name']` -> `.[0].name`.
  */
-export function formatJsonPath(segments) {
+function formatJsonPath(segments) {
   if (!segments || !segments.length) return '.';
   let out = '';
   for (let i = 0; i < segments.length; i += 1) {
@@ -40,7 +40,7 @@ export function formatJsonPath(segments) {
 /**
  * Formats a JSON value for clipboard copy: raw string/primitive for leaves, pretty JSON for containers.
  */
-export function formatJsonValue(value) {
+function formatJsonValue(value) {
   if (typeof value === 'string') return value;
   if (value === null) return 'null';
   if (typeof value === 'number' || typeof value === 'boolean') return String(value);
@@ -51,7 +51,7 @@ export function formatJsonValue(value) {
 /**
  * Parses standard JSON or line-delimited JSONL/NDJSON (preserving malformed JSONL lines inline as error records).
  */
-export function parseJsonSource(raw, { jsonl = false } = {}) {
+function parseJsonSource(raw, { jsonl = false } = {}) {
   const text = String(raw ?? '').replace(/^\ufeff/, '');
   if (!jsonl) {
     try {
@@ -143,7 +143,7 @@ function primitiveMatches(value, needle) {
  * Filters a parsed JSON or JSONL structure by substring match on keys, primitive values, or malformed JSONL lines.
  * Bounded by `maxVisits` and `maxMatches` so filtering large 1-2 MB files remains instantaneous.
  */
-export function filterJsonTree(parsed, rawQuery, { maxVisits = 60000, maxMatches = 2000 } = {}) {
+function filterJsonTree(parsed, rawQuery, { maxVisits = 60000, maxMatches = 2000 } = {}) {
   const needle = String(rawQuery || '').trim().toLowerCase();
   if (!needle || !parsed?.ok) return null;
   let visits = 0;
@@ -253,19 +253,11 @@ export function filterJsonTree(parsed, rawQuery, { maxVisits = 60000, maxMatches
   return { matches, capped, records };
 }
 
-function copyText(text, label, toast, onError) {
-  if (!navigator.clipboard?.writeText) {
-    onError?.(new Error('Clipboard unavailable'));
-    return;
-  }
-  navigator.clipboard.writeText(text).then(() => toast(label), error => onError?.(error));
-}
-
 /**
  * Renders the collapsible JSON/JSONL tree inside `host`.
- * Returns `{ ok, summary, dispose }`.
+ * Returns `{ summary, dispose }`.
  */
-export function renderJsonTree(host, raw, { jsonl = false, onSource = () => {}, toast = () => {}, onError = () => {} } = {}) {
+export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
   const parsed = parseJsonSource(raw, { jsonl });
   if (!parsed.ok) {
     const notice = el('div', 'wb-placeholder');
@@ -274,7 +266,7 @@ export function renderJsonTree(host, raw, { jsonl = false, onSource = () => {}, 
       btn('View source', 'btn', () => onSource()),
     );
     host.replaceChildren(notice);
-    return { ok: false, summary: null, dispose: () => {} };
+    return { summary: null, dispose: () => {} };
   }
   if (parsed.kind === 'jsonl' && !parsed.records.length) {
     const notice = el('div', 'wb-placeholder');
@@ -283,7 +275,7 @@ export function renderJsonTree(host, raw, { jsonl = false, onSource = () => {}, 
       btn('View source', 'btn', () => onSource()),
     );
     host.replaceChildren(notice);
-    return { ok: true, summary: parsed.summary, dispose: () => {} };
+    return { summary: parsed.summary, dispose: () => {} };
   }
 
   let debounceTimer = null;
@@ -308,9 +300,14 @@ export function renderJsonTree(host, raw, { jsonl = false, onSource = () => {}, 
 
   host.replaceChildren(bar, treeEl);
 
-  function buildPath(parentSegments, seg) {
-    if (seg === null || seg === undefined) return parentSegments;
-    return parentSegments.length ? [...parentSegments, seg] : [seg];
+  const copy = (text, label) => navigator.clipboard.writeText(text).then(() => toast(label), onError);
+  // "Show N more", and "Show all" where that is still few: `append` draws the next `count`.
+  function pager(remaining, append) {
+    const row = el('div', 'wb-json-pager');
+    const more = (label, count) => btn(label, 'wb-json-more', event => { event.stopPropagation(); row.remove(); append(count); });
+    row.append(more(`Show ${Math.min(CHUNK_SIZE, remaining).toLocaleString()} more (${remaining.toLocaleString()} remaining)`, CHUNK_SIZE));
+    if (remaining > CHUNK_SIZE && remaining <= 2000) row.append(more('Show all', remaining));
+    return row;
   }
 
   function makeActions(segments, copyVal) {
@@ -318,20 +315,13 @@ export function renderJsonTree(host, raw, { jsonl = false, onSource = () => {}, 
     const pathStr = formatJsonPath(segments);
     const pathBtn = btn('Copy path', 'wb-json-act', event => {
       event.stopPropagation();
-      copyText(pathStr, 'Copied path', toast, onError);
+      copy(pathStr, 'Copied path');
     });
     pathBtn.title = `Copy path (${pathStr})`;
     pathBtn.setAttribute('aria-label', `Copy path ${pathStr}`);
     const valBtn = btn('Copy value', 'wb-json-act', event => {
       event.stopPropagation();
-      let text;
-      try {
-        text = copyVal();
-      } catch (error) {
-        onError?.(error);
-        return;
-      }
-      copyText(text, 'Copied value', toast, onError);
+      copy(copyVal(), 'Copied value');
     });
     valBtn.title = 'Copy value';
     valBtn.setAttribute('aria-label', 'Copy value');
@@ -461,7 +451,7 @@ export function renderJsonTree(host, raw, { jsonl = false, onSource = () => {}, 
         const end = Math.min(entries.length, rendered + count);
         for (let i = rendered; i < end; i += 1) {
           const entry = entries[i];
-          const childSegs = buildPath(segments, entry.key);
+          const childSegs = [...segments, entry.key];
           const shouldExpand = Boolean(entry.filter?.children?.length && autoExpandBudget && autoExpandBudget.left > 0);
           if (shouldExpand) autoExpandBudget.left -= 1;
           const ctrl = renderNode({
@@ -479,23 +469,7 @@ export function renderJsonTree(host, raw, { jsonl = false, onSource = () => {}, 
         rendered = end;
         childrenEl.append(frag);
         const remaining = entries.length - rendered;
-        if (remaining > 0) {
-          const pager = el('div', 'wb-json-pager');
-          const nextStep = Math.min(CHUNK_SIZE, remaining);
-          pager.append(btn(`Show ${nextStep.toLocaleString()} more (${remaining.toLocaleString()} remaining)`, 'wb-json-more', event => {
-            event.stopPropagation();
-            pager.remove();
-            appendBatch(CHUNK_SIZE);
-          }));
-          if (remaining > CHUNK_SIZE && remaining <= 2000) {
-            pager.append(btn('Show all', 'wb-json-more', event => {
-              event.stopPropagation();
-              pager.remove();
-              appendBatch(remaining);
-            }));
-          }
-          childrenEl.append(pager);
-        }
+        if (remaining > 0) childrenEl.append(pager(remaining, appendBatch));
       };
 
       appendBatch(CHUNK_SIZE);
@@ -503,8 +477,7 @@ export function renderJsonTree(host, raw, { jsonl = false, onSource = () => {}, 
     }
 
     function setExpanded(next) {
-      if (!hasChildren) return false;
-      const changed = expanded !== next;
+      if (!hasChildren) return;
       expanded = next;
       item.setAttribute('aria-expanded', String(expanded));
       toggleBtn.setAttribute('aria-expanded', String(expanded));
@@ -515,7 +488,6 @@ export function renderJsonTree(host, raw, { jsonl = false, onSource = () => {}, 
       } else if (childrenEl) {
         childrenEl.hidden = true;
       }
-      return changed;
     }
 
     if (hasChildren) item.setAttribute('aria-expanded', 'false');
@@ -605,23 +577,7 @@ export function renderJsonTree(host, raw, { jsonl = false, onSource = () => {}, 
       treeEl.append(batch);
       syncExpandControls();
       const remaining = items.length - rendered;
-      if (remaining > 0) {
-        const pager = el('div', 'wb-json-pager');
-        const nextStep = Math.min(CHUNK_SIZE, remaining);
-        pager.append(btn(`Show ${nextStep.toLocaleString()} more (${remaining.toLocaleString()} remaining)`, 'wb-json-more', event => {
-          event.stopPropagation();
-          pager.remove();
-          appendLines(CHUNK_SIZE);
-        }));
-        if (remaining > CHUNK_SIZE && remaining <= 2000) {
-          pager.append(btn('Show all', 'wb-json-more', event => {
-            event.stopPropagation();
-            pager.remove();
-            appendLines(remaining);
-          }));
-        }
-        treeEl.append(pager);
-      }
+      if (remaining > 0) treeEl.append(pager(remaining, appendLines));
     };
 
     treeEl.replaceChildren();
@@ -690,11 +646,7 @@ export function renderJsonTree(host, raw, { jsonl = false, onSource = () => {}, 
   renderTree(null);
 
   return {
-    ok: true,
     summary: parsed.summary,
-    dispose() {
-      clearTimeout(debounceTimer);
-      debounceTimer = null;
-    },
+    dispose: () => clearTimeout(debounceTimer),
   };
 }

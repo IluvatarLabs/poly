@@ -1,4 +1,4 @@
-// The engine's public API (contract.ts, last comment). The server imports only this file.
+// The engine's public API (contract.ts, last comment).
 export * from './contract.ts';
 export { openEngine, readImageFile } from './engine.ts';
 export { listModels, providerUsage } from './providers.ts';

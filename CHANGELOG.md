@@ -5,6 +5,50 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.22] - 2026-12-23
+
+- Group pinned chats by tag, with your own order inside each tag.
+- A pinned project now shows in Pinned as a whole folder.
+- **Show tags** is now one setting for every row.
+- A forked chat shows a fork icon that opens the chat it came from.
+- Right-click any message to fork the chat from there.
+- Compare agents from the message box, the model menu or an earlier prompt.
+- Set a default effort for new chats on each agent.
+- Claude's Fast speed now shows when a chat uses your default model.
+- A chat says when Claude can't run Fast, such as when you're out of usage credits.
+- With Claude Code's `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS` set, Bypass permissions no longer asks about removals inside longer commands.
+- Chat titles get more room in Compact pinned rows.
+- Compact pinned rows show all of a chat's tags.
+- Dictated text goes to the chat you spoke in, even if you switch chats.
+- **Retry** on a failed message always acts in the chat it belongs to.
+- **Retry** keeps a message's pictures.
+- Editing an earlier message no longer leaves a chat stuck on "No message found" after Claude compacts it.
+- Dictation works with a MacBook's lid closed: it uses another connected microphone.
+- Dictated text appears about twice as fast with AI cleanup by Claude.
+- Start the next dictation while the last one is still being cleaned up.
+- Holding the dictation shortcut no longer stops the recording by itself.
+- Notices no longer cover the microphone and Send buttons.
+- The dot on a chat that is ready is now blue and always in the same place.
+- Tag marks are rounded squares, like Color marks.
+- A pinned chat's remote machine is shown at the right.
+- Clicks on sidebar rows, tabs and lists are no longer lost while chats are working.
+- Web pages stay loaded when you switch chats.
+- Drag the divider beside a web page to resize it.
+- Menus and tooltips appear over a web page without a delay.
+- A chat reopens at the same place when you leave it right after sending.
+- Scrolling up in a long chat is smooth: the text no longer jumps, even while a reply is being written.
+- Moving a file to the Trash or renaming it no longer closes a file of the same name in another chat.
+- **Discard changes**, **Abort** and **Delete** act on the project you asked in, even if you switch chats before you confirm.
+- A half-written comment on a diff stays when you leave Poly's window.
+- Each project keeps its own commit message, and ⌘⏎ amends when Amend is on.
+- Copy full transcript includes your answers to an agent's questions.
+- A chat on another machine stays on screen when the connection drops for a moment.
+- A message sent during such a drop goes once the connection is back.
+- Switching between chats on another machine no longer flickers.
+- OpenCode, Kilo and Pi settings files keep their comments when edited.
+- Saving a download over an existing file replaces it, and the old file goes to the Trash.
+- The app is 100 MB smaller.
+
 ## [0.3.21] - 2026-12-22
 
 - The sidebar no longer flickers on hover, and its + button keeps working while a chat is working.

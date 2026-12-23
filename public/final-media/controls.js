@@ -12,17 +12,19 @@ const mainTarget = {
     const input = document.querySelector('.tab-chat:not(.chat-away) .composer-input:not(:disabled)');
     return Boolean(poly.state.project && actions && input && !actions.closest('[hidden], [inert]') && poly.tabs.isShown('chat'));
   },
-  origin: () => ({ kind: 'main', target: mainTarget, chat: poly.state.chatId, project: poly.state.project?.id, composer: poly.composer }),
+  origin: () => ({ kind: 'main', target: mainTarget, actions: mainTarget.actions(), chat: poly.state.chatId, project: poly.state.project?.id, composer: poly.composer }),
   same: source => source.kind === 'main' && source.chat === poly.state.chatId && source.project === poly.state.project?.id && source.composer === poly.composer,
   insert: text => poly.composer.insert(text),
   submit: () => Boolean(poly.composer?.submit?.()),
 };
 const sessionTargets = new Set();
-let capabilities = { audio: false, dictation: false, appleSpeech: false };
+let capabilities = { dictation: false, appleSpeech: false };
 let busy = false, mounted = false, feature;
 // Current dictation state rendered on the active target's button: 'idle', 'starting', 'recording', 'transcribing', or 'cleaning'.
 let dictation = 'idle';
 let recordingTarget = null;
+// The chat a recording was started in (`origin`): the main chat's button is the same whichever chat is on screen.
+let recordingSource = null;
 let livePreview = '';
 let skipCleanupFn = null;
 let activeMicName = '';
@@ -44,7 +46,9 @@ export const mediaCapabilities = () => ({ ...capabilities });
 // Settings' lists, the app's alone (`Media.swift`): its microphones.
 export const mediaList = action => native()?.postMessage({ action }) ?? null;
 export function setMediaBusy(value) { busy = value; sync(); }
-export function setDictationTarget(target) { recordingTarget = target || null; sync(); }
+// Whether the chat a recording was started in still stands beside the one in focus, with a microphone button of its own.
+export const standsBeside = source => source?.kind === 'main' && source.actions !== mainTarget.actions() && source.actions?.getClientRects().length > 0;
+export function setDictationTarget(target, source = null) { recordingTarget = target || null; recordingSource = source; sync(); }
 export function setDictationState(value) {
   dictation = value;
   if (value !== 'recording') levels = [];
@@ -59,7 +63,7 @@ export function setDictationPreview(text) {
   sync();
 }
 export function setCleanupSkip(fn) {
-  skipCleanupFn = typeof fn === 'function' ? fn : null;
+  skipCleanupFn = fn;
   sync();
 }
 export function resolveDictationTarget() {
@@ -83,13 +87,14 @@ export function registerDictationTarget({ actions, root, input, insert, submit =
     available: () => Boolean(actions.isConnected && input.isConnected && !input.disabled && !actions.closest('[hidden], [inert]') && actions.getClientRects().length > 0),
     origin: () => ({ kind: 'session', target }),
     same: source => source.kind === 'session' && source.target === target,
+    live: () => sessionTargets.has(target),
     insert: text => insert(text),
     submit: () => Boolean(submit?.()),
   };
   sessionTargets.add(target);
   sync();
   queueMicrotask(sync);
-  if (typeof requestAnimationFrame === 'function') requestAnimationFrame(sync);
+  requestAnimationFrame(sync);
   return () => {
     sessionTargets.delete(target);
     for (const node of actions.querySelectorAll('.media-dictate, .media-level, .media-preview-live, .media-cleaning')) node.remove();
@@ -125,19 +130,6 @@ function registerDictation() {
   poly.commands.register('media.dictation.finish', { run: () => execute('finish', 'long-press') });
 }
 
-// Icon-only dictation button left of Send (microphone icon, switching to a filled square while recording), with its
-// action name and shortcut in the tooltip. Drawn on the page's 24-unit stroke grid.
-const MIC = 'M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM19 11a7 7 0 0 1-14 0M12 18v3';
-function micIcon() {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('class', 'icon icon-mic');
-  svg.setAttribute('aria-hidden', 'true');
-  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  path.setAttribute('d', MIC);
-  svg.append(path);
-  return svg;
-}
 function selectMic(id, name) {
   poly.store.set('media-microphone', id);
   activeMicName = id ? name : '';
@@ -171,42 +163,15 @@ async function toggleAiCleanup(enabled) {
 
 const isRemoteClient = () => poly.state.remoteSession?.remote === true;
 
-async function openMicMenu(event) {
-  event.preventDefault();
-  event.stopPropagation();
-  if (dictation !== 'idle') return;
-  const at = { x: event.clientX, y: event.clientY };
-  const gen = ++menuGen;
-  const remote = isRemoteClient();
-  const statusPromise = remote ? Promise.resolve(null) : poly.get('/api/speech/status').catch(() => null);
-  if (!native()) {
-    const speechStatus = await statusPromise;
-    if (gen !== menuGen || dictation !== 'idle') return;
-    const menuItems = [
-      { label: 'Choose microphone…', run: () => chooseMicrophone().catch(error => toast(error.message, { error: true })) },
-    ];
-    if (!remote) {
-      menuItems.push('-');
-      if (speechStatus?.settings) {
-        const on = Boolean(speechStatus.settings.cleanup?.enabled);
-        menuItems.push({ label: 'AI cleanup', checked: on, run: () => toggleAiCleanup(!on) });
-      }
-      menuItems.push({ label: 'Voice settings…', run: () => poly.settings.open('voice') });
-    }
-    poly.ui.menu(at, menuItems);
-    return;
-  }
-  let items, speechStatus;
-  try { [items, speechStatus] = await Promise.all([mediaList('microphones'), statusPromise]); }
-  catch (error) { if (gen === menuGen) toast(error.message, { error: true }); return; }
-  if (gen !== menuGen || dictation !== 'idle') return;
+// The app's microphones as the button's menu lists them, a chosen one that is unplugged named too.
+function microphoneRows(items) {
   const saved = String(poly.store.get('media-microphone', ''));
   const found = saved ? items.find(item => String(item.id) === saved) : null;
   if (found) {
     const next = found.name || String(found.id);
     if (next !== activeMicName) { activeMicName = next; sync(); }
   }
-  const menuItems = [
+  const rows = [
     { heading: 'Microphone' },
     { label: 'System default', checked: !saved, run: () => selectMic('', '') },
     ...items.map(item => {
@@ -216,8 +181,23 @@ async function openMicMenu(event) {
     }),
   ];
   if (saved && !found) {
-    menuItems.push({ label: activeMicName ? `${activeMicName} (disconnected)` : 'Disconnected microphone', checked: true, disabled: true });
+    rows.push({ label: activeMicName ? `${activeMicName} (disconnected)` : 'Disconnected microphone', checked: true, disabled: true });
   }
+  return rows;
+}
+async function openMicMenu(event) {
+  event.preventDefault();
+  event.stopPropagation();
+  if (dictation !== 'idle') return;
+  const at = { x: event.clientX, y: event.clientY };
+  const gen = ++menuGen;
+  const remote = isRemoteClient();
+  let items, speechStatus;
+  try { [items, speechStatus] = await Promise.all([mediaList('microphones'), remote ? null : poly.get('/api/speech/status').catch(() => null)]); }
+  catch (error) { if (gen === menuGen) toast(error.message, { error: true }); return; }
+  if (gen !== menuGen || dictation !== 'idle') return;
+  const menuItems = items ? microphoneRows(items)
+    : [{ label: 'Choose microphone…', run: () => chooseMicrophone().catch(error => toast(error.message, { error: true })) }];
   if (!remote) {
     menuItems.push('-');
     if (speechStatus?.settings) {
@@ -229,8 +209,7 @@ async function openMicMenu(event) {
   poly.ui.menu(at, menuItems);
 }
 
-function syncTarget(target, key) {
-  const actions = target.actions();
+function syncTarget(target, key, actions = target.actions()) {
   if (!actions) return;
   if (capabilities.dictation && !actions.querySelector('.media-dictate')) {
     actions.insertBefore(el('button', {
@@ -240,27 +219,30 @@ function syncTarget(target, key) {
       oncontextmenu: openMicMenu,
     }), actions.querySelector('.round-btn'));
   }
-  const isOwner = recordingTarget === target;
-  const state = isOwner ? dictation : 'idle';
+  const beside = standsBeside(recordingSource);
+  const isOwner = recordingTarget === target && (!beside || actions === recordingSource.actions);
+  // With another chat on screen the button is that chat's own, but while it records: then it says whose, and stops it.
+  const elsewhere = isOwner && !beside && recordingSource && !target.same(recordingSource) ? shell.chatSummary(recordingSource.chat)?.title || 'New chat' : '';
+  const state = isOwner && (!elsewhere || dictation === 'recording') ? dictation : 'idle';
   const recording = state === 'recording';
+  const preview = elsewhere ? `${elsewhere}${livePreview ? `: ${livePreview}` : ''}` : livePreview;
   const cleaning = state === 'cleaning';
   for (const control of actions.querySelectorAll('.media-dictate')) {
-    const words = recording ? 'Stop dictation'
+    const words = recording ? `Stop dictation${elsewhere ? ` in ${elsewhere}` : ''}`
       : state === 'transcribing' ? 'Transcribing…'
         : cleaning ? 'Cleaning up…'
           : state === 'starting' ? 'Starting dictation…'
             : 'Dictate';
     if (control.dataset.state !== state || !control.firstChild) {
       control.dataset.state = state;
-      control.replaceChildren(recording ? poly.ui.icon('stop') : micIcon());
+      control.replaceChildren(recording ? poly.ui.icon('stop') : poly.ui.icon('mic'));
     }
     const micSuffix = state === 'idle' && activeMicName ? ` · ${activeMicName}` : '';
-    const hint = state === 'idle' ? ' (Right-click for mic & voice options)' : '';
-    control.title = `${words}${key && state === 'idle' ? ` ${key}` : ''}${micSuffix}${hint}`;
+    control.title = `${words}${key && state === 'idle' ? ` ${key}` : ''}${micSuffix}`;
     control.setAttribute('aria-label', words);
     control.setAttribute('aria-pressed', String(recording));
     control.setAttribute('aria-busy', String(state === 'starting' || state === 'transcribing' || cleaning));
-    // While it records it stays a button: a click finishes it.
+    // While it records a click finishes it, and while its words are recognized one starts the next.
     control.disabled = !recording && (busy || !target.available());
 
     let meter = actions.querySelector('.media-level');
@@ -272,14 +254,14 @@ function syncTarget(target, key) {
     });
 
     let previewNode = actions.querySelector('.media-preview-live');
-    if (recording && livePreview) {
+    if (recording && preview) {
       if (!previewNode) {
         previewNode = el('span', { class: 'media-preview-live', 'aria-live': 'polite' });
         (meter || control).before(previewNode);
       }
-      if (previewNode.textContent !== livePreview) {
-        previewNode.textContent = livePreview;
-        previewNode.title = livePreview;
+      if (previewNode.textContent !== preview) {
+        previewNode.textContent = preview;
+        previewNode.title = preview;
       }
     } else if (previewNode) {
       previewNode.remove();
@@ -307,6 +289,7 @@ function syncTarget(target, key) {
 function sync() {
   const key = poly.commands.keyLabel?.('media.dictation') || '';
   syncTarget(mainTarget, key);
+  if (standsBeside(recordingSource)) syncTarget(mainTarget, key, recordingSource.actions);
   for (const target of sessionTargets) syncTarget(target, key);
 }
 
@@ -318,7 +301,6 @@ export function mount() {
   if (native()) {
     ready = native().postMessage({ action: 'capabilities' }).then(value => {
       capabilities = {
-        audio: Boolean(value?.audio),
         dictation: Boolean(value?.dictation),
         appleSpeech: Boolean(value?.appleSpeech),
       };
@@ -328,13 +310,17 @@ export function mount() {
       shell.emit('media-ready');
     }).catch(error => { toast(error.message, { error: true }); throw error; });
   } else {
-    const canMic = Boolean(navigator.mediaDevices?.getUserMedia);
-    const canAudioCtx = Boolean(window.AudioContext || window.webkitAudioContext);
-    capabilities = { audio: canMic, dictation: canMic && canAudioCtx, appleSpeech: false };
+    capabilities = { dictation: Boolean(navigator.mediaDevices?.getUserMedia), appleSpeech: false };
     registerDictation();
     sync();
   }
   ready.catch(() => {});
+  // The shortcut held down is one press: its repeats would each run the command again and end the recording just begun.
+  document.addEventListener('keydown', event => {
+    if (!event.repeat) return;
+    const command = poly.commands.list().find(item => item.id === 'media.dictation');
+    if (shell.parseKey(command?.key).some(key => !key.hold && shell.matchesKey(key, event))) event.preventDefault();
+  }, true);
   // The page's own shortcut release: needed for both 'hold' and 'auto' (tap vs hold) modes so release follows press
   // however soon the dictation module has loaded. Long-press (`hold:`) shortcuts release through `keys.js`.
   document.addEventListener('keyup', event => {

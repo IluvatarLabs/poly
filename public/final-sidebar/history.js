@@ -11,7 +11,7 @@
 // Loaded lazily by `history.js` on first open. Each machine's CLI sessions come a page at a time from its own index
 // (`/api/history/list`, `src/session-index.ts`), filtered, scoped and sorted there as here; asked again every 5 s while
 // History is open, an answer that would be the same is a few bytes (Orca's `session-list-fingerprint.ts`).
-import { poly, shell } from '../core.js';
+import { keepSame, poly, shell } from '../core.js';
 import {
   age, agentMark, agentName, baseName, chatMenu, connectionOf, copyText, deleteMany, deleteWords, historySummaries, machineName, plural, summaryOf, tagChips, tagDot, tagNames,
 } from '../projects.js';
@@ -523,20 +523,25 @@ export function mount(host, ctx) {
     archivedOf(item) ? 'Archived' : '',
   ].filter(Boolean).join(' · ');
   const idWords = item => (item.kind === 'session' ? shortId(item.session.id) : item.held.length ? `${shortId(item.held[0].session.id)}${item.held.length > 1 ? ` +${item.held.length - 1}` : ''}` : '');
+  // The item of a row by its key as last drawn, for its clicks: a row kept because it reads the same (`keepSame`) was
+  // drawn from the item as it was then.
+  const drawnItems = new Map();
+  const latest = item => drawnItems.get(item.key) || item;
   // Uniform row bindings: click/Space toggles details, double-click/Enter runs the primary action, right-click/⋯ opens menu.
   function bindRow(row, item, top) {
-    row.addEventListener('click', event => { if (!event.target.closest('button, a')) toggle(item); });
-    row.addEventListener('dblclick', event => { if (!event.target.closest('button, a')) mainAction(item); });
-    row.addEventListener('contextmenu', event => { event.preventDefault(); itemMenu(event, item); });
+    drawnItems.set(item.key, item);
+    row.addEventListener('click', event => { if (!event.target.closest('button, a')) toggle(latest(item)); });
+    row.addEventListener('dblclick', event => { if (!event.target.closest('button, a')) mainAction(latest(item)); });
+    row.addEventListener('contextmenu', event => { event.preventDefault(); itemMenu(event, latest(item)); });
     row.addEventListener('keydown', event => {
       if (event.target !== row || event.metaKey || event.ctrlKey || event.altKey) return;
-      if (event.key === 'Enter' && !event.repeat) { event.preventDefault(); mainAction(item); }
-      else if (event.key === ' ') { event.preventDefault(); toggle(item); }
+      if (event.key === 'Enter' && !event.repeat) { event.preventDefault(); mainAction(latest(item)); }
+      else if (event.key === ' ') { event.preventDefault(); toggle(latest(item)); }
     });
     if (top) row.dataset.top = '';
   }
   function moreButton(item) {
-    return el('button', { type: 'button', class: 'icon-btn', title: 'More', 'aria-label': `${titleOf(item)} options`, onclick: event => { event.stopPropagation(); itemMenu(event.currentTarget, item); } }, icon('more'));
+    return el('button', { type: 'button', class: 'icon-btn', title: 'More', 'aria-label': `${titleOf(item)} options`, 'aria-haspopup': 'menu', 'aria-expanded': 'false', onclick: event => { event.stopPropagation(); itemMenu(event.currentTarget, latest(item)); } }, icon('more'));
   }
   function rowOf(item, wide) {
     const open = opened.has(item.key);
@@ -618,8 +623,8 @@ export function mount(host, ctx) {
       const side = isSideChat(chat);
       return el('div', { class: 'hist-open' },
         el('div', { class: 'row hist-actions' },
-          el('button', { type: 'button', class: 'btn btn-primary', onclick: () => openChat(chat) }, side ? 'Open side chat' : 'Open'),
-          side && chat.sideParent ? el('button', { type: 'button', class: 'btn', onclick: () => openChat(chat.sideParent) }, 'Open parent chat') : null),
+          el('button', { type: 'button', class: 'btn btn-primary', onclick: () => openChat(latest(item).chat) }, side ? 'Open side chat' : 'Open'),
+          side && chat.sideParent ? el('button', { type: 'button', class: 'btn', onclick: () => openChat(latest(item).chat.sideParent) }, 'Open parent chat') : null),
         factsOf(item),
         item.held.length ? subsOf(plural(item.held.length, 'CLI session', 'CLI sessions'), item.held) : null);
     }
@@ -633,8 +638,8 @@ export function mount(host, ctx) {
     // the session. Resume in New Tab beside it (Orca's "Resume in New Chat"): the session itself in an agent-session tab.
     return el('div', { class: 'hist-open' },
       el('div', { class: 'row hist-actions' },
-        el('button', { type: 'button', class: 'btn btn-primary', disabled: Boolean(gone), title: gone || 'Bring this session into a Poly chat', onclick: () => importSession(item) }, 'Import'),
-        el('button', { type: 'button', class: 'btn', disabled: Boolean(gone), title: gone, onclick: () => openTab(item) }, 'Resume in New Tab')),
+        el('button', { type: 'button', class: 'btn btn-primary', disabled: Boolean(gone), title: gone || 'Bring this session into a Poly chat', onclick: () => importSession(latest(item)) }, 'Import'),
+        el('button', { type: 'button', class: 'btn', disabled: Boolean(gone), title: gone, onclick: () => openTab(latest(item)) }, 'Resume in New Tab')),
       factsOf(item),
       el('pre', { class: 'preview' }, ...words),
       item.children?.length ? subsOf(plural(item.children.length, 'sub-agent', 'sub-agents'), item.children) : null);
@@ -711,18 +716,31 @@ export function mount(host, ctx) {
   }
   const sortWords = () => SORTS.find(([key]) => key === sort)?.[1] || 'Last updated';
   function drawSorter(button) { button.replaceChildren(el('span', null, sortWords()), icon('chevron-down')); }
-  // Draws the list again where it was: the row in focus keeps the focus, and a row asked for is scrolled to.
+  // Draws the list again where it was: the rows that read the same stay in the page (`keepSame`), and with them a press
+  // under way; the row in focus keeps the focus, and a row asked for is scrolled to. The row Tab stops at is chosen among
+  // the new rows before they go in, so that a row drawn again reads as the one on screen.
   function fill(box, nodes, rowSelector) {
     const focused = box.contains(document.activeElement) ? document.activeElement.closest('[data-key]')?.dataset.key : null;
-    box.replaceChildren(...nodes);
-    const rows = [...box.querySelectorAll(rowSelector)];
-    const pick = rows.find(row => row.dataset.key === focused) || rows.find(row => row.classList.contains('selected')) || rows[0];
+    const fresh = nodes.flatMap(node => [...(node.matches(rowSelector) ? [node] : []), ...node.querySelectorAll(rowSelector)]);
+    const pick = fresh.find(row => row.dataset.key === focused) || fresh.find(row => row.classList.contains('selected')) || fresh[0];
     if (pick) pick.tabIndex = 0;
-    if (focused && pick?.dataset.key === focused) pick.focus({ preventScroll: true });
+    // A row's age, and a working chat's time, are worded as it is drawn: the row on screen takes the new words in place,
+    // its text node kept (WebKit keeps a press on a text node whose words change, not on one put in its place), so that
+    // a row whose age alone moved on still reads the same.
+    const onScreen = new Map([...box.querySelectorAll(rowSelector)].map(row => [row.dataset.key, row]));
+    for (const row of fresh) {
+      const was = onScreen.get(row.dataset.key)?.querySelector('.age, .state-time'), now = row.querySelector('.age, .state-time');
+      if (was?.firstChild?.nodeType === Node.TEXT_NODE && now?.className === was.className && now.textContent !== was.textContent) was.firstChild.data = now.textContent;
+    }
+    keepSame(box, nodes);
+    const rows = [...box.querySelectorAll(rowSelector)];
+    const shown = pick && rows.find(row => row.dataset.key === pick.dataset.key && row.tabIndex === 0);
+    if (focused && shown && pick.dataset.key === focused && document.activeElement !== shown) shown.focus({ preventScroll: true });
     return rows;
   }
   function draw() {
     if (!shown) return;
+    drawnItems.clear();
     optionsButton.classList.toggle('filled', differs());
     scopeHost.replaceChildren(scopeSwitch());
     showHost.replaceChildren(showSwitch());

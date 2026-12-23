@@ -3,8 +3,7 @@
 // only when the process is to end. Its sub-agents are threads of the same app-server, whose notices and requests come
 // under their own thread ids, between turns too. Status probes launch isolated; a turn always launches with the user's
 // own setup.
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { EventEmitter } from 'node:events';
+import { spawn } from 'node:child_process';
 import os from 'node:os';
 import { resolveBinary, withBinaryPath } from './binaries.ts';
 import type { HookInventory, HookMetadata, HookTrust, OwnSettings, PlanUsage, SubagentRecord } from './contract.ts';
@@ -13,6 +12,7 @@ import {
   isToolApprovalQuestion, permissionsOffers, permissionsRequest, toolApprovalOffers, toolApprovalRequest, toolCallOutcome, toolQuestionOffers,
   toolQuestionRequest, type CommandParams, type ElicitationParams, type Offer, type PermissionsParams,
 } from './questions.ts';
+import { JsonRpcStdioClient, type RpcError, type RpcMessage as Message } from './json-rpc-stdio.ts';
 import { codexApproveForMe, codexPermissions } from './permission-modes.ts';
 import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
 import { POLY_VERSION } from './version.ts';
@@ -52,7 +52,7 @@ async function startNativeGoal(client: CodexClient, goal: ReturnType<typeof goal
   await goal({ action: 'set', ...next.nativeGoal, status: 'active' });
 }
 function goalControl(client: CodexClient, thread: () => string | undefined, callbacks: WorkerCallbacks) {
-  const publish = (goal: ComposeGoal | null) => { callbacks.goal?.(goal); callbacks.scheduled(goal?.status === 'active' ? 1 : 0); };
+  const publish = (goal: ComposeGoal | null) => callbacks.scheduled(goal?.status === 'active' ? 1 : 0);
   client.on('message', ({ method, params }: RpcMessage) => {
     if (params?.threadId !== thread()) return;
     if (method === 'thread/goal/updated') publish(params?.goal as ComposeGoal);
@@ -257,31 +257,17 @@ interface ThreadInfo {
 /** A background terminal as `thread/backgroundTerminals/list` names it (`v2/thread.rs:1273-1281`). */
 interface BackgroundTerminal { itemId: string; command: string; cwd?: string | null }
 
-interface RpcMessage {
-  id?: number | string;
-  method?: string;
-  params?: CodexParams;
-  result?: unknown;
-  error?: { message?: string; data?: unknown };
-}
+interface RpcMessage extends Message { params?: CodexParams }
 
-interface Pending { resolve(value: unknown): void; reject(error: Error): void; timer: NodeJS.Timeout | undefined }
-
-/** Maximum pre-newline stdout frame size (64 MiB) before failing cleanly to avoid OOMing the worker. */
-const MAX_FRAME_BYTES = 64 * 1024 * 1024;
-/** Grace period after child `exit` to drain pipes before forcing teardown when a descendant holds FDs open. */
-const EXIT_DRAIN_MS = 1_500;
-
-/** One app-server process over stdio: newline-delimited JSON-RPC. */
-export class CodexClient extends EventEmitter {
-  child: ChildProcessWithoutNullStreams;
-  pending = new Map<number, Pending>();
-  counter = 0;
-  closed = false;
+/** One app-server process over stdio: newline-delimited JSON-RPC (`JsonRpcStdioClient`). */
+export class CodexClient extends JsonRpcStdioClient {
   /** Working directory this app-server was launched in, for macOS TCC timeout diagnosis. */
   private readonly cwd: string;
-  /** How long a request waits for its answer unless it names its own; null for none. */
-  private readonly timeout: number | null;
+  protected readonly says = {
+    who: 'Codex app-server',
+    closed: 'Codex app-server is closed.',
+    timedOut: (method: string) => `Codex protocol timed out: ${method}`,
+  };
 
   /**
    * `settings`: Codex's own `-c key=value` overrides for this process alone (a maker's model list, `runCodex`).
@@ -294,131 +280,28 @@ export class CodexClient extends EventEmitter {
     this.cwd = cwd;
     this.timeout = timeout;
     const args = [...(isolated ? ISOLATED_ARGS : []), ...settings.flatMap(setting => ['-c', setting]), 'app-server'];
-    this.child = spawn(bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env: withBinaryPath(bin, { ...process.env }) });
-    let diagnostic = '';
-    this.child.stderr.on('data', chunk => { diagnostic = (diagnostic + chunk).slice(-16_000); });
-    let exitDrain: NodeJS.Timeout | null = null;
-    const clearExitDrain = () => {
-      if (exitDrain) { clearTimeout(exitDrain); exitDrain = null; }
-    };
-    const end = (error: Error) => {
-      clearExitDrain();
-      if (this.closed) return;
-      this.closed = true;
-      for (const entry of this.pending.values()) {
-        clearTimeout(entry.timer);
-        entry.reject(error);
-      }
-      this.pending.clear();
-      this.emit('closed', error);
-    };
-    const receive = (line: string) => {
-      if (this.closed) return;
-      let message: RpcMessage;
-      try {
-        message = JSON.parse(line);
-      } catch (error) {
-        this.close();
-        end(new Error(`Invalid Codex JSON-RPC protocol: ${(error as Error).message}`));
-        return;
-      }
-      if (message.id !== undefined && !message.method) {
-        const waiting = this.pending.get(Number(message.id));
-        if (!waiting) return;
-        clearTimeout(waiting.timer);
-        this.pending.delete(Number(message.id));
-        if (message.error) waiting.reject(Object.assign(new Error(message.error.message || 'Codex protocol error'), { data: message.error.data }));
-        else waiting.resolve(message.result);
-      } else {
-        this.emit('message', message);
-      }
-    };
-    // Only LF ends a frame: U+2028 and U+2029 are valid inside JSON strings, such as a pasted prompt.
-    let buffered = '';
-    let bufferedBytes = 0;
-    const failOversized = () => {
-      buffered = '';
-      bufferedBytes = 0;
-      const error = new Error(`Codex app-server sent an oversized stdout frame exceeding ${MAX_FRAME_BYTES / (1024 * 1024)} MiB without a newline.`);
-      this.close();
-      end(error);
-      this.child.stdout.destroy();
-      this.child.stderr.destroy();
-    };
-    this.child.stdout.setEncoding('utf8');
-    this.child.stdout.on('data', (chunk: string) => {
-      if (this.closed) return;
-      const nlInChunk = chunk.indexOf('\n');
-      if (nlInChunk === -1) {
-        bufferedBytes += Buffer.byteLength(chunk, 'utf8');
-        if (bufferedBytes > MAX_FRAME_BYTES) {
-          failOversized();
-          return;
-        }
-        buffered += chunk;
-        return;
-      }
-      if (bufferedBytes + Buffer.byteLength(chunk.slice(0, nlInChunk), 'utf8') > MAX_FRAME_BYTES) {
-        failOversized();
-        return;
-      }
-      buffered += chunk;
-      let newline: number;
-      while (!this.closed && (newline = buffered.indexOf('\n')) !== -1) {
-        const line = buffered.slice(0, newline);
-        buffered = buffered.slice(newline + 1);
-        if (line.length * 3 > MAX_FRAME_BYTES && Buffer.byteLength(line, 'utf8') > MAX_FRAME_BYTES) {
-          failOversized();
-          return;
-        }
-        receive(line);
-      }
-      bufferedBytes = buffered ? Buffer.byteLength(buffered, 'utf8') : 0;
-      if (!this.closed && bufferedBytes > MAX_FRAME_BYTES) failOversized();
-    });
-    // A complete final record without LF is kept; a truncated one fails as invalid.
-    this.child.stdout.on('end', () => {
-      const rest = buffered;
-      buffered = '';
-      bufferedBytes = 0;
-      if (rest && !this.closed) receive(rest);
-    });
-    const exitError = (code: number | null, signal: NodeJS.Signals | null) =>
-      new Error(diagnostic || `Codex app-server closed (${code ?? signal}).`);
-    this.child.on('error', end);
-    this.child.on('exit', (code, signal) => {
-      if (this.closed || exitDrain) return;
-      exitDrain = setTimeout(() => {
-        exitDrain = null;
-        if (this.closed) return;
-        end(exitError(code, signal));
-        this.child.stdout.destroy();
-        this.child.stderr.destroy();
-      }, EXIT_DRAIN_MS);
-      exitDrain.unref?.();
-    });
-    this.child.on('close', (code, signal) => {
-      clearExitDrain();
-      end(exitError(code, signal));
-    });
-    this.child.stdin.on('error', () => {});
+    this.attach(spawn(bin, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env: withBinaryPath(bin, { ...process.env }) }));
   }
 
-  send(message: Record<string, unknown>): void {
-    if (!this.closed) this.child.stdin.write(`${JSON.stringify(message)}\n`);
+  /** A message with an `id` and no `method` answers a request; any other is the app-server's own (`message`). */
+  protected isReply(message: RpcMessage): boolean {
+    return message.id !== undefined && !message.method;
   }
 
-  request<T = unknown>(method: string, params: unknown = {}, timeout: number | null = this.timeout): Promise<T> {
-    if (this.closed) return Promise.reject(new Error('Codex app-server is closed.'));
-    const id = ++this.counter;
-    return new Promise<T>((resolve, reject) => {
-      const timer = timeout === null ? undefined : setTimeout(() => {
-        this.pending.delete(id);
-        reject(Object.assign(new Error(`Codex protocol timed out: ${method}`), { timedOut: true }));
-      }, timeout);
-      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
-      this.send({ id, method, params });
-    });
+  protected heardMessage(message: RpcMessage): void {
+    this.emit('message', message);
+  }
+
+  protected refused(error: RpcError): Error {
+    return Object.assign(new Error(error.message || 'Codex protocol error'), { data: error.data });
+  }
+
+  protected notMessage(_line: string, error: Error): Error {
+    return new Error(`Invalid Codex JSON-RPC protocol: ${error.message}`);
+  }
+
+  protected exitError(code: number | null, signal: NodeJS.Signals | null): Error {
+    return new Error(this.heard || `Codex app-server closed (${code ?? signal}).`);
   }
 
   async initialize(): Promise<void> {
@@ -429,6 +312,18 @@ export class CodexClient extends EventEmitter {
       throw isTimeoutError(error) ? await withTccTimeoutHint(error, this.cwd) : error;
     }
     this.send({ method: 'initialized', params: {} });
+  }
+
+  /** Every row of a listing that Codex gives in pages. */
+  async list<T>(method: string, params: Record<string, unknown> = {}): Promise<T[]> {
+    const rows: T[] = [];
+    let cursor: string | null | undefined;
+    do {
+      const page: { data?: T[]; nextCursor?: string | null } = await this.request(method, { limit: 100, ...params, ...(cursor ? { cursor } : {}) });
+      rows.push(...page.data ?? []);
+      cursor = page.nextCursor === cursor ? null : page.nextCursor;
+    } while (cursor);
+    return rows;
   }
 
   close(): void {
@@ -931,17 +826,9 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
     permissions(turn, turn.approvalPolicy !== 'auto' || await (approves ??= codexApproveForMe(client).then(on => on !== false)));
   // What a new thread on a model runs at where config.toml names no effort: its default, as Codex lists it.
   const defaultEffort = async (name: string): Promise<string> => {
-    const seenCursors = new Set<string>();
-    let cursor: string | null | undefined;
-    for (let pageIndex = 0; pageIndex < 50; pageIndex += 1) {
-      const page = await client.request<{ data: { id: string; model: string; defaultReasoningEffort: string }[]; nextCursor?: string | null }>('model/list', { limit: 100, includeHidden: true, ...(cursor ? { cursor } : {}) });
-      const listed = page.data.find(entry => entry.id === name || entry.model === name);
-      if (listed) return listed.defaultReasoningEffort;
-      const next = typeof page.nextCursor === 'string' && page.nextCursor ? page.nextCursor : null;
-      if (!next || seenCursors.has(next)) break;
-      seenCursors.add(next);
-      cursor = next;
-    }
+    const listed = (await client.list<{ id: string; model: string; defaultReasoningEffort: string }>('model/list', { includeHidden: true }))
+      .find(entry => entry.id === name || entry.model === name);
+    if (listed) return listed.defaultReasoningEffort;
     throw new Error(`Codex does not list the model "${name}", so the effort a new thread on it runs at is not known. Choose an effort.`);
   };
 
@@ -1654,16 +1541,8 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       // The thread's MCP servers now, asked as Codex's own `/mcp` asks (`tui/src/app/background_requests.rs:785-818`;
       // `chatwidget/slash_dispatch.rs:602`): the thread's own connections, tools and sign-in only, a hundred a page.
       mcpStatus: async () => {
-        const list: { name: string; status: string }[] = [];
-        let cursor: string | null | undefined;
-        do {
-          const page = await client.request<{ data?: { name?: unknown; runtimeStatus?: unknown; authStatus?: unknown }[]; nextCursor?: string | null }>('mcpServerStatus/list', {
-            limit: 100, detail: 'toolsAndAuthOnly', threadId: thread, ...(cursor ? { cursor } : {}),
-          });
-          for (const server of page.data ?? []) if (typeof server.name === 'string') list.push({ name: server.name, status: mcpWord(server.runtimeStatus, server.authStatus) });
-          cursor = page.nextCursor;
-        } while (cursor);
-        return list;
+        const servers = await client.list<{ name?: unknown; runtimeStatus?: unknown; authStatus?: unknown }>('mcpServerStatus/list', { detail: 'toolsAndAuthOnly', threadId: thread });
+        return servers.flatMap(server => (typeof server.name === 'string' ? [{ name: server.name, status: mcpWord(server.runtimeStatus, server.authStatus) }] : []));
       },
       // Codex reconnects no single server: its `/mcp` lists them, and its servers start with the thread.
       reconnectMcp: async () => {

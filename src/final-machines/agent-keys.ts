@@ -124,8 +124,9 @@ function run(bin: string, args: string[], env: NodeJS.ProcessEnv, input: string 
       if (value instanceof Error) reject(value); else resolve(value);
     };
     const timer = setTimeout(() => { void killProcessTree(child.pid); done({ code: null, out }); }, timeout);
-    child.stdout.on('data', (chunk: Buffer) => { out = (out + chunk.toString('utf8')).slice(-16_000); });
-    child.stderr.on('data', (chunk: Buffer) => { out = (out + chunk.toString('utf8')).slice(-16_000); });
+    const take = (text: string) => { out = (out + text).slice(-16_000); };
+    child.stdout.setEncoding('utf8').on('data', take);
+    child.stderr.setEncoding('utf8').on('data', take);
     child.on('error', error => done(error));
     child.on('close', code => done({ code, out }));
     child.stdin.on('error', () => {});
@@ -197,34 +198,11 @@ function integrations(answer: unknown): Integration[] {
 const askApi = <T>(agent: AgentProgram, env: NodeJS.ProcessEnv, read: Parameters<typeof withServer<T>>[4]): Promise<T> =>
   withServer(SERVERS.opencode2, agent.command, env, os.homedir(), async get => { await loaded(get); return read(get); });
 
-function offersFromIntegrations(agentId: KeyAgent, all: Integration[]): OfferedProvider[] {
-  return all.filter(item => item.methods.some(method => method !== 'env')).map(item => ({
-    id: item.id, name: providerName(agentId, item.id, item.name),
-    ...(item.methods.some(method => method === 'oauth' || method === 'external' || method === 'command') ? { login: true as const } : {}),
-    ...(item.methods.includes('key') ? {} : { key: false as const }),
-  }));
-}
-
-function credentialsFromIntegrations(agentId: KeyAgent, all: Integration[]): { id?: string; name: string; kind: string }[] {
-  return all.filter(item => item.connections.length)
-    .map(item => ({ id: item.id, name: providerName(agentId, item.id, item.name), kind: item.connections.map(connection => connection.method).join(', ') }));
-}
-
 /**
- * The providers the agent's own login offers (OpenCode 2.x: every provider integration it lists, `login` where it connects
- * by an account or a command, `key` false where it takes no key), else the fixed list for the agent (`OFFERED`).
- */
-export async function agentOffers(agent: AgentProgram): Promise<OfferedProvider[]> {
-  const env = envOf(agent);
-  if (!await behindApi(agent, env)) return offeredProviders(agent.id).map(item => ({ ...item, name: providerName(agent.id, item.id, item.name) }));
-  const all = await askApi(agent, env, get => get('/api/integration')).then(integrations);
-  return offersFromIntegrations(agent.id, all);
-}
-
-/**
- * Reads both connected credentials and offered providers in a single OpenCode 2.x server round-trip
- * (`GET /api/integration`), avoiding booting `opencode serve` twice per `GET /api/agent-keys/opencode`.
- * For OpenCode 1.x and Kilo, runs `auth list` once and returns the static offered list.
+ * The providers OpenCode or Kilo holds a credential for, and those its login offers. OpenCode 2.x: both from one start of
+ * its server (`GET /api/integration`: `login` where one connects by an account or a command, `key` false where it takes no
+ * key). OpenCode 1.x and Kilo: their `auth list` (`ProvidersListCommand`: "<name> <kind>" lines between "Credentials
+ * <path>" and "<n> credentials"; never a key), and the fixed list. Pi's come from its model list instead.
  */
 export async function readAgentCredentialsAndOffers(agent: AgentProgram): Promise<{
   connected: { id?: string; name: string; kind: string }[];
@@ -234,13 +212,23 @@ export async function readAgentCredentialsAndOffers(agent: AgentProgram): Promis
   if (await behindApi(agent, env)) {
     const all = await askApi(agent, env, get => get('/api/integration')).then(integrations);
     return {
-      connected: credentialsFromIntegrations(agent.id, all),
-      offered: offersFromIntegrations(agent.id, all),
+      connected: all.filter(item => item.connections.length)
+        .map(item => ({ id: item.id, name: providerName(agent.id, item.id, item.name), kind: item.connections.map(connection => connection.method).join(', ') })),
+      offered: all.filter(item => item.methods.some(method => method !== 'env')).map(item => ({
+        id: item.id, name: providerName(agent.id, item.id, item.name),
+        ...(item.methods.some(method => method === 'oauth' || method === 'external' || method === 'command') ? { login: true as const } : {}),
+        ...(item.methods.includes('key') ? {} : { key: false as const }),
+      })),
     };
   }
-  const offered = offeredProviders(agent.id).map(item => ({ ...item, name: providerName(agent.id, item.id, item.name) }));
-  const connected = await listedCredentials(agent);
-  return { connected, offered };
+  const done = await run(agent.command, ['auth', 'list'], env, null, 30_000);
+  if (done.code !== 0) throw new PolyError('unavailable', lastWords(done.out, '') || 'Its credentials could not be listed.');
+  const lines = plainWords(done.out).split('\n');
+  const from = lines.findIndex(line => /Credentials\s/.test(line));
+  const to = lines.findIndex((line, at) => at > from && /\d+ credentials?\b/.test(line));
+  const connected = lines.slice(from + 1, to < 0 ? undefined : to).map(line => /●\s+(.+?)\s+(\S+)\s*$/u.exec(line))
+    .filter((match): match is RegExpExecArray => Boolean(match)).map(match => ({ name: match[1], kind: match[2] }));
+  return { connected, offered: offeredProviders(agent.id).map(item => ({ ...item, name: providerTitle(agent.id, item.id) })) };
 }
 
 /** The key given to the agent through its own login; throws in its own words where it refuses (an unknown provider). */
@@ -275,24 +263,6 @@ export async function logoutKey(agent: AgentProgram, provider: string): Promise<
   const bin = agent.id === 'pi-acp' ? piProgram(agent.command, env) : agent.command;
   const done = await run(bin, ['auth', 'logout', provider], env, null, 30_000);
   if (done.code !== 0) throw new PolyError('invalid', lastWords(done.out, '') || `Could not remove ${provider} (exit ${done.code ?? 'timed out'}).`);
-}
-
-/**
- * The providers OpenCode or Kilo holds a credential for, by their `auth list` (`ProvidersListCommand`: "<name> <kind>"
- * lines between "Credentials <path>" and "<n> credentials"; never a key). Pi's come from its model list instead.
- */
-export async function listedCredentials(agent: AgentProgram): Promise<{ id?: string; name: string; kind: string }[]> {
-  const env = envOf(agent);
-  if (await behindApi(agent, env)) {
-    return credentialsFromIntegrations(agent.id, await askApi(agent, env, get => get('/api/integration')).then(integrations));
-  }
-  const done = await run(agent.command, ['auth', 'list'], env, null, 30_000);
-  if (done.code !== 0) throw new PolyError('unavailable', lastWords(done.out, '') || 'Its credentials could not be listed.');
-  const lines = plainWords(done.out).split('\n');
-  const from = lines.findIndex(line => /Credentials\s/.test(line));
-  const to = lines.findIndex((line, at) => at > from && /\d+ credentials?\b/.test(line));
-  return lines.slice(from + 1, to < 0 ? undefined : to).map(line => /●\s+(.+?)\s+(\S+)\s*$/u.exec(line))
-    .filter((match): match is RegExpExecArray => Boolean(match)).map(match => ({ name: match[1], kind: match[2] }));
 }
 
 /**

@@ -21,7 +21,7 @@ See [Build from source](../README.md#build-from-source) for building with Xcode 
 Poly requires no Poly account and no Poly login. It runs whichever coding agent CLIs are already installed and signed in on your Mac:
 
 - **First-class agents:** [Claude Code](https://code.claude.com/docs), [Codex](https://github.com/openai/codex), and **Antigravity** (`agy acp`), with full model lists, effort selectors, and plan-usage readings.
-- **31 built-in ACP agents:** OpenCode, DeepSeek Harness, GitHub Copilot CLI, Freehand, Grok Build, Pi, Hermes Agent, Kiro CLI, Junie, Kilo, Devin, Autohand Code, siGit Code, Kimi Code, Qwen Code, MiniMax Code, Qoder CLI, Qoder CLI CN, CodeBuddy Code, MiMo Code, Mistral Vibe, goose, Factory Droid, Auggie, Cline, Muse Code, Command Code, Poolside, OMP, GitLab Duo, and Cortex Code.
+- **32 built-in ACP agents:** OpenCode, DeepSeek Harness, GitHub Copilot CLI, Freehand, Grok Build, Pi, Hermes Agent, Kiro CLI, Junie, Kilo, Devin, Autohand Code, siGit Code, Kimi Code, Qwen Code, MiniMax Code, Qoder CLI, Qoder CLI CN, CodeBuddy Code, MiMo Code, Mistral Vibe, goose, Factory Droid, Auggie, Cline, Muse Code, Command Code, Poolside, OMP, GitLab Duo, Cortex Code, and NOCA Agent.
 - **Any custom ACP agent:** add any [Agent Client Protocol](https://agentclientprotocol.com) command under **Settings › Agents › Add an agent…**.
 
 If no agent is installed when you open a project, the new-chat view lists popular agents (highlighting ones with free models such as OpenCode, Kilo, and Cline) with one-click **Install** buttons that run each agent's official installer in a visible terminal tab. You can also click **Choose a provider…** to run Claude Code with a third-party API key and no subscription.

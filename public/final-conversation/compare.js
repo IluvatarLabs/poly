@@ -1,18 +1,14 @@
-// Side-by-side agent output comparisons: Compare… dialog (with native permissions/Plan/Fast parity, shared read-only
-// lock, attachments, and running-source notice), split-pane layout placement via Poly's unified `placeTab`
-// (`shell.chatTabs.openToSide`), per-pane compare banner with live status/diff summary, group-synced broadcast
+// Side-by-side agent output comparisons: started from a message box in compare mode (`composer.js` `compareOn`, its
+// entry points here: ⌥⌘C, the header's Compare, the chat menus), split-pane layout placement via Poly's unified
+// `placeTab` (`shell.chatTabs.openToSide`), per-pane compare banner with live status/diff summary, group-synced broadcast
 // follow-ups in `.composer-footer`, and safe "Keep this one" resolution.
-import { baseName as coreBaseName, closeByOwner, el, icon, isGenericAcp as coreIsGenericAcp, plural, poly as page, quotePathForPrompt, settingsForHost, shell, tabRecords } from '../core.js';
-import { agentMark } from '../marks.js';
+import { closeByOwner, el, icon, isGenericAcp as coreIsGenericAcp, plural, poly as page, settingsForHost, shell, tabRecords } from '../core.js';
+import { agentMark, agentName } from '../marks.js';
 
 const enc = encodeURIComponent;
-const SVG_NS = 'http://www.w3.org/2000/svg';
-const COMPARE_ICON_PATH = 'M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5zM12 4v16M7 9h2.5M14.5 9H17M7 13h2.5M14.5 13H17';
-const IMAGE_FILE = /\.(?:png|jpe?g|gif|webp|bmp|avif|heic|tiff?)$/i;
 const DIFF_DEBOUNCE_MS = 400;
 
 let globalMounted = false;
-let openingDialog = false;
 const banners = new Set();
 const groupStatusCache = new Map();
 const groupFetches = new Map();
@@ -22,40 +18,12 @@ const resolvingGroups = new Set();
 const broadcastState = new Map();
 const groupDiffTimers = new Map();
 
-function compareIcon() {
-  const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('class', 'icon icon-compare');
-  svg.setAttribute('aria-hidden', 'true');
-  const path = document.createElementNS(SVG_NS, 'path');
-  path.setAttribute('d', COMPARE_ICON_PATH);
-  svg.append(path);
-  return svg;
-}
-
-const baseName = path => coreBaseName(String(path || '').replace(/\\/g, '/')) || 'file';
-
-function readAsDataUrl(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(reader.error || new Error('Could not read file'));
-    reader.readAsDataURL(file);
-  });
-}
-
 function agentsForProject(project) {
-  if (project && typeof page.agentsOf === 'function') {
-    const list = page.agentsOf(project.id);
-    if (Array.isArray(list) && list.length) return list;
-    if (project.connection) return [];
-  }
-  return Array.isArray(page.state.agents) ? page.state.agents : [];
+  return project ? page.agentsOf(project.id) : page.state.agents;
 }
 
 function agentNameOf(id, project = null) {
-  const list = agentsForProject(project);
-  return list.find(item => item.id === id)?.name || ({ claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity' }[id] ?? String(id || 'Agent'));
+  return agentName(id, agentsForProject(project).find(item => item.id === id)?.name);
 }
 
 function imagelessName(id, project = null) {
@@ -114,27 +82,10 @@ function effortOfTarget(target) {
   return '';
 }
 
-function labelForTarget(target, project = null, disambiguateEffort = false) {
+function labelForTarget(target, project = null) {
   const name = agentNameOf(target.agent, project);
   const model = cleanModel(target.model);
-  const base = model ? `${name} · ${model}` : name;
-  if (!disambiguateEffort) return base;
-  const effort = effortOfTarget(target);
-  return `${base} (${effort || 'default'})`;
-}
-
-function labelsForTargets(targets, project = null) {
-  const counts = new Map();
-  const hasEffort = new Set();
-  for (const target of targets) {
-    const key = `${target.agent}\0${cleanModel(target.model)}`;
-    counts.set(key, (counts.get(key) || 0) + 1);
-    if (effortOfTarget(target)) hasEffort.add(key);
-  }
-  return targets.map(target => {
-    const key = `${target.agent}\0${cleanModel(target.model)}`;
-    return labelForTarget(target, project, (counts.get(key) || 0) > 1 && hasEffort.has(key));
-  });
+  return model ? `${name} · ${model}` : name;
 }
 
 function liveBannerLabel(info, peerStatus) {
@@ -145,8 +96,8 @@ function liveBannerLabel(info, peerStatus) {
   const hasLiveSelection = Boolean(info.live?.selection || info.live?.turn || peerStatus);
   if (!saved) return liveBase;
   if (!hasLiveSelection) {
-    const agentName = agentNameOf(agentId, info.project);
-    return saved === agentName || saved.startsWith(`${agentName} · `) || saved.startsWith(`${agentName} (`) ? saved : liveBase;
+    const name = agentNameOf(agentId, info.project);
+    return saved === name || saved.startsWith(`${name} · `) || saved.startsWith(`${name} (`) ? saved : liveBase;
   }
   if (saved === liveBase) return saved;
   if (saved.startsWith(`${liveBase} (`)) {
@@ -165,13 +116,6 @@ function projectForChat(chatId) {
   return page.state.project || null;
 }
 
-// The chat in front: the page's state follows the chat pane that has the focus (`core.js` `focusScope`). A new chat has
-// no id and nothing to fork. Never a tab body's `data-chat-id`: Content width writes it (`shell.js` `chatWidthItem`) and
-// it stays on the middle's body after that body shows another chat.
-function activeChatId() {
-  return page.state.chatId || null;
-}
-
 function liveChatFor(chatId) {
   if (!chatId) return null;
   for (const entry of banners) {
@@ -182,19 +126,18 @@ function liveChatFor(chatId) {
   return page.state.chat?.id === chatId ? page.state.chat : null;
 }
 
-function composerForChat(chatId) {
+// The page's part that shows a chat (its own `poly`, `core.js` `createScope`), the one in focus for none named; null where
+// the chat is on screen nowhere.
+function scopeForChat(chatId) {
   if (chatId) {
     for (const entry of banners) {
-      if (entry.scopePoly?.state?.chatId === chatId && entry.scopePoly.composer) {
-        return entry.scopePoly.composer;
-      }
+      if (entry.scopePoly?.state?.chatId === chatId && entry.scopePoly.composer) return entry.scopePoly;
     }
   }
-  if (!chatId || page.state.chatId === chatId) return page.composer || null;
-  return null;
+  return !chatId || page.state.chatId === chatId ? page : null;
 }
 
-// Convert composer/dialog attachments (all 4 Poly shapes: engine-saved copy, local path, inline data URL, or text) into
+// Convert composer attachments (all 4 Poly shapes: engine-saved copy, local path, inline data URL, or text) into
 // `CompareImageInput[]` for `/api/compare` and `/api/compare/:group/send`.
 async function toCompareImages(items) {
   const out = [];
@@ -332,7 +275,7 @@ function refreshGroupStatus(group, connection = null, force = false) {
 
 // ---- Side-by-side Split Placement (via unified `placeTab` / `openToSide`) -------------------------------------------
 
-export async function openCompareLayout(chatIds, { group = null, connection = null } = {}) {
+async function openCompareLayout(chatIds, { group = null, connection = null } = {}) {
   const ids = (chatIds || []).filter(Boolean);
   if (!ids.length) return;
   await shell.readProjects();
@@ -347,17 +290,8 @@ export async function openCompareLayout(chatIds, { group = null, connection = nu
   await page.openChat(ids[0]);
   await new Promise(resolve => requestAnimationFrame(resolve));
 
-  const gridWidth = Math.max(640, document.getElementById('panes')?.clientWidth || 1000);
-  // Placing peer i (1..N-1) at the root's right edge with size `gridWidth / (i + 1)` yields exact 1/N equal splits
-  // (50/50 for 2-way, 33/33/33 for 3-way) through `placeTab` + `placeNode` share persistence.
-  for (let i = 1; i < ids.length; i += 1) {
-    const slotWidth = Math.max(320, Math.round(gridWidth / (i + 1)));
-    shell.chatTabs.openToSide(ids[i], {
-      side: 'right',
-      focus: false,
-      target: { type: 'root', side: 'right', size: slotWidth },
-    });
-  }
+  // Each at the grid's right edge, the panes sharing its width evenly (`placeTab`).
+  for (const id of ids.slice(1)) shell.chatTabs.openToSide(id, { focus: false, target: { type: 'root', side: 'right' } });
   if (group) void refreshGroupStatus(group, connection, true);
 }
 
@@ -401,7 +335,7 @@ async function confirmDirtyResolution(result, winnerLabel) {
   });
 }
 
-async function resolveCompare(group, winnerId, { disposition = 'archive', connection = null, winnerLabel = 'this chat', peers = null } = {}) {
+async function resolveCompare(group, winnerId, { disposition, connection, winnerLabel, peers }) {
   if (!group || resolvingGroups.has(group)) return false;
   resolvingGroups.add(group);
   notifyBanners(group);
@@ -424,10 +358,10 @@ async function resolveCompare(group, winnerId, { disposition = 'archive', connec
         effectiveDisposition = choice;
         if (choice === 'archive') confirmedArchive = true;
       }
-      if (effectiveDisposition === 'archive' && typeof shell.chatTabs?.settleUnsaved === 'function') {
+      if (effectiveDisposition === 'archive') {
         const knownPeers = [
           ...activeLosers.map(peer => peer.id),
-          ...(Array.isArray(peers) ? peers : []),
+          ...(peers || []),
           ...(shell.chatSummary(winnerId)?.compare?.peers || []),
         ];
         const loserIds = [...new Set(knownPeers)].filter(id => id && id !== winnerId && !shell.chatSummary(id)?.archived);
@@ -486,50 +420,22 @@ async function resolveCompare(group, winnerId, { disposition = 'archive', connec
   }
 }
 
-// ---- Compare Setup Dialog -------------------------------------------------------------------------------------------
+// ---- Starting a Comparison from the Message Box ---------------------------------------------------------------------
 
-// The chat's own pick the first row starts from: the chat's selection; a new chat's (no id), the pick in its box
-// (`boxSelection`, the model menu's).
-const ownSelectionOf = (sourceChatId, boxSelection = null) => liveChatFor(sourceChatId)?.selection || (sourceChatId ? null : boxSelection) || null;
-
-// The first row: the chat's own pick (`activeSel`) with its effort, speed, permissions and Plan; else New chats start
-// with's for that agent.
-function ownSlotFor(project, activeSel, firstAgent) {
-  const host = settingsForHost(project?.connection || null);
-  const firstGeneric = isGenericAcp(firstAgent, project);
-  // An ACP agent's picks come as its model and effort do: the chat's, else its Settings defaults.
-  const ownOptions = activeSel?.options && Object.keys(activeSel.options).length && firstGeneric ? activeSel.options : null;
-  return withOptions({
-    agent: firstAgent,
-    model: activeSel?.model ?? (host?.start?.agent === firstAgent ? host.start.model : null) ?? null,
-    effort: activeSel?.effort ?? (host?.start?.agent === firstAgent ? host.start.effort : null) ?? null,
-    speed: activeSel?.speed ?? null,
-    ...(firstGeneric
-      ? (activeSel?.approval === 'full' ? { approval: 'full' } : {})
-      : { approval: activeSel?.approval || 'cli', ...(activeSel?.plan ? { plan: true } : {}) }),
-  }, ownOptions || defaultOptionsFor(firstAgent, project));
-}
-
-// Every other row: the agent's Settings default model and effort (Settings › Agents), its CLI's own permissions, an ACP
-// agent's Settings picks.
+// A chat of the comparison as it starts: its agent's Settings default model and effort (Settings › Agents), an ACP
+// agent's Settings picks; its permissions are its CLI's own, or read-only in the shared folder (`src/compare.ts`).
 function defaultSlotFor(project, agent) {
   const def = settingsForHost(project?.connection || null)?.agentDefaults?.[agent];
-  return withOptions({
-    agent,
-    model: def?.model ?? null,
-    effort: def?.effort ?? null,
-    speed: null,
-    ...(isGenericAcp(agent, project) ? {} : { approval: 'cli' }),
-  }, defaultOptionsFor(agent, project));
+  return withOptions({ agent, model: def?.model ?? null, effort: def?.effort ?? null }, defaultOptionsFor(agent, project));
 }
 
-// A row given another model of its agent, as a row's model menu does (`model-picker.js` `createModelControl`): the effort
+// A slot given another model of its agent, as the model menu does (`model-picker.js` `createModelControl`): the effort
 // kept where that model offers it (an ACP agent's, in `options` under its effort's id), else its default.
 function slotWithModel(slot, model, picker) {
   const next = { ...slot, model: model || null };
-  const allowed = picker?.supportedEfforts?.(next.agent, next.model);
+  const allowed = picker.supportedEfforts(next.agent, next.model);
   if (next.effort && Array.isArray(allowed) && !allowed.includes(next.effort)) next.effort = null;
-  const key = picker?.effortKey?.(next.agent, next.model) || null;
+  const key = picker.effortKey(next.agent, next.model);
   if (key && next.options?.[key] && Array.isArray(allowed) && !allowed.includes(next.options[key])) {
     const options = { ...next.options };
     delete options[key];
@@ -539,60 +445,22 @@ function slotWithModel(slot, model, picker) {
   return next;
 }
 
-// The rows for the model menu's ticks (`model-picker.js` `comparePicks`, each `{ agent, model, own }`, `model` '' for an
-// agent's Default row), filled as the dialog fills its own: the tick that is the box's own pick (else the first of the
-// box's agent) is the first row, the chat's own; every other tick its agent's default row, given the ticked model.
-function slotsFromPicks(project, picks, activeSel, picker) {
-  const ownAgent = activeSel?.agent || null;
-  let first = picks.findIndex(pick => pick.own && pick.agent === ownAgent);
-  if (first < 0) first = picks.findIndex(pick => pick.agent === ownAgent);
-  const ordered = first < 0 ? picks : [picks[first], ...picks.filter((_, at) => at !== first)];
-  return ordered.map((pick, at) => {
-    if (at === 0 && first >= 0) {
-      const own = ownSlotFor(project, activeSel, ownAgent);
-      return pick.own ? own : slotWithModel(own, pick.model, picker);
-    }
-    const slot = defaultSlotFor(project, pick.agent);
-    return pick.model ? slotWithModel(slot, pick.model, picker) : slot;
-  });
-}
+// The model menu's ticks (`model-picker.js` `comparePicks`, each `{ agent, model }`, `model` '' for an agent's Default
+// row, its CLI's own model as the row says), each on its agent's Settings defaults with the model ticked.
+const slotsFromPicks = (project, picks, picker) => picks.map(pick => slotWithModel(defaultSlotFor(project, pick.agent), pick.model, picker));
 
-// The first slot is the chat's own pick; a new chat's (no id) is the pick in its box (`boxSelection`, the model menu's).
-function defaultTargetsFor(project, sourceChatId, boxSelection = null) {
+// The agent compare mode ticks beside the box's own (`composer.js` `compareOn`): the first other installed one in
+// Settings order, as the Compare dialog took; null for none.
+export function secondAgentFor(project, first) {
   const host = settingsForHost(project?.connection || null);
   const order = host?.order || ['claude', 'codex'];
   const hidden = new Set(host?.hidden || []);
-  const installed = agentsForProject(project).filter(item => item.installed && !hidden.has(item.id));
   const rank = id => (order.includes(id) ? order.indexOf(id) : order.length);
-  const sorted = [...installed].sort((a, b) => rank(a.id) - rank(b.id));
-  const fallback = sorted.length ? sorted.map(item => item.id) : ['claude', 'codex'];
-
-  const activeSel = ownSelectionOf(sourceChatId, boxSelection);
-  const firstAgent = activeSel?.agent || host?.start?.agent || fallback[0] || 'claude';
-  const first = ownSlotFor(project, activeSel, firstAgent);
-  const second = defaultSlotFor(project, fallback.find(id => id !== firstAgent) || firstAgent);
-  return { targets: [first, second], orderedAgents: fallback };
+  return agentsForProject(project).filter(item => item.installed && !hidden.has(item.id) && item.id !== first)
+    .sort((a, b) => rank(a.id) - rank(b.id))[0]?.id || null;
 }
 
-// What a comparison starts from, read before the dialog opens and before the model menu's Send: whether worktrees can be
-// made, and the chat's completed replies, the latest (or `turn`'s) the one forked from.
-async function readStart(project, sourceChatId, turn = null) {
-  const [worktreeStart, branchPoints] = await Promise.all([
-    project.standalone
-      ? Promise.resolve({ available: false, repository: null })
-      : page.get(`/api/projects/${enc(project.id)}/worktree`).catch(() => ({ available: false, repository: null })),
-    sourceChatId
-      ? page.post(`/api/chats/${enc(sourceChatId)}/branch-points`, {}).catch(() => [])
-      : Promise.resolve([]),
-  ]);
-  const worktreeAvailable = Boolean(!project.standalone && worktreeStart?.available);
-  const hasHistory = Array.isArray(branchPoints) && branchPoints.length > 0;
-  const latestPoint = hasHistory ? branchPoints[branchPoints.length - 1] : null;
-  const pickedPoint = turn && hasHistory ? branchPoints.find(p => p.turn === turn) || latestPoint : latestPoint;
-  return { worktreeAvailable, hasHistory, pickedPoint };
-}
-
-// Shared folder runs each agent read-only, which Poly keeps only where the agent has a read-only mode: Claude Code's
+// The shared folder runs each agent read-only, which Poly keeps only where the agent has a read-only mode: Claude Code's
 // and Codex's own, Antigravity's plan mode (`src/acp.ts` `antigravityModeFor`), another ACP agent's `AgentInfo.modes.read`.
 const readsOnly = (id, project) => id === 'claude' || id === 'codex' || id === 'antigravity'
   || Boolean(agentsForProject(project).find(item => item.id === id)?.modes?.read);
@@ -602,79 +470,106 @@ function unsharedOf(rows, project) {
   return lacking.length ? `${listed(lacking.map(id => agentNameOf(id, project)))} ${lacking.length === 1 ? 'has' : 'have'} no read-only mode` : '';
 }
 
-// Images in the prompt for an agent of `rows` that takes none: the words that say so; '' for none.
-function imagelessWarningOf(rows, attachments, project) {
-  if (!attachments.some(item => typeof item.text !== 'string')) return '';
-  const bad = [];
-  rows.forEach((row, idx) => {
-    const name = imagelessName(row.agent, project);
-    if (name) bad.push({ name, index: idx + 1 });
-  });
-  if (!bad.length) return '';
-  if (bad.length === 1) {
-    return `${bad[0].name} doesn’t accept images — remove the image or swap agent ${bad[0].index} before comparing.`;
-  }
-  const unique = [...new Set(bad.map(item => item.name))];
-  return `${listed(unique)} ${unique.length === 1 ? 'doesn’t' : 'don’t'} accept images — remove the image or swap those agents before comparing.`;
-}
-
-// The rows as `/api/compare` takes them.
-function targetsOf(rows, { project, isolationMode, contextMode, sourceChatId, sourceAgent, sourceOptions }) {
-  const rowLabels = labelsForTargets(rows, project);
-  return rows.map((row, idx) => {
-    const genericAcp = isGenericAcp(row.agent, project);
-    let targetOptions = null;
-    if (genericAcp) {
-      const nextOpts = { ...(row.options || {}) };
-      if (isolationMode === 'shared') {
-        delete nextOpts.mode;
-        delete nextOpts.modes;
-      }
-      if (contextMode === 'fork' && sourceChatId && row.agent === sourceAgent && sourceOptions) {
-        for (const key of Object.keys(sourceOptions)) {
-          if (!(key in nextOpts)) nextOpts[key] = null;
-        }
-      }
-      if (Object.keys(nextOpts).length) targetOptions = nextOpts;
+// Where the compared agents run, in the message box's footer while it compares (`composer.js`): a menu ("Worktrees ⌄",
+// "This folder ⌄"), or the words alone ("This folder") where no worktree can be made. A worktree each, unless This folder
+// (read-only) is chosen (`picker.comparePlace`) and every ticked agent has a read-only mode.
+export function createPlaceChip({ poly, make, button, svg, enc }, picker, { locked, update }) {
+  const chip = button('composer-chip where compare-place', '', open);
+  chip.setAttribute('aria-haspopup', 'menu');
+  const words = make('span', 'composer-chip where compare-place');
+  const nodes = [chip, words];
+  for (const node of nodes) node.hidden = true;
+  // Whether a comparison here can have worktrees: the engine's answer for the project's folder (`GET …/worktree`), asked
+  // again each time compare mode comes on in a chat (dropped while it is off, `draw`).
+  let asked = null;
+  function ask() {
+    const project = poly.state.project;
+    if (!project) return null;
+    const key = `${project.id}:${picker.compareKey()}`;
+    if (asked?.key === key) return asked;
+    const mine = asked = { key, answer: project.standalone ? false : null, promise: null };
+    if (mine.answer === null) {
+      mine.promise = poly.get(`/api/projects/${enc(project.id)}/worktree`).then(answer => answer?.available === true, () => false)
+        .then(answer => { mine.answer = answer; if (asked === mine) update(); });
     }
-    const modeFields = isolationMode === 'shared'
-      ? { plan: false }
-      : {
-        approval: row.approval || 'cli',
-        plan: Boolean(row.plan),
-      };
-    return {
-      agent: row.agent,
-      model: row.model ?? null,
-      effort: row.effort ?? null,
-      ...(row.speed ? { speed: row.speed } : {}),
-      access: isolationMode === 'shared' ? 'read' : 'edit',
-      label: rowLabels[idx],
-      // An ACP agent's picks by selector id: its effort, its mode and its other choices.
-      ...(targetOptions ? { options: targetOptions } : {}),
-      ...modeFields,
-    };
+    return mine;
+  }
+  // `can`: a worktree can be made; `unshared`: the ticked agents with no read-only mode, in words. Null until known.
+  function now(picks) {
+    const answer = picks ? ask()?.answer ?? null : null;
+    if (answer === null) return null;
+    const unshared = unsharedOf(picks, poly.state.project);
+    return { can: answer, unshared, place: answer && (picker.comparePlace() !== 'shared' || unshared) ? 'worktree' : 'shared' };
+  }
+  let drawnAs = '';
+  function draw(picks) {
+    if (!picks) asked = null;
+    const at = now(picks);
+    chip.hidden = !at?.can;
+    words.hidden = !at || at.can;
+    if (!at) { drawnAs = ''; return; }
+    const node = at.can ? chip : words;
+    const shared = at.place === 'shared';
+    const key = `${at.can}:${at.place}`;
+    if (key !== drawnAs) {
+      drawnAs = key;
+      node.replaceChildren(svg(shared ? 'folder' : 'branch'), make('span', 'where-word', shared ? 'This folder' : 'Worktrees'), ...(at.can ? [svg('chevron-down')] : []));
+    }
+    // A disabled menu row shows no tooltip (`final-frame/hand.js` `menu`), so the chip's names why a row is off.
+    node.title = [shared ? 'All agents in this folder, read-only' : 'Each agent in its own worktree',
+      at.can ? '' : 'Worktrees need a Git repo with a commit', at.unshared].filter(Boolean).join('\n');
+    chip.disabled = locked();
+  }
+  function open() {
+    const at = now(picker.comparePicks());
+    if (!at?.can || chip.disabled) return;
+    poly.ui.menu(chip, [
+      { label: 'Worktrees', checked: at.place === 'worktree', run: () => picker.setComparePlace('worktree') },
+      { label: 'This folder, read-only', checked: at.place === 'shared', disabled: Boolean(at.unshared), run: () => picker.setComparePlace('shared') },
+    ]);
+  }
+  // Where Send runs `picks`, once the engine has said whether a worktree can be made.
+  return { nodes, draw, settled: async picks => { await ask()?.promise; return now(picks); } };
+}
+
+// The rows as `/api/compare` takes them. An ACP agent's picks: no mode of its own in the shared folder (the engine sets
+// its read-only one), and those of the source chat's it does not set cleared, so that it starts on its Settings defaults.
+function targetsOf(rows, { project, place, sourceSel }) {
+  const sourceOptions = sourceSel?.options && Object.keys(sourceSel.options).length ? sourceSel.options : null;
+  return rows.map(row => {
+    let options = null;
+    if (isGenericAcp(row.agent, project)) {
+      const next = { ...(row.options || {}) };
+      if (place === 'shared') {
+        delete next.mode;
+        delete next.modes;
+      }
+      if (sourceOptions && row.agent === sourceSel.agent) {
+        for (const key of Object.keys(sourceOptions)) if (!(key in next)) next[key] = null;
+      }
+      if (Object.keys(next).length) options = next;
+    }
+    return { agent: row.agent, model: row.model ?? null, effort: row.effort ?? null, label: labelForTarget(row, project), ...(options ? { options } : {}) };
   });
 }
 
-// The one send of a comparison, the dialog's and the model menu's: the chats made and their first messages sent
-// (`POST /api/compare`), the box's draft cleared where unchanged and its menu's ticks ended (`pickKey`), the chats
-// opened side by side, and any chat whose message did not go named.
-async function createComparison({ project, sourceChatId, pickedPoint, contextMode, isolationMode, targets, prompt, images, carry, draftSnapshot, sourceComposer, pickKey }) {
+// The one send of a comparison: the chats made and their first messages sent (`POST /api/compare`), the box's draft
+// cleared where unchanged and its menu's ticks ended (`pickKey`), the chats opened side by side, and any chat whose message
+// did not go named.
+async function createComparison({ project, chatId, start, place, targets, prompt, images, draft, box, pickKey }) {
   const connection = project.connection || null;
   const query = connection ? `?connection=${enc(connection)}` : '';
   const created = await page.post(`/api/compare${query}`, {
     projectId: project.id,
-    ...(contextMode === 'fork' && sourceChatId ? { sourceChatId, ...(pickedPoint?.turn ? { turn: pickedPoint.turn } : {}) } : {}),
+    ...(chatId ? { sourceChatId: chatId, ...(start?.turn ? { turn: start.turn } : start?.before ? { before: start.before } : {}) } : {}),
     targets,
-    mode: isolationMode,
+    mode: place,
     ...(prompt ? { prompt } : {}),
     ...(images.length ? { images } : {}),
-    ...(isolationMode === 'worktree' && contextMode === 'fresh' && carry ? { carry: true } : {}),
   });
-  if (draftSnapshot) sourceComposer?.clearDraftIfMatches?.(draftSnapshot);
+  box.clearDraft(draft);
   // The draft went to the comparison: the box starts on its own pick again, as VS Code's after Run N Attempts.
-  if (pickKey) sourceComposer?.picker?.endCompare?.(pickKey);
+  box.picker.endCompare(pickKey);
   await openCompareLayout(created.chats.map(c => c.id), { group: created.group, connection });
   const failed = Object.entries(created.sends || {}).filter(([, info]) => !info?.ok);
   if (failed.length) {
@@ -684,589 +579,49 @@ async function createComparison({ project, sourceChatId, pickedPoint, contextMod
     }).join('; ');
     page.ui.toast(`Compare started with warnings: ${names}`, { error: true });
   }
-  return created;
 }
 
-// Send from a chat box whose model menu compares (`composer.js` `sendCompare`): the comparison the dialog would start
-// with these agents and its defaults (fork this chat where it has replies, else fresh; isolated worktrees where they can
-// be made, else the shared folder read-only), its prompt the box's draft. Throws, leaving the draft and ticks, where the
-// dialog would refuse.
-export async function startCompare({ chatId = null, project: givenProject = null, selection = null, picks = [], pickKey: givenPickKey = null, draft = null, box = null } = {}) {
-  const sourceChatId = typeof chatId === 'string' ? chatId : null;
-  const project = givenProject || projectForChat(sourceChatId);
-  if (!project) throw new Error('Open a project to compare agents.');
+// Send from a message box in compare mode (`composer.js` `sendCompare`): the ticked agents (`picks`), from `start` (`{ turn }`
+// a reply, `{ before }` the reply before a message, null the latest; a chat without one, fresh chats) in `place`
+// (`worktree`, a worktree each; `shared`, this folder read-only), the box's draft their prompt. Throws, leaving the draft
+// and ticks, where the comparison cannot start or no agent takes the prompt.
+export async function startCompare({ chatId, project, selection, picks, pickKey, draft, box, start, place }) {
   if (isHostDisconnected(project)) throw new Error(`${hostNameOf(project)} is disconnected.`);
-  if (!Array.isArray(picks) || picks.length < 2 || picks.length > 3) throw new Error('Choose 2 or 3 agents to compare.');
-  const sourceComposer = box || composerForChat(sourceChatId);
-  const pickKey = givenPickKey || sourceComposer?.picker?.compareKey?.() || null;
-  const draftSnapshot = draft || (typeof sourceComposer?.exportDraft === 'function' ? sourceComposer.exportDraft() : null);
-  const attachments = draftSnapshot ? draftSnapshot.attachments.map(item => ({ ...item })) : [];
-  const sourceSel = liveChatFor(sourceChatId)?.selection || (sourceChatId ? selection : null) || null;
-  const sourceAgent = sourceSel?.agent || null;
-  const sourceOptions = sourceSel?.options && Object.keys(sourceSel.options).length && isGenericAcp(sourceAgent, project) ? { ...sourceSel.options } : null;
-  const { worktreeAvailable, hasHistory, pickedPoint } = await readStart(project, sourceChatId);
-  const contextMode = hasHistory ? 'fork' : 'fresh';
-  const isolationMode = worktreeAvailable ? 'worktree' : 'shared';
-  const ownSel = liveChatFor(sourceChatId)?.selection || selection || null;
-  const rows = slotsFromPicks(project, picks, ownSel, sourceComposer?.picker);
-  const prompt = [draftSnapshot?.text || '', ...attachments.filter(item => typeof item.text === 'string').map(item => item.text)]
-    .filter(Boolean).join('\n').trim();
-  const images = await toCompareImages(attachments);
+  if (picks.length < 2 || picks.length > 3) throw new Error('Choose 2 or 3 agents to compare.');
+  const { prompt } = draft;
+  const sourceSel = chatId ? liveChatFor(chatId)?.selection || selection : null;
+  const rows = slotsFromPicks(project, picks, box.picker);
+  const images = await toCompareImages(draft.items);
   if (!prompt && !images.length) throw new Error('Enter a prompt or attach an image to send to each agent.');
-  const imagelessWarn = imagelessWarningOf(rows, attachments, project);
-  if (imagelessWarn) throw new Error(imagelessWarn);
-  const reason = isolationMode === 'shared' ? unsharedOf(rows, project) : '';
+  const imageless = images.length ? [...new Set(rows.map(row => imagelessName(row.agent, project)).filter(Boolean))] : [];
+  if (imageless.length) throw new Error(`${listed(imageless)} ${imageless.length === 1 ? 'doesn’t' : 'don’t'} take images`);
+  const reason = place === 'shared' ? unsharedOf(rows, project) : '';
   if (reason) throw new Error(`${reason}, so this folder can't be shared read-only. Choose another agent.`);
-  const targets = targetsOf(rows, { project, isolationMode, contextMode, sourceChatId, sourceAgent, sourceOptions });
-  return createComparison({ project, sourceChatId, pickedPoint, contextMode, isolationMode, targets, prompt, images, carry: false, draftSnapshot, sourceComposer, pickKey });
-}
-
-export async function openCompareDialog(options = {}) {
-  if (openingDialog) return false;
-  const opts = options && typeof options === 'object' ? options : {};
-  // A caller's own chat, or `chatId: null` for its new chat (the chat box's model menu, with the box's pick as
-  // `selection`); without one, the chat in front.
-  const sourceChatId = typeof opts.chatId === 'string' ? opts.chatId : Object.hasOwn(opts, 'chatId') ? null : activeChatId();
-  const project = opts.project || projectForChat(sourceChatId);
-  if (!project) {
-    page.ui.toast('Open a project to compare agents.');
-    return false;
-  }
-  const connection = project.connection || null;
-  if (isHostDisconnected(project)) {
-    page.ui.toast(`${hostNameOf(project)} is disconnected.`);
-    return false;
-  }
-
-  // Export draft text + cloned attachments from the owning pane's composer (never DOM-order querySelector, never mutating live attachments).
-  const sourceComposer = opts.box || composerForChat(sourceChatId);
-  // Its model menu's ticks, where it compares (`model-picker.js` `comparePicks`): the dialog's rows; they end when the
-  // dialog starts the comparison, as the menu's Send ends them.
-  const boxPicks = Array.isArray(opts.picks) && opts.picks.length >= 2 ? opts.picks : sourceComposer?.picker?.comparePicks?.() || null;
-  const pickKey = boxPicks ? opts.pickKey || sourceComposer?.picker?.compareKey?.() || null : null;
-  const explicitPrompt = typeof opts.prompt === 'string' && opts.prompt.trim() ? opts.prompt.trim() : '';
-  const draftSnapshot = !explicitPrompt ? (opts.draft ?? (typeof sourceComposer?.exportDraft === 'function' ? sourceComposer.exportDraft() : null)) : null;
-  const initialPrompt = explicitPrompt || draftSnapshot?.text || '';
-  const dialogAttachments = draftSnapshot ? draftSnapshot.attachments.map(item => ({ ...item })) : [];
-
-  const sourceLive = liveChatFor(sourceChatId);
-  const sourceSummary = sourceChatId ? shell.chatSummary(sourceChatId) : null;
-  const sourceRunning = (sourceLive?.status ?? sourceSummary?.status) === 'running';
-  const activeSel = sourceLive?.selection || null;
-  const sourceAgent = activeSel?.agent || null;
-  const sourceOptions = activeSel?.options && Object.keys(activeSel.options).length && isGenericAcp(sourceAgent, project)
-    ? { ...activeSel.options }
-    : null;
-
-  openingDialog = true;
-  try {
-    const { worktreeAvailable, hasHistory, pickedPoint } = await readStart(project, sourceChatId, opts.turn || null);
-
-    // A new chat's first agent is the one picked in its box: the caller's (`selection`), else the box in focus (⌥⌘C,
-    // the header button), as the model menu's Compare names it.
-    const boxSelection = sourceChatId ? null : opts.selection && typeof opts.selection === 'object' ? opts.selection : sourceComposer?.pick?.() || null;
-    const { targets: defaultTargets, orderedAgents } = defaultTargetsFor(project, sourceChatId, boxSelection);
-    const initialTargets = boxPicks ? slotsFromPicks(project, boxPicks, ownSelectionOf(sourceChatId, boxSelection), sourceComposer?.picker) : defaultTargets;
-    const slots = initialTargets.map(target => ({ value: { ...target }, control: null }));
-
-    let contextMode = hasHistory ? 'fork' : 'fresh';
-    let isolationMode = worktreeAvailable ? 'worktree' : 'shared';
-    let submitBtn = null;
-
-    const slotsHost = el('div', { class: 'compare-slots' });
-    const addBtn = el('button', { type: 'button', class: 'compare-add-btn', onclick: () => addSlot() }, icon('plus'), 'Add 3rd agent');
-    const imagelessNotice = el('div', { class: 'compare-notice', role: 'status', hidden: true });
-    const promptHint = el('span', { class: 'compare-prompt-hint' }, 'Paste or drop images · ⌘⏎ to compare');
-
-    function disposeControls() {
-      for (const slot of slots) {
-        slot.control?.dispose?.();
-        slot.control = null;
-      }
-    }
-
-    const imagelessDialogWarning = () => imagelessWarningOf(slots.map(slot => slot.value), dialogAttachments, project);
-
-    function syncPromptHint() {
-      const counts = new Map();
-      const effortsByKey = new Map();
-      for (const slot of slots) {
-        const key = `${slot.value.agent}\0${cleanModel(slot.value.model)}`;
-        counts.set(key, (counts.get(key) || 0) + 1);
-        const eff = effortOfTarget(slot.value) || 'default';
-        if (!effortsByKey.has(key)) effortsByKey.set(key, []);
-        effortsByKey.get(key).push(eff);
-      }
-      for (const [key, count] of counts) {
-        if (count > 1) {
-          const effs = effortsByKey.get(key);
-          if (effs.some(item => item !== 'default')) {
-            promptHint.textContent = `${count} agents differentiated as ${effs.map(item => `(${item})`).join(' / ')}`;
-            return;
-          }
-        }
-      }
-      promptHint.textContent = 'Paste or drop images · ⌘⏎ to compare';
-    }
-
-    function syncDialogWarnings() {
-      const warning = imagelessDialogWarning();
-      imagelessNotice.textContent = warning;
-      imagelessNotice.hidden = !warning;
-      if (submitBtn) submitBtn.disabled = Boolean(warning);
-    }
-
-    function syncSharedUi() {
-      const isShared = isolationMode === 'shared';
-      slotsHost.classList.toggle('compare-mode-shared', isShared);
-      for (const slot of slots) slot.control?.setReadOnly?.(isShared);
-    }
-
-    function renderSlots() {
-      disposeControls();
-      slotsHost.replaceChildren(...slots.map((slot, idx) => {
-        const pickerHost = el('div', { class: 'compare-slot-picker' });
-        const removeBtn = slots.length > 2
-          ? el('button', {
-            type: 'button',
-            class: 'icon-btn compare-slot-remove',
-            title: 'Remove agent',
-            'aria-label': `Remove agent ${idx + 1}`,
-            onclick: () => {
-              slots.splice(idx, 1);
-              renderSlots();
-            },
-          }, icon('close'))
-          : null;
-        const row = el('div', { class: 'compare-slot' },
-          el('span', { class: 'compare-slot-badge' }, String(idx + 1)),
-          pickerHost,
-          ...(removeBtn ? [removeBtn] : []),
-        );
-        if (typeof page.models?.control === 'function') {
-          slot.control = page.models.control(pickerHost, {
-            value: slot.value,
-            connection,
-            projectId: project.id,
-            acpOptions: true,
-            modes: true,
-            nativeModes: true,
-            speed: true,
-            full: true,
-            readOnly: isolationMode === 'shared',
-            onChange: next => {
-              const switched = next.agent !== slot.value.agent;
-              const seeded = switched && page.store.get('switch-defaults', 'settings') !== 'cli' ? defaultOptionsFor(next.agent, project) : null;
-              const nextVal = withOptions({
-                ...next,
-                ...(switched && !isGenericAcp(next.agent, project) ? { approval: 'cli' } : {}),
-              }, seeded);
-              if (switched) delete nextVal.plan;
-              slot.value = nextVal;
-              if (switched && (seeded || !isGenericAcp(next.agent, project))) slot.control?.set(slot.value);
-              syncShared();
-              syncDialogWarnings();
-              syncPromptHint();
-            },
-          });
-        } else {
-          pickerHost.textContent = agentNameOf(slot.value.agent, project);
-        }
-        return row;
-      }));
-      addBtn.hidden = slots.length >= 3;
-      syncShared();
-      syncSharedUi();
-      syncDialogWarnings();
-      syncPromptHint();
-    }
-
-    function addSlot() {
-      if (slots.length >= 3) return;
-      const used = new Set(slots.map(s => s.value.agent));
-      const nextAgent = orderedAgents.find(id => !used.has(id)) || orderedAgents[0] || 'claude';
-      slots.push({ value: defaultSlotFor(project, nextAgent), control: null });
-      renderSlots();
-    }
-
-    // Optional context toggle (Fork vs Fresh) shown only when starting from a chat with history.
-    const contextRadios = [];
-    let contextField = null;
-    const runningNotice = hasHistory && sourceRunning
-      ? el('div', { class: 'compare-notice', role: 'status' }, 'Source chat is still running — will fork from the last completed reply.')
-      : null;
-    const carryInput = el('input', { type: 'checkbox' });
-    const carryRow = el('label', { class: 'pick-row compare-carry-row', title: 'Copy uncommitted edits from the project folder into each new worktree' },
-      carryInput, el('span', { class: 'pick-name' }, 'Carry uncommitted local changes'));
-
-    function syncCarryVisibility() {
-      carryRow.hidden = !(isolationMode === 'worktree' && contextMode === 'fresh' && worktreeAvailable);
-      if (runningNotice) runningNotice.hidden = contextMode !== 'fork';
-    }
-
-    if (hasHistory) {
-      const makeCtx = (value, title, detail) => {
-        const radio = el('input', {
-          type: 'radio',
-          name: 'compare-context',
-          value,
-          checked: contextMode === value,
-          onchange: () => {
-            contextMode = value;
-            for (const item of contextRadios) item.card.classList.toggle('is-selected', item.value === contextMode);
-            syncCarryVisibility();
-          },
-        });
-        const card = el('label', { class: `compare-mode-card${contextMode === value ? ' is-selected' : ''}`, title: detail },
-          radio,
-          el('span', { class: 'compare-mode-copy' },
-            el('span', { class: 'compare-mode-title' }, title),
-            el('span', { class: 'compare-mode-desc' }, detail),
-          ),
-        );
-        contextRadios.push({ value, card });
-        return card;
-      };
-      const snippet = pickedPoint?.text ? `From “${pickedPoint.text.slice(0, 48).replace(/\s+/g, ' ')}”` : 'Branches from latest reply';
-      contextField = el('div', { class: 'field' },
-        el('span', null, 'Start from'),
-        el('div', { class: 'compare-mode-grid', role: 'radiogroup', 'aria-label': 'Start from' },
-          makeCtx('fork', 'Fork this chat', snippet),
-          makeCtx('fresh', 'Fresh chat', 'Clean context in this project'),
-        ),
-        ...(runningNotice ? [runningNotice] : []),
-      );
-    }
-
-    // Workspace isolation selector (Isolated worktrees vs Shared folder).
-    const modeRadios = [];
-    const chooseMode = value => {
-      isolationMode = value;
-      for (const item of modeRadios) {
-        item.radio.checked = item.value === isolationMode;
-        item.card.classList.toggle('is-selected', item.value === isolationMode);
-      }
-      syncCarryVisibility();
-      syncSharedUi();
-    };
-    const makeMode = (value, title, desc, disabled, tooltip) => {
-      const radio = el('input', {
-        type: 'radio',
-        name: 'compare-mode',
-        value,
-        checked: isolationMode === value,
-        disabled,
-        onchange: () => chooseMode(value),
-      });
-      const words = el('span', { class: 'compare-mode-desc' }, desc);
-      const card = el('label', {
-        class: `compare-mode-card${isolationMode === value ? ' is-selected' : ''}${disabled ? ' is-disabled' : ''}`,
-        title: tooltip,
-      },
-        radio,
-        el('span', { class: 'compare-mode-copy' },
-          el('span', { class: 'compare-mode-title' }, title),
-          words,
-        ),
-      );
-      modeRadios.push({ value, card, radio, words, desc, tooltip });
-      return card;
-    };
-    // With an agent chosen that has no read-only mode (`readsOnly`), Shared is off and names it, so that Shared never
-    // promises what an agent would not keep; an isolated worktree, where there is one, is chosen instead.
-    const unshared = () => unsharedOf(slots.map(slot => slot.value), project);
-    function syncShared() {
-      const shared = modeRadios.find(item => item.value === 'shared');
-      if (!shared) return;
-      const reason = unshared();
-      shared.radio.disabled = Boolean(reason);
-      shared.card.classList.toggle('is-disabled', Boolean(reason));
-      shared.words.textContent = reason || shared.desc;
-      shared.card.title = reason || shared.tooltip;
-      if (reason && isolationMode === 'shared' && worktreeAvailable) chooseMode('worktree');
-      syncSharedUi();
-    }
-    const modeField = el('div', { class: 'field' },
-      el('span', null, 'Workspace isolation'),
-      el('div', { class: 'compare-mode-grid', role: 'radiogroup', 'aria-label': 'Workspace isolation' },
-        makeMode(
-          'worktree',
-          'Isolated worktrees',
-          worktreeAvailable ? 'Dedicated worktree per agent' : 'Needs a Git repo with a commit',
-          !worktreeAvailable,
-          worktreeAvailable
-            ? 'Creates a separate Git worktree per agent so parallel edits never collide'
-            : 'Isolated worktrees require a Git repository with at least one commit',
-        ),
-        makeMode(
-          'shared',
-          'Shared folder',
-          'Read-only / Q&A in this folder',
-          false,
-          'Shares the current folder in Read only mode for safe parallel Q&A and planning',
-        ),
-      ),
-      carryRow,
-    );
-    syncCarryVisibility();
-    syncShared();
-
-    // Prompt box with attachments strip, `+ Attach`, paste, and drag-drop image support.
-    const attachStrip = el('div', { class: 'compare-attachments', hidden: true });
-    const promptInput = el('textarea', {
-      class: 'compare-prompt',
-      rows: 3,
-      placeholder: 'Prompt to send to all selected agents simultaneously…',
-      'aria-label': 'Comparison prompt',
-    });
-    promptInput.value = initialPrompt;
-
-    function drawDialogAttachments() {
-      attachStrip.hidden = !dialogAttachments.length;
-      attachStrip.replaceChildren(...dialogAttachments.map(item => {
-        const isText = typeof item.text === 'string';
-        const removeBtn = el('button', {
-          type: 'button',
-          class: 'compare-attach-remove',
-          title: `Remove ${item.name || 'attachment'}`,
-          'aria-label': `Remove ${item.name || 'attachment'}`,
-          onclick: () => {
-            const idx = dialogAttachments.indexOf(item);
-            if (idx >= 0) dialogAttachments.splice(idx, 1);
-            drawDialogAttachments();
-            syncDialogWarnings();
-          },
-        }, icon('close'));
-        if (isText) {
-          return el('div', { class: 'compare-attach-pill', title: item.name || 'Text attachment' },
-            el('span', { class: 'compare-attach-label' }, item.name || 'Pasted text.txt'),
-            removeBtn,
-          );
-        }
-        const tile = el('div', { class: 'compare-attach-thumb', title: item.path || item.name || 'Image' });
-        if (item.url) {
-          const img = el('img', { src: item.url, alt: item.name || 'Attached image' });
-          tile.append(img);
-        } else {
-          tile.append(el('span', { class: 'compare-attach-fallback' }, item.name || 'IMG'));
-          if (item.path && typeof page.app?.thumbnail === 'function') {
-            Promise.resolve(page.app.thumbnail(item.path)).then(url => {
-              if (url && !item.url && dialogAttachments.includes(item)) {
-                item.url = url;
-                drawDialogAttachments();
-              }
-            }, () => {});
-          }
-        }
-        tile.append(removeBtn);
-        return tile;
-      }));
-      syncDialogWarnings();
-    }
-
-    async function addImageFiles(files) {
-      for (const file of files || []) {
-        if (!file || !file.type?.startsWith('image/')) continue;
-        try {
-          const url = await readAsDataUrl(file);
-          dialogAttachments.push({ name: file.name || 'image.png', type: file.type || '', url });
-        } catch (error) {
-          page.ui.toast(error?.message || `Could not read ${file.name || 'image'}.`, { error: true });
-        }
-      }
-      drawDialogAttachments();
-    }
-
-    function insertPromptText(addition) {
-      const value = promptInput.value;
-      const start = promptInput.selectionStart ?? value.length;
-      const end = promptInput.selectionEnd ?? value.length;
-      const prefix = start > 0 && !/\s$/.test(value.slice(0, start)) ? ' ' : '';
-      const suffix = end < value.length && !/^\s/.test(value.slice(end)) ? ' ' : '';
-      promptInput.value = `${value.slice(0, start)}${prefix}${addition}${suffix}${value.slice(end)}`;
-      const caret = start + prefix.length + addition.length;
-      promptInput.setSelectionRange(caret, caret);
-    }
-
-    async function addPathsToDialog(paths, dropped = []) {
-      const list = (paths || []).filter(Boolean);
-      if (!list.length) return;
-      let refused = [];
-      try { refused = (await page.post('/api/files/refused', { paths: list }))?.refused || []; }
-      catch (error) { page.ui.toast(error?.message || 'Could not attach files.', { error: true }); return; }
-      if (refused.length) page.ui.toast(`${refused.map(baseName).join(', ')} can't be attached`, { error: true });
-      const taken = list.filter(item => !refused.includes(item));
-      const inserted = [];
-      const onMac = [];
-      for (const path of taken) {
-        const file = dropped.find(item => item.name === baseName(path));
-        const isImg = file ? file.type?.startsWith('image/') : IMAGE_FILE.test(path);
-        if (!isImg) {
-          if (connection) onMac.push(path);
-          else inserted.push(path);
-          continue;
-        }
-        const item = { name: baseName(path), path, url: '' };
-        dialogAttachments.push(item);
-        if (file) {
-          readAsDataUrl(file).then(url => {
-            if (url && dialogAttachments.includes(item)) { item.url = url; drawDialogAttachments(); }
-          }, () => {});
-        } else if (typeof page.app?.thumbnail === 'function') {
-          Promise.resolve(page.app.thumbnail(path)).then(url => {
-            if (url && !item.url && dialogAttachments.includes(item)) { item.url = url; drawDialogAttachments(); }
-          }, () => {});
-        }
-      }
-      if (onMac.length) {
-        try {
-          const there = (await page.post(`/api/connections/${enc(connection)}/upload`, { paths: onMac }))?.paths || [];
-          inserted.push(...there);
-        } catch (error) {
-          page.ui.toast(`${onMac.map(baseName).join(', ')} couldn't be copied to the chat's machine. ${error?.message || ''}`.trim(), { error: true });
-        }
-      }
-      if (!promptInput.isConnected) return;
-      if (inserted.length) insertPromptText(inserted.map(quotePathForPrompt).join(' '));
-      drawDialogAttachments();
-    }
-
-    const fileInput = el('input', {
-      type: 'file',
-      accept: 'image/*',
-      multiple: true,
-      hidden: true,
-      onchange: () => {
-        const picked = [...(fileInput.files || [])];
-        fileInput.value = '';
-        if (picked.length) void addImageFiles(picked);
-      },
-    });
-    const attachBtn = el('button', {
-      type: 'button',
-      class: 'compare-attach-btn',
-      title: 'Attach images',
-      onclick: async () => {
-        if (typeof page.app?.pickFiles === 'function') {
-          try {
-            const paths = (await page.app.pickFiles()) || [];
-            if (paths.length) await addPathsToDialog(paths);
-          } catch (error) {
-            page.ui.toast(error?.message || 'Could not pick files.', { error: true });
-          }
-          return;
-        }
-        fileInput.click();
-      },
-    }, icon('plus'), 'Attach');
-
-    promptInput.addEventListener('paste', event => {
-      const text = event.clipboardData?.getData('text/plain') || '';
-      if (text && new TextEncoder().encode(text).byteLength >= 32 * 1024) {
-        event.preventDefault();
-        dialogAttachments.push({ name: 'Pasted text.txt', text });
-        drawDialogAttachments();
-        return;
-      }
-      const pasted = [...(event.clipboardData?.files || [])];
-      if (pasted.some(file => !file.type?.startsWith('image/')) && typeof page.app?.pastedPaths === 'function') {
-        event.preventDefault();
-        Promise.resolve(page.app.pastedPaths()).then(paths => {
-          if (paths?.length) void addPathsToDialog(paths, pasted);
-        }, () => {});
-        return;
-      }
-      const images = pasted.filter(file => file.type?.startsWith('image/'));
-      if (!images.length) return;
-      if (!text) event.preventDefault();
-      void addImageFiles(images);
-    });
-
-    const promptBox = el('div', { class: 'compare-prompt-box' },
-      attachStrip,
-      promptInput,
-      el('div', { class: 'compare-prompt-bar' }, attachBtn, promptHint),
-      fileInput,
-    );
-    for (const type of ['dragenter', 'dragover']) promptBox.addEventListener(type, event => {
-      if (![...(event.dataTransfer?.types || [])].includes('Files')) return;
-      event.preventDefault();
-      promptBox.classList.add('dropping');
-    });
-    promptBox.addEventListener('dragleave', event => {
-      if (!promptBox.contains(event.relatedTarget)) promptBox.classList.remove('dropping');
-    });
-    promptBox.addEventListener('drop', event => {
-      if (![...(event.dataTransfer?.types || [])].includes('Files')) return;
-      event.preventDefault();
-      event.stopPropagation();
-      promptBox.classList.remove('dropping');
-      const dropped = [...(event.dataTransfer?.files || [])];
-      if (typeof page.app?.droppedPaths === 'function') {
-        Promise.resolve(page.app.droppedPaths()).then(
-          paths => (paths?.length ? void addPathsToDialog(paths, dropped) : void addImageFiles(dropped)),
-          () => addImageFiles(dropped),
-        );
-      } else {
-        void addImageFiles(dropped);
-      }
-    });
-
-    drawDialogAttachments();
-    const promptField = el('div', { class: 'field' }, el('span', null, 'Prompt'), promptBox, imagelessNotice);
-
-    return await shell.dialog({
-      title: 'Compare agents',
-      className: 'dialog-wide compare-dialog',
-      body: [
-        el('div', { class: 'compare-dialog-stack' },
-          el('div', { class: 'field' }, el('span', null, 'Agents (2–3)'), slotsHost, addBtn),
-          ...(contextField ? [contextField] : []),
-          modeField,
-          promptField,
-        ),
-      ],
-      submit: 'Compare',
-      onOpen: dialogNode => {
-        submitBtn = dialogNode?.querySelector('button[type="submit"]') || null;
-        renderSlots();
-        drawDialogAttachments();
-        promptInput.focus();
-        promptInput.setSelectionRange(promptInput.value.length, promptInput.value.length);
-        promptInput.addEventListener('keydown', event => {
-          if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-            event.preventDefault();
-            if (submitBtn?.disabled) return;
-            const form = promptInput.closest('form');
-            const primary = form?.querySelector('button[type="submit"]');
-            if (form && primary) form.requestSubmit(primary);
-          }
-        });
-      },
-      onSubmit: async () => {
-        const prompt = [promptInput.value, ...dialogAttachments.filter(item => typeof item.text === 'string').map(item => item.text)]
-          .filter(Boolean).join('\n').trim();
-        const images = await toCompareImages(dialogAttachments);
-        if (!prompt && !images.length) {
-          promptInput.focus();
-          throw new Error('Enter a prompt or attach an image to send to each agent.');
-        }
-        const imagelessWarn = imagelessDialogWarning();
-        if (imagelessWarn) throw new Error(imagelessWarn);
-        // No worktree to be had, and an agent chosen that cannot be kept read-only: said, and nothing is made.
-        const reason = isolationMode === 'shared' ? unshared() : '';
-        if (reason) throw new Error(`${reason}, so this folder can't be shared read-only. Choose another agent.`);
-        const targets = targetsOf(slots.map(slot => slot.value), { project, isolationMode, contextMode, sourceChatId, sourceAgent, sourceOptions });
-        await createComparison({ project, sourceChatId, pickedPoint, contextMode, isolationMode, targets, prompt, images, carry: carryInput.checked, draftSnapshot, sourceComposer, pickKey });
-        return true;
-      },
-    }).finally(() => { disposeControls(); });
-  } finally {
-    openingDialog = false;
-  }
+  const targets = targetsOf(rows, { project, place, sourceSel });
+  await createComparison({ project, chatId, start, place, targets, prompt, images, draft, box, pickKey });
 }
 
 // ---- Global Entry Points (Header Button, Chat Menu, ⌘K Command) -----------------------------------------------------
+
+// Compare mode in a chat's message box (`composer.js` `compareOn`): the box of the chat named (opened first where it is
+// on screen nowhere), else the box in focus, where it goes off again if on; its chat's tab to the front, as ⌘L's
+// (`conversation.js` `composer.focus`).
+async function compareInBox(arg = null) {
+  const chatId = typeof arg?.chatId === 'string' ? arg.chatId : null;
+  if (!chatId && !page.state.project) {
+    page.ui.toast('Open a project to compare agents.');
+    return false;
+  }
+  let scope = scopeForChat(chatId);
+  if (!scope) {
+    await page.openChat(chatId);
+    scope = page;
+  }
+  scope.tabs.front('chat');
+  const box = scope.composer;
+  if (!chatId && box?.picker.comparing()) { box.picker.endCompare(); box.focus(); return true; }
+  return box?.compareOn() ?? false;
+}
 
 function installGlobalEntries() {
   if (globalMounted) return;
@@ -1275,7 +630,7 @@ function installGlobalEntries() {
   page.commands.register('chat.compare', {
     title: 'Compare Agents…',
     key: '⌥⌘C',
-    run: arg => openCompareDialog(typeof arg === 'object' && arg ? arg : {}),
+    run: arg => compareInBox(arg),
   });
 
   // First-class Compare button in the top tab bar (`.bar-end`), hidden when no project is open.
@@ -1285,19 +640,21 @@ function installGlobalEntries() {
       type: 'button',
       class: 'bar-compare',
       'aria-label': 'Compare agents',
-      onclick: () => openCompareDialog().catch(shell.fail),
-    }, compareIcon(), el('span', { class: 'bar-compare-label' }, 'Compare'));
+      onclick: () => compareInBox().catch(shell.fail),
+    }, icon('compare'), el('span', { class: 'bar-compare-label' }, 'Compare'));
     // Its tooltip names the key in force, as the menus do, again when a shortcut changes.
     const tip = () => { const key = page.commands.keyLabel('chat.compare'); compareBtn.title = key ? `Compare agents… (${key})` : 'Compare agents…'; };
     tip();
     page.on('keys', tip);
     // Shown or hidden only where that changes: the panes measure the window's controls at every such write
-    // (`core.js` `watchBar`).
-    const syncBarButton = () => { if (compareBtn.hidden !== !page.state.project) compareBtn.hidden = !page.state.project; };
+    // (`core.js` `watchBar`). Pressed while the box in focus compares.
+    const syncBarButton = () => {
+      if (compareBtn.hidden !== !page.state.project) compareBtn.hidden = !page.state.project;
+      compareBtn.setAttribute('aria-pressed', String(Boolean(page.composer?.picker.comparing())));
+    };
     barEnd.prepend(compareBtn);
     syncBarButton();
-    page.on('route', syncBarButton);
-    page.on('index', syncBarButton);
+    for (const name of ['route', 'index', 'compare']) page.on(name, syncBarButton);
   }
 
   // Add "Compare agents…" to chat menus (chat tab `⋯` and sidebar right-click) via `shell.columns.items`.
@@ -1308,14 +665,14 @@ function installGlobalEntries() {
     if (!summary || summary.sideParent || summary.archived) return base;
     return [
       ...base,
-      { label: 'Compare agents…', key: page.commands.keyLabel('chat.compare'), title: 'Run 2–3 agents side by side', run: () => openCompareDialog({ chatId }).catch(shell.fail) },
+      { label: 'Compare agents…', key: page.commands.keyLabel('chat.compare'), title: 'Run 2–3 agents side by side', run: () => compareInBox({ chatId }).catch(shell.fail) },
     ];
   };
 }
 
 // ---- Per-Pane Compare Banner & Broadcast Footer ---------------------------------------------------------------------
 
-export function mountCompare(scopePoly, kit = null) {
+export function mountCompare(scopePoly, kit) {
   installGlobalEntries();
   const column = scopePoly.column;
   if (!column || column.querySelector(':scope > .compare-banner')) return;
@@ -1358,7 +715,7 @@ export function mountCompare(scopePoly, kit = null) {
     type: 'button',
     class: 'composer-chip compare-broadcast-chip',
     'aria-pressed': 'true',
-  }, compareIcon(), broadcastFull, broadcastShort);
+  }, icon('compare'), broadcastFull, broadcastShort);
   const footerWrap = el('div', { class: 'compare-broadcast-wrap', hidden: true }, imagelessPill, broadcastBtn);
 
   let busy = false;
@@ -1647,7 +1004,7 @@ export function mountCompare(scopePoly, kit = null) {
     const sig = `${ctx.available}:${ctx.on}:${ctx.count}:${ctx.disconnected}:${ctx.imageless.join(',')}`;
     if (sig === lastBroadcastSig) return;
     lastBroadcastSig = sig;
-    scopePoly.composer?.refreshBroadcast?.();
+    scopePoly.composer?.update();
   }
 
   function draw() {
@@ -1701,24 +1058,18 @@ export function mountCompare(scopePoly, kit = null) {
   };
   banners.add(entry);
 
-  if (typeof ResizeObserver === 'function') {
-    new ResizeObserver(entries => {
-      const width = entries[0]?.contentRect?.width || 0;
-      column.classList.toggle('pane-body-narrow', width > 0 && width < 460);
-    }).observe(column);
-  }
+  new ResizeObserver(([entry]) => {
+    const { width } = entry.contentRect;
+    column.classList.toggle('pane-body-narrow', width > 0 && width < 460);
+  }).observe(column);
 
   // Refresh worktree diff status automatically when files change on disk or are saved in an editor.
-  if (kit && typeof kit.on === 'function') {
-    const onDiskOrSaved = () => {
-      const info = currentChat();
-      if (info?.compare?.mode === 'worktree' && info.compare.group) {
-        scheduleGroupDiffRefresh(info.compare.group, info.project?.connection || null);
-      }
-    };
-    kit.on('disk', onDiskOrSaved);
-    kit.on('saved', onDiskOrSaved);
-  }
+  const onDiskOrSaved = () => {
+    const info = currentChat();
+    if (info?.compare?.mode === 'worktree') scheduleGroupDiffRefresh(info.compare.group, info.project?.connection || null);
+  };
+  kit.on('disk', onDiskOrSaved);
+  kit.on('saved', onDiskOrSaved);
 
   scopePoly.on('chat', draw);
   scopePoly.on('route', draw);

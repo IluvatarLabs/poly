@@ -4,7 +4,6 @@
 //
 // `poly` is the shared API. `start` and `shell` are internal to the shell (`shell.js` and its mounted modules).
 
-import { connectionLabel } from './final-sidebar/shared.js';
 
 const enc = encodeURIComponent;
 const isMac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');
@@ -343,6 +342,37 @@ function el(tag, attrs, ...children) {
   }
   return node;
 }
+// Puts `fresh` into `parent` in order, keeping in place each child that reads the same as a fresh one (its markup), so
+// that a list or a control drawn again as live updates come keeps its unchanged nodes, and with them a press under way
+// (WebKit drops a click whose pressed node was taken out of the page, or moved, between press and release). Only what
+// differs is removed or inserted; a kept node never moves. A kept node keeps its first drawing's handlers: what its click
+// acts on is named in its markup (`data-*`) or read when clicked, never only held from that drawing.
+export const keepSame = (parent, fresh) => untipped(() => {
+  const old = [...parent.children];
+  const spare = new Map();
+  old.forEach((node, at) => { const ats = spare.get(node.outerHTML); if (ats) ats.push(at); else spare.set(node.outerHTML, [at]); });
+  let from = 0;
+  const nodes = fresh.map(node => {
+    const ats = spare.get(node.outerHTML);
+    while (ats?.length && ats[0] < from) ats.shift();
+    if (!ats?.length) return node;
+    from = ats.shift() + 1;
+    return old[from - 1];
+  });
+  const kept = new Set(nodes);
+  for (const node of old) if (!kept.has(node)) node.remove();
+  nodes.forEach((node, at) => { if (parent.children[at] !== node) parent.insertBefore(node, parent.children[at] || null); });
+});
+// The control whose tooltip shows, its own `title` empty meanwhile (`mountInstantTooltips`). `untipped` runs a comparison
+// of what is in the page with what was just drawn with that `title` back: else the row under the pointer never reads the
+// same, and each live update replaces it there. A `title` the comparison brings to now is the tooltip's from then on.
+let tipped = null;
+export function untipped(compare) {
+  const held = tipped;
+  if (!held || held.node.title) return compare();
+  held.node.title = held.title;
+  try { return compare(); } finally { held.title = held.node.title; held.node.title = ''; }
+}
 
 // Line icons on a 24-unit grid drawn in the current text colour. An unknown name returns an empty icon, never an error.
 // Shared icon registry for the whole page, including chat glyphs and Revert's arrow.
@@ -373,7 +403,6 @@ const ICONS = {
   // Restore a maximized pane: two corners drawn in (VS Code's `screenNormal`).
   restore: 'M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7',
   pin: 'M9 4h6l-1 6 3 3H7l3-3-1-6zM12 13v7',
-  star: 'M12 4l2.4 4.9 5.4.8-3.9 3.8.9 5.4L12 16.4l-4.8 2.5.9-5.4-3.9-3.8 5.4-.8z',
   archive: 'M4 5h16v4H4zM5 9v10h14V9M10 13h4',
   trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3',
   pencil: 'M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16zM13.5 6.5l4 4',
@@ -386,6 +415,8 @@ const ICONS = {
   send: 'M12 19V5M5.5 11.5 12 5l6.5 6.5',
   'arrow-down': 'M12 5v14M5.5 12.5 12 19l6.5-6.5',
   branch: 'M6 7v10M18 8v1a5 5 0 0 1-5 5H6M8 5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM8 19a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM20 6a2 2 0 1 1-4 0 2 2 0 0 1 4 0z',
+  // A fork's mark (`sidebar.js` `forkMark`): two lines from the top joining into one, drawn as `branch` is.
+  fork: 'M6 7v1a4 4 0 0 0 4 4h4a4 4 0 0 0 4-4V7M12 12v5M8 5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM20 5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM14 19a2 2 0 1 1-4 0 2 2 0 0 1 4 0z',
   terminal: 'm5 7 5 5-5 5M12 18h7',
   cli: 'M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM7.5 9.5 10.5 12l-3 2.5M12.5 14.5h4',
   copy: 'M10 8h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2zM16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2',
@@ -400,7 +431,6 @@ const ICONS = {
   alert: 'M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18zM12 7.5v5.5M12 16.5h.01',
   warning: 'M10.3 3.9 2 18a2 2 0 0 0 1.7 3h16.6a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01',
   question: 'M20.5 12a8.5 8.5 0 0 1-12.3 7.6L3.5 21l1.4-4.7A8.5 8.5 0 1 1 20.5 12zM9.7 9.5a2.4 2.4 0 1 1 3.4 2.2c-.7.4-1.1 1-1.1 1.8M12 16.6h.01',
-  bell: 'M6 10a6 6 0 0 1 12 0c0 4.5 1.4 6 2 6.5H4c.6-.5 2-2 2-6.5zM10 19.5a2 2 0 0 0 4 0',
   activity: 'M3 12h4l3-8 4 16 3-8h4',
   // Trace View (the chat bar's toggle and its own heading): steps down a timeline, apart from Activity's pulse.
   trace: 'M8 5a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM8 12a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM8 19a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM6 7v3M6 14v3M11 5h9M11 12h9M11 19h6',
@@ -408,9 +438,6 @@ const ICONS = {
   revert: 'M3 12a9 9 0 1 0 3-6.7M3 4v5h5',
   external: 'M14 4h6v6M20 4l-9 9M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4',
   link: 'M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7',
-  sun: 'M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0zM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4',
-  moon: 'M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z',
-  system: 'M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16zM12 4v16',
   clock: 'M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17zM12 7.5V12l3 2',
   history: 'M3.5 12a8.5 8.5 0 1 0 2.6-6.1L3.5 8.5M3.5 3.5v5h5M12 7.5V12l3 2',
   globe: 'M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17zM3.5 12h17M12 3.5c2.5 2.6 3.5 5.5 3.5 8.5s-1 5.9-3.5 8.5c-2.5-2.6-3.5-5.5-3.5-8.5s1-5.9 3.5-8.5z',
@@ -424,7 +451,6 @@ const ICONS = {
   sort: 'M7 5v14M4 8l3-3 3 3M17 19V5M14 16l3 3 3-3',
   undo: 'M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11',
   keyboard: 'M4 6h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1zM7 10h.01M11 10h.01M15 10h.01M7 14h10',
-  eye: 'M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0z',
   lock: 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1z',
   failed: 'M12 3a9 9 0 1 1 0 18 9 9 0 0 1 0-18zM9 9l6 6M15 9l-6 6',
   // Chat tab, right-panel Worktrees and Ports, and Git commit/push/pull icons.
@@ -432,6 +458,15 @@ const ICONS = {
   worktrees: 'M7 8V6a2 2 0 0 1 2-2h3l2 2h5a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-2M3 10a2 2 0 0 1 2-2h3l2 2h5a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
   commit: 'M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0zM3 12h6M15 12h6',
   upload: 'M12 15V4M7.5 8.5 12 4l4.5 4.5M5 19h14',
+  // The funnel (Settings' machine, a list's filter).
+  filter: 'M4 5h16l-6 7.5V18l-4 2v-7.5z',
+  // Lucide's `smartphone`, as Remote Control's mark (`composer.js` `phoneIcon`).
+  phone: 'M9 2h6a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zM11 18h2',
+  // Effort where a narrow composer drops its words: rising bars.
+  effort: 'M6 18v-4M12 18v-8M18 18V6',
+  mic: 'M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3zM19 11a7 7 0 0 1-14 0M12 18v3',
+  // Compare agents: one window in two.
+  compare: 'M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 18.5zM12 4v16M7 9h2.5M14.5 9H17M7 13h2.5M14.5 13H17',
   // A machine (2026-12-03): Lucide's own `server` (lucide-react 0.561.0, `dist/esm/icons/server.js`; the rectangles
   // written as paths), as Orca draws a host (`HostSectionHeader.tsx`); ISC, THIRD_PARTY_NOTICES.md.
   server: 'M4 2h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2zM4 14h16a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2zM6 6h.01M6 18h.01',
@@ -443,9 +478,7 @@ const ICONS = {
   sync: 'M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16M21 21v-5h-5',
   'pull-request': 'M6 6a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM6 16a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM18 16a2 2 0 1 1 0 4 2 2 0 0 1 0-4zM6 10v6M18 16V9a2 2 0 0 0-2-2h-3l2-2M13 7l2 2',
 };
-// Settings host filter funnel icon.
-ICONS.filter = 'M4 5h16l-6 7.5V18l-4 2v-7.5z';
-const ICON_ALIAS = { x: 'close', gear: 'settings', 'arrow-up': 'send', download: 'import', browser: 'globe', edit: 'pencil', delete: 'trash', worktree: 'branch', git: 'branch', 'more-horizontal': 'more', tasks: 'list', open: 'external', 'new-chat': 'compose' };
+const ICON_ALIAS = { x: 'close', 'arrow-up': 'send', download: 'import', browser: 'globe', edit: 'pencil', delete: 'trash', worktree: 'branch', git: 'branch', 'more-horizontal': 'more', tasks: 'list', open: 'external', 'new-chat': 'compose' };
 const SVG = 'http://www.w3.org/2000/svg';
 function icon(name) {
   const svg = document.createElementNS(SVG, 'svg');
@@ -503,7 +536,6 @@ function holdToasts(held) {
   }
 }
 let toastHost = null;
-let toastObserver = null;
 let toastInside = false;
 const syncToastHold = () => holdToasts(toastInside || document.visibilityState !== 'visible');
 const reconcileToastHold = () => {
@@ -542,21 +574,18 @@ function toastPlace() {
   toastHost.addEventListener('focusin', () => { toastInside = true; syncToastHold(); });
   toastHost.addEventListener('focusout', event => { toastInside = toastHost.contains(event.relatedTarget) || toastHost.matches(':hover'); syncToastHold(); });
   document.addEventListener('visibilitychange', syncToastHold);
-  if (!toastObserver) {
-    toastObserver = new MutationObserver(records => {
-      if (records.some(record => (record.type === 'attributes' && record.target instanceof HTMLDialogElement)
-        || (record.type === 'childList' && [...record.addedNodes, ...record.removedNodes].some(node => node instanceof HTMLDialogElement)))) {
-        syncToastLayer(true);
-      }
-    });
-    toastObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['open'] });
-  }
+  new MutationObserver(records => {
+    if (records.some(record => (record.type === 'attributes' && record.target instanceof HTMLDialogElement)
+      || (record.type === 'childList' && [...record.addedNodes, ...record.removedNodes].some(node => node instanceof HTMLDialogElement)))) {
+      syncToastLayer(true);
+    }
+  }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['open'] });
   placeToasts();
   return toastHost;
 }
 // Pin notices to the window's lower-right corner (`frame.css` `.toasts`), clear of reading/typing areas and independent
 // of pane splits, one spacing step from the right edge and lifted above the status bar whenever visible (tracked via
-// ResizeObserver).
+// ResizeObserver) and above a message box there.
 let barSeen = null;
 const barWatcher = new ResizeObserver(() => placeToasts());
 function placeToasts() {
@@ -564,7 +593,13 @@ function placeToasts() {
   const bar = document.querySelector('.status-bar');
   if (bar && bar !== barSeen) { barWatcher.disconnect(); barWatcher.observe(bar); barSeen = bar; }
   const above = bar && bar.offsetParent ? Math.round(bar.getBoundingClientRect().height) : 0;
-  toastHost.style.setProperty('bottom', `calc(var(--space-4) + ${above}px)`);
+  // Over a message box in that corner they stand above it: its microphone and Send are what the next click is for.
+  const { left, right, height } = toastHost.getBoundingClientRect();
+  const floor = innerHeight - above;
+  const boxes = height ? [...document.querySelectorAll('.composer')].map(node => node.getBoundingClientRect())
+    .filter(box => box.height && box.left < right && box.right > left && box.bottom > floor - 48) : [];
+  const lift = Math.max(above, ...boxes.map(box => Math.round(innerHeight - box.top)));
+  toastHost.style.setProperty('bottom', `calc(var(--space-${boxes.length ? 2 : 4}) + ${lift}px)`);
 }
 window.addEventListener('resize', () => placeToasts());
 on('layout', () => placeToasts());
@@ -1508,6 +1543,11 @@ async function openChat(id, { reveal = false, focus = false } = {}) {
     if (version === route) {
       loading = false;
       if (pendingRefresh) { pendingRefresh = false; scheduleRefresh(); }
+    } else if (scopes[0]?.nav.route === version) {
+      // The focus went to a chat beside the middle's own while this read was out (`focusScope` keeps the middle's
+      // `loading` in its `nav` then, and has `refreshOther` read it): the read is over there too, or no refresh of the
+      // middle's chat would go once the focus came back, till it was opened again (`scheduleRefresh`).
+      Object.assign(scopes[0].nav, { loading: false, pendingRefresh: false });
     }
   }
 }
@@ -1653,6 +1693,7 @@ function ensureChat() {
       own.chatId = summary.id;
       if (own === state) remember(); else refreshOther(column);
       navMade(project.id, summary.id);
+      emit('chat-made', { projectId: project.id, chatId: summary.id });
     }
     applySummary(summary);
     return summary.id;
@@ -1902,9 +1943,8 @@ function scheduleRefresh() {
   if (loading) { pendingRefresh = true; return; }
   if (refreshTimer) return;
   // Asked again as it fires: a chat opened meanwhile is being read (`loading`), and its read is the one that brings it.
-  refreshTimer = setTimeout(() => { refreshTimer = 0; scheduleRefresh.due(); }, 120);
+  refreshTimer = setTimeout(() => { refreshTimer = 0; if (loading) pendingRefresh = true; else refresh(); }, 120);
 }
-scheduleRefresh.due = () => { if (loading) pendingRefresh = true; else refresh(); };
 function refresh() {
   const id = state.chatId;
   if (!id || !state.chat) return Promise.resolve();
@@ -1926,8 +1966,7 @@ function refresh() {
       emit('chat', first ? { replace, kept: true } : { replace });
     } catch (error) {
       // Disconnected remote chats already show an inline status screen; skip duplicating it as a toast.
-      const machine = state.project?.connection;
-      const off = Boolean(machine) && state.connections.find(item => item.id === machine)?.state !== 'connected';
+      const off = away(state.project);
       if (version !== route) return;
       // The first read of a chat drawn from what was kept of it: nothing of what was kept stays on screen, as `openChat`
       // leaves a failed read, the middle's own showing the failure with its Retry (`failedChat`, `openChat` again), a
@@ -2087,15 +2126,12 @@ async function readAgents() {
 // for this: the lists read and the first chat on screen, so the command's chat is not replaced by the first route.
 let markReady;
 const ready = new Promise(resolve => { markReady = resolve; });
-function bindIosOpenChat() {
-  if (!window.polyIOS || typeof window.polyIOS !== 'object') return;
-  window.polyIOS.onOpenChat = (chatId, requestId = null) => {
-    if (typeof chatId !== 'string' || !chatId) return Promise.resolve();
-    const req = typeof requestId === 'string' && requestId ? requestId : null;
-    return ready.then(() => openDeepLinkChat(chatId, { reveal: true, focus: !req, requestId: req })).catch(fail);
-  };
-}
-bindIosOpenChat();
+// The iOS app's bridge (there from document start) opens a notification's chat by it.
+if (window.polyIOS) window.polyIOS.onOpenChat = (chatId, requestId = null) => {
+  if (typeof chatId !== 'string' || !chatId) return Promise.resolve();
+  const req = typeof requestId === 'string' && requestId ? requestId : null;
+  return ready.then(() => openDeepLinkChat(chatId, { reveal: true, focus: !req, requestId: req })).catch(fail);
+};
 let firstRead = true;
 async function readAll() {
   // The other machines and engine unread state are read beside the lists without holding the window back.
@@ -2113,7 +2149,7 @@ async function readAll() {
     toast(error.message, { action: 'Retry', run: readAll });
     return;
   }
-  if (firstRead) { firstRead = false; await firstRoute(); keptColumns(); markReady(); sendPresence(); }
+  if (firstRead) { firstRead = false; await firstRoute(); markReady(); sendPresence(); }
   else {
     if (state.chat) scheduleRefresh();
     else if (state.chatId) openChat(state.chatId, { reveal: false });
@@ -2135,39 +2171,54 @@ async function readConnections() {
   for (const id of gone) if (toldSince(id, since)) gone.delete(id);
   if (gone.size) {
     state.connections = state.connections.filter(status => !gone.has(status.id));
-    for (const id of gone) delete state.remoteAgents[id];
+    for (const id of gone) { delete state.remoteAgents[id]; clearTimeout(dropped.get(id)?.timer); dropped.delete(id); }
     renderOffline();
   }
 }
-function takeConnection(status) {
+// A dropped link is mostly back within seconds, so nothing on screen changes for it: the machine stays as it was here
+// and what is asked of it waits for the link (`src/remote.ts` `linked`), the bar alone saying "Reconnecting…" after 5 s
+// (`.offline`). Away a minute, it is shown as not connected; any other state shows at once. VS Code keeps a remote window
+// the same way, its prompt after 40 s (`contrib/remote/browser/remote.ts`, `DISCONNECT_PROMPT_TIME`).
+const AWAY_AFTER = 60_000;
+const dropped = new Map();
+function takeConnection(status, gone = false) {
   if (!status?.id) return;
   const before = state.connections.find(item => item.id === status.id) || null;
+  const drop = dropped.get(status.id);
+  if (status.state === 'reconnecting' && before?.state === 'connected' && !gone) {
+    if (drop) drop.status = status;
+    else dropped.set(status.id, { status, timer: setTimeout(() => takeConnection(dropped.get(status.id).status, true), AWAY_AFTER) });
+    renderOffline();
+    return;
+  }
+  clearTimeout(drop?.timer);
+  dropped.delete(status.id);
   state.connections = before ? state.connections.map(item => (item.id === status.id ? status : item)) : [...state.connections, status];
   if (status.state !== 'connected') remoteProjectsLoaded.delete(status.id);
   emit('connection', { type: 'connection', status });
   renderOffline();
   if (status.state !== 'connected') return;
-  if (!(before?.state === 'connected' && state.remoteAgents[status.id])) {
+  if (drop || !(before?.state === 'connected' && state.remoteAgents[status.id])) {
     get(`/api/agents?connection=${enc(status.id)}`).then(agents => {
       state.remoteAgents = { ...state.remoteAgents, [status.id]: Array.isArray(agents) ? agents : [] };
       emit('agents', state.agents);
     }, fail);
   }
-  const needsProjects = !remoteProjectsLoaded.has(status.id) || (before !== null && before.state !== 'connected');
+  const needsProjects = drop || !remoteProjectsLoaded.has(status.id) || (before !== null && before.state !== 'connected');
   if (!needsProjects) return;
   readProjects().then(() => {
     if (!state.chatId || state.project?.connection !== status.id) return;
     if (state.chat) scheduleRefresh(); else openChat(state.chatId, { reveal: false });
   }, fail);
 }
-// Reconnection banner: "Reconnecting to Poly…" when the engine stream drops, or "Reconnecting to {name}…" when the open
+// Reconnection bar: "Reconnecting to Poly…" when the engine stream drops, or "Reconnecting to {name}…" when the open
 // chat's remote machine is reconnecting.
 function renderOffline() {
   const bar = document.getElementById('offline');
   if (!bar) return;
   const machine = state.project?.connection ? state.connections.find(status => status.id === state.project.connection) : null;
-  const away = Boolean(machine) && machine.state !== 'connected' && machine.state !== 'off';
-  bar.replaceChildren(state.connected ? (away ? connectionLabel(machine.id, `Reconnecting to ${machine.name}…`) : '') : 'Reconnecting to Poly…');
+  const away = Boolean(machine) && (dropped.has(machine.id) || (machine.state !== 'connected' && machine.state !== 'off'));
+  bar.replaceChildren(state.connected ? (away ? `Reconnecting to ${machine.name}…` : '') : 'Reconnecting to Poly…');
   bar.hidden = state.connected && !away;
 }
 on('route', renderOffline);
@@ -2371,8 +2422,6 @@ function syncWakeLock() {
 // foreground/online checks catch silently wedged mobile sockets.
 let eventSource = null;
 let lastEventAt = Date.now();
-let sseWatchdog = 0;
-let presenceTimer = 0;
 let lastAuthProbeAt = 0;
 let explained = false;
 function probeRemoteAuth() {
@@ -2439,9 +2488,9 @@ function connect() {
     takeConnection(status);
   });
 }
-function checkStreamHealth(staleMs = 35_000) {
+function checkStreamHealth() {
   if (document.hidden || redirectingToPair) return;
-  const stale = !state.connected || (!app.native && Date.now() - lastEventAt > staleMs) || !eventSource || eventSource.readyState === EventSource.CLOSED;
+  const stale = !state.connected || (!app.native && Date.now() - lastEventAt > 35_000) || !eventSource || eventSource.readyState === EventSource.CLOSED;
   if (stale) {
     reconnect();
     return;
@@ -2468,31 +2517,20 @@ function start() {
   document.addEventListener('visibilitychange', () => {
     sendPresence();
     syncWakeLock();
-    if (!document.hidden) checkStreamHealth(35_000);
+    if (!document.hidden) checkStreamHealth();
   });
   window.addEventListener('online', () => {
-    checkStreamHealth(35_000);
+    checkStreamHealth();
     sendPresence();
   });
 
-  if (!presenceTimer) {
-    presenceTimer = setInterval(() => {
-      if (isWindowLooking()) sendPresence();
-    }, 45_000);
-  }
+  setInterval(() => { if (isWindowLooking()) sendPresence(); }, 45_000);
 
   if (!app.native) {
-    if (!sseWatchdog) {
-      sseWatchdog = setInterval(() => {
-        if (document.hidden || redirectingToPair) return;
-        if (!eventSource || eventSource.readyState === EventSource.CLOSED || Date.now() - lastEventAt > 40_000) {
-          reconnect();
-        }
-      }, 15_000);
-    }
-
-    // Wire native iOS shell deep-link bridge (`window.polyIOS.onOpenChat(chatId, requestId)`).
-    bindIosOpenChat();
+    setInterval(() => {
+      if (document.hidden || redirectingToPair) return;
+      if (!eventSource || eventSource.readyState === EventSource.CLOSED || Date.now() - lastEventAt > 40_000) reconnect();
+    }, 15_000);
 
     // Register service worker for Web Push notifications and deep-link clicks.
     if (window.isSecureContext && 'serviceWorker' in navigator) {
@@ -2699,18 +2737,15 @@ function roomBeside(leaf, side, needs = LEAST_SIZE) {
   const need = splitChainNeed(layout, leaf, side, needs);
   return need === null || span >= need;
 }
-// A new, empty pane at a side of `leaf`; defaults to proportional `share: 0.5` (even distribution across its same-axis
-// chain runs in `placeTab` once the new tab is placed and any emptied source pane is removed).
-function splitLeaf(layout, leaf, side, size, needs = LEAST_SIZE) {
-  const dir = axisOf(side);
+// A new, empty pane at a side of `leaf`, at half its room (even distribution across its same-axis chain runs in
+// `placeTab` once the new tab is placed and any emptied source pane is removed).
+function splitLeaf(layout, leaf, side, needs = LEAST_SIZE) {
   // When the pane chain lacks room for the new pane at minimum sizes, open the new tab in the current pane instead of
   // splitting (matching VS Code when a new editor group would not fit).
   if (!roomBeside(leaf, side, needs)) return leaf;
   const fresh = makeLeaf();
   const before = side === 'left' || side === 'up';
-  const equal = size === 'half' || size === null || size === undefined;
-  const sized = equal ? { share: 0.5 } : { size: size >= LEAST_SIZE[dir] ? Math.round(size) : START_SIZE[dir] };
-  replaceNode(layout, leaf, { dir, a: before ? fresh : leaf, b: before ? leaf : fresh, fixed: before ? 'a' : 'b', ...sized });
+  replaceNode(layout, leaf, { dir: axisOf(side), a: before ? fresh : leaf, b: before ? leaf : fresh, fixed: before ? 'a' : 'b', share: 0.5 });
   return fresh;
 }
 // Active tab in a pane: the remembered front tab, or its nearest open neighbour while that tab is unmounted.
@@ -2921,7 +2956,9 @@ const logoOf = agent => (marksModule ||= import('./marks.js').catch(() => null))
 });
 function drawItem(record) {
   const { mark, pin, label, close } = record.parts;
-  label.textContent = shownTitle(record);
+  // Its title's words written only where they changed: the same words written again are a new text node, and a click
+  // pressed on the old one is lost (WebKit). Its mark's children take no press (`styles.css` `.pane-tab-mark > *`).
+  if (label.textContent !== shownTitle(record)) label.textContent = shownTitle(record);
   if (record.kind === 'file') describeFiles();
   const words = kindWords(record);
   const tip = record.tooltip || shownTitle(record);
@@ -3124,7 +3161,7 @@ function openTab(tab) {
   if (!leaf && tab.beside && (tab.beside.side === 'right' || tab.beside.side === 'down')) {
     const from = paneHolding(layout, String(tab.beside.tab || ''));
     if (from) {
-      leaf = placeTab(record.id, { type: 'edge', leaf: from, side: tab.beside.side, size: 'half', room: true }, opening);
+      leaf = placeTab(record.id, { type: 'edge', leaf: from, side: tab.beside.side, room: true }, opening);
       if (leaf === from) toast('No room for a pane beside this one');
     }
   }
@@ -3189,10 +3226,10 @@ function placeFor(layout, record, owner = null, preference = null) {
   const into = leaf => ({ type: 'into', leaf });
   if (!chat) return into(byRecency(layout).find(shownLeaf) || leavesOf(layout.root)[0]);
   const same = leaf => leaf.tabs.some(entry => classOf(entry.kind, entry.id) === cls && (entry.owner || null) === owner);
-  const beside = (side, size = 'half') => {
+  const beside = side => {
     const there = byRecency(layout).filter(leaf => leaf !== chat && sideOf(layout, leaf) === side);
     const held = there.find(same) || there.find(hasVisibleContent);
-    return held ? into(held) : { type: 'edge', leaf: chat, side, size, room: true };
+    return held ? into(held) : { type: 'edge', leaf: chat, side, room: true };
   };
   const want = PLACES.has(preference) ? preference : preferenceOf(record);
   if (want === 'chat') return into(chat);
@@ -3206,7 +3243,7 @@ function placeFor(layout, record, owner = null, preference = null) {
   if (holding) return into(holding);
   const place = places[cls];
   if (place?.side === 'chat') return into(chat);
-  if (place) return beside(place.side, 'half');
+  if (place) return beside(place.side);
   if (cls === 'terminals' || cls === 'sides') return beside('right');
   return into(byRecency(layout).find(shownLeaf) || chat);
 }
@@ -3350,8 +3387,8 @@ function stepIn(leaf, delta) {
 // ---- Unified tab placement (`placeTab`) -------------------------------------------------------------------------------
 // Single operation shared by drag-and-drop, Split right/down, move shortcuts, Open to the side, ⇧⌘T reopen, and opening
 // new tabs (`placeFor`). `target` describes the destination (`dropTargetAt`): `{ type: 'row', leaf, index }`,
-// `{ type: 'into', leaf }`, `{ type: 'edge', leaf, side, size }`, or `{ type: 'root', side, size }` (`size` in px, null
-// for default, or 'half'); `room` allows collapsing the right panel when needed (`makeRoomBeside`).
+// `{ type: 'into', leaf }`, `{ type: 'edge', leaf, side }`, or `{ type: 'root', side }`; `room` allows collapsing the
+// right panel when needed (`makeRoomBeside`).
 // - If a pane lacks room to split at minimum sizes, the tab joins that pane (`splitLeaf`); a tab already there stays put.
 // - Dropping a pane's sole tab onto its own edge is a no-op.
 // - Tabs are moved rather than duplicated; DOM nodes move in place (`renderPanes`) so chats keep drafts, terminals keep
@@ -3374,13 +3411,12 @@ function placeTab(id, target, { entry = null, front = true, opening = false, foc
     changed();
   }
   const needs = needsOf(record?.kind ?? entry?.kind);
-  const equalSplit = (target.type === 'edge' || target.type === 'root') && (target.size === 'half' || target.size === null || target.size === undefined);
   let leaf = target.leaf;
   if (target.type === 'root' || target.type === 'edge') ensureFreshPaneBoxes();
-  if (target.type === 'root') leaf = splitRoot(layout, target.side, target.size);
+  if (target.type === 'root') leaf = splitRoot(layout, target.side);
   else if (target.type === 'edge') {
     if (target.room) makeRoomBeside(target.leaf, target.side, needs);
-    leaf = splitLeaf(layout, target.leaf, target.side, target.size, needs);
+    leaf = splitLeaf(layout, target.leaf, target.side, needs);
   }
   const didSplit = target.type === 'root' || (target.type === 'edge' && leaf !== target.leaf);
   if (leaf === from && target.type !== 'row') return null;
@@ -3399,7 +3435,7 @@ function placeTab(id, target, { entry = null, front = true, opening = false, foc
   // open again yet keeps them.
   if (from && from !== leaf && (opening ? !from.tabs.length : !liveIn(from).length)) removeLeaf(layout, from);
   // Evenly distribute shares across the contiguous same-axis chain (50/50, 33/33/33, 25/25/25/25) relative to `#panes`.
-  if (equalSplit && didSplit) {
+  if (didSplit) {
     const dir = axisOf(target.side);
     distributeAxis(sameAxisChainRoot(layout.root, leaf, dir), dir);
   }
@@ -3419,8 +3455,8 @@ function placeTab(id, target, { entry = null, front = true, opening = false, foc
 }
 // Split right and Split down (a pane's Split, ⌥ for down; its ⋯ and a tab's menu; ⌘\ and ⌥⌘\): the tab in a new pane at
 // that side of its own (Orca's Move Tab to Split, `tab-move-to-pane-column.ts`, `dropUnifiedTab` with a
-// `splitDirection`), at the size its class last had on that axis, else the axis's start. A terminal's is a new shell in a
-// new pane beside it, as VS Code's terminal in the editor area splits (its `split`, then `openTab`'s `beside`).
+// `splitDirection`). A terminal's is a new shell in a new pane beside it, as VS Code's terminal in the editor area splits
+// (its `split`, then `openTab`'s `beside`).
 function splitTab(id, side) {
   const record = tabRecords.get(id);
   const from = paneHolding(currentLayout(), id);
@@ -3430,7 +3466,7 @@ function splitTab(id, side) {
   if (record.split && (side === 'right' || side === 'down')) { restorePanes(); record.split(side); return; }
   if (liveIn(from).length < 2) return;
   // No room for a pane beside this one at minimum sizes (`splitLeaf`): the tab stays where it is, and says why.
-  if (!placeTab(id, { type: 'edge', leaf: from, side, size: 'half' })) toast('No room for a pane beside this one');
+  if (!placeTab(id, { type: 'edge', leaf: from, side })) toast('No room for a pane beside this one');
 }
 function rememberPlace(record, leaf) {
   const cls = classOf(record.kind, record.id);
@@ -3551,7 +3587,7 @@ function newTabKey() {
   if (!state.project) return false;
   const leaf = keyPane();
   const parts = leaf && paneParts.get(leaf);
-  const pane = parts && !parts.row.hidden && parts.node.offsetParent ? leaf.id : chatPaneOf(currentLayout())?.id || null;
+  const pane = parts?.node.offsetParent ? leaf.id : chatPaneOf(currentLayout())?.id || null;
   if (poly.browser?.available) { Promise.resolve(poly.browser.open({ pane })).catch(fail); return true; }
   if (!poly.workbench?.terminal) return false;
   Promise.resolve(poly.workbench.terminal({ pane })).catch(fail);
@@ -3779,8 +3815,6 @@ function renderPanes() {
   const layout = currentLayout();
   document.getElementById('shell')?.classList.toggle('workspace-full', layout.view === 'full');
   const leaves = leavesOf(layout.root);
-  // Always show every pane's tab strip; the top strips double as the window title bar and host window controls (`placeBar`).
-  const rows = true;
   const kept = new Set();
   const wantTools = new Map();
   for (const leaf of leaves) {
@@ -3789,7 +3823,6 @@ function renderPanes() {
     if (parts.node.parentNode !== host) host.append(parts.node);
     const visible = shownLeaf(leaf);
     parts.node.hidden = !visible;
-    parts.row.hidden = !rows;
     parts.split.hidden = !canSplit(leaf);
     splitPopup(leaf);
     parts.restore.hidden = !(layout.view === 'full' && visible);
@@ -3824,7 +3857,7 @@ function renderPanes() {
     if (parts.shownFront !== front) {
       parts.shownFront = front;
       if (record) record.frontedAt = ++frontClock;
-      if (record && visible && rows) requestAnimationFrame(() => revealTab(parts.strip, record.item));
+      if (record && visible) requestAnimationFrame(() => revealTab(parts.strip, record.item));
     }
     if (record && visible) mountBody(record);
   }
@@ -3871,7 +3904,7 @@ function drawNothingOpen(host, any) {
   const own = scopes.length ? ownOf(scopes[0]) : state;
   const title = own.chatId ? (own.chat?.id === own.chatId && own.chat?.title) || chatSummary(own.chatId)?.title || 'Chat' : 'New chat';
   const action = (mark, words, key, run) => el('button', { type: 'button', class: 'panes-empty-action', onclick: run },
-    icon(mark), el('span', { class: 'panes-empty-words' }, words), key ? el('kbd', { class: 'menu-key' }, keyLabel(key)) : null);
+    icon(mark), el('span', { class: 'panes-empty-words' }, words), key ? el('kbd', { class: 'menu-key' }, key) : null);
   nothingOpen.replaceChildren(
     action('chat', title, null, () => { if (activeScope && activeScope !== scopes[0]) focusScope(scopes[0]); reopenChat(); poly.composer?.focus?.(); }),
     action('terminal', 'New terminal', commands.keyLabel('terminal.new'), () => commands.run('terminal.new')),
@@ -4427,7 +4460,7 @@ function dropTargetAt(x, y, record = null, kind = record?.kind ?? null, fronts =
       const at = { x: grid.left, y: grid.top, w: grid.width, h: grid.height };
       if (side === 'left') at.w = size; else if (side === 'right') { at.x = grid.right - size; at.w = size; }
       else if (side === 'up') at.h = size; else { at.y = grid.bottom - size; at.h = size; }
-      return { type: 'root', side, size: 'half', box: at };
+      return { type: 'root', side, box: at };
     }
   }
   if (inRow) {
@@ -4459,16 +4492,13 @@ function dropTargetAt(x, y, record = null, kind = record?.kind ?? null, fronts =
   const half = { ...whole };
   if (side === 'left') half.w = body.width / 2; else if (side === 'right') { half.x = body.left + body.width / 2; half.w = body.width / 2; }
   else if (side === 'up') half.h = body.height / 2; else { half.y = body.top + body.height / 2; half.h = body.height / 2; }
-  return { type: 'edge', leaf, side, box: half, size: 'half' };
+  return { type: 'edge', leaf, side, box: half };
 }
 // A new, empty pane at `side` of the whole grid: the grid's root split (proportional `share` distributed in `placeTab`).
-function splitRoot(layout, side, size) {
+function splitRoot(layout, side) {
   const fresh = makeLeaf();
   const before = side === 'left' || side === 'up';
-  const dir = axisOf(side);
-  const equal = size === 'half' || size === null || size === undefined;
-  const sized = equal ? { share: 0.5 } : { size: Math.max(LEAST_SIZE[dir], Math.round(size)) };
-  layout.root = { dir, a: before ? fresh : layout.root, b: before ? layout.root : fresh, fixed: before ? 'a' : 'b', ...sized };
+  layout.root = { dir: axisOf(side), a: before ? fresh : layout.root, b: before ? layout.root : fresh, fixed: before ? 'a' : 'b', share: 0.5 };
   return fresh;
 }
 // A drop lands where its mark showed, by the one placement (`placeTab`): a tab moves there, in front and focused.
@@ -4836,7 +4866,8 @@ poly.tabs = {
   body(id) { return tabRecords.get(ownId(id))?.body || null; },
   // Whether the open tab is pinned in its pane's row (the tab menu's Pin), in whichever chat's panes it is.
   isPinned(id) { return tabRecords.get(ownId(id))?.pinned === true; },
-  // Whether the tab's body is on screen now: open, in front of its pane, its pane shown.
+  // Whether the tab's body is on screen now (open, in front of its pane, its pane shown) and of the chat in focus: `list`
+  // tells of every chat's in the panes.
   isShown(id) {
     id = ownId(id);
     const record = tabRecords.get(id);
@@ -5012,23 +5043,12 @@ poly.brief = {
 
 // ---- Plan usage (`poly.usage`), populated by `usage.js` (`connection` is null for local, or a connection id) ----------
 poly.usage = {
-  // Non-window quota details reported by the CLI (extra usage, credits): `[{ name, left, detail }]`.
-  lines(agent, connection = null) { throw new Error('not built'); },
-  // The time of the reading shown, or null ("Checked {time}").
-  checked(agent, connection = null) { throw new Error('not built'); },
-  // Fallback status line when no quota windows are shown (CLI reason, 'Refreshing…', 'Pay per token'), else null,
-  // plus the last Refresh error if any.
-  note(agent, connection = null) { throw new Error('not built'); },
-  error(agent, connection = null) { throw new Error('not built'); },
   // Trigger a single CLI usage refresh (coalescing concurrent requests for the same agent) and emit `usage` events.
   refresh(agent, connection = null) { throw new Error('not built'); },
-  refreshing(agent, connection = null) { throw new Error('not built'); },
   // Human-readable billing/plan label ('Claude Max', 'API key'), or null.
   runsOn(agent, connection = null) { throw new Error('not built'); },
-  // CLI-reported account status (in memory only, never persisted), or null.
-  account(agent, connection = null) { throw new Error('not built'); },
-  // Opens the unified per-agent usage & account detail popover anchored to a trigger control.
-  openDetail(options) { throw new Error('not built'); },
+  // Every plan's usage shown, on every machine, read again.
+  refreshEverything() { throw new Error('not built'); },
 };
 
 // ---- Standalone model/effort picker (`poly.modelControl`), populated by `model-picker.js` -----------------------------
@@ -5358,8 +5378,7 @@ function refreshOther(scope) {
       scope.own.unconfirmed = null;
       scopeEmit(scope, 'chat', { replace, kept: first });
     } catch (error) {
-      const machine = scope.own.project?.connection;
-      const off = Boolean(machine) && state.connections.find(item => item.id === machine)?.state !== 'connected';
+      const off = away(scope.own.project);
       if (scope !== activeScope && scope.own.chatId === id && scope.own.unconfirmed === id) {
         Object.assign(scope.own, { chat: null, records: [], more: false, unconfirmed: null });
         scopeEmit(scope, 'chat', { replace: true });
@@ -5581,7 +5600,7 @@ function openToSide(chatId, { side = 'right', focus = true, target = null } = {}
   const scope = enableChatTab(id, chatId);
   if (!scope) return false;
   const layout = currentLayout();
-  const at = target || { type: 'edge', leaf: keyPane() || chatPaneOf(layout), side, size: 'half', room: true };
+  const at = target || { type: 'edge', leaf: keyPane() || chatPaneOf(layout), side, room: true };
   if (at.type === 'edge' || at.type === 'root') {
     layout.fullDefault = false;
     if (layout.view !== 'split') { layout.view = 'split'; changed(); }
@@ -5625,7 +5644,7 @@ async function newChatToSide(leaf, side = 'right') {
   if (!chatSummary(summary.id)) await readProjects();
   const liveLayout = currentLayout();
   const dest = paneById(liveLayout, leafId) || keyPane() || chatPaneOf(liveLayout);
-  const target = dest ? { type: 'edge', leaf: dest, side, size: 'half', room: true } : null;
+  const target = dest ? { type: 'edge', leaf: dest, side, room: true } : null;
   if (!openToSide(summary.id, { side, target })) {
     toast('No room for a pane beside this one');
     return false;
@@ -5652,6 +5671,8 @@ function openableChats(limit = 12) {
   });
   return list.slice(0, limit);
 }
+// What a fork's tab and sidebar row say of the chat it was forked from (`ChatSummary.forkedFrom`).
+export const forkedWords = fork => `Forked from “${fork.title || 'New chat'}”`;
 // A chat tab displays the chat's title directly in the tab strip, with its project and any missing-folder note on hover.
 function titleChatTabs() {
   for (const scope of scopes) {
@@ -5661,25 +5682,14 @@ function titleChatTabs() {
     const summary = own.chatId ? chatSummary(own.chatId) : null;
     const title = (summary ? summary.title : own.chat?.id === own.chatId ? own.chat?.title : null) || 'New chat';
     const project = own.project;
-    const gone = project?.available === false && !(project.connection && state.connections.find(item => item.id === project.connection)?.state !== 'connected');
-    // Show fork lineage in a forked chat's tooltip ("Fork of {name}", prefixing "Fork · " if the parent was also a fork).
-    const source = own.chatId ? chatSummary(own.chatId)?.forkedFrom : null;
-    const forkLine = source ? `\nFork of ${source.forked ? `Fork · ${source.title || 'New chat'}` : source.title || 'New chat'}` : '';
+    const gone = project?.available === false && !away(project);
+    // A fork's tooltip names the chat it was forked from while that chat exists.
+    const forkLine = summary?.forkedFrom ? `\n${forkedWords(summary.forkedFrom)}` : '';
     const tooltip = project ? `${title}${forkLine}\n${project.name}${gone ? ' · This project folder was deleted or moved' : ''}` : null;
     if (scope.record.title === title && scope.record.tooltip === tooltip && scope.record.warning === gone) continue;
     Object.assign(scope.record, { title, tooltip, warning: gone });
     drawItem(scope.record);
   }
-}
-// The two-column split view kept before chats were tabs (`columns`): its chat with the focus opened as the middle's own
-// (`firstRoute`), the other comes beside it on its side, once, and the key goes.
-function keptColumns() {
-  const kept = store.get('columns', null);
-  if (kept === null) return;
-  store.set('columns', undefined);
-  const side = kept?.focus === 'right' ? 'left' : 'right';
-  const other = kept?.[side]?.chatId;
-  if (typeof other === 'string' && other !== state.chatId) openToSide(other, { side, focus: false });
 }
 // The chat a chat's tab shows, for its menu (`final-frame/hand.js`).
 const chatOfTab = record => { const scope = scopes.find(each => each.record === record); return scope ? ownOf(scope).chatId : null; };
@@ -5715,6 +5725,8 @@ const chatTabs = {
   // The tabs of a chat on screen (the middle's own, or one beside it): a tab opened through them is that chat's and is
   // placed by its pane (`inPaneScope`), as one its own parts open; null where the chat is not on screen.
   tabsOf: id => scopes.find(scope => scope.enabled && ownOf(scope).chatId === id)?.api.tabs || null,
+  // Every chat in the panes, the middle's own first: its project and chat (`own`), and its `poly.tabs` as `tabsOf` gives it.
+  all: () => scopes.filter(scope => scope.enabled).map(scope => ({ own: ownOf(scope), tabs: scope.api.tabs })),
   use(make) { makeChatTab = make; },
 };
 
@@ -5724,12 +5736,12 @@ export const shell = {
   // The chat menu's first items for a chat, `items(chatId)`, given by shell.js, read by `projects.js` `chatMenu`.
   columns: {},
   emit, dialog, askToSave, fail, ordered, applySummary, readProjects, readSettings, readAgents, keyLabel, parseKey, matchesKey, zoomStep, isMac, rightClickSelection, addUnloadVeto,
-  focusBefore, returnFocus, reconnect, focusRequestCard,
+  focusBefore, returnFocus, reconnect,
   chatSummary, projectById, ready, moveChatFolder,
   panel(name, host) { panelParts[name] = makePanel(name, host); return panelParts[name]; },
   panelParts,
-  // Internal pane hooks exposed to `shell.js`: main chat body (`#conversation` + `#composer`), render trigger, single-pane
-  // check, chat pane reference, `+` menu, ⌘W / tab-cycle handlers, minimum center width, and chat tab context menu.
+  // Internal pane hooks exposed to `shell.js`: main chat body (`#conversation` + `#composer`), render trigger, ⌘W and
+  // tab-cycle handlers, minimum center width, and chat tab context menu.
   tabs: {
     toggleContent() {
       const layout = currentLayout();
@@ -5762,12 +5774,6 @@ export const shell = {
     },
     chatBody: chatRecord.body,
     render: changed,
-    alone() {
-      const shown = leavesOf(currentLayout().root).filter(shownLeaf);
-      return shown.length === 1 && chatIn(shown[0]) && liveIn(shown[0]).length === 1;
-    },
-    chatPane: () => chatPaneOf(currentLayout())?.id || null,
-    newTabMenu,
     closeFront,
     step: stepFront,
     // Tab shortcut hooks (⌘T, ⌥⌘W, ⇧⌘T); each returns false if inapplicable.
@@ -5814,18 +5820,14 @@ export const shell = {
   let timer = null;
   let closedAt = 0;
   const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
-  const restore = node => {
-    if (!node?.dataset) return;
-    if (node.dataset.tipSaved !== undefined) {
-      if (!node.hasAttribute('title')) node.setAttribute('title', node.dataset.tipSaved);
-      delete node.dataset.tipSaved;
-    }
-  };
+  // The browser's own tooltip is off while ours shows: the control's `title` is empty, its place among the attributes kept.
+  const take = node => { if (node.title) { tipped = { node, title: node.title }; node.title = ''; } };
+  const restore = () => { if (tipped && !tipped.node.title) tipped.node.title = tipped.title; tipped = null; };
   const hide = (markClosed = false) => {
     clearTimer();
     if (!tip.hidden && markClosed) closedAt = Date.now();
     tip.hidden = true;
-    if (active) { restore(active); active = null; }
+    if (active) { restore(); active = null; }
   };
   const targetOf = node => {
     const found = node?.closest?.('[title], [data-tip]');
@@ -5842,7 +5844,9 @@ export const shell = {
     const tr = tip.getBoundingClientRect();
     const inRail = Boolean(node.closest('.message-rail'));
     const nearTop = rect.top < 80;
-    const nearBottom = Boolean(node.closest('#status-bar, .composer')) || rect.bottom + gap + tr.height + pad > window.innerHeight;
+    // A browser tab's own row: above it, clear of the page, which a tooltip over it would stop (`browser.js` `covered`).
+    const overPage = Boolean(node.closest('.browser-toolbar'));
+    const nearBottom = overPage || Boolean(node.closest('#status-bar, .composer')) || rect.bottom + gap + tr.height + pad > window.innerHeight;
     let left;
     let top;
     if (inRail) {
@@ -5851,7 +5855,7 @@ export const shell = {
       top = rect.top + (rect.height - tr.height) / 2;
     } else {
       left = rect.left + (rect.width - tr.width) / 2;
-      top = (!nearBottom || nearTop) ? rect.bottom + gap : rect.top - gap - tr.height;
+      top = (!nearBottom || (nearTop && !overPage)) ? rect.bottom + gap : rect.top - gap - tr.height;
       if (top < pad) top = rect.bottom + gap;
       if (top + tr.height + pad > window.innerHeight) top = Math.max(pad, rect.top - gap - tr.height);
     }
@@ -5861,21 +5865,15 @@ export const shell = {
     tip.style.top = `${Math.round(top)}px`;
   };
   const showFor = (node, text, immediate = false) => {
-    if (active && active !== node) restore(active);
+    if (active && active !== node) restore();
     active = node;
-    if (node.hasAttribute('title')) {
-      node.dataset.tipSaved = node.getAttribute('title') || '';
-      node.removeAttribute('title');
-    }
+    take(node);
     clearTimer();
     const reveal = () => {
       if (active !== node || !node.isConnected) { hide(false); return; }
-      const fresh = (node.dataset.tip || node.getAttribute('title') || node.dataset.tipSaved || text || '').trim();
+      const fresh = (node.dataset.tip || node.title || tipped?.title || text || '').trim();
       if (!fresh) { hide(false); return; }
-      if (node.hasAttribute('title')) {
-        node.dataset.tipSaved = node.getAttribute('title') || '';
-        node.removeAttribute('title');
-      }
+      take(node);
       tip.textContent = fresh;
       tip.hidden = false;
       placeTip(node);

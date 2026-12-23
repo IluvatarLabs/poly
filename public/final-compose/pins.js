@@ -121,7 +121,7 @@ function bolded(sentence, name) {
 // WebKit a button replaced between mousedown and mouseup loses its click.
 export function mountPinsChip(view, { chat, place, changed = null, jump = null, brief = true }) {
   const { poly } = view;
-  const jumpOf = jump || ((pin, chatId) => (pin.parent || typeof view.revealMessage !== 'function'
+  const jumpOf = jump || ((pin, chatId) => (pin.parent
     ? null : () => view.revealMessage(chatId, pin.recordSeq, pin.quote.slice(0, 60))));
   let chip = null;
   let words = null;

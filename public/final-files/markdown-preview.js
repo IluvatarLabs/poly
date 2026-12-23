@@ -35,7 +35,7 @@ const math = {
       cx.addElement(cx.elt('MathBlock', from, cx.prevLineEnd(), content));
       return true;
     },
-    endLeaf: (cx, line) => line.indent < line.baseIndent + 4 && mathOpens(line.text.slice(line.pos)) !== null,
+    endLeaf: (_, line) => line.indent < line.baseIndent + 4 && mathOpens(line.text.slice(line.pos)) !== null,
   }],
   parseInline: [{
     name: 'MathInline', before: 'Escape',
@@ -52,7 +52,6 @@ const math = {
 // A widget's drawing changes its height after the editor measured it (KaTeX, Mermaid, a picture): measured again.
 const measured = new WeakMap();
 function remeasure(view, node) {
-  if (typeof ResizeObserver === 'undefined') return;
   const watch = new ResizeObserver(() => view.requestMeasure());
   watch.observe(node);
   measured.set(node, watch);
@@ -292,7 +291,7 @@ function frontChanged(value, tr) {
   if (changes.touchesRange(0, end)) return true;
   if (value.ranges.size) return false;
   let found = false;
-  changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+  changes.iterChanges((_from, _to, fromB, toB, inserted) => {
     found ||= /---|:/.test(inserted.toString()) || fenceRow(state.doc.lineAt(fromB).text) || fenceRow(state.doc.lineAt(toB).text);
   });
   return found;
@@ -630,14 +629,14 @@ const marks = HighlightStyle.define([
   { tag: t.strikethrough, textDecoration: 'line-through' },
 ]);
 const look = EditorView.theme({
-  '&.wb-md-live': { fontSize: '13px', color: 'var(--fg)' },
+  '&.wb-md-live': { fontSize: 'calc(13px * var(--doc-zoom, 1))', color: 'var(--fg)' },
   '&.wb-md-live .cm-gutters': { display: 'none' },
-  '&.wb-md-live .cm-scroller': { fontFamily: 'var(--font)', lineHeight: '20px' },
+  '&.wb-md-live .cm-scroller': { fontFamily: 'var(--font)', lineHeight: 'calc(20px * var(--doc-zoom, 1))' },
   '&.wb-md-live .cm-content': { boxSizing: 'border-box', width: '100%', maxWidth: '768px', margin: '0 auto', padding: '20px' },
   '&.wb-md-live .cm-activeLine': { backgroundColor: 'transparent' },
   '&.wb-md-live .cm-line': { padding: '1px 0' },
-  '.wb-md-h1': { fontSize: '18px', fontWeight: '600', color: 'var(--fg-strong)' },
-  '.wb-md-h2': { fontSize: '16px', fontWeight: '600', color: 'var(--fg-strong)' },
+  '.wb-md-h1': { fontSize: 'calc(18px * var(--doc-zoom, 1))', fontWeight: '600', color: 'var(--fg-strong)' },
+  '.wb-md-h2': { fontSize: 'calc(16px * var(--doc-zoom, 1))', fontWeight: '600', color: 'var(--fg-strong)' },
   '&.wb-md-live .cm-line.wb-md-list': { paddingLeft: '12px' },
   // A list's marker slot, bullet, task box and done task, as atomic-editor draws them (`inline-preview.css`), in Poly's
   // colours: the slot and the box together 1.2em, the hang `listMark` sets.
@@ -690,7 +689,7 @@ export function livePreview({ address, open, metadata }) {
       if (update.startState.field(frontField, false)?.entries !== entries) drawMetadata(metadata, entries, shown);
     }),
     mathField,
-    EditorView.focusChangeEffect.of((state, focusing) => focusChanged.of(focusing)),
+    EditorView.focusChangeEffect.of((_, focusing) => focusChanged.of(focusing)),
     diagramField,
     plugin,
     cm.Prec.high(syntaxHighlighting(marks)),

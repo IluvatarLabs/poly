@@ -116,11 +116,6 @@ enum WebView {
             browser.emit = { [weak bridge] event in bridge?.browserEvent(event) }
         }
 
-        private func taskService(_ message: WKScriptMessage, window: NSWindow) async -> (Any?, String?) {
-            guard let fields = message.body as? [String: Any] else { return (nil, "Expected task action.") }
-            return await TaskServices.call(fields, window: window)
-        }
-
         /// The window takes the page's title as it changes.
         func follow(_ view: WKWebView) {
             titleObservation = view.observe(\.title, options: [.initial, .new]) { [weak self] view, _ in
@@ -191,7 +186,6 @@ enum WebView {
         let browser = BrowserHost()
         private func browserRequest(_ message: WKScriptMessage) async -> (Any?, String?) {
             guard let view = message.webView else { return (nil, "Poly has no page to place a browser on.") }
-            browser.emit = { [weak bridge] event in bridge?.browserEvent(event) }
             do { return (try await browser.request(message.body, parent: view), nil) } catch {
                 return (nil, error.localizedDescription)
             }
@@ -214,16 +208,22 @@ enum WebView {
         }
 
         /// Where a download goes: the save panel as a sheet on the window.
-        /// WebKit writes no file over another, so a name already taken is refused in words.
         func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String)
             async -> URL?
         {
             guard let window = download.webView?.window else { return nil }
             let panel = NSSavePanel()
             panel.nameFieldStringValue = (suggestedFilename as NSString).lastPathComponent
+            return await Self.destination(panel, for: window)
+        }
+
+        /// The file chosen in a download's save panel. WebKit writes no file over another, so one the person chose to
+        /// replace goes to the Trash first.
+        static func destination(_ panel: NSSavePanel, for window: NSWindow) async -> URL? {
             guard await panel.beginSheetModal(for: window) == .OK, let url = panel.url else { return nil }
-            guard !FileManager.default.fileExists(atPath: url.path) else {
-                Self.tell(window, "Choose a new filename for the download; WebKit cannot overwrite an existing file.")
+            guard FileManager.default.fileExists(atPath: url.path) else { return url }
+            do { try FileManager.default.trashItem(at: url, resultingItemURL: nil) } catch {
+                tell(window, "The download failed: \(error.localizedDescription)")
                 return nil
             }
             return url
@@ -234,7 +234,7 @@ enum WebView {
             Self.tell(window, "The download failed: \(error.localizedDescription)")
         }
 
-        private static func tell(_ window: NSWindow, _ text: String) {
+        static func tell(_ window: NSWindow, _ text: String) {
             let alert = NSAlert()
             alert.messageText = text
             alert.addButton(withTitle: "OK")
@@ -263,15 +263,6 @@ enum WebView {
         }
 
         let media = Media()
-        private func mediaRequest(_ message: WKScriptMessage) async -> (Any?, String?) {
-            guard message.frameInfo.isMainFrame, message.frameInfo.request.url?.scheme == Bridge.scheme,
-                message.frameInfo.request.url?.host == "app"
-            else { return (nil, "Media requests must come from Poly's own page.") }
-            do {
-                return (try await media.request(message.body), nil)
-            } catch { return (nil, error.localizedDescription) }
-        }
-
         /// One call of the page's. Each answers a value, or `nil` and why it could not.
         func userContentController(
             _ userContentController: WKUserContentController, didReceive message: WKScriptMessage
@@ -285,9 +276,13 @@ enum WebView {
             if message.name == "browser" { return await browserRequest(message) }
             if message.name == "notify" { return await Self.handleNotify(message.body) }
             guard let window = message.webView?.window else { return (nil, "Poly has no window to ask in.") }
-            if message.name == "taskServices" { return await taskService(message, window: window) }
-            if message.name == "media" { return await mediaRequest(message) }
             switch message.name {
+            case "taskServices":
+                return await TaskServices.call(message.body as? [String: Any] ?? [:], window: window)
+            case "media":
+                do { return (try await media.request(message.body), nil) } catch {
+                    return (nil, error.localizedDescription)
+                }
             case "startWindowDrag":
                 // The mouse-down the page answers: the drag starts from it, so the window moves with the pointer.
                 guard let event = (message.webView as? PageView)?.lastMouseDown else { return (nil, "No mouse-down.") }
@@ -388,59 +383,33 @@ enum WebView {
             return "data:image/png;base64,\((png as Data).base64EncodedString())"
         }
 
-        /// macOS's own sounds a notification can be posted with by name, beside `default`, its alert sound, and
-        /// `none`. The app carries none of them: the first use copies this Mac's own file to `~/Library/Sounds`
-        /// (`TaskServices.soundName`).
-        private static let sounds: Set<String> = ["Basso", "Glass", "Ping", "Pop", "Purr", "Tink"]
-
         /// Handles `notify` script messages: posting a deterministic notification (optionally with an approval category
         /// and request ID) or withdrawing delivered notifications for a chat/identifier when a wait clears or is viewed.
         private static func handleNotify(_ raw: Any) async -> (Any?, String?) {
             guard let fields = raw as? [String: Any] else { return (nil, "A notification needs fields.") }
             if fields["action"] as? String == "withdraw" {
                 await withdrawNotifications(
-                    id: fields["id"] as? String,
-                    identifiers: fields["identifiers"] as? [String],
-                    chat: fields["chat"] as? String,
-                    scope: fields["scope"] as? String
-                )
+                    id: fields["id"] as? String, chat: fields["chat"] as? String, scope: fields["scope"] as? String)
                 return (nil, nil)
             }
             guard let title = fields["title"] as? String else {
                 return (nil, "A notification needs a title.")
             }
             // The sound the page names; macOS's alert sound where it names none.
-            let sound = fields["sound"] as? String ?? "default"
-            guard
-                sound == "default" || sound == "none" || sound == "Classic"
-                    || TaskServices.customSound(sound) != nil || Self.sounds.contains(sound)
-            else {
-                return (nil, "Poly has no sound named \(sound).")
-            }
-            let body = fields["body"] as? String ?? ""
-            let chat = fields["chat"] as? String
-            let id = fields["id"] as? String
-            let requestId = fields["requestId"] as? String
-            let category = fields["category"] as? String
-            return (
-                nil,
-                await Self.notify(
-                    title, body, chat: chat, sound: sound, id: id, requestId: requestId, category: category)
-            )
+            let error = await Self.notify(
+                title, fields["body"] as? String ?? "", chat: fields["chat"] as? String,
+                sound: fields["sound"] as? String ?? "default", id: fields["id"] as? String,
+                requestId: fields["requestId"] as? String, category: fields["category"] as? String)
+            return (nil, error)
         }
 
-        /// Removes delivered and pending notifications matching explicit identifiers or a chat ID (optionally limited to
+        /// Removes delivered and pending notifications matching an identifier or a chat ID (optionally limited to
         /// agent wait notifications when `scope == "wait"`, or terminal wait notifications when `scope == "terminal-wait"`).
-        static func withdrawNotifications(id: String?, identifiers: [String]?, chat: String?, scope: String? = nil)
-            async
-        {
-            AppDelegate.current?.clearNotificationClaims(id: id, identifiers: identifiers, chat: chat, scope: scope)
+        private static func withdrawNotifications(id: String?, chat: String?, scope: String?) async {
+            AppDelegate.current?.clearNotificationClaims(id: id, chat: chat, scope: scope)
             let center = UNUserNotificationCenter.current()
             var ids = Set<String>()
             if let id, !id.isEmpty { ids.insert(id) }
-            if let identifiers {
-                for entry in identifiers where !entry.isEmpty { ids.insert(entry) }
-            }
             if let chat, !chat.isEmpty {
                 let prefix = "chat:\(chat):"
                 let turnId = "chat:\(chat):turn"

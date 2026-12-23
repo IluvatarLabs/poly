@@ -10,24 +10,64 @@
 //
 // How the native browser overlay stays reliable:
 // - the page hid every browser view while any menu or dialog was open anywhere; now the page hides a view only while
-//   something is drawn over its own stage, and shows a still picture of it there meanwhile (`freeze`), so a menu,
-//   a tooltip or ⌘K over the page shows over the page and nothing flashes blank;
+//   something is drawn over its own stage, and shows a still picture of it there meanwhile, kept ready ahead of time
+//   (`picture`), so a menu, a tooltip or ⌘K over the page shows over the page at once and nothing flashes blank;
 // - a reload of Poly's page left the old views on screen over the new page; `reset` now takes them all out;
 // - the views took ⌘R, ⌘[ and ⌘] whether they had the focus or not (`performKeyEquivalent` reaches every view); the
 //   keys are now taken only while a browser view holds the focus (`keys`).
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 import WebKit
 
 /// A browser tab's own web view: the class the app's key handling knows a browser by (`Bridge.command`).
 @MainActor
 final class BrowserPageView: WKWebView {
     var tab = ""
+    /// Poly's page gives it the keys (`focus`), if just before it shows.
+    var given = false
+    /// Its chat is the one in focus, of two side by side (`layout`).
+    var inFocus = false
     var onFocus: (() -> Void)?
+    var onPress: (() -> Void)?
+    /// The person scrolled, clicked or typed in the page: the picture kept of it is an old one.
+    var onInput: (() -> Void)?
 
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         if accepted { onFocus?() }
         return accepted
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onPress?()
+        super.mouseDown(with: event)
+    }
+    override func scrollWheel(with event: NSEvent) {
+        super.scrollWheel(with: event)
+        onInput?()
+    }
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        onInput?()
+    }
+    override func keyUp(with event: NSEvent) {
+        super.keyUp(with: event)
+        onInput?()
+    }
+}
+
+/// Poly's window: a browser view out of sight, or beside the chat in focus, takes no keys but by a press. WebKit gives a
+/// view the keys as its page's script focuses a field (`element.focus()`), hidden or not, so a page of another chat's
+/// could take the typing in the message box.
+final class PolyWindow: NSWindow {
+    override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+        if let page = responder as? BrowserPageView, !page.given,
+            page.isHiddenOrHasHiddenAncestor || !page.inFocus && NSApp.currentEvent?.type != .leftMouseDown
+        {
+            return false
+        }
+        return super.makeFirstResponder(responder)
     }
 }
 
@@ -100,6 +140,11 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         var error: [String: Any]?
         var watches: [NSKeyValueObservation] = []
         var queued = false
+        /// The person's last scroll, click or key in the page, and whether they are still at it (`input`).
+        var lastInput = ContinuousClock.now
+        var atInput = false
+        /// The view held the keys when Poly's page covered it: they go back to it with the view.
+        var heldKeys = false
         /// The site whose dialogs and downloads are counted below, and their counts and stops (`site`).
         var site: String?
         var dialogs = 0
@@ -108,8 +153,18 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         var quietDownloads = false
         /// Per-tab document zoom multiplier (`0.5...3.0`, default `1.0`), composed with `parent.pageZoom`.
         var tabZoom: CGFloat = 1.0
-        /// A save panel of this tab's is showing: a second download waits for none.
+        /// A save panel of this tab's is showing: a second download waits for none, but for those that waited together
+        /// for the page to show (`onScreen`).
         var saving = false
+        /// Its page is in front in the chat on screen, if under something of Poly's; and what waits for that (`onScreen`).
+        var shown = false
+        var waiting: [CheckedContinuation<Bool, Never>] = []
+        /// Each looks again whether its turn is come, or, with `false`, is told it never will.
+        func resume(_ goOn: Bool = true) {
+            let told = waiting
+            waiting = []
+            for each in told { each.resume(returning: goOn) }
+        }
         init(view: BrowserPageView, surface: NSView) {
             self.view = view
             self.surface = surface
@@ -119,8 +174,6 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     private var remoteTasks: [ObjectIdentifier: RemoteTask] = [:]
     private weak var parent: WKWebView?
     private var keyMonitor: Any?
-    private let microphoneAvailable =
-        Bundle.main.object(forInfoDictionaryKey: "NSMicrophoneUsageDescription") as? String != nil
 
     @MainActor
     private final class RemoteSchemeHandler: NSObject, WKURLSchemeHandler {
@@ -389,16 +442,6 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         return out
     }
 
-    /// Whether a 404 response body came from an older remote engine without `/api/files/asset`
-    /// (`server/routes.ts`: `json(404, { error: 'Not found.' })`), as opposed to a missing file (`There is no …`).
-    private static func isUnknownRouteError(_ data: Data) -> Bool {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            object["code"] == nil,
-            let message = object["error"] as? String
-        else { return false }
-        return message == "Not found."
-    }
-
     private func tabForRemote(id: String, view: WKWebView) -> Tab? {
         guard let tab = tabs[id], tab.view === view else { return nil }
         return tab
@@ -435,7 +478,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
                 words: "This page may open files only inside the folder it was opened from.")
             return
         }
-        guard readStream != nil else {
+        guard let readStream else {
             task.didFailWithError(URLError(.networkConnectionLost))
             return
         }
@@ -450,47 +493,20 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             query += "&anyway=1"
         }
         let range = task.request.value(forHTTPHeaderField: "Range")
-        let fallbackQuery = Self.isHTMLPath(resolved.file) ? query : nil
-        streamRemote(
-            key: key, url: url, apiPath: "/api/files/asset?\(query)", fallbackQuery: fallbackQuery, range: range,
-            contentTypeOverride: nil)
-    }
-
-    private func streamRemote(
-        key: ObjectIdentifier, url: URL, apiPath: String, fallbackQuery: String?, range: String?,
-        contentTypeOverride: String?
-    ) {
-        guard let readStream else {
-            if let active = remoteTasks.removeValue(forKey: key) {
-                active.task.didFailWithError(URLError(.networkConnectionLost))
-            }
-            return
-        }
-        let streamID = readStream(apiPath, range) { [weak self] part in
+        let streamID = readStream("/api/files/asset?\(query)", range) { [weak self] part in
             guard let self, let active = self.remoteTasks[key], !active.stopped else { return }
             switch part {
             case .head(let status, let headers):
-                if status == 413 || (status == 404 && fallbackQuery != nil) {
+                if status == 413 {
                     active.bufferedStatus = status
                     active.bufferedHeaders = headers
                     active.bufferedData = Data()
                     return
                 }
-                let overrideType: String?
-                if let contentTypeOverride, (200..<300).contains(status) {
-                    let encoding = headers.first(where: {
-                        $0.key.caseInsensitiveCompare("X-Poly-Encoding") == .orderedSame
-                    })?.value
-                    let charset = (encoding?.isEmpty == false) ? encoding! : "utf-8"
-                    overrideType =
-                        contentTypeOverride == "text/html" ? "text/html; charset=\(charset)" : contentTypeOverride
-                } else {
-                    overrideType = nil
-                }
-                let cleanHeaders = Self.responseHeaders(from: headers, contentTypeOverride: overrideType)
                 guard
                     let head = HTTPURLResponse(
-                        url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: cleanHeaders)
+                        url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                        headerFields: Self.responseHeaders(from: headers))
                 else {
                     self.dropRemoteTask(key)
                     active.task.didFailWithError(URLError(.badServerResponse))
@@ -517,16 +533,8 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
                         active.task.didFailWithError(URLError(.networkConnectionLost))
                         return
                     }
-                    if status == 404, let fallbackQuery, Self.isUnknownRouteError(active.bufferedData) {
-                        active.bufferedHeaders = [:]
-                        active.bufferedData = Data()
-                        self.streamRemote(
-                            key: key, url: url, apiPath: "/api/files/read?\(fallbackQuery)", fallbackQuery: nil,
-                            range: nil, contentTypeOverride: "text/html")
-                        return
-                    }
                     var cleanHeaders = Self.responseHeaders(from: active.bufferedHeaders)
-                    if status == 413, let tab = self.tabs[active.tabID],
+                    if let tab = self.tabs[active.tabID],
                         let main = active.task.request.mainDocumentURL, Self.sameRemoteFile(url, main)
                     {
                         // Keep the message in this tab. Only a matching main-frame response can present it.
@@ -650,19 +658,23 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             }
             changed(tab)
         case "stop": stop(tab)
-        case "focus": view.window?.makeFirstResponder(view)
+        case "focus":
+            view.given = true
+            view.window?.makeFirstResponder(view)
+            view.given = false
         case "zoom":
             let percent = min(300, max(50, (input["percent"] as? NSNumber)?.doubleValue ?? 100))
             tab.tabZoom = CGFloat(percent) / 100
             view.pageZoom = parent.pageZoom * tab.tabZoom
         case "layout": try layout(tab, input, parent: parent)
-        case "freeze":
-            // A still picture of the page, which the page shows in the view's place while something is drawn over it.
+        case "picture":
+            // A still picture of the page, which Poly's page keeps ready under the view and shows in its place while
+            // something is drawn over it.
             let image = try await view.takeSnapshot(configuration: nil)
-            guard let tiff = image.tiffRepresentation, let bitmap = NSBitmapImageRep(data: tiff),
-                let jpeg = bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.82])
+            guard let picture = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                let text = await Self.jpeg(picture)
             else { throw failure("No picture of the page.") }
-            return ["image": "data:image/jpeg;base64,\(jpeg.base64EncodedString())"]
+            return ["image": text]
         case "find":
             let config = WKFindConfiguration()
             config.backwards = input["backwards"] as? Bool == true
@@ -673,6 +685,17 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         default: throw failure("Unknown browser action.")
         }
         return [:]
+    }
+
+    /// A picture as a JPEG's `data:` address, made off the main thread, which the page's scrolling and Poly's own need.
+    @concurrent private static func jpeg(_ image: CGImage) async -> String? {
+        let data = NSMutableData()
+        guard let file = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(file, image, [kCGImageDestinationLossyCompressionQuality: 0.82] as CFDictionary)
+        guard CGImageDestinationFinalize(file) else { return nil }
+        return "data:image/jpeg;base64,\(data.base64EncodedString())"
     }
 
     private func make(_ id: String, in parent: WKWebView) -> Tab {
@@ -696,6 +719,10 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         view.onFocus = { [weak self] in
             self?.emit?(["kind": "focus", "id": id])
         }
+        view.onPress = { [weak self] in
+            self?.emit?(["kind": "press", "id": id])
+        }
+        view.onInput = { [weak self] in self?.input(id) }
         let surface = NSView(frame: .zero)
         surface.wantsLayer = true
         surface.layer?.masksToBounds = true
@@ -716,6 +743,23 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         tabs[id] = tab
         watchKeys()
         return tab
+    }
+
+    /// The page is told as input in a tab begins and once it has paused for 250 ms, not at each event: the picture is
+    /// old from the first, and a new one, which costs the site's page a frame, waits for the second.
+    private func input(_ id: String) {
+        guard let tab = tabs[id] else { return }
+        tab.lastInput = .now
+        guard !tab.atInput else { return }
+        tab.atInput = true
+        emit?(["kind": "input", "id": id, "on": true])
+        Task { @MainActor [weak self, weak tab] in
+            while let tab, tab.lastInput.duration(to: .now) < .milliseconds(250) {
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            tab?.atInput = false
+            self?.emit?(["kind": "input", "id": id, "on": false])
+        }
     }
 
     private func load(_ tab: Tab, _ input: [String: Any]) throws {
@@ -743,11 +787,20 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     }
 
     /// The view over the tab's stage: the page gives the stage's place in its own units, which the window's zoom
-    /// scales (`Bridge.zoom`), and the page inside is drawn at `parent.pageZoom * tab.tabZoom`.
+    /// scales (`Bridge.zoom`), and the page inside is drawn at `parent.pageZoom * tab.tabZoom`. Hidden under something of
+    /// Poly's (`covered`), it gives the keys to Poly's page, and has them again as it shows, unless the person
+    /// went on in that page meanwhile (`keep`).
     private func layout(_ tab: Tab, _ input: [String: Any], parent: WKWebView) throws {
+        let window = tab.view.window
+        let held = window?.firstResponder === tab.view
+        let covered = input["covered"] as? Bool == true
+        tab.view.inFocus = input["inFocus"] as? Bool == true
         tab.surface.isHidden = input["visible"] as? Bool != true
+        tab.shown = covered || !tab.surface.isHidden
+        if tab.shown { tab.resume() }
         guard !tab.surface.isHidden else {
-            if tab.view.window?.firstResponder === tab.view { tab.view.window?.makeFirstResponder(parent) }
+            tab.heldKeys = covered && (held || tab.heldKeys)
+            if held { window?.makeFirstResponder(parent) }
             return
         }
         func number(_ key: String) -> CGFloat { CGFloat((input[key] as? NSNumber)?.doubleValue ?? 0) }
@@ -764,6 +817,12 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         tab.surface.setBoundsSize(frame)
         tab.view.frame = tab.surface.bounds
         tab.view.pageZoom = zoom * tab.tabZoom
+        if tab.heldKeys, input["keep"] as? Bool != true, window?.firstResponder === parent {
+            tab.view.given = true
+            window?.makeFirstResponder(tab.view)
+            tab.view.given = false
+        }
+        tab.heldKeys = false
     }
 
     private func close(_ id: String) {
@@ -776,6 +835,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             window.makeFirstResponder(parent)
         }
         tab.watches = []
+        tab.resume()
         tab.view.stopLoading()
         tab.surface.removeFromSuperview()
         if tabs.isEmpty, let keyMonitor {
@@ -1112,6 +1172,8 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             "domain": "PolyBrowser", "code": 3, "crashed": true, "url": displayURL,
             "text": "Its web content process ended.",
         ]
+        // What the page asked while out of sight ended with it, and is not asked over the page loaded again.
+        tab.resume(false)
         changed(tab)
     }
 
@@ -1137,6 +1199,17 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
 
     // MARK: A website's own dialogs, its file input, its downloads, its camera and microphone.
 
+    /// Waits until the page is on screen: one whose chat was left, or behind another tab, puts nothing over what the
+    /// person is at; it asks when they are back, as Orca's pages do (`browser-page-prompts.tsx`,
+    /// `canShowBrowserPagePrompt`). False once its tab is closed or the page's process has ended. `inTurn`: and until no
+    /// save panel of the tab's is showing.
+    private func onScreen(_ view: WKWebView, inTurn: Bool = false) async -> Bool {
+        while let tab = tab(of: view) {
+            if tab.shown, !inTurn || !tab.saving { return true }
+            guard await withCheckedContinuation({ tab.waiting.append($0) }) else { return false }
+        }
+        return false
+    }
     func webView(
         _ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo
     ) async {
@@ -1162,7 +1235,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     /// at once (an alert as read, a confirm or another app's link as Cancel) until the tab goes to another site, so a
     /// page raising them in a loop cannot hold the window, nor after a relaunch brings the tab back.
     private func ask(_ view: WKWebView, title: String?, text: String, buttons: [String]) async -> Bool {
-        guard let window = view.window, let tab = tab(of: view) else { return false }
+        guard await onScreen(view), let window = view.window, let tab = tab(of: view) else { return false }
         site(tab, view)
         if tab.quietDialogs { return false }
         tab.dialogs += 1
@@ -1187,7 +1260,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     func webView(
         _ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo
     ) async -> [URL]? {
-        guard let window = webView.window else { return nil }
+        guard await onScreen(webView), let window = webView.window else { return nil }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = parameters.allowsDirectories
         panel.canChooseFiles = true
@@ -1197,6 +1270,12 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String) async
         -> URL?
     {
+        // Downloads that waited out of sight all come at once as the page shows: they take turns.
+        if let view = download.webView, let tab = self.tab(of: view), !tab.shown,
+            await !onScreen(view, inTurn: true)
+        {
+            return nil
+        }
         guard let window = download.webView?.window ?? parent?.window else { return nil }
         // One save panel at a time for a tab, and from a site's second download in it an offer to stop its downloads,
         // as its dialogs are stopped (`ask`), so a page starting them in a loop cannot keep panels over the window.
@@ -1215,36 +1294,26 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         defer {
             tab?.saving = false
             if stop?.state == .on { tab?.quietDownloads = true }
+            tab?.resume()
         }
         let panel = NSSavePanel()
         panel.accessoryView = stop
         panel.nameFieldStringValue = (suggestedFilename as NSString).lastPathComponent
-        guard await panel.beginSheetModal(for: window) == .OK, let url = panel.url else { return nil }
-        guard !FileManager.default.fileExists(atPath: url.path) else {
-            tell(window, "Choose a new filename for the download; WebKit cannot overwrite an existing file.")
-            return nil
-        }
-        return url
+        return await WebView.Coordinator.destination(panel, for: window)
     }
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         // One refused or cancelled above is no failure to tell.
         let error = error as NSError
         if error.domain == NSURLErrorDomain, error.code == NSURLErrorCancelled { return }
         guard let window = download.webView?.window ?? parent?.window else { return }
-        tell(window, "The download failed: \(error.localizedDescription)")
+        WebView.Coordinator.tell(window, "The download failed: \(error.localizedDescription)")
     }
-    private func tell(_ window: NSWindow, _ text: String) {
-        let alert = NSAlert()
-        alert.messageText = text
-        alert.addButton(withTitle: "OK")
-        alert.beginSheetModal(for: window)
-    }
-    /// The microphone, which this build may use (it has dictation's usage text): WebKit asks the person. The camera,
-    /// which the app does not describe to macOS, is refused, as asking for it without that text would end the app.
+    /// The microphone: WebKit asks the person. The camera is refused.
     func webView(
         _ webView: WKWebView, decideMediaCapturePermissionsFor origin: WKSecurityOrigin,
         initiatedBy frame: WKFrameInfo, type: WKMediaCaptureType
     ) async -> WKPermissionDecision {
-        type == .microphone && microphoneAvailable ? .prompt : .deny
+        guard type == .microphone, await onScreen(webView) else { return .deny }
+        return .prompt
     }
 }

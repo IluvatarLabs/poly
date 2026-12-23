@@ -58,8 +58,7 @@ export class KeysUnreadable extends PolyError {}
 const triable = (key: Kept): boolean => key.out?.why !== 'refused';
 /** The first key of the order that is not out, else the first. */
 const firstIn = (list: Kept[]): Kept | undefined => list.find(key => !key.out) ?? list[0];
-const nameAfter = (names: string[]): string => {
-  let n = names.length + 1;
+const nameAfter = (names: string[], n = names.length + 1): string => {
   while (names.includes(`Key ${n}`)) n += 1;
   return `Key ${n}`;
 };
@@ -116,11 +115,7 @@ function merged(data: KeysFile): KeysFile | null {
 /** A name none of `taken` has: for one of Poly's, "Key n" from its place in the list (`place`) on, as `nameAfter` names an
  *  added key; else the name with the first free number, within the 60 characters a name may have. */
 function freeName(name: string, taken: string[], place: number): string {
-  if (/^Key \d+$/.test(name)) {
-    let n = place;
-    while (taken.includes(`Key ${n}`)) n += 1;
-    return `Key ${n}`;
-  }
+  if (/^Key \d+$/.test(name)) return nameAfter(taken, place);
   for (let n = 2; ; n += 1) {
     const candidate = `${name.slice(0, 60 - ` ${n}`.length).trimEnd()} ${n}`;
     if (!taken.includes(candidate)) return candidate;

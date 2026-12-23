@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import type { Options } from '@anthropic-ai/claude-agent-sdk';
+import type { Options, Query } from '@anthropic-ai/claude-agent-sdk';
 import { findCommand, namedProgram, onPath, resolveBinary, searchBinary, NATIVE_NAMES } from './binaries.ts';
 import { CODEX_COMPACT, CodexClient, codexConfigUserAgent, codexCredits, codexUsageWindows, enabledSkills } from './codex.ts';
 import { AGENTS, PolyError, type Agent, type AgentInfo, type CustomAgent, type Diagnosis, type NativeAgent, type PlanUsage, type UsageAccount, type UsageAnswer } from './contract.ts';
@@ -50,8 +50,7 @@ const isNative = (agent: Agent): agent is NativeAgent => (AGENTS as readonly str
 /** Agents whose models and plan usage Poly can read directly from their CLI without starting a session. */
 const hasDirectProbes = (agent: Agent): boolean => isNative(agent) || agent === 'antigravity';
 /** Antigravity's binary: the user's configured program (Settings › Agents), else `agy` found on PATH / usual folders. */
-const antigravityBinary = (override?: string | null): string | null => {
-  if (override) return findCommand(override) ?? override;
+const antigravityBinary = (): string | null => {
   const named = namedProgram('antigravity');
   return (named ? findCommand(named) ?? named : null) || findCommand('agy');
 };
@@ -300,10 +299,6 @@ const HARNESSES: Harness[] = [
 export function harnessSettings(id: string): HarnessSettings | null {
   return HARNESSES.find(harness => harness.id === id)?.settings ?? null;
 }
-/** The program names an offered agent is known by (`Harness.commands`), for a command line it gives that starts with one. */
-export function harnessCommands(id: string): string[] {
-  return [...(HARNESSES.find(item => item.id === id)?.commands ?? [])];
-}
 /**
  * An offered agent's mode table for the mode ids its session offers (`offered`): its current one (`modes`), else the
  * newest earlier one (`modesBefore`) holding an offered id; its current one where none is known or none matches.
@@ -375,12 +370,11 @@ const samePath = (a: string | null, b: string): boolean => {
  * `PATH` is the program Poly runs for the agent; else, where it starts with the agent's own command, that program in its
  * place, so that the line runs it wherever it was found (DeepSeek Harness's `dsh`, found inside its desktop app, is on no
  * `PATH` until the app links it: `binaries.ts` `installFolders`) or the one the user named for the agent; in single quotes
- * where it is not all plain characters, as `remote.ts` `shellWord`. Never on Windows, whose terminals (PowerShell, cmd)
- * would not run a quoted path as a command: there the line stays as written.
+ * where it is not all plain characters, as `remote.ts` `shellWord`.
  */
 export function connectLine(line: string, commands: string[], program: string | null): string {
   const first = line.split(' ', 1)[0];
-  if (!program || !commands.includes(first) || process.platform === 'win32' || samePath(onPath(first), program)) return line;
+  if (!program || !commands.includes(first) || samePath(onPath(first), program)) return line;
   const word = /^[A-Za-z0-9@%_+=:,./-]+$/.test(program) ? program : `'${program.replace(/'/g, `'\\''`)}'`;
   return `${word}${line.slice(first.length)}`;
 }
@@ -444,7 +438,7 @@ const ERROR_CATEGORIES: [string, RegExp][] = [
   // TUI's `unarchive_prompt.rs`), read before "not found" names a missing install. Poly's own refusal to ask an ACP agent
   // that offers neither `session/load` nor `session/resume` to open an earlier session (`acp.ts` `runAcp`) is gone too:
   // reached only for a session recorded before that was noted on it, or a live process `give` ended (`unresumable`).
-  ['session-gone', /No conversation found with session ID|no rollout found for thread id|thread not found|Session not found[:.]|Failed to rebuild agent:|session is not resumable:|cannot resume its earlier session/i],
+  ['session-gone', /No conversation found with session ID|No message found with message\.uuid|no rollout found for thread id|thread not found|Session not found[:.]|Failed to rebuild agent:|session is not resumable:|cannot resume its earlier session/i],
   ['session-archived', /session [^\n]{0,120}is archived|thread [^\n]{0,120}is archived/i],
   ['session-busy', /already has an active writer|Session is running in another Freehand process/i],
   // An empty pay-per-token balance is a limit too, matching each catalogue maker's documented error messages as well as
@@ -521,7 +515,7 @@ export function diagnose(message: string, details: string | null = null): Diagno
  * The SDK probes' launch options: the user's user-level settings, the level every chat also loads (`src/claude.ts`,
  * `launchOptions`), so that a provider, a key command or a narrowed model list named there is what the reading reports;
  * no project's own, so that what it shows does not change with the project that asked; every hook off, no MCP server, and
- * no prompt (`silentPrompt`).
+ * no prompt (`askClaude`).
  */
 // `settingsDelivery: 'argv'`, the `--settings` flag any Claude Code takes; `'initialize'` needs 2.1.327 or newer (`sdk.d.ts`).
 const PROBE: Partial<Options> = { settingSources: ['user'], settings: { disableAllHooks: true }, settingsDelivery: 'argv', mcpServers: {}, strictMcpConfig: true, disallowedTools: ['mcp__*'] };
@@ -769,12 +763,11 @@ export function invalidateAgentProbes(agent?: Agent): void {
   if (agent) { modelLists.delete(agent); usageRead.delete(agent); }
   else { modelLists.clear(); usageRead.clear(); }
 }
-export function providerUsage(provider: Agent, { bin, workspace = os.homedir(), refresh = false, first = false }: { bin?: string | null; workspace?: string; refresh?: boolean; first?: boolean } = {}): Promise<UsageAnswer> {
+export function providerUsage(provider: Agent, { workspace = os.homedir(), refresh = false, first = false }: { workspace?: string; refresh?: boolean; first?: boolean } = {}): Promise<UsageAnswer> {
   if (!hasDirectProbes(provider)) return noReading('This agent does not report plan usage.');
   const known = usageRead.get(provider);
   if (!refresh && !(first && !known)) return known ?? noReading('No reading yet.');
-  const executable = bin === undefined ? (isNative(provider) ? resolveBinary(provider) : antigravityBinary()) : bin;
-  const promise = (isNative(provider) ? readUsage(provider, executable, workspace) : readAntigravityUsage(executable, workspace))
+  const promise = (isNative(provider) ? readUsage(provider, resolveBinary(provider), workspace) : readAntigravityUsage(antigravityBinary(), workspace))
     .then(({ windows, reason, extra, credits, runsOn, offPlan, plan, errorKind, detail, account }): UsageAnswer => ({
       ...(windows.length || extra || credits
         ? { available: true, reason: null, reading: { at: new Date().toISOString(), windows, ...(extra ? { extra } : {}), ...(credits ? { credits } : {}) } }
@@ -969,11 +962,27 @@ async function readAntigravityModels(bin: string | null, workspace: string): Pro
   return { models, source: 'provider', manualSelection: false };
 }
 
-// A prompt that never sends anything, so the SDK only answers control requests until it is aborted.
-function silentPrompt(controller: AbortController) {
-  return (async function* () {
+/**
+ * What Claude Code answers in `cwd` started with no prompt, so that it takes control requests alone (`PROBE`, and
+ * `options` over it): `ask`'s own answer, the process ended with it, or cut after `ms` (null for no limit).
+ */
+export async function askClaude<T>(bin: string, cwd: string, ask: (claude: Query) => Promise<T>, ms: number | null = 6000, options: Partial<Options> = {}): Promise<T> {
+  const { query } = await import('@anthropic-ai/claude-agent-sdk');
+  const controller = new AbortController();
+  const silent = (async function* () {
     await new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }));
   })() as AsyncIterable<never>;
+  const claude = query({ prompt: silent, options: { cwd, pathToClaudeCodeExecutable: bin, ...PROBE, ...options, env: cleanClaudeEnv(), abortController: controller } });
+  const timeout = ms === null ? undefined : setTimeout(() => controller.abort(), ms);
+  try {
+    return await ask(claude);
+  } catch (error) {
+    throw controller.signal.aborted ? await withTccTimeoutHint(error, cwd) : error;
+  } finally {
+    clearTimeout(timeout);
+    controller.abort();
+    claude.close();
+  }
 }
 
 /** Claude's `get_usage` answer, the fields read (`sdk.d.ts:4433-4527`). */
@@ -987,12 +996,7 @@ async function readUsage(provider: NativeAgent, bin: string | null, workspace: s
   if (!bin) return { windows: [], reason: 'Install the provider CLI first.' };
   if (provider === 'claude') {
     const authStatusPromise = readClaudeAuthStatus(bin, workspace);
-    const { query } = await import('@anthropic-ai/claude-agent-sdk');
-    const controller = new AbortController();
-    let timedOut = false;
-    const stream = query({ prompt: silentPrompt(controller), options: { cwd: workspace, pathToClaudeCodeExecutable: bin, ...PROBE, env: cleanClaudeEnv(), abortController: controller } });
-    const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 10_000);
-    try {
+    return askClaude(bin, workspace, async (stream): Promise<Read> => {
       // Claude Code's report of its credential comes with its initialize reply, with no prompt sent (`sdk.d.ts:4809-4820`).
       const credential: ClaudeCredential = await stream.initializationResult().then(({ account }) => ({
         ...(typeof account?.apiProvider === 'string' ? { apiProvider: account.apiProvider } : {}),
@@ -1040,19 +1044,10 @@ async function readUsage(provider: NativeAgent, bin: string | null, workspace: s
         ...(makerOn ? { plan: makerOn } : {}),
         ...(account ? { account } : {}),
       };
-    } catch (error) {
-      if (!timedOut) {
-        const status = await authStatusPromise.catch(() => null);
-        if (status?.loggedIn === false) {
-          return { windows: [], reason: 'Signed out', errorKind: 'account', account: { loggedIn: false } };
-        }
-      }
-      throw timedOut ? await withTccTimeoutHint(error, workspace) : error;
-    } finally {
-      clearTimeout(timeout);
-      controller.abort();
-      stream.close();
-    }
+    }, 10_000).catch(async (error): Promise<Read> => {
+      if ((await authStatusPromise.catch(() => null))?.loggedIn !== false) throw error;
+      return { windows: [], reason: 'Signed out', errorKind: 'account', account: { loggedIn: false } };
+    });
   }
   const client = new CodexClient({ bin, cwd: workspace, isolated: true });
   try {
@@ -1145,10 +1140,10 @@ export function offered(list: AgentCommand[], extra: readonly string[] = []): Ag
  * also lists it under `$`, where `$name` goes in the message text and Codex reads it as the skill
  * (`skills/src/selection.rs`, `collect_explicit_skill_mentions`).
  */
-export async function codexCommands({ bin, workspace, thread }: { bin?: string | null; workspace: string; thread: boolean }): Promise<AgentCommand[]> {
-  const program = bin === undefined ? resolveBinary('codex') : bin;
-  if (!program) throw new Error("Codex's CLI was not found. Install it, or set POLY_CODEX_BIN to its path.");
-  const client = new CodexClient({ bin: program, cwd: workspace, isolated: true });
+export async function codexCommands({ workspace, thread }: { workspace: string; thread: boolean }): Promise<AgentCommand[]> {
+  const bin = resolveBinary('codex');
+  if (!bin) throw new Error("Codex's CLI was not found. Install it, or set POLY_CODEX_BIN to its path.");
+  const client = new CodexClient({ bin, cwd: workspace, isolated: true });
   try {
     await client.initialize();
     const skills = (await enabledSkills(client, workspace)).map((skill): AgentCommand => ({
@@ -1167,29 +1162,14 @@ export async function codexCommands({ bin, workspace, thread }: { bin?: string |
  * replaces it with its own list once it starts (`src/engine.ts`, `commands`).
  */
 const claudeLists = new Map<string, Promise<AgentCommand[]>>();
-export function claudeCommandsIn(workspace: string, bin: string | null = resolveBinary('claude')): Promise<AgentCommand[]> {
+export function claudeCommandsIn(workspace: string): Promise<AgentCommand[]> {
   const known = claudeLists.get(workspace);
   if (known) return known;
   const read = (async () => {
+    const bin = resolveBinary('claude');
     if (!bin) throw new PolyError('not-installed', "Claude Code's CLI was not found. Install it, or set POLY_CLAUDE_BIN to its path.");
-    const { query } = await import('@anthropic-ai/claude-agent-sdk');
     const { claudeCommands } = await import('./claude.ts');
-    const controller = new AbortController();
-    let timedOut = false;
-    const stream = query({ prompt: silentPrompt(controller), options: {
-      cwd: workspace, pathToClaudeCodeExecutable: bin, settingSources: ['user', 'project', 'local'], settings: { disableAllHooks: true }, settingsDelivery: 'argv',
-      mcpServers: {}, strictMcpConfig: true, env: cleanClaudeEnv(), abortController: controller,
-    } });
-    const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 6000);
-    try {
-      return claudeCommands(await stream.supportedCommands(), []);
-    } catch (error) {
-      throw timedOut ? await withTccTimeoutHint(error, workspace) : error;
-    } finally {
-      clearTimeout(timeout);
-      controller.abort();
-      stream.close();
-    }
+    return claudeCommands(await askClaude(bin, workspace, claude => claude.supportedCommands(), 6000, { settingSources: ['user', 'project', 'local'] }), []);
   })();
   claudeLists.set(workspace, read);
   read.catch(() => { if (claudeLists.get(workspace) === read) claudeLists.delete(workspace); });
@@ -1223,7 +1203,7 @@ function modelListKey(provider: Agent): string {
  * with `refresh`. A list that could not be read, or a gateway's within it (`unread`), is read again at the next request.
  * An ACP agent's models come from its session (`ChatState.selectors`), so its list here is empty.
  */
-export function listModels(provider: Agent, options: { bin?: string | null; workspace?: string; refresh?: boolean } = {}): Promise<Record<string, unknown>> {
+export function listModels(provider: Agent, options: { workspace?: string; refresh?: boolean } = {}): Promise<Record<string, unknown>> {
   if (!hasDirectProbes(provider)) return Promise.resolve({ models: [], source: 'provider' });
   const known = modelLists.get(provider);
   const key = modelListKey(provider);
@@ -1231,22 +1211,31 @@ export function listModels(provider: Agent, options: { bin?: string | null; work
   modelListKeys.set(provider, key);
   const workspace = options.workspace || os.homedir();
   const promise = isNative(provider)
-    ? readModels(provider, options.bin || resolveBinary(provider), workspace, Boolean(options.refresh))
-    : readAntigravityModels(antigravityBinary(options.bin), workspace);
+    ? readModels(provider, resolveBinary(provider), workspace, Boolean(options.refresh))
+    : readAntigravityModels(antigravityBinary(), workspace);
   modelLists.set(provider, promise);
   promise.then(list => {
     if (modelLists.get(provider) !== promise) return;
-    const models = Array.isArray(list.models) ? list.models as { id?: unknown; model?: unknown }[] : [];
-    readLists.set(provider, models.flatMap(model => (typeof (model.id ?? model.model) === 'string' ? [String(model.id ?? model.model)] : [])));
+    readLists.set(provider, Array.isArray(list.models) ? list.models as ListedModel[] : []);
     if (Array.isArray(list.unread) && list.unread.length) modelLists.delete(provider);
   }, () => { if (modelLists.get(provider) === promise) modelLists.delete(provider); });
   return promise;
 }
 
-/** Each agent's models as its last read list named them, for a limit's offer of another model; none until one was read. */
-const readLists = new Map<Agent, string[]>();
+/** Each agent's models as its last read list gave them; none until one was read. */
+interface ListedModel {
+  id?: unknown; model?: unknown; value?: unknown; resolvedModel?: unknown;
+  supportedEffortLevels?: string[]; supportedReasoningEfforts?: { reasoningEffort: string }[];
+}
+const readLists = new Map<Agent, ListedModel[]>();
+/** Their names, for a limit's offer of another model. */
 export function knownModels(provider: Agent): string[] {
-  return readLists.get(provider) ?? [];
+  return (readLists.get(provider) ?? []).flatMap(model => (typeof (model.id ?? model.model) === 'string' ? [String(model.id ?? model.model)] : []));
+}
+/** The effort levels one of them takes, read as the page reads its row (`model-picker.js` `modelEfforts`); null where it is not known. */
+export function knownEfforts(provider: Agent, model: string): string[] | null {
+  const row = readLists.get(provider)?.find(item => [item.id, item.model, item.value, item.resolvedModel].includes(model));
+  return row ? row.supportedEffortLevels ?? row.supportedReasoningEfforts?.map(item => item.reasoningEffort) ?? [] : null;
 }
 
 /** Claude Code's model classes, each one's model set by `ANTHROPIC_DEFAULT_<CLASS>_MODEL` on a gateway. */
@@ -1278,47 +1267,20 @@ async function readModels(provider: NativeAgent, bin: string | null, workspace: 
   // models are never read from the SDK's own bundled program, which another machine's install leaves out (`remote.ts`).
   if (!bin) throw new PolyError('not-installed', `${NATIVE_NAMES[provider]}'s CLI was not found. Install it, or set POLY_${provider.toUpperCase()}_BIN to its path.`);
   if (provider === 'claude') {
-    const { query } = await import('@anthropic-ai/claude-agent-sdk');
-    const controller = new AbortController();
-    let timedOut = false;
-    const stream = query({ prompt: silentPrompt(controller), options: { cwd: workspace, pathToClaudeCodeExecutable: bin, ...PROBE, env: cleanClaudeEnv(), abortController: controller } });
-    const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, 6000);
-    try {
-      const models = await stream.supportedModels();
-      const unserved = unmappedTiers();
-      return {
-        models: models.filter(model => !unserved.has(model.value.replace(/\[1m\]$/i, '').toLowerCase())).map(model => ({ ...model, id: model.value, model: model.value })),
-        source: 'provider', manualSelection: true,
-      };
-    } catch (error) {
-      throw timedOut ? await withTccTimeoutHint(error, workspace) : error;
-    } finally {
-      clearTimeout(timeout);
-      controller.abort();
-      stream.close();
-    }
+    const models = await askClaude(bin, workspace, claude => claude.supportedModels());
+    const unserved = unmappedTiers();
+    return {
+      models: models.filter(model => !unserved.has(model.value.replace(/\[1m\]$/i, '').toLowerCase())).map(model => ({ ...model, id: model.value, model: model.value })),
+      source: 'provider', manualSelection: true,
+    };
   }
   const client = new CodexClient({ bin, cwd: workspace, isolated: true });
-  let read: { data: unknown[]; nextCursor?: string | null };
+  let models: unknown[];
   let config: Record<string, unknown>;
   let version: string | null;
   try {
     await client.initialize();
-    const codexModels: unknown[] = [];
-    const seenCursors = new Set<string>();
-    let cursor: string | null | undefined;
-    for (let pageIndex = 0; pageIndex < 50; pageIndex += 1) {
-      const page = await client.request<{ data?: unknown[]; nextCursor?: string | null }>(
-        'model/list',
-        { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) },
-      );
-      if (Array.isArray(page?.data)) codexModels.push(...page.data);
-      const next = typeof page?.nextCursor === 'string' && page.nextCursor ? page.nextCursor : null;
-      cursor = next;
-      if (!next || seenCursors.has(next)) break;
-      seenCursors.add(next);
-    }
-    read = { data: codexModels, nextCursor: cursor ?? null };
+    models = await client.list('model/list', { includeHidden: false });
     ({ config = {} } = await client.request<{ config?: Record<string, unknown> }>('config/read', { includeLayers: false, cwd: workspace }));
     // Codex's version, as its own user agent gives it ("poly/0.174.0 (Mac OS …)"), for a gateway's catalogue.
     version = /^[^/\s]+\/(\d+\.\d+\.\d+)/.exec(codexConfigUserAgent(client))?.[1] ?? null;
@@ -1333,7 +1295,7 @@ async function readModels(provider: NativeAgent, bin: string | null, workspace: 
   await Promise.all(fetchedLists(config).map(gateway => readFetchedList(gateway, bin, workspace, version, refresh).then(
     rows => { fetched.set(gateway.id, rows); },
     (error: Error) => { unread.push({ provider: gateway.id, providerName: gateway.name, error: error.message }); })));
-  return { models: [...read.data, ...makerModels(config, fetched)], source: 'provider', nextCursor: read.nextCursor, ...(unread.length ? { unread } : {}) };
+  return { models: [...models, ...makerModels(config, fetched)], source: 'provider', ...(unread.length ? { unread } : {}) };
 }
 
 /** Each reading's own file beside the list (`readFetchedList`), so that two readings under way never share one. */
@@ -1379,19 +1341,10 @@ async function readFetchedList(gateway: { id: string; name: string; url: string 
     fs.writeFileSync(next, text);
     try {
       const client = new CodexClient({ bin, cwd: workspace, isolated: true, settings: [`model_catalog_json=${JSON.stringify(next)}`] });
-      const rows: Record<string, unknown>[] = [];
+      let rows: Record<string, unknown>[];
       try {
         await client.initialize();
-        const seenCursors = new Set<string>();
-        let cursor: string | null | undefined;
-        for (let pageIndex = 0; pageIndex < 50; pageIndex += 1) {
-          const page = await client.request<{ data?: Record<string, unknown>[]; nextCursor?: string | null }>('model/list', { limit: 100, includeHidden: false, ...(cursor ? { cursor } : {}) });
-          if (Array.isArray(page?.data)) rows.push(...page.data);
-          const next = typeof page?.nextCursor === 'string' && page.nextCursor ? page.nextCursor : null;
-          cursor = next;
-          if (!next || seenCursors.has(next)) break;
-          seenCursors.add(next);
-        }
+        rows = await client.list('model/list', { includeHidden: false });
       } finally {
         client.close();
       }

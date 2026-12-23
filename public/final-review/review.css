@@ -1,5 +1,3 @@
-.review-display-options { display:flex; flex-wrap:wrap; gap:12px; padding:8px 12px; border-bottom:1px solid var(--border); }
-.review-display-options label { display:flex; align-items:center; gap:4px; }
 .wb-diff-lines[data-wrap="true"] { min-width:0; }
 .wb-diff-lines[data-wrap="true"] .wb-diff-text { white-space:pre-wrap; overflow-wrap:anywhere; }
 .review-split-row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }

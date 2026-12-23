@@ -5,8 +5,8 @@
 // so they adapt to every theme.
 //
 // `agentLogo(id, size)`: the logo as an `svg` element. `agentMark(id, name)`: the page's one mark of an agent, the logo in a
-// `.agent-mark` span (`styles.css`), titled with the agent's name. `tagPie(tags, size)`: circular SVG pie of up to 4 tag
-// colours (or a quiet hollow ring when untagged) for `agent-marks: "tag"` on chat lists.
+// `.agent-mark` span (`styles.css`), titled with the agent's name. `tagPie(tags)`: Colors' rounded square in up to 4 tag
+// colours (hollow when untagged) for `agent-marks: "tag"` on chat lists.
 //
 // The paths and pictures below are copied whole from four MIT-licensed projects, each named on its entry:
 //   Orca (stablyai/orca, at ab304f7c, and at fba8a06c for Kimi Code through GitLab Duo): "MIT License. Copyright (c) 2026
@@ -28,6 +28,7 @@
 // `NOTICE`); the License's whole text is in THIRD_PARTY_NOTICES.md ("Herdr and the Apache License 2.0"). Changed here:
 // Cortex Code's ® is left out (see its entry).
 // The marks themselves are their makers'.
+import { poly } from './core.js';
 
 const NS = 'http://www.w3.org/2000/svg';
 const VECTORS = {
@@ -105,19 +106,11 @@ const PICTURES = {
 };
 // Orca draws Qoder CLI CN with Qoder's picture (`agent-favicon-assets.ts`; its `qoder-cn.png` is the same bytes).
 PICTURES['qoder-cn'] = PICTURES.qoder;
-// The names Poly gives the agents it knows (`src/providers.ts`), for a mark's title and a tile's letter.
-const NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', cursor: 'Cursor', kiro: 'Kiro CLI', opencode: 'OpenCode',
-  'github-copilot-cli': 'GitHub Copilot CLI', 'pi-acp': 'Pi', kilo: 'Kilo', hermes: 'Hermes Agent', devin: 'Devin',
-  autohand: 'Autohand Code', junie: 'Junie', sigit: 'siGit Code', dsh: 'DeepSeek Harness', grok: 'Grok Build',
-  'kimi-code': 'Kimi Code', 'qwen-code': 'Qwen Code', 'minimax-code': 'MiniMax Code', qoder: 'Qoder CLI', 'qoder-cn': 'Qoder CLI CN',
-  'codebuddy-code': 'CodeBuddy Code', 'mimo-code': 'MiMo Code', 'mistral-vibe': 'Mistral Vibe', goose: 'goose', 'factory-droid': 'Factory Droid',
-  auggie: 'Auggie', cline: 'Cline', 'muse-code': 'Muse Code', 'command-code': 'Command Code', poolside: 'Poolside', omp: 'OMP',
-  'gitlab-duo': 'GitLab Duo', 'cortex-code': 'Cortex Code', freehand: 'Freehand', 'noca-agent': 'NOCA Agent' };
 // Each logo is an `svg.agent-logo` holding its agent's id, so Settings' choice of colour marks reaches it (`styles.css`).
 const svg = (box, size, agent) => {
   const node = document.createElementNS(NS, 'svg');
   for (const [key, value] of [['viewBox', box], ['width', size], ['height', size], ['aria-hidden', 'true'], ['focusable', 'false'],
-    ['class', 'agent-logo'], ['data-agent', agent]]) node.setAttribute(key, String(value));
+    ['class', 'agent-logo'], ['data-agent', agent.replace(/[^\w-]/g, '')]]) node.setAttribute(key, String(value));
   return node;
 };
 // The initial on a tile, as Orca's `AgentLetterIcon`: the text's colour at a fifth behind the letter.
@@ -132,13 +125,13 @@ function tile(letter, size, agent) {
   node.append(back, text);
   return node;
 }
-export const agentName = (id, name = '') => name || NAMES[id] || String(id || '');
+// An agent's display name: the caller's, else the engine's list's, else its id capitalized.
+export const agentName = (id, name = '') => name || poly.state.agents.find(agent => agent.id === id)?.name || String(id || '').replace(/^./, c => c.toUpperCase());
 export function agentLogo(id, size = 14, name = '') {
   const key = String(id || '');
-  const agent = key.replace(/[^\w-]/g, '');
   const vector = VECTORS[key];
   if (vector) {
-    const node = svg(vector.box, size, agent);
+    const node = svg(vector.box, size, key);
     for (const part of vector.paths) {
       const path = document.createElementNS(NS, 'path');
       path.setAttribute('d', part.d);
@@ -151,72 +144,32 @@ export function agentLogo(id, size = 14, name = '') {
   }
   if (PICTURES[key]) {
     // A picture inside the same `svg`, so it takes the same choice of marks as the drawn ones.
-    const node = svg('0 0 64 64', size, agent);
+    const node = svg('0 0 64 64', size, key);
     const image = document.createElementNS(NS, 'image');
     for (const [attr, value] of [['href', PICTURES[key]], ['width', 64], ['height', 64]]) image.setAttribute(attr, String(value));
     node.append(image);
     return node;
   }
-  return tile((agentName(key, name).trim()[0] || '?').toUpperCase(), size, agent);
+  return tile((agentName(key, name).trim()[0] || '?').toUpperCase(), size, key);
 }
 export function agentMark(id, name = '') {
-  const key = String(id || '').replace(/[^\w-]/g, '');
   const node = document.createElement('span');
-  node.className = `agent-mark agent-${key}`;
+  node.className = `agent-mark agent-${String(id || '').replace(/[^\w-]/g, '')}`;
   node.title = agentName(id, name);
   node.setAttribute('aria-hidden', 'true');
-  node.append(agentLogo(id, 14, name));
+  if (id) node.append(agentLogo(id, 14, name));
   return node;
 }
-// Circular pie slices (center 8,8, radius 7 in a 16×16 viewBox) starting at 12 o'clock clockwise for 2–4 tags.
-const TAG_PIE_SLICES = {
-  2: ['M8 8L8 1A7 7 0 0 1 8 15Z', 'M8 8L8 15A7 7 0 0 1 8 1Z'],
-  3: ['M8 8L8 1A7 7 0 0 1 14.062 11.5Z', 'M8 8L14.062 11.5A7 7 0 0 1 1.938 11.5Z', 'M8 8L1.938 11.5A7 7 0 0 1 8 1Z'],
-  4: ['M8 8L8 1A7 7 0 0 1 15 8Z', 'M8 8L15 8A7 7 0 0 1 8 15Z', 'M8 8L8 15A7 7 0 0 1 1 8Z', 'M8 8L1 8A7 7 0 0 1 8 1Z'],
-};
-const TAG_PIE_DIVIDERS = {
-  2: [[8, 1, 8, 15]],
-  3: [[8, 8, 8, 1], [8, 8, 14.062, 11.5], [8, 8, 1.938, 11.5]],
-  4: [[8, 1, 8, 15], [1, 8, 15, 8]],
-};
-export function tagPie(tags = [], size = 16) {
+export function tagPie(tags = []) {
   const list = Array.isArray(tags) ? tags : [];
   const shown = list.slice(0, 4);
-  const extra = list.length - shown.length;
-  const wrap = document.createElement('span');
-  wrap.className = `tag-pie${shown.length ? '' : ' is-empty'}`;
-  wrap.setAttribute('aria-hidden', 'true');
-  if (shown.length) {
-    const names = shown.map(tag => tag.name).filter(Boolean).join(', ');
-    if (names) wrap.title = extra > 0 ? `${names} +${extra}` : names;
-  }
-  const node = document.createElementNS(NS, 'svg');
-  for (const [key, value] of [['viewBox', '0 0 16 16'], ['width', size], ['height', size], ['aria-hidden', 'true'], ['focusable', 'false'], ['class', 'tag-pie-svg']]) {
-    node.setAttribute(key, String(value));
-  }
-  if (!shown.length) {
-    const ring = document.createElementNS(NS, 'circle');
-    for (const [key, value] of [['class', 'tag-pie-ring'], ['cx', 8], ['cy', 8], ['r', 5.5]]) ring.setAttribute(key, String(value));
-    node.append(ring);
-  } else if (shown.length === 1) {
-    const circle = document.createElementNS(NS, 'circle');
-    for (const [key, value] of [['class', 'tag-pie-slice'], ['cx', 8], ['cy', 8], ['r', 7], ['data-color', shown[0].color || 'grey']]) circle.setAttribute(key, String(value));
-    node.append(circle);
-  } else {
-    const paths = TAG_PIE_SLICES[shown.length];
-    shown.forEach((tag, index) => {
-      const path = document.createElementNS(NS, 'path');
-      path.setAttribute('class', 'tag-pie-slice');
-      path.setAttribute('d', paths[index]);
-      path.setAttribute('data-color', tag.color || 'grey');
-      node.append(path);
-    });
-    for (const [x1, y1, x2, y2] of TAG_PIE_DIVIDERS[shown.length]) {
-      const line = document.createElementNS(NS, 'line');
-      for (const [key, value] of [['class', 'tag-pie-divider'], ['x1', x1], ['y1', y1], ['x2', x2], ['y2', y2]]) line.setAttribute(key, String(value));
-      node.append(line);
-    }
-  }
-  wrap.append(node);
-  return wrap;
+  const node = document.createElement('span');
+  node.className = `tag-pie${shown.length ? '' : ' is-empty'}`;
+  node.setAttribute('aria-hidden', 'true');
+  if (!shown.length) return node;
+  const names = shown.map(tag => tag.name).filter(Boolean).join(', ');
+  if (names) node.title = list.length > shown.length ? `${names} +${list.length - shown.length}` : names;
+  const share = 100 / shown.length;
+  node.style.background = `conic-gradient(${shown.map((tag, at) => `var(--tag-${tag.color || 'grey'}) ${at * share}% ${(at + 1) * share}%`).join(', ')})`;
+  return node;
 }

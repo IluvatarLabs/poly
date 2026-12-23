@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Standalone zero-port stdio MCP server + CLI bridge for Poly's native macOS computer use, which runs in
+// Standalone zero-port stdio MCP server for Poly's native macOS computer use, which runs in
 // its helper app, PolyCUA (`macos/PolyCUA/`), while computer use is on. Connects exclusively over the helper's local `0600`
 // Unix domain socket of its data folder (`cuaSocketPaths`; `~/Library/Caches/Poly/cua.sock` for `~/.poly`) using the
 // bearer token the helper writes beside it at each start. Opens zero TCP ports and uses only Node built-ins.
@@ -277,45 +277,4 @@ async function callMcpTool(name: string, args: Record<string, unknown>): Promise
   }
 }
 
-async function runCli(args: string[]): Promise<void> {
-  const method = args[0];
-  if (!method || method === '-h' || method === '--help') {
-    process.stdout.write(
-      'Usage: node src/final-machines/cua-mcp.ts --cli <method> [jsonParams]\n' +
-        'Methods: permissions, openPermissions, apps, snapshot, act, state, frame, control\n',
-    );
-    process.exit(method ? 0 : 1);
-  }
-  let params: Record<string, unknown> = {};
-  if (args[1]) {
-    try {
-      const parsed = JSON.parse(args[1]) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('Params must be a JSON object.');
-      }
-      params = parsed as Record<string, unknown>;
-    } catch (error) {
-      process.stderr.write(`Invalid JSON params: ${error instanceof Error ? error.message : String(error)}\n`);
-      process.exit(1);
-    }
-  }
-  try {
-    const timeoutMs = method === 'act' && params.action === 'wait'
-      ? Math.max(15_000, Math.min(35_000, (Number(params.timeoutMs) || 5_000) + 5_000))
-      : 15_000;
-    const result = await callCuaSocket(method, params, timeoutMs);
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  } catch (error) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-    process.exit(1);
-  }
-}
-
-if (isMainModule(import.meta.url)) {
-  const cliIdx = process.argv.indexOf('--cli');
-  if (cliIdx >= 0) {
-    void runCli(process.argv.slice(cliIdx + 1));
-  } else {
-    serveMcpStdio({ name: 'poly-cua', version: POLY_VERSION, tools: MCP_TOOLS, callTool: callMcpTool });
-  }
-}
+if (isMainModule(import.meta.url)) serveMcpStdio({ name: 'poly-cua', version: POLY_VERSION, tools: MCP_TOOLS, callTool: callMcpTool });

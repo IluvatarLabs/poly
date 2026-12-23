@@ -7,11 +7,12 @@
 // and timestamp, marking the one its agent resumes next (`ChatState.sessions`, sent with every state of the chat so new
 // side-chat sessions show immediately); and when SITREP is enabled, each session's and sub-agent's dashboard link,
 // opened in the user's browser with their own sign-in (`GET /api/chats/:id/sitrep`).
+import { keepSame } from '../core.js';
+import { agentLogo } from '../marks.js';
+import { age, agentName } from '../projects.js';
+
 const enc = encodeURIComponent;
-const AGENT_NAMES = { claude: 'Claude', codex: 'Codex', antigravity: 'Antigravity', opencode: 'OpenCode', kilo: 'Kilo' };
-const agentName = id => AGENT_NAMES[id] || (id ? id[0].toUpperCase() + id.slice(1) : 'Agent');
 const LIVE = new Set(['running', 'waiting']);
-const STATE = { waiting: 'Needs you' };
 
 // "12s", "4m 03s", "1h 05m".
 function elapsed(from, to = Date.now()) {
@@ -23,14 +24,6 @@ function elapsed(from, to = Date.now()) {
   if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, '0')}s`;
   return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, '0')}m`;
 }
-// A side chat's last activity as the sidebar gives a chat's age (`projects.js` `age`): "now", "4m", "2h", "3d", "5w".
-function ago(iso) {
-  const minutes = Math.floor((Date.now() - Date.parse(iso)) / 60000);
-  if (!Number.isFinite(minutes) || minutes < 1) return 'now';
-  if (minutes < 60) return `${minutes}m`;
-  if (minutes < 1440) return `${Math.floor(minutes / 60)}h`;
-  return minutes < 10080 ? `${Math.floor(minutes / 1440)}d` : `${Math.floor(minutes / 10080)}w`;
-}
 const tokens = count => (count >= 1000 ? `${(count / 1000).toFixed(count >= 10000 ? 0 : 1)}k tokens` : `${count} tokens`);
 // A sub-agent's display name: "{type}: {task}", matching Claude Code and the engine's live naming (`src/claude.ts`
 // `taskName`). A title that already includes more than the type is kept as-is (a live row); a finished row whose title
@@ -38,7 +31,7 @@ const tokens = count => (count >= 1000 ? `${(count / 1000).toFixed(count >= 1000
 // Generic agent types (Antigravity's `self`, Claude Code's `general-purpose`) carry no useful distinction and are
 // omitted; named or user-defined types (Explore, Plan, custom agents) are kept.
 const GENERIC_TYPES = new Set(['self', 'general-purpose', 'default', 'agent', 'subagent']);
-export const meaningfulType = type => {
+const meaningfulType = type => {
   const text = String(type || '').trim();
   return text && !GENERIC_TYPES.has(text.toLowerCase()) ? text : '';
 };
@@ -51,6 +44,8 @@ export function subagentName(task) {
   if (job) return type ? `${type}: ${job}` : job;
   return type || (title && !GENERIC_TYPES.has(title.toLowerCase()) ? title : '') || 'Sub-agent';
 }
+// A finished sub-agent from chat state (`EndedSubagent`) in the shape of a running item of its kind.
+export const asTask = task => (task?.kind ? task : { ...task, kind: 'agent', title: task?.title ?? task?.name ?? '', stoppable: false, output: false });
 
 export function agents(poly, host) {
   const { el, icon } = poly.ui;
@@ -78,16 +73,11 @@ export function agents(poly, host) {
   // A sub-agent's page in SITREP, for its tab (`final-frame/item.js`).
   poly.agents = { ...(poly.agents || {}), sitrepFor: id => sessions.sitrep?.sessions?.flatMap(item => item.trace?.agents || []).find(item => item.id === id)?.url || null };
   const external = url => poly.open('browser', { url }).catch(error => poly.ui.toast(error.message, { error: true }));
+  // A link button's page, in its markup (`data-url`), so that a button kept as it reads the same opens the page it shows.
+  const openUrl = event => external(event.currentTarget.dataset.url);
   const stopped = new Set();
-  let marks = null;
-  const logo = agent => (marks ||= import('../marks.js').catch(() => null)).then(module => {
-    try { return module?.agentLogo?.(agent, 16) || null; } catch { return null; }
-  });
 
   const chat = () => (poly.state.chat && poly.state.chat.id === poly.state.chatId ? poly.state.chat : null);
-  // A finished sub-agent from chat state (`EndedSubagent`) normalized as an item of its kind; side chats use
-  // `{ id, kind: 'side', agent, title }`.
-  const asTask = task => (task?.kind ? task : { ...task, kind: 'agent', title: task?.title ?? task?.name ?? '', stoppable: false, output: false });
   function items() {
     const now = chat();
     if (!now) return { live: [], sides: [], done: [] };
@@ -100,6 +90,9 @@ export function agents(poly, host) {
     const all = [...background, ...ended];
     return { live: all.filter(task => LIVE.has(task.state)), sides, done: all.filter(task => !LIVE.has(task.state)) };
   }
+  // An item as the chat's state holds it now, for a row's click: a row kept because it reads the same (`keepSame`) was
+  // drawn from the item as it was then.
+  const current = task => { const { live, sides, done } = items(); return [...live, ...sides, ...done].find(item => item.kind === task.kind && item.id === task.id) || task; };
   const nameOf = task => String((task.kind === 'command' ? task.title : task.kind === 'agent' ? subagentName(task) : task.title || task.name) || (task.kind === 'side' ? 'Side chat' : 'Background task')).trim();
   const tasksPath = rest => `/api/chats/${enc(poly.state.chatId)}/tasks/${rest}`;
   async function stop(task) {
@@ -122,11 +115,11 @@ export function agents(poly, host) {
     const commands = live.filter(task => task.kind === 'command' && !task.stoppable && !stopped.has(task.id));
     for (const sub of [...new Set(commands.map(task => task.sub || null))]) {
       const members = commands.filter(task => (task.sub || null) === sub);
-      groups.push({ label: sub ? `Stop background terminals of ${nameOf(live.find(task => task.id === sub) || { title: 'the sub-agent' })}` : 'Stop background terminals', run: () => stopAll(sub ? { sub } : {}, members), members });
+      groups.push({ key: `terminals:${sub || ''}`, label: sub ? `Stop background terminals of ${nameOf(live.find(task => task.id === sub) || { title: 'the sub-agent' })}` : 'Stop background terminals', run: () => stopAll(sub ? { sub } : {}, members), members });
     }
     for (const agent of ['codex', 'claude', 'antigravity', 'opencode', 'kilo']) {
       const agents = live.filter(task => task.kind === 'agent' && task.agent === agent && !String(task.id).startsWith('cli:') && !stopped.has(task.id));
-      if (agents.length > 1) groups.push({ label: 'Stop all sub-agents', run: () => stopAll({ agents: true, agent }, agents), members: agents });
+      if (agents.length > 1) groups.push({ key: `agents:${agent}`, label: 'Stop all sub-agents', run: () => stopAll({ agents: true, agent }, agents), members: agents });
     }
     return groups;
   }
@@ -140,23 +133,20 @@ export function agents(poly, host) {
     node.dataset.state = stopped.has(task.id) ? 'stopped' : task.state;
     return node;
   }
-  function kindMark(task) {
-    const node = el('span', { class: 'wb-agent-kind', 'aria-hidden': 'true' }, icon(task.kind === 'command' ? 'terminal' : task.kind === 'side' ? 'chat' : 'agent'));
-    if (task.kind !== 'command' && task.agent) logo(task.agent).then(found => { if (found) node.replaceChildren(found); });
-    return node;
-  }
-  // Live time nodes updated in place on each 1 s tick so DOM, keyboard focus, and open menus stay undisturbed.
-  let timeNodes = [];
+  // Its agent's logo drawn with the row, so that a row drawn again reads the same as the one on screen (`keepSame`).
+  const kindMark = task => el('span', { class: 'wb-agent-kind', 'aria-hidden': 'true' },
+    task.kind !== 'command' && task.agent ? agentLogo(task.agent, 16) : icon(task.kind === 'command' ? 'terminal' : task.kind === 'side' ? 'chat' : 'agent'));
+  // Live times (`data-since`, `data-ago`) updated in place on each 1 s tick so DOM, keyboard focus, and open menus stay
+  // undisturbed.
   function row(task) {
     const live = LIVE.has(task.state) && !stopped.has(task.id);
     const ticking = LIVE.has(task.state);
     // Show state text only when attention is needed or an action is in progress ("Needs you", "Stopping…"). Working,
     // done, failed, and stopped are conveyed by the trailing icon (spinner, check, cross, stop) with the label in the
     // row tooltip.
-    const word = stopped.has(task.id) ? 'Stopping…' : task.state === 'waiting' ? STATE.waiting : '';
-    const time = task.state === 'idle' ? (task.at ? ago(task.at) : '') : elapsed(task.startedAt, live ? Date.now() : Date.parse(task.endedAt || '') || Date.now());
-    const timeEl = time ? el('span', { class: 'wb-agent-time' }, time) : null;
-    if (timeEl && (ticking || (task.state === 'idle' && task.at))) timeNodes.push({ node: timeEl, startedAt: task.startedAt, at: task.at, idle: task.state === 'idle' });
+    const word = stopped.has(task.id) ? 'Stopping…' : task.state === 'waiting' ? 'Needs you' : '';
+    const time = task.state === 'idle' ? age(task.at) : elapsed(task.startedAt, live ? Date.now() : Date.parse(task.endedAt || '') || Date.now());
+    const timeEl = time ? el('span', { class: 'wb-agent-time', dataset: ticking ? { since: task.startedAt } : task.state === 'idle' && task.at ? { ago: task.at } : {} }, time) : null;
     // Subtitle under a sub-agent: its latest tool while working, "N tool uses · N tokens" once done. Its type is not
     // repeated here: meaningful types are in the name (`subagentName`), generic ones ("self") are omitted.
     const facts = [];
@@ -175,7 +165,7 @@ export function agents(poly, host) {
       task.cwd || '',
     ].filter(Boolean).join('\n');
     const openKey = `open:${task.kind}:${task.id}`;
-    const open = el('button', { type: 'button', class: 'wb-agent-open', title: tip, dataset: { focusKey: openKey }, onclick: () => poly.background.open(task) },
+    const open = el('button', { type: 'button', class: 'wb-agent-open', title: tip, dataset: { focusKey: openKey }, onclick: () => poly.background.open(current(task)) },
       kindMark(task),
       el('span', { class: 'wb-agent-text' },
         el('span', { class: 'wb-agent-name' }, nameOf(task)),
@@ -186,14 +176,14 @@ export function agents(poly, host) {
     // A side chat whose tab is open carries the open mark at its row's left edge, as an open item is marked in a list of
     // places (the Dock's dot, VS Code's active bar): one glance tells which are open, and a click on either kind goes to it.
     const node = el('div', { class: 'wb-agent', role: 'listitem', dataset: { live: String(live), ...(sideOpen ? { open: 'true' } : {}) } }, open);
-    if (live && task.stoppable) node.append(el('button', { type: 'button', class: 'icon-btn wb-agent-stop', title: 'Stop', 'aria-label': `Stop ${nameOf(task)}`, dataset: { focusKey: `stop:${task.id}`, fallbackFocus: openKey }, onclick: () => stop(task) }, icon('stop')));
+    if (live && task.stoppable) node.append(el('button', { type: 'button', class: 'icon-btn wb-agent-stop', title: 'Stop', 'aria-label': `Stop ${nameOf(task)}`, dataset: { focusKey: `stop:${task.id}`, fallbackFocus: openKey }, onclick: () => stop(current(task)) }, icon('stop')));
     // A side chat's menu is a chat's (`projects.js` `sideChatMenu`): on its ⋯, as a session's row has one, and on a
     // right-click, as a chat's row in the sidebar has it.
     if (task.kind === 'side') {
       const parent = poly.state.chatId;
       const sideMenu = at => import('../projects.js').then(({ sideChatMenu }) => sideChatMenu(at, task.id, parent)).catch(error => poly.ui.toast(error.message, { error: true }));
       open.addEventListener('contextmenu', event => { event.preventDefault(); sideMenu({ x: event.clientX, y: event.clientY }); });
-      node.append(el('button', { type: 'button', class: 'icon-btn wb-agent-stop', title: 'More', 'aria-label': `${nameOf(task)} options`, 'aria-haspopup': 'menu', dataset: { focusKey: `menu:side:${task.id}`, fallbackFocus: openKey }, onclick: event => sideMenu(event.currentTarget) }, icon('more')));
+      node.append(el('button', { type: 'button', class: 'icon-btn wb-agent-stop', title: 'More', 'aria-label': `${nameOf(task)} options`, 'aria-haspopup': 'menu', 'aria-expanded': 'false', dataset: { focusKey: `menu:side:${task.id}`, fallbackFocus: openKey }, onclick: event => sideMenu(event.currentTarget) }, icon('more')));
     }
     return node;
   }
@@ -220,7 +210,7 @@ export function agents(poly, host) {
         el('span', { class: 'wb-agent-text' },
           el('span', { class: 'wb-agent-name' }, names.get(agent.id)),
           el('span', { class: 'wb-agent-facts' }, [agent.type !== names.get(agent.id) ? agent.type : null, agent.status, agent.model, agent.endedAt ? span(agent.endedAt - agent.startedAt) : null].filter(Boolean).join(' · '))),
-        agent.url ? el('button', { type: 'button', class: 'icon-btn', title: 'Open in SITREP', 'aria-label': `Open ${names.get(agent.id)} in SITREP`, onclick: () => external(agent.url) }, icon('external')) : null));
+        agent.url ? el('button', { type: 'button', class: 'icon-btn', title: 'Open in SITREP', 'aria-label': `Open ${names.get(agent.id)} in SITREP`, dataset: { url: agent.url }, onclick: openUrl }, icon('external')) : null));
     }
     const rows = (trace.rows || []).slice(-60);
     const linked = Boolean(poly.trace?.isOn?.(poly.state.chatId));
@@ -230,20 +220,10 @@ export function agents(poly, host) {
         const what = row.tool || (/model/i.test(row.kind) ? row.model || 'Model request' : row.kind) || 'Step';
         const how = row.t1 === null || row.t1 === undefined ? 'running' : span(row.t1 - row.t0);
         const end = row.outcome || (Number.isFinite(row.exit) ? `exit ${row.exit}` : '');
-        // Trace View on for the chat: a turn's, tool call's or failure's row opens that step in SITREP, and a denied or
-        // interrupted step reads as failed. Otherwise the rows are as before Trace View.
-        if (!linked) {
-          list.append(el('li', { class: `wb-trace-row${/fail|error/i.test(end) || (Number.isFinite(row.exit) && row.exit !== 0) ? ' is-failed' : ''}` },
-            el('span', { class: 'wb-trace-what' }, what),
-            row.agentId && names.has(row.agentId) ? el('span', { class: 'wb-trace-who' }, names.get(row.agentId)) : null,
-            el('span', { class: 'wb-trace-how' }, [end, how].filter(Boolean).join(' · '))));
-          continue;
-        }
         const failed = /fail|error|denied|interrupted/i.test(end) || (Number.isFinite(row.exit) && row.exit !== 0);
-        const notable = failed || Boolean(row.tool) || /turn/i.test(String(row.kind || ''));
-        const hashAt = page ? page.indexOf('#') : -1;
-        const stepSep = page && (hashAt >= 0 ? page.slice(hashAt + 1) : page).includes('?') ? '&' : '?';
-        const stepUrl = page && row.id && notable ? `${page}${stepSep}step=${enc(row.id)}` : null;
+        // Trace View on for the chat: a turn's, tool call's or failure's row opens that step in SITREP.
+        const notable = linked && (failed || Boolean(row.tool) || /turn/i.test(String(row.kind || '')));
+        const stepUrl = page && row.id && notable ? `${page}${page.split('#').pop().includes('?') ? '&' : '?'}step=${enc(row.id)}` : null;
         const cells = [
           el('span', { class: 'wb-trace-what' }, what),
           row.agentId && names.has(row.agentId) ? el('span', { class: 'wb-trace-who' }, names.get(row.agentId)) : null,
@@ -256,7 +236,8 @@ export function agents(poly, host) {
             class: 'wb-trace-link',
             title: `Open ${what} in SITREP`,
             'aria-label': `Open ${what}${end ? ` (${end})` : ''} in SITREP`,
-            onclick: () => external(stepUrl),
+            dataset: { url: stepUrl },
+            onclick: openUrl,
           }, ...cells);
           list.append(el('li', { class: `wb-trace-row is-linked${failed ? ' is-failed' : ''}` }, trigger));
         } else {
@@ -266,7 +247,7 @@ export function agents(poly, host) {
       box.append(list);
     }
     if (trace.more || (trace.rows || []).length > rows.length) box.append(el('p', { class: 'wb-line' }, 'Older steps are in SITREP'));
-    if (page) box.append(el('button', { type: 'button', class: 'btn btn-small', onclick: () => external(page) }, icon('external'), 'Open in SITREP'));
+    if (page) box.append(el('button', { type: 'button', class: 'btn btn-small', dataset: { url: page }, onclick: openUrl }, icon('external'), 'Open in SITREP'));
     return box;
   }
   function sessionRow(session) {
@@ -275,12 +256,12 @@ export function agents(poly, host) {
     const trace = found?.trace || null;
     const facts = [session.kind === 'side' ? 'Side chat' : null, session.current ? 'Resumed next' : null,
       String(session.folder || '').replace(/\/+$/, '').split('/').pop() || null, session.at ? poly.ui.time(session.at) : null].filter(Boolean);
-    const menu = event => poly.ui.menu(event.currentTarget, [
+    // Its SITREP page as read when the menu opens: the row, kept while it reads the same, may have been drawn before it.
+    const menu = event => { const url = sitrepOf(session.id)?.url || null; poly.ui.menu(event.currentTarget, [
       { label: 'Copy session ID', run: () => navigator.clipboard.writeText(session.id).then(() => poly.ui.toast('Copied'), error => poly.ui.toast(error.message, { error: true })) },
-      ...(page ? [{ label: 'Open in SITREP', run: () => external(page) }] : []),
-    ]);
-    const kind = el('span', { class: 'wb-agent-kind', 'aria-hidden': 'true' }, icon('agent'));
-    if (session.agent) logo(session.agent).then(drawn => { if (drawn) kind.replaceChildren(drawn); });
+      ...(url ? [{ label: 'Open in SITREP', run: () => external(url) }] : []),
+    ]); };
+    const kind = el('span', { class: 'wb-agent-kind', 'aria-hidden': 'true' }, session.agent ? agentLogo(session.agent, 16) : icon('agent'));
     const open = opened.has(session.id);
     // A session row is informational: with a trace, clicking toggles the disclosure to show spans beneath it; without
     // one, the row is read-only. Row actions live in its ⋯ menu.
@@ -296,10 +277,10 @@ export function agents(poly, host) {
     ];
     const title = `${agentName(session.agent)} session ${session.id}\n${session.folder || ''}`;
     const row = trace
-      ? el('button', { type: 'button', class: 'wb-agent-open wb-session', title, 'aria-expanded': String(open), dataset: { focusKey: `session:${session.id}` }, onclick: () => { if (open) opened.delete(session.id); else opened.add(session.id); draw(); } }, parts)
+      ? el('button', { type: 'button', class: 'wb-agent-open wb-session', title, 'aria-expanded': String(open), dataset: { focusKey: `session:${session.id}` }, onclick: () => { if (!opened.delete(session.id)) opened.add(session.id); draw(); } }, parts)
       : el('div', { class: 'wb-agent-open wb-session', title }, parts);
     const node = el('div', { class: 'wb-agent', role: 'listitem' }, row,
-      el('button', { type: 'button', class: 'icon-btn wb-agent-stop', title: 'More', 'aria-label': 'Session options', 'aria-haspopup': 'menu', dataset: { focusKey: `menu:session:${session.id}` }, onclick: menu }, icon('more')));
+      el('button', { type: 'button', class: 'icon-btn wb-agent-stop', title: 'More', 'aria-label': 'Session options', 'aria-haspopup': 'menu', 'aria-expanded': 'false', dataset: { focusKey: `menu:session:${session.id}` }, onclick: menu }, icon('more')));
     return open && trace ? [node, traceOf(trace, page)] : [node];
   }
   function sessionsPart() {
@@ -310,7 +291,7 @@ export function agents(poly, host) {
     if (!showSessions) return parts;
     // SITREP keeps its sessions behind a sign-in; note it once alongside the dashboard link.
     if (sessions.sitrep?.gated) parts.push(el('div', { class: 'wb-trace-gated' }, el('span', {}, 'SITREP asks for a sign-in to show these sessions.'),
-      sessions.sitrep.dashboard ? el('button', { type: 'button', class: 'btn btn-small', onclick: () => external(sessions.sitrep.dashboard) }, icon('external'), 'Open in SITREP') : null));
+      sessions.sitrep.dashboard ? el('button', { type: 'button', class: 'btn btn-small', dataset: { url: sessions.sitrep.dashboard }, onclick: openUrl }, icon('external'), 'Open in SITREP') : null));
     parts.push(...list.slice().sort((a, b) => Number(b.current) - Number(a.current) || String(b.at || '').localeCompare(String(a.at || ''))).flatMap(sessionRow));
     return parts;
   }
@@ -322,10 +303,14 @@ export function agents(poly, host) {
     } }, icon(open ? 'chevron-down' : 'chevron-right'), el('span', null, label), el('span', { class: 'wb-agents-count' }, String(count)));
   }
   function draw() {
-    timeNodes = [];
+    // The times on screen brought up to now first, so that a row drawn again reads the same as the row on screen.
+    retime();
     const { live, sides, done } = items();
     const groups = together(live);
-    head.replaceChildren(...(groups.length ? [el('span', { class: 'spacer' }), ...groups.map(group => el('button', { type: 'button', class: 'btn btn-small', onclick: group.run }, icon('stop'), group.label))] : []));
+    // A group's Stop stops the group as it is when pressed (`data-group`): kept while it reads the same, its button was
+    // drawn with the members of its time.
+    keepSame(head, groups.length ? [el('span', { class: 'spacer' }), ...groups.map(group => el('button', { type: 'button', class: 'btn btn-small', dataset: { group: group.key },
+      onclick: () => together(items().live).find(each => each.key === group.key)?.run() }, icon('stop'), group.label))] : []);
     head.hidden = !groups.length;
     const parts = live.map(row);
     // The side chats the person started, under their own heading: what they are says itself once, not on each row.
@@ -344,7 +329,9 @@ export function agents(poly, host) {
     const focusKey = inList ? active.dataset.focusKey || '' : '';
     const fallbackKey = inList ? active.dataset.fallbackFocus || '' : '';
     const focusAt = inList && !focusKey ? [...list.querySelectorAll('button')].indexOf(active) : -1;
-    list.replaceChildren(...parts);
+    // Each chat event draws the list again: the rows that read the same stay in the page, and with them a press under
+    // way (a row's click acts on its item as the chat holds it then, `current`) and the focus.
+    keepSame(list, parts);
     if (inList) {
       const target = (focusKey && list.querySelector(`button[data-focus-key="${CSS.escape(focusKey)}"]`))
         || (fallbackKey && list.querySelector(`button[data-focus-key="${CSS.escape(fallbackKey)}"]`))
@@ -356,19 +343,19 @@ export function agents(poly, host) {
   // The times of what runs count on, each second, while the panel shows it — patched in place so focus stays put.
   let timer = 0;
   let shown = false;
-  function updateTimes() {
+  // Each time's words changed in its own text node: a new text node would lose a click pressed on the old one (WebKit).
+  function retime() {
     const now = Date.now();
-    for (const item of timeNodes) {
-      if (!item.node.isConnected) continue;
-      const next = item.idle ? ago(item.at) : elapsed(item.startedAt, now);
-      if (next && item.node.textContent !== next) item.node.textContent = next;
+    for (const node of list.querySelectorAll('.wb-agent-time[data-since], .wb-agent-time[data-ago]')) {
+      const next = node.dataset.ago ? age(node.dataset.ago) : elapsed(node.dataset.since, now);
+      if (next && node.firstChild && node.firstChild.data !== next) node.firstChild.data = next;
     }
-    tick();
   }
+  function updateTimes() { retime(); tick(); }
   function tick() {
     clearTimeout(timer);
     timer = 0;
-    if (!shown || document.visibilityState !== 'visible' || !timeNodes.some(item => !item.idle)) return;
+    if (!shown || document.visibilityState !== 'visible' || !list.querySelector('.wb-agent-time[data-since]')) return;
     timer = setTimeout(updateTimes, 1000);
   }
   const onVisibility = () => { if (document.visibilityState === 'visible' && shown) updateTimes(); else tick(); };

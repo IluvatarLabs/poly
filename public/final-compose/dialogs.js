@@ -1,7 +1,8 @@
 // Composer dialogs and actions loaded on demand: hand-off prompts, queued-message Edit/Delete/Steer, and New branch.
+import { keptImages } from '../composer.js';
 import { shell } from '../core.js';
 
-export function composerDialogs({ view, poly, running, handoff, onFollowUp, backInto, keptImages, focus, followUpPath, setKept, keptOf, branchMoved }) {
+export function composerDialogs({ view, poly, running, handoff, onFollowUp, backInto, focus, followUpPath, setKept, keptOf, branchMoved }) {
   const RUNNING_HANDOFF = 'This chat is running, so handing it off will interrupt the current response';
   // Branch chosen for a move, prompted during the move; returns `null` if the user cancels.
   function askBranch({ title, value, label, line = '' }) {
@@ -23,20 +24,22 @@ export function composerDialogs({ view, poly, running, handoff, onFollowUp, back
     });
   }
   async function toWorktree() {
+    const { chatId } = poly.state;
     if (await poly.ui.confirm({ title: 'Hand off chat to worktree', body: running() ? RUNNING_HANDOFF : '', confirm: 'Hand off' })) {
-      handoff({ to: 'worktree' }, { done: 'Moved chat to worktree', failed: 'Hand-off to worktree failed', going: 'Handing off to worktree' });
+      handoff(chatId, { to: 'worktree' }, { done: 'Moved chat to worktree', failed: 'Hand-off to worktree failed', going: 'Handing off to worktree' });
     }
   }
   async function toLocal(summary) {
+    const { chatId } = poly.state;
     const branch = await askBranch({ title: 'Bring changes back to local checkout', value: summary.checkout.branch || '', label: 'Local branch name' });
-    if (branch) handoff({ to: 'local', branch }, { done: 'Moved chat to local workspace', failed: 'Hand-off to local failed', going: 'Handing off to local' });
+    if (branch) handoff(chatId, { to: 'local', branch }, { done: 'Moved chat to local workspace', failed: 'Hand-off to local failed', going: 'Handing off to local' });
   }
   // Edit message, and ⇧←: its text and images into the box, ahead of what is typed, then off the queue, as the Codex
   // app's Edit takes it off and its Undo puts it back ("Queued message restored", `appUndo.queuedMessageEdited`), and as
   // Codex's ⇧← does. Into the box first, so that a reload before the engine's answer leaves it in the box, at worst in
   // both places, never in neither.
   const editFollowUp = item => onFollowUp(item, async chatId => {
-    backInto(chatId, [item.text].filter(Boolean), keptImages(chatId, item.images, item.imageNames));
+    backInto(chatId, [item.text].filter(Boolean), keptImages(view, chatId, item.images, item.imageNames));
     if (chatId === poly.state.chatId) focus();
     await poly.post(followUpPath(chatId, item.id, 'delete'), {});
   });

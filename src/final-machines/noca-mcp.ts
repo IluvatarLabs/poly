@@ -1,14 +1,13 @@
 #!/usr/bin/env node
-// Standalone opt-in stdio MCP server + CLI bridge for NVIDIA NOCA's standalone HTTPS target controllers
+// Standalone opt-in stdio MCP server for NVIDIA NOCA's standalone HTTPS target controllers
 // (Computer :8000, Browser :8001, Terminal :8002). Runs strictly as a child of the agent CLI when enabled in
 // Settings › General › Computer & Browser Use — never listens on any port, never starts Docker/OpenShell/VMs,
 // enforces HTTPS with TLS CA verification, and reads bearer tokens only from the user's configured token file.
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import https from 'node:https';
-import path from 'node:path';
 import { POLY_VERSION } from '../version.ts';
-import { isMainModule, serveMcpStdio } from './mcp-stdio.ts';
+import { isMainModule, serveMcpStdio, textResult } from './mcp-stdio.ts';
 
 export const NOCA_CONTROLLER_ENV = [
   'NOCA_SERVICE_HOST',
@@ -20,7 +19,7 @@ export const NOCA_CONTROLLER_ENV = [
   'NOCA_SERVICE_AUTH_TOKEN_FILE',
 ] as const;
 
-export type NocaServiceKind = 'computer' | 'browser' | 'terminal';
+type NocaServiceKind = 'computer' | 'browser' | 'terminal';
 
 const DEFAULT_PORTS: Record<NocaServiceKind, number> = {
   computer: 8000,
@@ -66,7 +65,8 @@ function normalizeHost(raw: string, varName: string): string {
 }
 
 /** Resolves and validates the HTTPS base URL for one NOCA standalone controller service. */
-export function controllerBaseUrl(service: NocaServiceKind, env: NodeJS.ProcessEnv = process.env): URL {
+function controllerBaseUrl(service: NocaServiceKind): URL {
+  const { env } = process;
   const overrideKey =
     service === 'computer' ? 'NOCA_COMPUTER_URL'
       : service === 'browser' ? 'NOCA_BROWSER_URL'
@@ -103,8 +103,8 @@ export function controllerBaseUrl(service: NocaServiceKind, env: NodeJS.ProcessE
 }
 
 /** Reads the bearer token from `NOCA_SERVICE_AUTH_TOKEN_FILE` (first non-empty line, stripping any tab-delimited scope suffix). */
-export function readBearerToken(env: NodeJS.ProcessEnv = process.env): string {
-  const tokenFile = env.NOCA_SERVICE_AUTH_TOKEN_FILE?.trim();
+function readBearerToken(): string {
+  const tokenFile = process.env.NOCA_SERVICE_AUTH_TOKEN_FILE?.trim();
   if (!tokenFile) {
     throw new Error('NOCA_SERVICE_AUTH_TOKEN_FILE is not set. Point it at the private bearer-token file for your NOCA controllers.');
   }
@@ -124,8 +124,8 @@ export function readBearerToken(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 /** Loads the optional custom CA PEM bundle from `NOCA_SERVICE_TLS_CA_FILE` (system CAs used if unset). */
-export function readCaBundle(env: NodeJS.ProcessEnv = process.env): Buffer | undefined {
-  const caFile = env.NOCA_SERVICE_TLS_CA_FILE?.trim();
+function readCaBundle(): Buffer | undefined {
+  const caFile = process.env.NOCA_SERVICE_TLS_CA_FILE?.trim();
   if (!caFile) return undefined;
   try {
     return fs.readFileSync(caFile);
@@ -134,7 +134,7 @@ export function readCaBundle(env: NodeJS.ProcessEnv = process.env): Buffer | und
   }
 }
 
-export interface ControllerResponse {
+interface ControllerResponse {
   status: number;
   contentType: string;
   body: Buffer;
@@ -142,32 +142,16 @@ export interface ControllerResponse {
   text: string;
 }
 
+interface RequestOptions { query?: Record<string, string | number | undefined>; json?: unknown; timeoutMs: number }
 /** Sends one authenticated HTTPS request to a NOCA controller without following redirects. */
-export function requestController(
-  service: NocaServiceKind,
-  method: 'GET' | 'POST' | 'DELETE',
-  routePath: string,
-  options: {
-    query?: Record<string, string | number | boolean | undefined>;
-    json?: unknown;
-    timeoutMs?: number;
-    env?: NodeJS.ProcessEnv;
-  } = {},
-): Promise<ControllerResponse> {
-  const env = options.env ?? process.env;
-  const base = controllerBaseUrl(service, env);
-  const token = readBearerToken(env);
-  const ca = readCaBundle(env);
-  const basePath = base.pathname.replace(/\/+$/, '');
-  const normalizedRoute = routePath.startsWith('/') ? routePath : `/${routePath}`;
-  const target = new URL(`${base.origin}${basePath}${normalizedRoute}`);
-  if (options.query) {
-    for (const [k, v] of Object.entries(options.query)) {
-      if (v !== undefined && v !== null && v !== '') target.searchParams.set(k, String(v));
-    }
-  }
+function requestController(service: NocaServiceKind, method: 'GET' | 'POST' | 'DELETE', routePath: string, options: RequestOptions): Promise<ControllerResponse> {
+  const base = controllerBaseUrl(service);
+  const token = readBearerToken();
+  const ca = readCaBundle();
+  const target = new URL(`${base.origin}${base.pathname.replace(/\/+$/, '')}${routePath}`);
+  for (const [k, v] of Object.entries(options.query ?? {})) if (v !== undefined && v !== '') target.searchParams.set(k, String(v));
   const payload = options.json !== undefined ? Buffer.from(JSON.stringify(options.json), 'utf8') : null;
-  const timeoutMs = Math.max(1_000, Math.min(310_000, Math.round(options.timeoutMs ?? 30_000)));
+  const { timeoutMs } = options;
 
   return new Promise<ControllerResponse>((resolve, reject) => {
     let settled = false;
@@ -270,10 +254,7 @@ function requireJsonOk(service: NocaServiceKind, res: ControllerResponse): unkno
 }
 
 /** Extracts an inline base64 image or downloads an artifact image from a NOCA visual screenshot state. */
-async function resolveVisualImage(
-  stateObj: Record<string, unknown>,
-  env: NodeJS.ProcessEnv,
-): Promise<{ data: string; mimeType: string } | null> {
+async function resolveVisualImage(stateObj: Record<string, unknown>): Promise<{ data: string; mimeType: string } | null> {
   const image = object(stateObj.image);
   const disposition = image.disposition;
   if (disposition === 'inline' && typeof image.base64 === 'string' && image.base64) {
@@ -282,7 +263,7 @@ async function resolveVisualImage(
   }
   if (disposition === 'artifact' && typeof image.artifact_id === 'string' && image.artifact_id) {
     const id = assertSegment(image.artifact_id, 'artifact_id');
-    const res = await requestController('computer', 'GET', `/artifacts/${encodeURIComponent(id)}`, { timeoutMs: 20_000, env });
+    const res = await requestController('computer', 'GET', `/artifacts/${encodeURIComponent(id)}`, { timeoutMs: 20_000 });
     if (res.status < 200 || res.status >= 300) throw new Error(formatHttpError('computer', res));
     const mimeType =
       (typeof image.media_type === 'string' && image.media_type)
@@ -305,9 +286,19 @@ function stripBase64FromState(stateObj: Record<string, unknown>): Record<string,
   return copy;
 }
 
+/** One JSON request to a controller, its answer the tool's text. */
+const ask = async (service: NocaServiceKind, method: 'GET' | 'POST' | 'DELETE', route: string, options: RequestOptions): Promise<Record<string, unknown>> =>
+  textResult(JSON.stringify(requireJsonOk(service, await requestController(service, method, route, options))));
+
+// An argument where it has the type the controller takes; one left undefined is not sent.
+const words = (value: unknown): string | undefined => (typeof value === 'string' ? value : undefined);
+const filled = (value: unknown): string | undefined => words(value) || undefined;
+const count = (value: unknown): number | undefined => (typeof value === 'number' ? value : undefined);
+const items = (value: unknown): unknown[] | undefined => (Array.isArray(value) ? value : undefined);
+
 // ---- Tool handlers --------------------------------------------------------------------------------------------------
 
-async function handleStatus(env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
+async function handleStatus(): Promise<Record<string, unknown>> {
   const checks: Array<[NocaServiceKind, string]> = [
     ['computer', '/health/ready'],
     ['browser', '/health'],
@@ -317,9 +308,9 @@ async function handleStatus(env: NodeJS.ProcessEnv): Promise<Record<string, unkn
     checks.map(async ([service, route]) => {
       let urlText: string | null = null;
       try {
-        const base = controllerBaseUrl(service, env);
+        const base = controllerBaseUrl(service);
         urlText = `${base.origin}${base.pathname.replace(/\/+$/, '')}`;
-        const res = await requestController(service, 'GET', route, { timeoutMs: 3_000, env });
+        const res = await requestController(service, 'GET', route, { timeoutMs: 3_000 });
         const ready = res.status >= 200 && res.status < 300;
         return [service, { url: urlText, reachable: true, ready, status: res.status, body: res.json ?? res.text.slice(0, 400) }];
       } catch (error) {
@@ -327,298 +318,146 @@ async function handleStatus(env: NodeJS.ProcessEnv): Promise<Record<string, unkn
       }
     }),
   );
-  return {
-    content: [{ type: 'text', text: JSON.stringify({ configured: { caFile: Boolean(env.NOCA_SERVICE_TLS_CA_FILE), tokenFile: Boolean(env.NOCA_SERVICE_AUTH_TOKEN_FILE) }, services: Object.fromEntries(entries) }) }],
-  };
+  return textResult(JSON.stringify({
+    configured: { caFile: Boolean(process.env.NOCA_SERVICE_TLS_CA_FILE), tokenFile: Boolean(process.env.NOCA_SERVICE_AUTH_TOKEN_FILE) }, services: Object.fromEntries(entries),
+  }));
 }
 
-async function handleDesktopRoots(args: Record<string, unknown>, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
-  const route = args.allRoots === true ? '/accessibility/roots' : '/accessibility/windows';
-  const query: Record<string, string | number | boolean | undefined> = {
-    app: typeof args.app === 'string' ? args.app : undefined,
-    pid: typeof args.pid === 'number' && Number.isInteger(args.pid) ? args.pid : undefined,
-    query: typeof args.query === 'string' ? args.query : undefined,
-  };
-  const res = await requestController('computer', 'GET', route, { query, timeoutMs: 15_000, env });
-  const payload = requireJsonOk('computer', res);
-  return { content: [{ type: 'text', text: JSON.stringify(payload) }] };
-}
+const handleDesktopRoots = (args: Record<string, unknown>) => ask('computer', 'GET', args.allRoots === true ? '/accessibility/roots' : '/accessibility/windows', {
+  query: { app: words(args.app), pid: Number.isInteger(args.pid) ? count(args.pid) : undefined, query: words(args.query) }, timeoutMs: 15_000,
+});
 
-async function handleDesktopSnapshot(args: Record<string, unknown>, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
+async function handleDesktopSnapshot(args: Record<string, unknown>): Promise<Record<string, unknown>> {
   const mode = args.mode === 'visual' || args.mode === 'both' ? args.mode : 'semantic';
   const result: Record<string, unknown> = {};
-  const content: Record<string, unknown>[] = [];
 
-  if (mode === 'semantic' || mode === 'both') {
-    const hasRootId = typeof args.rootId === 'string' && args.rootId.trim().length > 0;
-    if (args.scopeType === 'root' && !hasRootId) {
+  if (mode !== 'visual') {
+    const rootId = words(args.rootId)?.trim();
+    if (args.scopeType === 'root' && !rootId) {
       throw new Error('rootId is required when scopeType is "root".');
     }
-    const scopeType = args.scopeType === 'desktop' ? 'desktop'
-      : hasRootId ? 'root'
-      : 'active_window';
-    const scope = scopeType === 'root' ? { type: 'root', root_id: String(args.rootId).trim() } : { type: scopeType };
-    const body: Record<string, unknown> = {
-      scope,
-      view: typeof args.view === 'string' && args.view ? args.view : 'actionable',
-      retain: true,
-      ...(typeof args.maxNodes === 'number' ? { max_nodes: args.maxNodes } : {}),
-      ...(typeof args.maxDepth === 'number' ? { max_depth: args.maxDepth } : {}),
-    };
-    const res = await requestController('computer', 'POST', '/accessibility/snapshot', { json: body, timeoutMs: 25_000, env });
-    result.semantic = requireJsonOk('computer', res);
+    const scope = args.scopeType === 'desktop' ? { type: 'desktop' } : rootId ? { type: 'root', root_id: rootId } : { type: 'active_window' };
+    const json = { scope, view: filled(args.view) ?? 'actionable', retain: true, max_nodes: count(args.maxNodes), max_depth: count(args.maxDepth) };
+    result.semantic = requireJsonOk('computer', await requestController('computer', 'POST', '/accessibility/snapshot', { json, timeoutMs: 25_000 }));
   }
 
   let visualImage: { data: string; mimeType: string } | null = null;
-  if (mode === 'visual' || mode === 'both') {
+  if (mode !== 'semantic') {
     if (args.rootId && args.displayId) {
       throw new Error('Specify either rootId or displayId for visual capture, not both.');
     }
-    const query: Record<string, string | number | boolean | undefined> = {
-      root_id: typeof args.rootId === 'string' ? args.rootId : undefined,
-      display_id: typeof args.displayId === 'string' ? args.displayId : undefined,
-      media_type: args.mediaType === 'image/jpeg' ? 'image/jpeg' : undefined,
-      model_width: typeof args.modelWidth === 'number' ? args.modelWidth : undefined,
+    const query = {
+      root_id: words(args.rootId), display_id: words(args.displayId),
+      media_type: args.mediaType === 'image/jpeg' ? 'image/jpeg' : undefined, model_width: count(args.modelWidth),
     };
-    const res = await requestController('computer', 'GET', '/screenshot/', { query, timeoutMs: 25_000, env });
-    const parsed = object(requireJsonOk('computer', res));
+    const parsed = object(requireJsonOk('computer', await requestController('computer', 'GET', '/screenshot/', { query, timeoutMs: 25_000 })));
     const data = object(parsed.data);
-    const hasNestedState = Boolean(data.state && typeof data.state === 'object' && !Array.isArray(data.state));
-    const imageHolder = hasNestedState ? object(data.state) : data;
-    visualImage = await resolveVisualImage(imageHolder, env);
-    result.visual = hasNestedState
-      ? { ...parsed, data: { ...data, state: stripBase64FromState(object(data.state)) } }
-      : { ...parsed, data: stripBase64FromState(data) };
+    const nested = Boolean(data.state && typeof data.state === 'object' && !Array.isArray(data.state));
+    const holder = nested ? object(data.state) : data;
+    visualImage = await resolveVisualImage(holder);
+    const shown = stripBase64FromState(holder);
+    result.visual = { ...parsed, data: nested ? { ...data, state: shown } : shown };
   }
 
-  content.push({ type: 'text', text: JSON.stringify(result) });
-  if (visualImage) {
-    content.push({ type: 'image', data: visualImage.data, mimeType: visualImage.mimeType });
-  }
-  return { content };
+  return { content: [{ type: 'text', text: JSON.stringify(result) }, ...(visualImage ? [{ type: 'image', ...visualImage }] : [])] };
 }
 
-async function handleDesktopQuery(args: Record<string, unknown>, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
-  const mode = typeof args.mode === 'string' ? args.mode : '';
-  const stateId = typeof args.stateId === 'string' ? args.stateId : '';
-  if (!stateId) throw new Error('stateId is required.');
-
+async function handleDesktopQuery(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const { mode } = args;
+  const state_id = words(args.stateId);
+  if (!state_id) throw new Error('stateId is required.');
   if (mode === 'search') {
-    const body: Record<string, unknown> = {
-      state_id: stateId,
-      ...(typeof args.query === 'string' ? { query: args.query } : {}),
-      ...(typeof args.limit === 'number' ? { limit: args.limit } : {}),
-      ...(typeof args.cursor === 'string' ? { cursor: args.cursor } : {}),
-      ...(Array.isArray(args.roles) ? { roles: args.roles } : {}),
-    };
-    const res = await requestController('computer', 'POST', '/accessibility/search', { json: body, timeoutMs: 15_000, env });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('computer', res)) }] };
+    return ask('computer', 'POST', '/accessibility/search', {
+      json: { state_id, query: words(args.query), limit: count(args.limit), cursor: words(args.cursor), roles: items(args.roles) }, timeoutMs: 15_000,
+    });
   }
-  if (mode === 'expand') {
-    const ref = typeof args.ref === 'string' ? args.ref : '';
-    if (!ref) throw new Error('ref is required for expand.');
-    const body: Record<string, unknown> = {
-      state_id: stateId,
-      ref,
-      ...(typeof args.depth === 'number' ? { depth: args.depth } : {}),
-      ...(typeof args.maxNodes === 'number' ? { max_nodes: args.maxNodes } : {}),
-      ...(typeof args.cursor === 'string' ? { cursor: args.cursor } : {}),
-    };
-    const res = await requestController('computer', 'POST', '/accessibility/expand', { json: body, timeoutMs: 15_000, env });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('computer', res)) }] };
-  }
-  if (mode === 'inspect') {
-    const ref = typeof args.ref === 'string' ? args.ref : '';
-    if (!ref) throw new Error('ref is required for inspect.');
-    const body: Record<string, unknown> = {
-      state_id: stateId,
-      ref,
-      ...(Array.isArray(args.fields) ? { fields: args.fields } : { fields: ['name', 'role', 'actions', 'value', 'text'] }),
-    };
-    const res = await requestController('computer', 'POST', '/accessibility/inspect', { json: body, timeoutMs: 15_000, env });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('computer', res)) }] };
-  }
-  if (mode === 'read_text') {
-    const ref = typeof args.ref === 'string' ? args.ref : '';
-    if (!ref) throw new Error('ref is required for read_text.');
-    const body: Record<string, unknown> = {
-      state_id: stateId,
-      ref,
-      ...(typeof args.offset === 'number' ? { offset: args.offset } : {}),
-      ...(typeof args.length === 'number' ? { length: args.length } : {}),
-    };
-    const res = await requestController('computer', 'POST', '/accessibility/read-text', { json: body, timeoutMs: 15_000, env });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('computer', res)) }] };
-  }
-  throw new Error('mode must be search, expand, inspect, or read_text.');
+  if (mode !== 'expand' && mode !== 'inspect' && mode !== 'read_text') throw new Error('mode must be search, expand, inspect, or read_text.');
+  const ref = words(args.ref);
+  if (!ref) throw new Error(`ref is required for ${mode}.`);
+  const more = mode === 'expand' ? { depth: count(args.depth), max_nodes: count(args.maxNodes), cursor: words(args.cursor) }
+    : mode === 'inspect' ? { fields: items(args.fields) ?? ['name', 'role', 'actions', 'value', 'text'] }
+      : { offset: count(args.offset), length: count(args.length) };
+  return ask('computer', 'POST', `/accessibility/${mode.replace('_', '-')}`, { json: { state_id, ref, ...more }, timeoutMs: 15_000 });
 }
 
-async function handleDesktopAct(args: Record<string, unknown>, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
-  const stateId = typeof args.stateId === 'string' ? args.stateId : '';
-  if (!stateId) throw new Error('stateId from a prior noca_desktop_snapshot is required.');
-  const actions = Array.isArray(args.actions) ? args.actions : [];
+async function handleDesktopAct(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const state_id = words(args.stateId);
+  if (!state_id) throw new Error('stateId from a prior noca_desktop_snapshot is required.');
+  const actions = items(args.actions) ?? [];
   if (actions.length < 1 || actions.length > 20) {
     throw new Error('actions must be a non-empty array of 1-20 NOCA action objects.');
   }
-  const deadlineMs = typeof args.deadlineMs === 'number'
-    ? Math.max(100, Math.min(120_000, Math.round(args.deadlineMs)))
-    : 30_000;
-  const idempotencyKey =
-    typeof args.idempotencyKey === 'string' && args.idempotencyKey.trim()
-      ? args.idempotencyKey.trim()
-      : randomUUID();
-  const body = {
-    state_id: stateId,
-    idempotency_key: idempotencyKey,
-    deadline_ms: deadlineMs,
-    actions,
-  };
-  const res = await requestController('computer', 'POST', '/actions', {
-    json: body,
-    timeoutMs: Math.min(310_000, deadlineMs + 10_000),
-    env,
+  const deadline_ms = Math.max(100, Math.min(120_000, Math.round(count(args.deadlineMs) ?? 30_000)));
+  return ask('computer', 'POST', '/actions', {
+    json: { state_id, idempotency_key: words(args.idempotencyKey)?.trim() || randomUUID(), deadline_ms, actions }, timeoutMs: deadline_ms + 10_000,
   });
-  const payload = requireJsonOk('computer', res);
-  return { content: [{ type: 'text', text: JSON.stringify(payload) }] };
 }
 
-async function handleBrowser(args: Record<string, unknown>, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
-  const action = typeof args.action === 'string' ? args.action : '';
-  const sessionId = typeof args.sessionId === 'string' ? args.sessionId : '';
-  const needSession = () => {
-    if (!sessionId) throw new Error(`sessionId is required for browser action "${action}".`);
-    return sessionId;
-  };
+/** The browser controller's requests that take a session and answer with JSON: each action's path, and what it sends beside the session. */
+const BROWSER_ROUTES: Record<string, { path: string; body?: (args: Record<string, unknown>) => Record<string, unknown>; timeoutMs?: number }> = {
+  cleanup: { path: '/session/cleanup', timeoutMs: 20_000 },
+  get_content: { path: '/state/get_page_content' },
+  go_to_url: { path: '/navigation/go_to_url', body: args => ({ url: String(args.url || '') }) },
+  go_back: { path: '/navigation/go_back' },
+  refresh: { path: '/navigation/refresh' },
+  scroll_to_text: { path: '/navigation/scroll_to_text', body: args => ({ text: String(args.text || '') }) },
+  new_tab: { path: '/navigation/create_new_tab', body: args => ({ url: filled(args.url) }) },
+  switch_tab: { path: '/navigation/switch_tab', body: args => ({ target_id: String(args.targetId || '') }) },
+  close_tab: { path: '/navigation/close_tab', body: args => ({ target_id: String(args.targetId || '') }) },
+  click: { path: '/interaction/click_element', body: args => ({ index: args.index }) },
+  input_text: { path: '/interaction/input_text', body: args => ({ index: args.index, text: String(args.text ?? '') }) },
+  scroll: { path: '/interaction/scroll', body: args => ({ x: count(args.x), y: count(args.y) }) },
+  get_dropdown_options: { path: '/interaction/get_dropdown_options', body: args => ({ index: args.index }) },
+  select_dropdown_option: { path: '/interaction/select_dropdown_option', body: args => ({ index: args.index, option_index: String(args.optionIndex ?? '') }) },
+  downloads: { path: '/download/get_all' },
+};
 
-  if (action === 'initiate') {
-    const body = Array.isArray(args.browserArgs) ? { browser_args: args.browserArgs } : {};
-    const res = await requestController('browser', 'POST', '/session/initiate', { json: body, timeoutMs: 45_000, env });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('browser', res)) }] };
-  }
-  if (action === 'list') {
-    const res = await requestController('browser', 'GET', '/session/list', { timeoutMs: 15_000, env });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('browser', res)) }] };
-  }
-  if (action === 'cleanup') {
-    const res = await requestController('browser', 'POST', '/session/cleanup', { json: { session_id: needSession() }, timeoutMs: 20_000, env });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('browser', res)) }] };
-  }
-  if (action === 'get_state') {
-    const res = await requestController('browser', 'POST', '/state/get_current_state', { json: { session_id: needSession() }, timeoutMs: 45_000, env });
-    const parsed = object(requireJsonOk('browser', res));
-    const screenshot = typeof parsed.screenshot === 'string' && parsed.screenshot ? parsed.screenshot : null;
-    const summary = { ...parsed };
-    if (screenshot) summary.screenshot = `<omitted ${screenshot.length} chars; returned in image block>`;
-    const content: Record<string, unknown>[] = [{ type: 'text', text: JSON.stringify(summary) }];
-    if (screenshot) {
-      const stripped = screenshot.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '');
-      const mimeMatch = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(screenshot);
-      content.push({ type: 'image', data: stripped, mimeType: mimeMatch?.[1] || 'image/png' });
-    }
-    return { content };
-  }
-  if (action === 'get_content') {
-    const res = await requestController('browser', 'POST', '/state/get_page_content', { json: { session_id: needSession() }, timeoutMs: 45_000, env });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('browser', res)) }] };
-  }
-  const ROUTES: Record<string, { path: string; build: () => Record<string, unknown> }> = {
-    go_to_url: { path: '/navigation/go_to_url', build: () => ({ session_id: needSession(), url: String(args.url || '') }) },
-    go_back: { path: '/navigation/go_back', build: () => ({ session_id: needSession() }) },
-    refresh: { path: '/navigation/refresh', build: () => ({ session_id: needSession() }) },
-    scroll_to_text: { path: '/navigation/scroll_to_text', build: () => ({ session_id: needSession(), text: String(args.text || '') }) },
-    new_tab: { path: '/navigation/create_new_tab', build: () => ({ session_id: needSession(), ...(typeof args.url === 'string' && args.url ? { url: args.url } : {}) }) },
-    switch_tab: { path: '/navigation/switch_tab', build: () => ({ session_id: needSession(), target_id: String(args.targetId || '') }) },
-    close_tab: { path: '/navigation/close_tab', build: () => ({ session_id: needSession(), target_id: String(args.targetId || '') }) },
-    click: { path: '/interaction/click_element', build: () => ({ session_id: needSession(), index: args.index }) },
-    input_text: { path: '/interaction/input_text', build: () => ({ session_id: needSession(), index: args.index, text: String(args.text ?? '') }) },
-    scroll: {
-      path: '/interaction/scroll',
-      build: () => ({
-        session_id: needSession(),
-        ...(typeof args.x === 'number' ? { x: args.x } : {}),
-        ...(typeof args.y === 'number' ? { y: args.y } : {}),
-      }),
-    },
-    get_dropdown_options: { path: '/interaction/get_dropdown_options', build: () => ({ session_id: needSession(), index: args.index }) },
-    select_dropdown_option: {
-      path: '/interaction/select_dropdown_option',
-      build: () => ({ session_id: needSession(), index: args.index, option_index: String(args.optionIndex ?? '') }),
-    },
-    downloads: { path: '/download/get_all', build: () => ({ session_id: needSession() }) },
-  };
-  const spec = ROUTES[action];
-  if (!spec) {
-    throw new Error(`Unknown browser action "${action}".`);
-  }
-  const res = await requestController('browser', 'POST', spec.path, { json: spec.build(), timeoutMs: 45_000, env });
-  return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('browser', res)) }] };
+async function handleBrowser(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const action = words(args.action) ?? '';
+  if (action === 'initiate') return ask('browser', 'POST', '/session/initiate', { json: { browser_args: items(args.browserArgs) }, timeoutMs: 45_000 });
+  if (action === 'list') return ask('browser', 'GET', '/session/list', { timeoutMs: 15_000 });
+  const route = Object.hasOwn(BROWSER_ROUTES, action) ? BROWSER_ROUTES[action] : null;
+  if (!route && action !== 'get_state') throw new Error(`Unknown browser action "${action}".`);
+  const session_id = words(args.sessionId);
+  if (!session_id) throw new Error(`sessionId is required for browser action "${action}".`);
+  if (route) return ask('browser', 'POST', route.path, { json: { session_id, ...route.body?.(args) }, timeoutMs: route.timeoutMs ?? 45_000 });
+  const parsed = object(requireJsonOk('browser', await requestController('browser', 'POST', '/state/get_current_state', { json: { session_id }, timeoutMs: 45_000 })));
+  const screenshot = filled(parsed.screenshot);
+  if (!screenshot) return textResult(JSON.stringify(parsed));
+  const url = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(screenshot);
+  return { content: [
+    { type: 'text', text: JSON.stringify({ ...parsed, screenshot: `<omitted ${screenshot.length} chars; returned in image block>` }) },
+    { type: 'image', data: screenshot.slice(url?.[0].length ?? 0), mimeType: url?.[1] ?? 'image/png' },
+  ] };
 }
 
-async function handleTerminal(args: Record<string, unknown>, env: NodeJS.ProcessEnv): Promise<Record<string, unknown>> {
-  const action = typeof args.action === 'string' ? args.action : '';
+async function handleTerminal(args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const action = words(args.action) ?? '';
+  const path = filled(args.path);
+  const encoding = words(args.encoding) ?? 'utf-8';
   if (action === 'execute' || action === 'execute_async') {
-    const command = typeof args.command === 'string' ? args.command : '';
+    const command = words(args.command);
     if (!command) throw new Error('command is required.');
-    const timeout = typeof args.timeout === 'number' ? Math.max(1, Math.min(300, Math.round(args.timeout))) : 30;
-    const body: Record<string, unknown> = {
-      command,
-      timeout,
-      ...(typeof args.workingDirectory === 'string' && args.workingDirectory ? { working_directory: args.workingDirectory } : {}),
-    };
-    const route = action === 'execute' ? '/command/execute' : '/command/execute-async';
-    const res = await requestController('terminal', 'POST', route, { json: body, timeoutMs: Math.min(310_000, (timeout + 10) * 1_000), env });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('terminal', res)) }] };
-  }
-  if (action === 'operation_status') {
-    const id = assertSegment(args.operationId, 'operationId');
-    const res = await requestController('terminal', 'GET', `/operation/${encodeURIComponent(id)}`, { timeoutMs: 15_000, env });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('terminal', res)) }] };
-  }
-  if (action === 'operation_cancel') {
-    const id = assertSegment(args.operationId, 'operationId');
-    const res = await requestController('terminal', 'DELETE', `/operation/${encodeURIComponent(id)}`, { timeoutMs: 15_000, env });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('terminal', res)) }] };
-  }
-  if (action === 'working_directory') {
-    if (typeof args.path === 'string' && args.path) {
-      const res = await requestController('terminal', 'POST', '/command/working-directory', { query: { path: args.path }, timeoutMs: 15_000, env });
-      return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('terminal', res)) }] };
-    }
-    const res = await requestController('terminal', 'GET', '/command/working-directory', { timeoutMs: 15_000, env });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('terminal', res)) }] };
-  }
-  if (action === 'read_file') {
-    const filePath = typeof args.path === 'string' ? args.path : '';
-    if (!filePath) throw new Error('path is required for read_file.');
-    const res = await requestController('terminal', 'POST', '/file/read', {
-      json: { path: filePath, encoding: typeof args.encoding === 'string' ? args.encoding : 'utf-8' },
-      timeoutMs: 15_000,
-      env,
+    const timeout = Math.max(1, Math.min(300, Math.round(count(args.timeout) ?? 30)));
+    return ask('terminal', 'POST', action === 'execute' ? '/command/execute' : '/command/execute-async', {
+      json: { command, timeout, working_directory: filled(args.workingDirectory) }, timeoutMs: (timeout + 10) * 1_000,
     });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('terminal', res)) }] };
   }
-  if (action === 'write_file') {
-    const filePath = typeof args.path === 'string' ? args.path : '';
-    if (!filePath) throw new Error('path is required for write_file.');
-    const res = await requestController('terminal', 'POST', '/file/write', {
-      json: { path: filePath, content: String(args.content ?? ''), encoding: typeof args.encoding === 'string' ? args.encoding : 'utf-8' },
-      timeoutMs: 15_000,
-      env,
-    });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('terminal', res)) }] };
+  if (action === 'operation_status' || action === 'operation_cancel') {
+    const id = assertSegment(args.operationId, 'operationId');
+    return ask('terminal', action === 'operation_status' ? 'GET' : 'DELETE', `/operation/${encodeURIComponent(id)}`, { timeoutMs: 15_000 });
   }
-  if (action === 'exists') {
-    const filePath = typeof args.path === 'string' ? args.path : '';
-    if (!filePath) throw new Error('path is required for exists.');
-    const res = await requestController('terminal', 'POST', '/file/exists', { json: { path: filePath }, timeoutMs: 15_000, env });
-    return { content: [{ type: 'text', text: JSON.stringify(requireJsonOk('terminal', res)) }] };
-  }
-  throw new Error(`Unknown terminal action "${action}".`);
+  if (action === 'working_directory') return ask('terminal', path ? 'POST' : 'GET', '/command/working-directory', { query: { path }, timeoutMs: 15_000 });
+  if (action !== 'read_file' && action !== 'write_file' && action !== 'exists') throw new Error(`Unknown terminal action "${action}".`);
+  if (!path) throw new Error(`path is required for ${action}.`);
+  if (action === 'read_file') return ask('terminal', 'POST', '/file/read', { json: { path, encoding }, timeoutMs: 15_000 });
+  if (action === 'write_file') return ask('terminal', 'POST', '/file/write', { json: { path, content: String(args.content ?? ''), encoding }, timeoutMs: 15_000 });
+  return ask('terminal', 'POST', '/file/exists', { json: { path }, timeoutMs: 15_000 });
 }
 
 // ---- MCP stdio JSON-RPC 2.0 server ----------------------------------------------------------------------------------
 
-export const NOCA_MCP_TOOLS = [
+const NOCA_MCP_TOOLS = [
   {
     name: 'noca_status',
     description: 'Check readiness of the configured standalone NOCA controllers (computer :8000, browser :8001, terminal :8002) over authenticated HTTPS.',
@@ -753,63 +592,17 @@ export const NOCA_MCP_TOOLS = [
   },
 ] as const;
 
-export async function callNocaTool(
-  name: string,
-  args: Record<string, unknown>,
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<Record<string, unknown>> {
+const HANDLERS: Record<string, (args: Record<string, unknown>) => Promise<Record<string, unknown>>> = {
+  noca_status: handleStatus, noca_desktop_roots: handleDesktopRoots, noca_desktop_snapshot: handleDesktopSnapshot, noca_desktop_query: handleDesktopQuery,
+  noca_desktop_act: handleDesktopAct, noca_browser: handleBrowser, noca_terminal: handleTerminal,
+};
+async function callNocaTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  if (!Object.hasOwn(HANDLERS, name)) return textResult(`Unknown tool: ${name}`, true);
   try {
-    if (name === 'noca_status') return await handleStatus(env);
-    if (name === 'noca_desktop_roots') return await handleDesktopRoots(args, env);
-    if (name === 'noca_desktop_snapshot') return await handleDesktopSnapshot(args, env);
-    if (name === 'noca_desktop_query') return await handleDesktopQuery(args, env);
-    if (name === 'noca_desktop_act') return await handleDesktopAct(args, env);
-    if (name === 'noca_browser') return await handleBrowser(args, env);
-    if (name === 'noca_terminal') return await handleTerminal(args, env);
-    return { isError: true, content: [{ type: 'text', text: `Unknown tool: ${name}` }] };
+    return await HANDLERS[name](args);
   } catch (error) {
-    return {
-      isError: true,
-      content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }],
-    };
+    return textResult(error instanceof Error ? error.message : String(error), true);
   }
 }
 
-async function runCli(args: string[]): Promise<void> {
-  const tool = args[0];
-  if (!tool || tool === '-h' || tool === '--help') {
-    process.stdout.write(
-      'Usage: node src/final-machines/noca-mcp.ts --cli <tool> [jsonArgs]\n' +
-        `Tools: ${NOCA_MCP_TOOLS.map(item => item.name).join(', ')}\n`,
-    );
-    process.exit(tool ? 0 : 1);
-  }
-  let parsedArgs: Record<string, unknown> = {};
-  if (args[1]) {
-    try {
-      const parsed = JSON.parse(args[1]) as unknown;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Args must be a JSON object.');
-      parsedArgs = parsed as Record<string, unknown>;
-    } catch (error) {
-      process.stderr.write(`Invalid JSON args: ${(error as Error).message}\n`);
-      process.exit(1);
-    }
-  }
-  const result = await callNocaTool(tool, parsedArgs);
-  process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  if (result.isError) process.exit(1);
-}
-
-if (isMainModule(import.meta.url)) {
-  const cliIdx = process.argv.indexOf('--cli');
-  if (cliIdx >= 0) {
-    void runCli(process.argv.slice(cliIdx + 1));
-  } else {
-    serveMcpStdio({
-      name: 'noca-controllers',
-      version: POLY_VERSION,
-      tools: NOCA_MCP_TOOLS,
-      callTool: (name, args) => callNocaTool(name, args),
-    });
-  }
-}
+if (isMainModule(import.meta.url)) serveMcpStdio({ name: 'noca-controllers', version: POLY_VERSION, tools: NOCA_MCP_TOOLS, callTool: callNocaTool });

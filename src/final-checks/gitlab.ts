@@ -4,42 +4,29 @@
 // `GitLabPullRequestCli.ts`, `api`, `actionArgs`, `runMergeRequestAction`, `submitReview`), Orca by `glab api` and
 // `glab mr` (`src/main/gitlab/requests/`, `merge-requests/merge-request-state-mutations.ts`). glab holds the sign-in
 // (`glab auth login`): Poly reads no credential and sends no request of its own. Each glab runs only on user action.
-import { execFile, type ExecFileException } from 'node:child_process';
 import { onPath } from '../binaries.ts';
 import { holds, referenceText, type IssueReference, type Provider, type ReferenceRow } from '../checks.ts';
 import { PolyError } from '../contract.ts';
 import type { ChecksReading, PrAction, PrComment, PrInput, PrState, ReviewDetail, ReviewItem, ReviewWrite } from '../contract.ts';
-import { gitIn, keepGit, refusal, type GitFolder, type GitResult } from '../git.ts';
+import { exec, failure, gitIn, refusal, text, type GitFolder } from '../git.ts';
 
-const fail = (message: string, status = 400) => Object.assign(new Error(message), { status });
+const fail = (message: string, status = 400) => failure(message, status);
 
 /**
- * The user's own `glab` in the folder, as a terminal would run it, among the children `endGit` ends (`keepGit`); what it
+ * The user's own `glab` in the folder, as a terminal would run it, among the children `endGit` ends; what it
  * reads, on its standard input. Refused in glab's own words (`refusal`), and where glab says it is not signed in (T3 Code's
  * `classifyGlabFailure`: "glab auth login", "invalid_grant") in one sentence, as gh's is (`src/git.ts`, `ownGh`).
  */
-function run(folder: GitFolder, args: string[], { env = {}, input, timeout = 60_000 }: { env?: Record<string, string>; input?: string; timeout?: number } = {}): Promise<string> {
+async function run(folder: GitFolder, args: string[], { env = {}, input, timeout = 60_000 }: { env?: Record<string, string>; input?: string; timeout?: number } = {}): Promise<string> {
   const file = onPath('glab');
-  if (!file) return Promise.reject(fail('GitLab’s command-line tool, glab, is not on the login shell’s PATH. Install it and sign in with glab auth login.', 409));
-  return new Promise<GitResult>(resolve => {
-    // The environment `src/git.ts` `ownGh` gives gh, glab's own prompt switch (`GLAB_NO_PROMPT`, glab's documented
-    // environment variables, docs.gitlab.com/cli/configuration) in the place of gh's `GH_PROMPT_DISABLED`.
-    const child = execFile(file, args, { cwd: folder.path, env: { ...process.env, GLAB_NO_PROMPT: '1', GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat', GIT_EDITOR: 'true', ...env }, timeout, maxBuffer: 32 * 1024 * 1024, encoding: 'buffer', shell: false },
-      (error: ExecFileException | null, stdout: Buffer, stderr: Buffer) => {
-        const code = error?.code;
-        const overflow = code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
-        const failed = !error || typeof code === 'number' ? null
-          : error.killed && !overflow ? `glab did not finish in ${timeout / 1000} s, so it was stopped.` : error.message;
-        resolve({ status: error ? (typeof code === 'number' ? code : null) : 0, stdout, stderr: String(stderr ?? ''), overflow, failed });
-      });
-    keepGit(child);
-    child.stdin?.on('error', () => {});
-    child.stdin?.end(input);
-  }).then(result => {
-    if (result.status === 0) return result.stdout.toString('utf8');
-    if (/glab auth login|invalid_grant/i.test(result.stderr)) throw fail('GitLab’s command-line tool, glab, is not signed in. Sign in with glab auth login.', 409);
-    throw refusal(result);
-  });
+  if (!file) throw fail('GitLab’s command-line tool, glab, is not on the login shell’s PATH. Install it and sign in with glab auth login.', 409);
+  // The environment `src/git.ts` `ownGh` gives gh, glab's own prompt switch (`GLAB_NO_PROMPT`, glab's documented
+  // environment variables, docs.gitlab.com/cli/configuration) in the place of gh's `GH_PROMPT_DISABLED`.
+  const result = await exec(file, folder.path, args, { ...process.env, GLAB_NO_PROMPT: '1', GIT_TERMINAL_PROMPT: '0', GIT_PAGER: 'cat', GIT_EDITOR: 'true', ...env },
+    { timeout, maxBuffer: 32 * 1024 * 1024, input });
+  if (result.status === 0) return text(result);
+  if (/glab auth login|invalid_grant/i.test(result.stderr)) throw fail('GitLab’s command-line tool, glab, is not signed in. Sign in with glab auth login.', 409);
+  throw refusal(result);
 }
 
 // Where a request goes: the folder's own project, as glab finds it from the folder's remote (`:fullpath`, `glab api

@@ -7,17 +7,16 @@ import { randomUUID, type UUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import os from 'node:os';
 import type {
-  CanUseTool, EffortLevel, Options, PermissionMode, PermissionResult, PermissionUpdate, Query, SDKUserMessage, SessionMessage, SlashCommand,
+  CanUseTool, EffortLevel, Options, PermissionMode, PermissionResult, PermissionUpdate, Query, SDKUserMessage, SlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
 import type { ApprovalChoice, PlanUsage, SubagentRecord } from './contract.ts';
 import { claudeRequestContext } from './context-state.ts';
 import { claudeWindow, cleanClaudeEnv, offered } from './providers.ts';
 import { cannotShow, claudeAnswers, claudeQuestions, elicitationQuestions, type ElicitationParams } from './questions.ts';
 import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
-import { claudeKind, cutOutput, resultText, toolInput } from './turn.ts';
-
-export { cleanClaudeEnv };
+import { cutOutput, resultText } from './turn.ts';
 import { claudeMode } from './permission-modes.ts';
+import { claudeRecords, claudeTranscript } from './session-records.ts';
 import { POLY_VERSION } from './version.ts';
 import type { AgentCommand, ClaudeBlock, ClaudeMessage, ProviderEvent, Question, RemoteState, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
 
@@ -317,7 +316,7 @@ function replayWords(content: unknown): string | null {
  * is a `notice`, not words of the user's.
  */
 export async function readClaudeSubagent(session: string, id: string, cwd: string): Promise<SubagentRecord[]> {
-  const [{ getSubagentMessages }, { claudeRecords }] = await Promise.all([import('@anthropic-ai/claude-agent-sdk'), import('./session-records.ts')]);
+  const { getSubagentMessages } = await import('@anthropic-ai/claude-agent-sdk');
   // Each message of a sub-agent's own transcript names the tool call that started it (`parent_tool_use_id`), which in a
   // session's transcript marks a sub-agent's message as not the session's (`claudeRecords`): here they are its own.
   const messages = (await getSubagentMessages(session, id, { dir: cwd }))
@@ -414,6 +413,9 @@ interface SdkMessage extends Partial<Omit<SdkTask, 'task_id'>> {
   /** Set here: the sub-agent the message belongs to (`ProviderEvent.sub`). */
   sub?: string;
   event?: { content_block?: { type?: string }; delta?: { type?: string } };
+  /** A `system/notification`'s, what the terminal shows for a moment. */
+  key?: string;
+  text?: string;
   status?: string;
   state?: string;
   permissionMode?: PermissionMode;
@@ -471,17 +473,34 @@ const USAGE_KEYS = [
 ] as const;
 
 /**
+ * The session taken back to `keep`, a message of it, and what to resume it at. Claude Code loads a session from its last
+ * compaction on, so it knows no message before one ("No message found with message.uuid of: …"): its own fork, which reads
+ * the whole transcript, goes back there, and is resumed as it is (`at` null). A fork's messages have ids of their own, each
+ * naming the one it copies (`forkedFrom`), so a turn from before the fork is found by that.
+ */
+async function takenBack(sdk: typeof import('@anthropic-ai/claude-agent-sdk'), session: string, keep: string, workspace: string): Promise<{ session: string; at: string | null }> {
+  const { file } = await claudeTranscript(session, workspace);
+  const rows = file ? (await readFile(file, 'utf8')).split('\n').filter(row => row.includes(keep) || row.includes('"compact_boundary"')).map(row => JSON.parse(row)) : [];
+  const from = rows.findIndex(row => row.uuid === keep || row.forkedFrom?.messageUuid === keep);
+  if (from < 0) return { session, at: keep };
+  const at: string = rows[from].uuid;
+  if (!rows.slice(from).some(row => row.subtype === 'compact_boundary')) return { session, at };
+  const title = (await sdk.getSessionInfo(session))?.customTitle;
+  return { session: (await sdk.forkSession(session, { upToMessageId: at, ...(title ? { title } : {}) })).sessionId, at: null };
+}
+
+/**
  * One Claude process: its first turn, then each further turn the worker gives it or the CLI starts by itself, in the
  * same session. Resolves when the stream ends; throws on a provider error.
  */
-export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks, { queryImpl }: { queryImpl?: typeof import('@anthropic-ai/claude-agent-sdk').query } = {}): Promise<void> {
+export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks): Promise<void> {
   const { event, approval, question, metadata, cancelled, stopped, steerable, turnEnded, turnStarted, scheduled, tasks, controls, mode, usage, title } = callbacks;
   const sdk = await import('@anthropic-ai/claude-agent-sdk');
-  const query = queryImpl || sdk.query;
   let stream: Query | undefined;
   // The session this process resumes. After the user edited the last message, it is the session as it stood before the
   // withdrawn turn (`rewind.keep`, below), or a new session where no turn of it is kept.
-  const resumed = config.rewind ? (config.rewind.keep ? config.sessionId : null) : config.sessionId;
+  const back = config.sessionId && config.rewind?.keep ? await takenBack(sdk, config.sessionId, config.rewind.keep, config.workspace) : null;
+  const resumed = back ? back.session : config.rewind ? null : config.sessionId;
   // The session as Claude reports it at each start of a turn: a sub-agent's messages and the title are read under it.
   let session = resumed;
   // The session's EnterWorktree and ExitWorktree calls awaiting their results (`movedTo`).
@@ -625,6 +644,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   // session held (`held`: a session keeps its model and nothing else); then each change it took (`take`). Its speed is
   // its own at a start, the flag layer's being a process's alone, so the first turn's is given as a change.
   let current: TurnInput = { ...config, model: config.model ?? (resumed ? config.held?.model : null) ?? null, speed: null };
+  let fastTold = '';
   // A change the CLI refused, or an image that could not be read: the process ends, and the turn fails with the words of
   // the refusal.
   let refused: Error | null = null;
@@ -981,11 +1001,14 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     // those unasked (`skipsRemovalAsk`) "has no effect" in a session whose host can be asked, as every chat here is:
     // the ask comes all the same. Where the person set that switch and Claude Code names the session's mode Bypass
     // permissions, the ask is answered as the switch answers it where nobody can be asked. Claude Code marks it a
-    // safety check (`decisionReasonType`, given at run time and not in `sdk.d.ts`). An ask the person's own rule or
-    // hook demands comes as `rule`, `hook` or `subcommandResults`, and a safety check their rule also matched carries
-    // `matchedAskRule` ("the user's stated intent is a human prompt", `sdk.d.ts`): each waits for them as before.
+    // safety check (`decisionReasonType`, given at run time and not in `sdk.d.ts`), or, for a removal inside a longer
+    // command, `subcommandResults` with that check's own warning as the reason ("the wrapper itself has no text",
+    // `sdk.d.ts`, `decision_reason`). An ask the person's own rule or hook demands comes as `rule`, `hook` or a
+    // `subcommandResults` with no reason, and a safety check their rule also matched carries `matchedAskRule` ("the
+    // user's stated intent is a human prompt", `sdk.d.ts`): each waits for them as before.
+    const why = (request as { decisionReasonType?: string }).decisionReasonType;
     if (named === 'bypassPermissions' && skipsRemovalAsk() && !request.matchedAskRule
-      && (request as { decisionReasonType?: string }).decisionReasonType === 'safetyCheck') return { behavior: 'allow', updatedInput: input };
+      && (why === 'safetyCheck' || (why === 'subcommandResults' && request.decisionReason?.trim()))) return { behavior: 'allow', updatedInput: input };
     // The request as Claude Code puts it: its own words where it gives them, and whether it opens on its decline
     // (`sdk.d.ts:262-290`). Every refusal takes the user's note, as the CLI's own "No, and tell Claude what to do
     // differently" does.
@@ -1254,14 +1277,14 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       // `resumeSessionAt` (`sdk.d.ts`, "only resume messages up to and including the message with this UUID"), as T3 Code
       // rolls back sessions (`ClaudeAdapterV2.ts`, `resolveClaudeRollbackResumeSessionAt`). Claude Code writes what
       // follows after that message in its own transcript; Poly rewrites no session file.
-      ...(resumed && config.rewind?.keep ? { resumeSessionAt: config.rewind.keep } : {}),
+      ...(back?.at ? { resumeSessionAt: back.at } : {}),
       // With a withdrawal the main chat's next turn would resume past (`rewind`), the fork starts at the same message
       // (`resumeSessionAt`, above), so the side chat's session holds nothing the main chat withdrew.
       // A side chat's first turn forks the main chat's session via Claude Code's own `forkSession` (`sdk.d.ts`), with
       // nothing added to Claude Code's prompt, persisted as a normal session; where it forks none, a new session starts
       // (`src/engine.ts`, `sideAnew`). A bare Remote Control process given a switch note forks the same way with the
       // engine's fork id (`WorkerConfig.fork`; SDK `sessionId`) so the chat's log names the fork from its start.
-      ...((config.side || config.fork) && resumed ? { forkSession: true, ...(config.fork ? { sessionId: config.fork } : {}) } : {}),
+      ...(((config.side && resumed === config.sessionId) || config.fork) && resumed ? { forkSession: true, ...(config.fork ? { sessionId: config.fork } : {}) } : {}),
       // A sub-agent continued as a session of its own runs as its own agent type (`WorkerConfig.agentType`).
       ...(config.agentType ? { agent: config.agentType } : {}),
       // A model or effort that was not chosen is not given at the start, so Claude Code's own setting applies. Where a
@@ -1284,7 +1307,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       onElicitation: elicit,
     };
     const cliStartedAt = new Date().toISOString();
-    const claude = query({ prompt: input(), options });
+    const claude = sdk.query({ prompt: input(), options });
     stream = claude;
     metadata({ cliStartedAt });
     // Whether the user wants Remote Control on: a process started for it does, until turned off (`controls`), so a
@@ -1597,6 +1620,11 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
         named = message.permissionMode;
         if (message.permissionMode !== 'plan' && !permissionMode(current)) reported = message.permissionMode;
       }
+      // Why Fast mode is not serving ("Fast mode disabled · Out of usage credits"), which Claude Code says every turn: shown once.
+      if (message.type === 'system' && message.subtype === 'notification' && String(message.key).startsWith('fast-mode') && message.text && message.text !== fastTold) {
+        fastTold = message.text;
+        event({ type: 'relay.notice', text: message.text, displayOnly: true, agentEnd: true });
+      }
       if (message.type === 'rate_limit_event' && message.rate_limit_info) {
         const reading = planUsage(message.rate_limit_info);
         if (reading.windows.length) usage(reading);
@@ -1764,7 +1792,6 @@ function withoutTodos(message: SdkMessage, todos: ClaudeTodos, event: (value: Pr
 import { spawn } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { basename, isAbsolute } from 'node:path';
-import { StringDecoder } from 'node:string_decoder';
 
 // The CLI's markers, said before an output that holds one, then `&`, `<` and `>` escaped.
 const BASH_MARKERS = ['<artifact-content-authored-by-others/>', '<remote-control-device-report/>'];
@@ -1877,18 +1904,12 @@ function runBash(command: string, cwd: string, signal: AbortSignal, written: (te
   return new Promise(resolve => {
     let output = '';
     let interrupted = false;
-    const decoders = [new StringDecoder('utf8'), new StringDecoder('utf8')];
     const child = spawn(shell, ['-l', '-c', script, name, command], { cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     const pid = child.pid;
     if (pid !== undefined) holdBashGroup(pid);
-    const take = (at: number) => (chunk: Buffer) => {
-      const text = decoders[at].write(chunk);
-      if (!text) return;
-      output += text;
-      written(text);
-    };
-    child.stdout.on('data', take(0));
-    child.stderr.on('data', take(1));
+    const take = (text: string) => { output += text; written(text); };
+    child.stdout.setEncoding('utf8').on('data', take);
+    child.stderr.setEncoding('utf8').on('data', take);
     let killer: NodeJS.Timeout | undefined;
     let exited = false;
     const end = () => {
@@ -1914,7 +1935,6 @@ function runBash(command: string, cwd: string, signal: AbortSignal, written: (te
       // What a job left running writes later is not the command's.
       child.stdout.destroy();
       child.stderr.destroy();
-      output += decoders[0].end() + decoders[1].end();
       resolve({ output, code, interrupted, error });
     };
     child.on('error', error => finish(null, error));

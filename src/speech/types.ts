@@ -180,15 +180,11 @@ export interface SpeechModelSpec {
   filename: string;
   size: number;
   sha256: string;
-  license: string;
   languages: string[];
   languageSummary: string;
   recommended?: boolean;
   supportsStreaming: boolean;
-  supportsLanguageDetection: boolean;
-  supportsContextPrompt?: boolean;
   custom?: boolean;
-  customPath?: string;
 }
 
 export interface SpeechDownloadProgress {
@@ -226,7 +222,6 @@ export interface SpeechStatus {
   keys: Record<SpeechKeyProvider, boolean>;
   activeDownloads: SpeechDownloadProgress[];
   hardwareBackends: SpeechHardwareBackend[];
-  workerLoadedModelId: string | null;
   defaultCleanupInstructions: string;
 }
 

@@ -32,6 +32,5 @@ img.ProseMirror-separator { display: inline !important; border: none !important;
 /* A code block as the conversation draws one (`chat.css`, `.code-block`): its frame, its code face, scrolled not wrapped. */
 .composer-rich .composer-code { margin: var(--space-1, 4px) 0; }
 .composer-rich .composer-code > .code-head { height: 24px; padding: 0 var(--space-3, 12px); font-family: var(--mono); font-size: var(--text-sm); color: var(--fg-muted); }
-.composer-rich .composer-code > .code-head[hidden] { display: none; }
 .composer-rich .composer-code pre { margin: 0; padding: var(--space-2, 8px) var(--space-3, 12px); overflow-x: auto; white-space: pre; tab-size: 4; }
 .composer-rich .composer-code code { display: block; padding: 0; background: none; color: var(--syntax-text, var(--fg)); font-family: var(--mono); font-size: var(--code-size); line-height: 20px; white-space: pre; }

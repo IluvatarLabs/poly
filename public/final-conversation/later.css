@@ -1,14 +1,7 @@
 /* What `later.js` and `side.js` draw, fetched with them at their first use, as `review.js` fetches
    `final-review/review.css`; moved from chat.css unchanged. */
-.side-conversation { width: 100%; max-width: 816px; height: 100%; margin: 0 auto; padding: 16px 24px; display: flex; flex-direction: column; gap: 8px; }
-.side-conversation-output { flex: 1; overflow: auto; min-height: 0; }
-.side-conversation > .note:empty { display: none; }
 /* Empty side chat state centred inside the side chat tab. */
 .side-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; text-align: center; }
-.side-conversation-output:empty { display: none; }
-.side-conversation:focus { outline: none; }
-/* Armed Stop button displaying "Esc" after the first Escape press while a turn runs. */
-.side-conversation .round-btn.armed { width: auto; padding: 0 8px; grid-auto-flow: column; gap: 4px; }
 .side-empty-title { margin: 0; font-size: 14px; font-weight: 600; color: var(--fg-strong); }
 /* Hook stats dialog: summary counts above expandable hook runs showing status, event, and source. */
 .hook-stats { display: flex; flex-direction: column; gap: 12px; font-size: 13px; line-height: 20px; color: var(--fg); }

@@ -9,101 +9,43 @@ const load = () => {
   return library;
 };
 
-// Common syntax modes offered by the editor's footer language picker, matching `language()` below.
+// The syntax modes, in the order the editor's footer lists them: what names each (a file's extension, or the whole name of
+// one without, the first its id), its label, and its CodeMirror mode, a language package where there is one.
+const legacy = mode => cm => cm.StreamLanguage.define(cm[mode]);
 export const EDITOR_LANGUAGES = [
-  { id: '', label: 'Plain text', ext: 'txt' },
-  { id: 'md', label: 'Markdown', ext: 'md' },
-  { id: 'ts', label: 'TypeScript', ext: 'ts' },
-  { id: 'tsx', label: 'TSX', ext: 'tsx' },
-  { id: 'js', label: 'JavaScript', ext: 'js' },
-  { id: 'py', label: 'Python', ext: 'py' },
-  { id: 'json', label: 'JSON', ext: 'json' },
-  { id: 'html', label: 'HTML', ext: 'html' },
-  { id: 'css', label: 'CSS', ext: 'css' },
-  { id: 'sh', label: 'Shell', ext: 'sh' },
-  { id: 'swift', label: 'Swift', ext: 'swift' },
-  { id: 'rs', label: 'Rust', ext: 'rs' },
-  { id: 'go', label: 'Go', ext: 'go' },
-  { id: 'yaml', label: 'YAML', ext: 'yaml' },
-  { id: 'toml', label: 'TOML', ext: 'toml' },
-  { id: 'xml', label: 'XML', ext: 'xml' },
-  { id: 'sql', label: 'SQL', ext: 'sql' },
-  { id: 'cpp', label: 'C / C++', ext: 'cpp' },
-  { id: 'java', label: 'Java', ext: 'java' },
-  { id: 'rb', label: 'Ruby', ext: 'rb' },
-];
-
+  ['', 'Plain text', () => []],
+  ['md mdx markdown', 'Markdown', cm => cm.markdown()],
+  ['ts mts cts', 'TypeScript', cm => cm.javascript({ typescript: true })],
+  ['tsx', 'TSX', cm => cm.javascript({ typescript: true, jsx: true })],
+  ['js mjs cjs jsx', 'JavaScript', cm => cm.javascript({ jsx: true })],
+  ['py', 'Python', cm => cm.python()],
+  ['json jsonc', 'JSON', cm => cm.json()],
+  ['html htm vue svelte', 'HTML', cm => cm.html()],
+  ['css', 'CSS', cm => cm.css()],
+  ['scss', 'SCSS', cm => cm.sass()],
+  ['sass', 'Sass', cm => cm.sass({ indented: true })],
+  ['less', 'Less', cm => cm.less()],
+  ['sh bash zsh makefile', 'Shell', legacy('shell')],
+  ['swift', 'Swift', legacy('swift')],
+  ['rs', 'Rust', cm => cm.rust()],
+  ['go', 'Go', cm => cm.go()],
+  ['yaml yml', 'YAML', cm => cm.yaml()],
+  ['toml', 'TOML', legacy('toml')],
+  ['xml svg plist', 'XML', cm => cm.xml()],
+  ['sql', 'SQL', cm => cm.sql()],
+  ['cpp c h cc cxx hpp hh', 'C / C++', cm => cm.cpp()],
+  ['cs', 'C#', legacy('csharp')],
+  ['java', 'Java', cm => cm.java()],
+  ['kt kts', 'Kotlin', legacy('kotlin')],
+  ['dart', 'Dart', legacy('dart')],
+  ['rb', 'Ruby', legacy('ruby')],
+  ['php', 'PHP', cm => cm.php()],
+  ['dockerfile', 'Dockerfile', legacy('dockerFile')],
+].map(([names, label, mode]) => ({ id: names.split(' ')[0], names: names.split(' '), label, mode }));
 export function languageFor(path) {
   const name = String(path || '').split('/').pop().toLowerCase();
-  const extension = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name;
-  switch (extension) {
-    case 'js': case 'mjs': case 'cjs': case 'jsx': return { id: 'js', label: 'JavaScript' };
-    case 'ts': case 'mts': case 'cts': return { id: 'ts', label: 'TypeScript' };
-    case 'tsx': return { id: 'tsx', label: 'TSX' };
-    case 'json': case 'jsonc': return { id: 'json', label: 'JSON' };
-    case 'css': return { id: 'css', label: 'CSS' };
-    case 'scss': return { id: 'scss', label: 'SCSS' };
-    case 'sass': return { id: 'sass', label: 'Sass' };
-    case 'less': return { id: 'less', label: 'Less' };
-    case 'html': case 'htm': case 'vue': case 'svelte': return { id: 'html', label: 'HTML' };
-    case 'xml': case 'svg': case 'plist': return { id: 'xml', label: 'XML' };
-    case 'md': case 'mdx': case 'markdown': return { id: 'md', label: 'Markdown' };
-    case 'sql': return { id: 'sql', label: 'SQL' };
-    case 'py': return { id: 'py', label: 'Python' };
-    case 'rs': return { id: 'rs', label: 'Rust' };
-    case 'c': case 'h': case 'cc': case 'cpp': case 'cxx': case 'hpp': case 'hh': return { id: 'cpp', label: 'C / C++' };
-    case 'java': return { id: 'java', label: 'Java' };
-    case 'go': return { id: 'go', label: 'Go' };
-    case 'php': return { id: 'php', label: 'PHP' };
-    case 'yml': case 'yaml': return { id: 'yaml', label: 'YAML' };
-    case 'sh': case 'bash': case 'zsh': case 'makefile': return { id: 'sh', label: 'Shell' };
-    case 'swift': return { id: 'swift', label: 'Swift' };
-    case 'toml': return { id: 'toml', label: 'TOML' };
-    case 'rb': return { id: 'rb', label: 'Ruby' };
-    case 'dockerfile': return { id: 'dockerfile', label: 'Dockerfile' };
-    case 'kt': case 'kts': return { id: 'kt', label: 'Kotlin' };
-    case 'dart': return { id: 'dart', label: 'Dart' };
-    case 'cs': return { id: 'cs', label: 'C#' };
-    default: return { id: '', label: 'Plain text' };
-  }
-}
-
-// Determine syntax mode by file name, using dedicated CodeMirror language packages where available and legacy modes for
-// the rest.
-function language(cm, path) {
-  const name = String(path || '').split('/').pop().toLowerCase();
-  const extension = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name;
-  const legacy = mode => cm.StreamLanguage.define(mode);
-  switch (extension) {
-    case 'js': case 'mjs': case 'cjs': case 'jsx': return cm.javascript({ jsx: true });
-    case 'ts': case 'mts': case 'cts': return cm.javascript({ typescript: true });
-    case 'tsx': return cm.javascript({ typescript: true, jsx: true });
-    case 'json': case 'jsonc': return cm.json();
-    case 'css': return cm.css();
-    case 'scss': return cm.sass();
-    case 'sass': return cm.sass({ indented: true });
-    case 'less': return cm.less();
-    case 'html': case 'htm': case 'vue': case 'svelte': return cm.html();
-    case 'xml': case 'svg': case 'plist': return cm.xml();
-    case 'md': case 'mdx': case 'markdown': return cm.markdown();
-    case 'sql': return cm.sql();
-    case 'py': return cm.python();
-    case 'rs': return cm.rust();
-    case 'c': case 'h': case 'cc': case 'cpp': case 'cxx': case 'hpp': case 'hh': return cm.cpp();
-    case 'java': return cm.java();
-    case 'go': return cm.go();
-    case 'php': return cm.php();
-    case 'yml': case 'yaml': return cm.yaml();
-    case 'sh': case 'bash': case 'zsh': case 'makefile': return legacy(cm.shell);
-    case 'swift': return legacy(cm.swift);
-    case 'toml': return legacy(cm.toml);
-    case 'rb': return legacy(cm.ruby);
-    case 'dockerfile': return legacy(cm.dockerFile);
-    case 'kt': case 'kts': return legacy(cm.kotlin);
-    case 'dart': return legacy(cm.dart);
-    case 'cs': return legacy(cm.csharp);
-    default: return [];
-  }
+  const extension = name.slice(name.lastIndexOf('.') + 1);
+  return EDITOR_LANGUAGES.find(item => item.names.includes(extension)) || EDITOR_LANGUAGES[0];
 }
 
 // Syntax token colours mapped to the page's CSS variables: keywords and tags share the keyword colour, comments are
@@ -152,10 +94,8 @@ function look(cm) {
 // Large-file thresholds (default 100 MB, scaling line count proportionally from 20 MB / 300,000 lines): large files
 // open with expensive features disabled (no syntax highlighting, no syntax folding, no word wrap). `features()` enables
 // them on demand.
-const LARGE_TEXT = 100 * 1024 * 1024;
 const LARGE_LINES = 300 * 1000;
-function isLarge(text, largeBytes = LARGE_TEXT) {
-  const limit = Number.isFinite(largeBytes) && largeBytes > 0 ? largeBytes : LARGE_TEXT;
+function isLarge(text, limit) {
   if (text.length > limit) return true;
   const maxLines = Math.max(LARGE_LINES, Math.round((limit / (20 * 1024 * 1024)) * LARGE_LINES));
   let lines = 1;
@@ -196,7 +136,7 @@ export function lineDiff(a, b) {
  * jumps to a line and ⌘F, ⌘G, and ⌘⇧G search in the file; the editor consumes these and Esc so they do not bubble to
  * page-level shortcuts. Files of any size are editable and savable unless `readOnly` is set.
  */
-export async function createEditor(parent, { text, path = '', nonce, onChange, onSave, onSaveAs = null, onMention = null, wrap = false, readOnly = false, largeBytes = LARGE_TEXT }) {
+export async function createEditor(parent, { text, path = '', nonce, onChange, onSave, onSaveAs, onMention, wrap = false, readOnly = false, largeBytes }) {
   const cm = await load();
   const own = (run) => view => { run(view); return true; };
   // Main selection's line range and text for "Add selection to message"; null when nothing is selected.
@@ -211,10 +151,10 @@ export async function createEditor(parent, { text, path = '', nonce, onChange, o
   const keys = cm.Prec.highest(cm.keymap.of([
     { key: 'Mod-l', run: cm.gotoLine, preventDefault: true, stopPropagation: true },
     // ⌥K: insert the current selection into the composer message as a file path and line range reference.
-    ...(onMention ? [{ key: 'Alt-k', run: view => { const range = selected(view); if (!range) return false; onMention(range); return true; }, preventDefault: true, stopPropagation: true }] : []),
+    { key: 'Alt-k', run: view => { const range = selected(view); if (!range) return false; onMention(range); return true; }, preventDefault: true, stopPropagation: true },
     { key: 'Mod-f', run: cm.openSearchPanel, preventDefault: true, stopPropagation: true },
     { key: 'Mod-g', run: cm.findNext, shift: cm.findPrevious, preventDefault: true, stopPropagation: true },
-    { key: 'Mod-s', run: own(() => onSave()), ...(onSaveAs ? { shift: own(() => onSaveAs()) } : {}), preventDefault: true, stopPropagation: true },
+    { key: 'Mod-s', run: own(() => onSave()), shift: own(() => onSaveAs()), preventDefault: true, stopPropagation: true },
   ]));
   let quiet = false;
   let large = isLarge(text, largeBytes);
@@ -249,7 +189,7 @@ export async function createEditor(parent, { text, path = '', nonce, onChange, o
         // Shown and selected, never changed (a file read in an encoding Poly does not write, `final-files/pane.js`).
         locked.of(cm.EditorState.readOnly.of(readOnly)),
         keys,
-        languageSlot.of(large ? [] : language(cm, named)),
+        languageSlot.of(large ? [] : languageFor(named).mode(cm)),
         previewSlot.of([]),
         cm.syntaxHighlighting(highlight(cm)),
         look(cm),
@@ -328,6 +268,18 @@ export async function createEditor(parent, { text, path = '', nonce, onChange, o
     const glyph = (view.coordsAtPos(line.from, 1)?.top ?? view.documentTop + line.top) - view.documentTop - line.top;
     view.dispatch({ effects: [...effects, cm.EditorView.scrollIntoView(line.from, { y: 'start', yMargin: glyph - into })] });
   };
+  // A jump to a line is the reader's new place: any pending scroll restoration (`sized`, `toEnd`) is dropped, so that one
+  // made while hidden (`openFile` before the tab shows, or exiting Git blame) is not undone by the old place. After
+  // CodeMirror's measure frame the place is kept, even where the line was in sight already and fired no scroll.
+  const jumpTo = (number, spec) => {
+    place = null;
+    hidden = false;
+    endSeq += 1;
+    cancelAnimationFrame(jumpFrame);
+    const { doc } = view.state;
+    view.dispatch(spec(doc.line(Math.min(Math.max(1, Math.floor(number)), doc.lines))));
+    jumpFrame = requestAnimationFrame(() => { jumpFrame = 0; if (!place) keepPlace(); });
+  };
   return {
     text: file,
     // Word wrap as the person sets it; a large file stays unwrapped until its features are turned on, and then wraps as set.
@@ -343,23 +295,19 @@ export async function createEditor(parent, { text, path = '', nonce, onChange, o
       if (!large) return;
       const was = wraps();
       large = false;
-      rewrap(was, [languageSlot.reconfigure(previewing ? [] : language(cm, named)), wrapping.reconfigure(wrapped ? cm.EditorView.lineWrapping : [])]);
+      rewrap(was, [languageSlot.reconfigure(previewing ? [] : languageFor(named).mode(cm)), wrapping.reconfigure(wrapped ? cm.EditorView.lineWrapping : [])]);
     },
     // The preview's extensions in place of the file's language and look, or, with none, the source again; the text,
     // its history and its saves are the editor's own throughout.
     preview: extensions => {
       previewing = Boolean(extensions);
-      view.dispatch({ effects: [languageSlot.reconfigure(extensions || large ? [] : language(cm, named)), previewSlot.reconfigure(extensions || [])] });
+      view.dispatch({ effects: [languageSlot.reconfigure(extensions || large ? [] : languageFor(named).mode(cm)), previewSlot.reconfigure(extensions || [])] });
     },
     // Reconfigures syntax highlighting in place (footer syntax picker, rename, and Save As promotion) without losing
     // undo history or cursor position.
     setPath(next) {
       named = String(next || '');
-      if (!large && !previewing) view.dispatch({ effects: languageSlot.reconfigure(language(cm, named)) });
-    },
-    rename(next) {
-      named = String(next || '');
-      if (!large && !previewing) view.dispatch({ effects: languageSlot.reconfigure(language(cm, named)) });
+      if (!large && !previewing) view.dispatch({ effects: languageSlot.reconfigure(languageFor(named).mode(cm)) });
     },
     lines: () => view.state.doc.lines,
     // The file as it is on disk now, put in as VS Code puts a file read again into its editor (`modelService.ts`
@@ -408,19 +356,9 @@ export async function createEditor(parent, { text, path = '', nonce, onChange, o
       finally { quiet = false; }
       if (end) toEnd(left);
     },
-    // Highlight and center the requested line, making it the user's new scroll position: clear any pending scroll
-    // restoration (`sized`, `toEnd`) so jumps made while hidden (`openFile` before the tab shows, or exiting Git blame)
-    // are not undone by the old position. After CodeMirror's measure frame, record the landed position even if the line
-    // was already centered and fired no scroll event.
+    // Highlight and center the requested line.
     goto(number) {
-      place = null;
-      hidden = false;
-      endSeq += 1;
-      cancelAnimationFrame(jumpFrame);
-      const doc = view.state.doc;
-      const line = doc.line(Math.min(Math.max(1, Math.floor(number)), doc.lines));
-      view.dispatch({ selection: { anchor: line.from, head: line.to }, effects: cm.EditorView.scrollIntoView(line.from, { y: 'center' }) });
-      jumpFrame = requestAnimationFrame(() => { jumpFrame = 0; if (!place) keepPlace(); });
+      jumpTo(number, line => ({ selection: { anchor: line.from, head: line.to }, effects: cm.EditorView.scrollIntoView(line.from, { y: 'center' }) }));
       view.focus();
     },
     // The line at the top of the view; null while it does not show.
@@ -429,17 +367,9 @@ export async function createEditor(parent, { text, path = '', nonce, onChange, o
       const block = view.lineBlockAtHeight(scroller.getBoundingClientRect().top - view.documentTop);
       return view.state.doc.lineAt(block.from).number;
     },
-    // A Markdown file's drawn page left at a line (`final-files/pane.js` `view`): that line at the top, the place kept
-    // from then on as `goto` keeps one; with `caret`, the caret at its start and the focus here (a double-click there).
+    // A Markdown file's drawn page left at a line (`final-files/pane.js` `view`): that line at the top; with `caret`, the caret at its start and the focus here (a double-click there).
     showLine(number, caret = false) {
-      place = null;
-      hidden = false;
-      endSeq += 1;
-      cancelAnimationFrame(jumpFrame);
-      const doc = view.state.doc;
-      const line = doc.line(Math.min(Math.max(1, Math.floor(number)), doc.lines));
-      view.dispatch({ ...(caret ? { selection: { anchor: line.from } } : {}), effects: cm.EditorView.scrollIntoView(line.from, { y: 'start' }) });
-      jumpFrame = requestAnimationFrame(() => { jumpFrame = 0; if (!place) keepPlace(); });
+      jumpTo(number, line => ({ ...(caret ? { selection: { anchor: line.from } } : {}), effects: cm.EditorView.scrollIntoView(line.from, { y: 'start' }) }));
       if (caret) view.focus();
     },
     gotoLine: () => cm.gotoLine(view),

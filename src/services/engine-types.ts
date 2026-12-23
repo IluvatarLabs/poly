@@ -168,7 +168,7 @@ export interface Proc {
   idleTimer?: NodeJS.Timeout;
   done: Promise<void>;
   resolve(): void;
-  /** Made at its start where its CLI has Message other chats on: the token its chat's requests carry (`spawn`, `mailboxSpeaker`). */
+  /** Made at its start where its CLI has Message other chats on: the token its chat's requests carry (`spawn`, `mailbox-service.ts` `speaker`). */
   token?: string;
   /** The provider's key it started with, where Poly keeps that provider's keys (`final-machines/keys.ts` `forProcess`): its
    *  turns are tracked by it (`give`). Null where Poly keeps none for it, and for a process kept for its work after
