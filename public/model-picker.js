@@ -803,8 +803,12 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     if (!info) return null;
     const efforts = info.modelEfforts;
     if (efforts && typeof efforts === 'object') {
-      if (modelId && efforts[modelId]) return efforts[modelId];
-      if (!modelId && info.defaultModel && efforts[info.defaultModel]) return efforts[info.defaultModel];
+      // A level is kept by the model's full name (`claude-opus-5-6`), also for its dated and `[1m]` spellings; a pick or a
+      // default may name it by its alias (`opus`), whose row says what it runs.
+      const row = modelId ? rowFor(agentId, modelId) : defaultRuns(agentId);
+      const names = [modelId || info.defaultModel, row?.value, row?.model, row?.resolvedModel].filter(Boolean).map(name => String(name).replace(/\[1m\]$/, '').replace(/-\d{8}$/, ''));
+      const named = names.find(name => efforts[name]);
+      if (named) return efforts[named];
     }
     return info.defaultEffort || null;
   }
@@ -934,7 +938,8 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const shown = supported.filter(value => !hidden.includes(value) || value === selection.effort).map(value => ({ value, label: effortWord(value) }));
     if ((supported.length || !selection.model) && selection.effort && !supported.includes(selection.effort)) shown.push({ value: selection.effort, label: effortWord(selection.effort) });
     // The level the CLI runs at when none is chosen: CLI-configured effort (`cliDefaultEffort`) first, else model default.
-    const cliEff = cliDefaultEffort(selection.agent, selection.model);
+    // Codex's plan mode has its own, as its terminal shows it.
+    const cliEff = (selection.agent === 'codex' && selection.plan && composer.cliDefaults?.('codex')?.planEffort) || cliDefaultEffort(selection.agent, selection.model);
     const standard = cliEff || (typeof row?.defaultReasoningEffort === 'string' && row.defaultReasoningEffort ? row.defaultReasoningEffort : null);
     return { list: shown, standard, offered: hasModelList(selection.agent) && (supported.length > 0 || Boolean(selection.effort)), current: selection.effort || null, word: effortWord, noun: 'effort', key: null };
   }
@@ -948,23 +953,31 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     if (!row) return null;
     return modelEfforts(row);
   }
-  // Speed/service tiers of the model the chat runs, picked or default: Codex `serviceTiers` or Claude `supportsFastMode`.
-  // Retains any saved speed not in the current list so it can be cleared.
-  const speedWord = value => String(value).charAt(0).toUpperCase() + String(value).slice(1);
+  // Speed/service tiers of the model the chat runs, picked or default: Codex `serviceTiers` or Claude `supportsFastMode`. Retains any
+  // saved speed not in the current list so it can be cleared. `standard`: the tier a Codex model runs at where none is
+  // chosen (config.toml's, else the model's own), null for the standard speed; `list` then opens with Standard, Codex's own
+  // `default` tier, so that it can still be chosen.
+  const speedWord = value => (value === 'default' ? 'Standard' : String(value).charAt(0).toUpperCase() + String(value).slice(1));
   function speeds() {
     const selection = composer.selection();
-    if (typeof composer.setSpeed !== 'function' || isAcp(selection.agent)) return { list: [], offered: false };
+    if (typeof composer.setSpeed !== 'function' || isAcp(selection.agent)) return { list: [], offered: false, current: null, standard: null };
     const row = selection.model ? chosenRow() : defaultRow(selection.agent);
+    const own = selection.agent === 'codex' ? composer.cliDefaults?.('codex')?.defaultSpeed || row?.defaultServiceTier || 'default' : 'default';
     const tiers = Array.isArray(row?.serviceTiers) ? row.serviceTiers.filter(tier => tier?.id).map(tier => ({ value: tier.id, label: tier.name || tier.id, detail: tier.description || '' }))
       : row?.supportsFastMode ? [{ value: 'fast', label: 'Fast', detail: '' }] : [];
-    if (selection.speed && !tiers.some(tier => tier.value === selection.speed)) tiers.push({ value: selection.speed, label: speedWord(selection.speed), detail: '' });
-    return { list: tiers, offered: tiers.length > 0 };
+    const standard = tiers.some(tier => tier.value === own) ? own : null;
+    if (standard) tiers.unshift({ value: 'default', label: 'Standard', detail: '' });
+    const current = !standard && selection.speed === 'default' ? null : selection.speed || null;
+    if (current && !tiers.some(tier => tier.value === current)) tiers.push({ value: current, label: speedWord(current), detail: '' });
+    return { list: tiers, offered: tiers.length > 0, current, standard };
   }
-  // Resolve the model's Fast speed tier for `/fast` (`fast` or `priority` for Codex, `fast` for Claude, or null if unsupported).
+  // Resolve the model's Fast speed tier for `/fast` (`fast` or `priority` for Codex, `fast` for Claude, or null if unsupported):
+  // whether the chat runs at it now (`on`), and the pick that takes it off (`off`).
   function fastSpeed() {
-    const { list, offered } = speeds();
+    const { list, offered, current, standard } = speeds();
     if (!offered) return null;
-    return list.find(item => ['fast', 'priority'].includes(String(item.value).toLowerCase())) || list.find(item => String(item.label).toLowerCase() === 'fast') || null;
+    const fast = list.find(item => ['fast', 'priority'].includes(String(item.value).toLowerCase())) || list.find(item => String(item.label).toLowerCase() === 'fast');
+    return fast ? { ...fast, on: (current || standard) === fast.value, off: standard === fast.value ? 'default' : null } : null;
   }
   // A level's name for an agent's model: an ACP agent's own, else Poly's (`effortWord`).
   const effortName = (agent, model, value) => (isGeneric(agent) ? acpEffort(agent, model).label(value) : effortWord(value));
@@ -1570,7 +1583,8 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       // High)" when using the CLI's configured default; falls back to "Effort" when no CLI default is known, "Default" in a
       // control outside the chat box (Settings' rows, as their sub-agent default's).
       const level = offered ? (current ? shown.find(item => item.value === current)?.label || wordOf(current) : standard ? `Default (${wordOf(standard)})` : 'Default') : '';
-      const speed = selection.speed ? fast.list.find(item => item.value === selection.speed)?.label || speedWord(selection.speed) : offered ? '' : 'Standard';
+      const runsAt = fast.current || fast.standard;
+      const speed = runsAt ? fast.list.find(item => item.value === runsAt)?.label || speedWord(runsAt) : offered ? '' : 'Standard';
       const defaultShown = !current ? (standard ? `Default (${wordOf(standard)})` : inProject ? '' : 'Default') : '';
       // An ACP agent's "off" or "none" after its name ("Thinking off"), not before it ("Off thinking").
       const nameFirst = Boolean(ownKey) && /^(off|none)$/i.test(current || '');

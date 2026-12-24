@@ -4,10 +4,10 @@ import path from 'node:path';
 import {
   antigravitySubagentInfo,
   messageAntigravitySubagent,
-  readAcpSession,
   readAntigravitySubagent,
   type OfflineSubagentHandle,
 } from '../acp.ts';
+import { readAcpSession } from '../acp-sessions.ts';
 import { readClaudeSubagent } from '../claude.ts';
 import { readCodexSubagent } from '../codex.ts';
 import {
@@ -226,8 +226,8 @@ export class SubagentService {
   }
 
   /**
-   * A user's message to a sub-agent, through its CLI's own means: Codex's sub-agent thread or Antigravity's
-   * live/offline sub-agent conversation.
+   * A user's message to a sub-agent, through its CLI's own means: Codex's sub-agent thread, Antigravity's live/offline
+   * sub-agent conversation or OpenCode's running sub-agent.
    */
   async messageSubagent(chatId: string, subId: string, text: string, images: string[] = []): Promise<void> {
     const words = typeof text === 'string' ? text : '';
@@ -238,7 +238,7 @@ export class SubagentService {
     const entry = this.host.entry(chatId);
     const { agent, name, session } = this.subagentOf(entry, subId);
     if (agent === 'claude') throw invalid('A Claude Code sub-agent is messaged in its own session.');
-    if (agent !== 'codex' && agent !== 'antigravity') throw invalid(`${this.host.name(agent)} takes no message for its sub-agents.`);
+    if (agent !== 'codex' && agent !== 'antigravity' && agent !== 'opencode') throw invalid(`${this.host.name(agent)} takes no message for its sub-agents.`);
     const paths = files.map(file => this.host.imageFile(entry, file));
     if (agent === 'antigravity') {
       const key = `${chatId}\0${subId}`;

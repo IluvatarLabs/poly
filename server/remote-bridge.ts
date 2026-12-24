@@ -2,6 +2,8 @@
 // over a mode-0600 AF_UNIX socket. Opens zero TCP/UDP ports.
 // On stdin EOF, stdout EPIPE, socket error, or 60 s idle watchdog expiry, ONLY this bridge exits — the persistent
 // holder and its running turns/terminals remain alive on the remote host.
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -17,14 +19,49 @@ const protocol = stdout.write.bind(stdout);
 stdout.write = process.stderr.write.bind(process.stderr);
 
 const HELLO_TIMEOUT_MS = 10_000;
-const CONNECT_TIMEOUT_MS = 15_000;
 const CONNECT_POLL_MS = 50;
 const TOKEN_TIMEOUT_MS = 2_000;
 const REPLACE_WAIT_MS = 5_000;
+/** How long the holder has to answer on its socket before it is said to give no answer (`silent`), and Force restart ends it. */
+const ANSWER_MS = 5_000;
 
 interface ClientHello {
   lastBootId: string | null;
   lastEventId: number | null;
+}
+
+/**
+ * The environment the account's shell gives a terminal (`-l -i`), printed between two marks by `env -0`, as the Mac app
+ * reads this Mac's (`macos/Poly/Launch.swift`): what the person sets in `.bashrc` after its interactive test reaches
+ * their CLIs here too. The bridge's own environment, its login shell's, where the shell does not answer in 10 s, and for
+ * Poly's own variables, so that the holder works in the folder the bridge looks for it in (`POLY_DATA`).
+ */
+async function shellEnvironment(): Promise<NodeJS.ProcessEnv> {
+  const shell = process.env.SHELL;
+  if (!shell) return process.env;
+  const [opening, closing] = [randomUUID(), randomUUID()];
+  const printed = await new Promise<Buffer>(resolve => {
+    const out: Buffer[] = [];
+    // A session of its own: an interactive shell takes no terminal, and what it started ends with it at the timeout.
+    const child = spawn(shell, ['-l', '-i', '-c', `printf %s ${opening}; /usr/bin/env -0; printf %s ${closing}`], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    const done = () => { clearTimeout(timer); child.stdout.destroy(); resolve(Buffer.concat(out)); };
+    const timer = setTimeout(() => { try { process.kill(-child.pid!, 'SIGKILL'); } catch { /* gone */ } done(); }, 10_000);
+    child.stdout.on('data', chunk => out.push(chunk));
+    child.on('error', done);
+    child.on('exit', () => setTimeout(done, 50));
+  });
+  const text = printed.toString('utf8');
+  const [start, end] = [text.indexOf(opening), text.lastIndexOf(closing)];
+  if (start < 0 || end < start) {
+    console.error(`Poly could not read the environment of ${shell} -l -i; the login shell's is used.`);
+    return process.env;
+  }
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  for (const pair of text.slice(start + opening.length, end).split('\0')) {
+    const at = pair.indexOf('=');
+    if (at > 0 && !pair.startsWith('POLY_')) env[pair.slice(0, at)] = pair.slice(at + 1);
+  }
+  return env;
 }
 
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
@@ -62,7 +99,7 @@ function fileSize(filePath: string): number {
   try { return fs.statSync(filePath).size; } catch { return 0; }
 }
 
-/** What the holder wrote to its log since it was `fromOffset` long; all of it where the holder has since capped it (`capLog`). */
+/** What the holder wrote to its log since it was `fromOffset` long; all of it where the holder has since capped it (`keepLog`). */
 function readNewLogTail(logPath: string, fromOffset: number): string {
   try {
     const size = fs.statSync(logPath).size;
@@ -246,50 +283,49 @@ async function main(): Promise<void> {
     console.error((error as Error).message);
     exitBridge(1);
   }
-  armIdle();
+  // Force restart: a holder that gives no answer here either ends, once, and the one started after it takes its place. One
+  // that answers is attached to as on any connect, with everything it runs: only the link had failed.
+  let mayEnd = process.argv.includes('--restart');
+  const end = async () => {
+    mayEnd = false;
+    await (await import('../src/lock.ts')).endHolder(path.resolve(dataDir));
+  };
 
   async function connectOrSpawn(): Promise<net.Socket> {
     try {
       return await tryConnect(paths.sock);
     } catch (error) {
+      if (mayEnd) {
+        await end();
+        return connectOrSpawn();
+      }
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== 'ENOENT' && code !== 'ECONNREFUSED') throw error;
     }
 
     const logOffset = fileSize(logPath);
-    await spawnDetachedHolder(
+    const runs = await spawnDetachedHolder(
       process.execPath,
       holderScript,
       ['--remote', connectionId!, '--version', engineVersion],
       logPath,
-      process.env,
+      await shellEnvironment(),
     );
 
-    const started = Date.now();
-    const deadline = started + CONNECT_TIMEOUT_MS;
-    let lastError: Error | null = null;
-    while (Date.now() < deadline) {
+    // It takes connections once its engine is open, however long its disk makes that: given up only once it has ended (asked
+    // each second), as one does whose folder another Poly uses, and one that found another holder there, which takes them.
+    for (let tries = 1, running = true; ; tries += 1) {
       try {
         return await tryConnect(paths.sock);
       } catch (error) {
-        lastError = error as Error;
-        // Surface an immediate lock refusal (e.g. a local Poly running on this host) instead of waiting 15 s.
-        if (Date.now() - started >= 1_500 && !fs.existsSync(paths.sock)) {
-          const freshLog = readNewLogTail(logPath, logOffset);
-          if (freshLog.includes('Another Poly is using')) {
-            console.error(freshLog);
-            throw new Error('Remote holder could not acquire data folder lock.');
-          }
-        }
+        if (!running) throw new Error(readNewLogTail(logPath, logOffset) || (error as Error).message);
+        if (tries % 20 === 0) running = await runs();
         await wait(CONNECT_POLL_MS);
       }
     }
-    const freshLog = readNewLogTail(logPath, logOffset);
-    if (freshLog) console.error(freshLog);
-    throw lastError ?? new Error(`Timed out connecting to remote holder at ${paths.sock}.`);
   }
 
-  // Attach loop: allows one clean `replace` cycle when the idle holder is running an older engine version.
+  // Attach loop: allows one clean `replace` cycle when the idle holder is running an older engine version, or one Force restart.
   for (let attempt = 0; attempt < 2; attempt += 1) {
     let socket: net.Socket;
     try {
@@ -309,8 +345,14 @@ async function main(): Promise<void> {
       exitBridge(1);
     }
 
-    const handshake = await new Promise<'attached' | 'replace'>((resolve, reject) => {
+    const handshake = await new Promise<'attached' | 'replace' | 'silent'>((resolve, reject) => {
       let firstLine = true;
+      setTimeout(() => {
+        if (!firstLine) return;
+        // Told to the Mac, whose Force restart asks first; the bridge waits on for a holder that is only slow.
+        if (mayEnd) resolve('silent');
+        else protocol(`${JSON.stringify({ event: 'silent' })}\n`);
+      }, ANSWER_MS).unref();
       const fail = (error: Error) => {
         if (firstLine) {
           firstLine = false;
@@ -360,6 +402,7 @@ async function main(): Promise<void> {
           }
           writeProtocol(socket, `${line}\n`);
           attached = true;
+          armIdle();
           while (queuedStdin.length > 0) {
             const next = queuedStdin.shift()!;
             writeSocket(socket, `${next}\n`);
@@ -385,11 +428,13 @@ async function main(): Promise<void> {
     });
 
     if (handshake === 'attached') return;
-    // Holder is shutting down for version replacement: wait for it to release the socket, then spawn our version.
+    // Holder is shutting down for version replacement: wait for it to release the socket, then spawn our version. One that
+    // gave no answer is ended, and ours started.
     activeSocket = null;
     socket.removeAllListeners();
     socket.destroy();
-    await waitForHolderReplace(paths.sock);
+    if (handshake === 'silent') await end();
+    else await waitForHolderReplace(paths.sock);
   }
 
   console.error('Remote holder replacement did not complete.');

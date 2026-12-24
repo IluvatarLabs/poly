@@ -42,7 +42,9 @@ function keepClaudePatch(turn: Turn, cwd: string, agent: Agent, event: ProviderE
 //   (event, name, source, status and output, identical runs once with their number), avoiding log bloat when user hooks
 //   fire on every tool call;
 // - a Codex run that blocked, failed or stopped, or said something to the person, is its own record, written where it
-//   ran, as Codex keeps it in its history, and counted from there. Claude's runs are only counted, as before.
+//   ran, as Codex keeps it in its history, and counted from there. So is a Claude run that
+//   refused or stopped the person's message, or errored, but for PreToolUse's, whose tool call fails with the hook's
+//   words; Claude's others are only counted.
 type ConversationHookRun = import('./contract.ts').ConversationHookRun;
 const conversationHooks = new WeakMap<Turn, { agent: Agent; runs: ConversationHookRun[] }>();
 function keepConversationHook(turn: Turn, agent: Agent, event: ProviderEvent, write: (body: RecordBody) => void): boolean {
@@ -55,10 +57,10 @@ function keepConversationHook(turn: Turn, agent: Agent, event: ProviderEvent, wr
     return true;
   }
   if (others.length !== current.length) turn.live.hooks = others.length ? others : undefined;
-  const { event: name, name: handler, status, source, output } = hook;
-  if (agent === 'codex' && (status !== 'completed' || output)) {
+  const { event: name, name: handler, status, source, output, message } = hook;
+  if (agent === 'codex' ? status !== 'completed' || output : status === 'blocked' || status === 'stopped' || (status === 'error' && name !== 'PreToolUse')) {
     write({ type: 'message', id: randomUUID(), turn: turn.live.id, agent, role: 'notice', text: '', displayOnly: true,
-      hook: { id: hook.id, event: name, name: handler, status, ...(source ? { source } : {}), output } });
+      hook: { id: hook.id, event: name, name: handler, status, ...(source ? { source } : {}), output, ...(message !== undefined ? { message } : {}) } });
     return true;
   }
   const run: ConversationHookRun = { event: name, name: handler, status, ...(source ? { source } : {}), ...(output ? { output } : {}) };
@@ -614,6 +616,10 @@ export class Turn {
   /** Rate limit model and reset timestamp when reported by the CLI. */
   private limitDetail: { model?: string; resetsAt?: string } = {};
   private replied = false;
+  /** Whether the person's own hook refused or stopped a message of this turn (Claude). */
+  private refused = false;
+  /** The message an ACP agent's text is of, where it names them (`messageId`). */
+  private messageOf: string | null = null;
   private errorWritten = false;
   /** Structured agent error with the CLI's error kind (`code`) and Codex's `additionalDetails` (`details`) when provided. */
   private agentError: { message: string; category: string; code?: string; details?: string } | null = null;
@@ -681,6 +687,8 @@ export class Turn {
   }
 
   private reportError(text: string, classified: string, detail: { code?: string; details?: string } = {}): void {
+    // What an agent says as Poly ends its turn for a failure of Poly's own is that end, not why.
+    if (this.failure) return;
     this.agentError ||= { message: text, category: classified, ...(detail.code ? { code: detail.code } : {}), ...(detail.details ? { details: detail.details } : {}) };
     if (this.errorWritten) return;
     this.errorWritten = true;
@@ -870,9 +878,15 @@ export class Turn {
     if (!event || typeof event !== 'object') return;
     if (keepConversationPatch(this, event)) return;
     keepClaudePatch(this, this.o.project, this.o.agent, event, this.o.append);
-    if (keepConversationHook(this, this.o.agent, event, this.o.append)) { this.moved(); return; }
-    // Clear retry state once any non-retry main-thread event arrives (sub-agent events do not clear it).
-    const retrying = event.type === 'turn.retry' || (event.type === 'system' && event.subtype === 'api_retry');
+    if (keepConversationHook(this, this.o.agent, event, this.o.append)) {
+      if (this.o.agent === 'claude' && ['blocked', 'stopped'].includes(event.hook?.status ?? '')) this.refused = true;
+      this.moved();
+      return;
+    }
+    // Clear retry state once any non-retry main-thread event arrives (sub-agent events do not clear it, nor an ACP session's own
+    // facts: Mistral Vibe gives its context reading after each retry).
+    const retrying = event.type === 'turn.retry' || event.retry !== undefined || (event.type === 'system' && event.subtype === 'api_retry')
+      || ['session_info_update', 'usage_update'].includes(String((event.item as { sessionUpdate?: unknown } | undefined)?.sessionUpdate));
     if (this.live.retry && !retrying && !event.sub) this.live.retry = null;
     switch (event.type) {
       case 'relay.auto-review': {
@@ -1279,7 +1293,7 @@ export class Turn {
             : pending.files;
           for (const file of files) {
             const existing = sub.step.files.find(item => item.path === file.path);
-            if (!existing) sub.step.files.push({ ...file });
+            if (!existing) sub.step.files.push({ ...file, at: new Date().toISOString() });
             else {
               if (file.kind === 'add') existing.kind = 'add';
               if (typeof file.added === 'number') existing.added = (existing.added ?? 0) + file.added;
@@ -1337,7 +1351,8 @@ export class Turn {
         if (unnamed) console.error(`Claude Code ended a turn: ${event.errors!.join('; ')}`);
         const text = event.result || errors.join('\n') || unnamed || event.subtype || 'Claude could not complete this turn.';
         this.reportError(text, classifyError(event.result || errors.join(' ')));
-      } else if (this.terminal && event.result && !this.replied) {
+      // The result of a message a hook refused or stopped repeats the hook's words, already said, and a refused message.
+      } else if (this.terminal && event.result && !this.replied && !this.refused) {
         this.message('assistant', event.result);
       }
       // Tool calls refused by Claude Code's own rules, hooks, or reviewer; the turn continues.
@@ -1395,10 +1410,26 @@ export class Turn {
   // ACP agent session updates (`type: 'acp'`, update in `item`). The prompt result carries the stop reason: only
   // `end_turn` completes the turn; any other stop reason fails the turn.
   private acp(event: ProviderEvent): void {
-    if (typeof event.session_id === 'string' && event.session_id) this.sessionIs(event.session_id, undefined, event.unresumable === true);
+    if (event.retry !== undefined) {
+      this.live.retry = event.retry;
+      this.moved();
+      return;
+    }
+    // Only the adapter's own report says the turn's message went to the session (`acp.ts` `turn`), never an update of the agent's.
+    if (typeof event.session_id === 'string' && event.session_id && !event.item) this.sessionIs(event.session_id, undefined, event.unresumable === true);
     const kind = (event.item as { sessionUpdate?: unknown } | undefined)?.sessionUpdate;
     if (kind !== 'agent_thought_chunk' && kind !== 'usage_update' && kind !== 'config_option_update' && kind !== 'current_mode_update'
       && kind !== 'available_commands_update' && kind !== 'session_info_update') this.endThought();
+    // Antigravity, OpenCode and Kilo name each message they write (`messageId`): another one's words are a reply of their own,
+    // never joined to the last (a limit's notice after half an answer, the answer to a message sent mid-reply), and
+    // Antigravity's last named is the turn's place in its session (`anchor`), which its `session/fork` goes back to
+    // (`acp.ts` `runAcp`).
+    const named = (event.item as { messageId?: unknown } | undefined)?.messageId;
+    if (typeof named === 'string' && named && named !== this.messageOf) {
+      this.flushText();
+      this.messageOf = named;
+      if (this.o.agent === 'antigravity') this.anchor = named;
+    }
     if (typeof event.result === 'string') {
       if (event.usage) {
         const read = turnUsage(this.o.agent, event.usage, this.o.baseline);
@@ -1490,8 +1521,19 @@ export class Turn {
           this.compacted(String(update.compactionId ?? update.id ?? randomUUID()), `${this.o.name} compacted its context.`);
           return;
         }
-        this.moved('compacting');
+        this.moved(update.status === 'failed' || update.status === 'cancelled' ? 'working' : 'compacting');
         return;
+      // OpenCode's wait before it asks its provider again (`opencode/retry`; null once the next request starts).
+      case 'session_info_update': {
+        const meta = update._meta as { 'opencode/retry'?: { attempt?: unknown; nextRetryAt?: unknown; error?: { type?: unknown } } | null } | undefined;
+        if (meta?.['opencode/retry'] === undefined) break;
+        const retry = meta['opencode/retry'];
+        this.live.retry = retry && {
+          attempt: typeof retry.attempt === 'number' ? retry.attempt : null, max: null, at: typeof retry.nextRetryAt === 'string' ? retry.nextRetryAt : null,
+          code: typeof retry.error?.type === 'string' ? retry.error.type : null,
+        };
+        break;
+      }
     }
     this.moved();
   }
@@ -1547,6 +1589,14 @@ export class Turn {
       if (!step) return;
       if (given) acpGiven.add(step);
     } else {
+      // A call may be announced before its kind is known (CodeBuddy's "other", Grok's none): the first report naming it does.
+      const known = ACP_KINDS[String(update.kind ?? '')];
+      if (known && step.kind === 'tool') {
+        step.kind = known;
+        if (known === 'command' && raw) step.input = inputOf(step.title, known);
+      }
+      // A command its agent gives as the call's title alone, after announcing it by its tool's name (pi-acp's "bash").
+      if (step.kind === 'command' && !given && !acpGiven.has(step) && typeof update.title === 'string' && update.title) step.input = { command: update.title };
       if (step.kind === 'file-change' && (items.length || ending)) {
         const files = this.acpFiles(id, items, ending);
         if (files.length) step.files = files;
@@ -1563,9 +1613,12 @@ export class Turn {
       if (located.length && step.kind === 'file-change' && !step.files.length) step.files = located;
     }
     const text = acpText(content);
-    // ACP sends tool call content in full on each update; use it as step output when no `rawOutput` is provided.
-    if (text) {
-      step.output = text;
+    // ACP sends tool call content in full on each update; use it as step output when no `rawOutput` is provided. A terminal an agent
+    // runs itself is told in pieces, by Zed's `_meta` (pi-acp: `terminal_output`, then `terminal_exit`).
+    const terminal = update._meta as { terminal_output?: { data?: unknown } | null; terminal_exit?: { exit_code?: unknown } | null } | null | undefined;
+    const piece = typeof terminal?.terminal_output?.data === 'string' ? terminal.terminal_output.data : '';
+    if (text || piece) {
+      step.output = text || step.output + piece;
       this.showSteps();
     }
     if (!ending) {
@@ -1574,16 +1627,17 @@ export class Turn {
     }
     const rawOut = update.rawOutput && typeof update.rawOutput === 'object' && !Array.isArray(update.rawOutput)
       ? update.rawOutput as Record<string, unknown> : null;
-    const combined = rawOut && [rawOut.combinedOutput, rawOut.combined_output, rawOut.output].find(v => typeof v === 'string') as string | undefined;
+    const combined = rawOut && [rawOut.combinedOutput, rawOut.combined_output, rawOut.output, rawOut.text].find(v => typeof v === 'string') as string | undefined;
     const streams = rawOut ? [rawOut.stdout, rawOut.stderr].filter((v): v is string => typeof v === 'string' && v.length > 0).join('\n') : '';
     const rawText = combined || streams || undefined;
-    const exitCode = rawOut && typeof (rawOut.exitCode ?? rawOut.exit_code) === 'number' ? Number(rawOut.exitCode ?? rawOut.exit_code) : null;
+    const code = rawOut ? rawOut.exitCode ?? rawOut.exit_code ?? (rawOut.metadata as { exit?: unknown } | null | undefined)?.exit : terminal?.terminal_exit?.exit_code;
+    const exitCode = typeof code === 'number' ? code : null;
     const output = update.rawOutput === undefined || update.rawOutput === null ? step.output || null
       : typeof update.rawOutput === 'string' ? (update.rawOutput || step.output || null)
       : rawText ? rawText
       : step.output ? step.output
       : rawOut && (combined !== undefined || typeof rawOut.stdout === 'string' || typeof rawOut.stderr === 'string' || !Object.keys(rawOut).length) ? null
-      : JSON.stringify(update.rawOutput);
+      : typeof rawOut?.message === 'string' ? rawOut.message : JSON.stringify(update.rawOutput);
     this.finish(id, { output, exitCode, status: this.declined.has(id) ? 'declined' : update.status === 'failed' ? 'failed' : 'ok' });
     const paths = patch?.calls?.get(id);
     if (patch && paths?.length) {
@@ -1703,11 +1757,17 @@ export class Turn {
 
 /**
  * When a limit resets, by an agent's own words alone (UTC ISO 8601), in the forms its messages were seen in: "resets in 3
- * hours" or "… 20 minutes" (Z.ai through Pi), from `now`; "reset at 2026-12-10 03:00:00" only where the words name its zone
+ * hours" or "… 20 minutes" (Z.ai through Pi) and "Resets in 67h56m38s" (Antigravity), from `now`; "reset at 2026-12-10 03:00:00" only where the words name its zone
  * (`Z`, `UTC`, `GMT`, `+08:00`): OpenCode passes the provider's words on as they are (`packages/ai/test/provider-error.test.ts`,
  * Z.ai's codes 1308 and 1310), and the zone of a time they do not name is unknown. Anything else: null.
  */
 function resetInWords(text: string, now: number): string | null {
+  // "in 67h56m38s" read whole; more after it ("3h 20m") leaves the time unread rather than early.
+  const joined = /\bresets? in (?=\d)(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?(?!\w|\.\d|,? ?(?:and )?\d)/i.exec(text);
+  if (joined) {
+    const ms = (Number(joined[1] ?? 0) * 3600 + Number(joined[2] ?? 0) * 60 + Number(joined[3] ?? 0)) * 1000;
+    return ms > 0 && ms <= 45 * 86_400_000 ? new Date(now + ms).toISOString() : null;
+  }
   // "in 2 hours 30 minutes" / "in 4 hours and 59 minutes" read whole; any other unit after the first (seconds, days)
   // leaves the time unread rather than early.
   const after = /\bresets? in (\d+(?:\.\d+)?) ?(hours?|hrs?|minutes?|mins?)\b(?:,? (?:and )?(\d+) ?(\w+))?/i.exec(text);

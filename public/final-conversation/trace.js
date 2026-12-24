@@ -1209,14 +1209,15 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
   }
 
   // A message the person sent while the turn ran, where the chat draws it among the steps, labelled as the chat does.
-  function noteRow(message) {
+  function noteRow(message, turn) {
     const words = String(message.from?.text ?? message.text ?? '');
     if (!words.trim()) return null;
     const box = make('div', 'trace-note');
     if (Number.isSafeInteger(message.seq)) box.dataset.seq = String(message.seq);
     if (message.id) box.dataset.traceNote = message.id;
     const label = message.steer ? 'Added while working' : message.from ? `From ${message.from.name}` : '';
-    if (label) box.append(make('div', 'trace-note-label', label));
+    const refused = turn.items.some(item => item.type === 'hook' && item.hook.message === message.id);
+    if (label) box.append(make('div', 'trace-note-label', refused ? `${label} · Blocked by hook` : label));
     const body = make('div', 'message-text markdown');
     view.markdown(body, words);
     box.append(body);
@@ -1485,7 +1486,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     if (timeline.length) {
       const list = make('div', 'trace-steps');
       for (const item of timeline) {
-        const row = item.type === 'step' ? stepDetailRow(item, turn) : item.role === 'assistant' ? replyRow(item, turn) : noteRow(item);
+        const row = item.type === 'step' ? stepDetailRow(item, turn) : item.role === 'assistant' ? replyRow(item, turn) : noteRow(item, turn);
         if (row) list.append(row);
       }
       if (list.childElementCount) card.append(list);

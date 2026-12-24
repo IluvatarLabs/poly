@@ -10,7 +10,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { text } from 'node:stream/consumers';
-import { killProcessTree } from './platform/index.ts';
+import { killProcessGroup, killProcessTree } from './platform/index.ts';
 
 /** How a CLI's own HTTP server is started and asked: OpenCode 2.x, OpenCode 1.x, Kilo. */
 export interface ServerKind { args: string[]; user: string; passwords: string[]; userVariable: string; directory: (folder: string) => string }
@@ -30,6 +30,15 @@ export const SERVERS: Record<'opencode2' | 'opencode1' | 'kilo', ServerKind> = {
 };
 
 /**
+ * The servers open now, by process id. Kilo's and OpenCode 1.x's outlive the process that began them, so Poly's end ends them:
+ * each a group of its own (`detached`), as an npm install's launcher has the program under it.
+ */
+const running = new Set<number>();
+process.on('exit', () => { for (const pid of running) killProcessGroup(pid, 'SIGKILL'); });
+// A closed terminal ends `npm start` by this signal, which by itself runs no `exit`.
+process.once('SIGHUP', () => { process.exit(129); });
+
+/**
  * Starts the CLI's own server on 127.0.0.1 at a port of the system's choosing, with a new password of Poly's that no one
  * else is given, answers `read` with a way to ask it, then ends the server and everything under it at once. What it answers
  * is read field by field: a provider's settings, where its key may be, are never kept, logged or passed on, and a failed
@@ -41,7 +50,8 @@ export async function withServer<T>(kind: ServerKind, bin: string, env: NodeJS.P
   const own: NodeJS.ProcessEnv = { ...env };
   for (const name of kind.passwords) own[name] = password;
   delete own[kind.userVariable];
-  const child = spawn(bin, kind.args, { cwd: os.homedir(), env: own, stdio: ['pipe', 'pipe', 'pipe'] });
+  const child = spawn(bin, kind.args, { cwd: os.homedir(), env: own, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+  if (child.pid) running.add(child.pid);
   const named = `\`${path.basename(bin)} ${kind.args.join(' ')}\``;
   let said = '';
   child.stderr.on('data', (chunk: Buffer) => { said = (said + chunk.toString('utf8')).slice(-4000); });
@@ -49,6 +59,7 @@ export async function withServer<T>(kind: ServerKind, bin: string, env: NodeJS.P
   const end = async () => {
     try { child.stdin.end(); } catch { /* Already closed. */ }
     await killProcessTree(child.pid);
+    if (child.pid) { killProcessGroup(child.pid, 'SIGKILL'); running.delete(child.pid); }
     // Gone before the reading is said done, so nothing it writes as it ends is taken for a change of the user's (`stampOf`).
     if (child.exitCode === null && child.signalCode === null) {
       await new Promise<void>(resolve => { child.once('exit', () => resolve()); setTimeout(resolve, 2000).unref(); });

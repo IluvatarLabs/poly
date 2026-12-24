@@ -116,8 +116,10 @@ export interface Engine {
 }
 export interface ConversationPatch { turn: string; patch: string; cwd: string; undone: boolean }
 /** A hook run as its CLI reports it (`src/final-conversation/hooks.ts`): `output`, what the run said to the person;
- *  `statusMessage`, the text Codex shows while the run is at work; `at`, when the engine heard a run start. */
-export interface ConversationHook { id: string; event: string; name: string; status: string; output: string; source?: string; statusMessage?: string; at?: string }
+ *  `statusMessage`, the text Codex shows while the run is at work; `at`, when the engine heard a run start; `message`, of
+ *  a run that refused or stopped a message, which one: `prompt`, the turn's own; the id of one sent into the turn; null,
+ *  none of the chat's messages was kept from the agent; absent, not known. */
+export interface ConversationHook { id: string; event: string; name: string; status: string; output: string; source?: string; statusMessage?: string; at?: string; message?: string | null }
 /** A turn's hook runs as stored in one record: identical runs are collapsed with a count (absent means one). */
 export interface ConversationHookRun { event: string; name: string; status: string; source?: string; output?: string; count?: number }
 /** The rail's row of one of the person's messages: `files`, the paths its turn's steps changed (as each step keeps
@@ -200,23 +202,28 @@ export interface SideChat { id: string; agent: string | null; title: string; sta
 export interface RewoundFile { path: string; before: 'file' | 'link' | 'none'; mode?: number; target?: string; backup?: number; after: string | null }
 /** The last rewind of the chat, while it can still be undone (no turn has begun since). */
 export interface Rewound { rewind: string; turn: string; code: boolean; conversation: boolean; at: string }
-/** One point the chat can go back to: a user-initiated turn that has not been withdrawn. */
+/**
+ * One point the chat can go back to: the start of a turn that is not withdrawn, nor an import. `message` and `text` are
+ * the person's message it began with (`Continue` for a Continue); neither for one the agent, a review or a limit began.
+ */
 export interface Checkpoint {
   turn: string; message: string | null; text: string; at: string; agent: string;
   /** How many files the turn changed: in the chat's folders, from Git (`turnFiles`); else the files Claude's edit tools changed. */
   files: number;
-  /** Code can go back to before this turn: a later turn changed files Claude Code checkpointed, or Git kept a tree of its folder. */
-  code: boolean;
-  /** The conversation can go back to before this turn: no turn is running, and the turn is not a review or an import. */
-  conversation: boolean;
+  /** The chat can go back to before this turn: no turn is running. */
+  ready: boolean;
 }
-/** What a rewind would do, returned when requested with `preview`. */
+/** One file of a rewind, and what happens to it. `during`: Git saw it change while one of the chat's turns ran, whoever changed it. */
+export interface RewindFile { path: string; action: 'restore' | 'remove' | 'recreate'; during?: true }
 /**
- * What a rewind would do: each file it changes, the messages that leave, and, where Claude Code refuses to restore a
- * session's files (`rewindFiles`'s `canRewind` false), its words for each; the rest goes back without them.
+ * What a rewind would do, returned when requested with `preview`: `files`, each file the chat's agents edited; `others`, every
+ * other that differs from then, whoever or whatever changed it, which stays unless named in `also`; how many messages leave
+ * the conversation (`messagesIn`). `refused`: Claude Code's words for each session whose files it will not restore. `lost`:
+ * files no copy was kept of, which stay. `own`: those that go back by Claude Code's copy alone, to before Claude's first edit
+ * of each since then. `unseen`: the chat's folder has no snapshot from then, so only such copies can go back there.
+ * `working`: a sub-agent of the chat's is still at work, and may change files after the rewind.
  */
-/** A rewind's preview: each file and what happens to it, and how many messages leave the conversation (`messagesIn`). */
-export interface RewindPreview { files: { path: string; action: 'restore' | 'remove' | 'recreate' }[]; messages: number; refused?: string[] }
+export interface RewindPreview { files: RewindFile[]; others?: RewindFile[]; messages: number; refused?: string[]; lost?: string[]; own?: string[]; unseen?: true; working?: true }
 /** Result of a completed rewind, including the turn's original message for the UI to restore into the composer. */
 export interface RewindAnswer { rewind: string; text: string | null; images: string[]; imageNames: string[] }
 /** At a usage limit, what the chat can do: the exhausted agent and model, when its window resets, and alternative models offered by the same agent. */
@@ -239,6 +246,12 @@ export interface ChatSession {
 }
 /** Deleting a chat optionally deletes its CLI sessions through each CLI (off by default); SITREP integration settings by URL. */
 export interface Settings {
+  /**
+   * "Never ask in Bypass permissions": Claude Code's own safety checks in that mode (a removal it cannot tell is safe) are
+   * approved unasked, on every machine; the person's own ask rules and hooks still ask. Absent until chosen: then as the
+   * CLI's own switch says on that machine (`settings-service.ts` `bypassNeverAsks`).
+   */
+  bypassNeverAsks?: boolean;
   deleteAgentHistory?: boolean;
   sitrep?: { on: boolean; url: string };
   /**
@@ -372,8 +385,8 @@ export interface Engine {
   /** Returns the CLI's command to resume a sub-agent's session in a terminal. */
   subagentResumeCommand(chatId: string, subId: string): Promise<{ command: string; cwd: string }>;
   /** Lists available rewind checkpoints for the chat. */
-  checkpoints(chatId: string): Checkpoint[];
-  rewind(chatId: string, input: { turn: string; code: boolean; conversation: boolean; preview?: boolean }): Promise<RewindPreview | RewindAnswer>;
+  checkpoints(chatId: string): Promise<Checkpoint[]>;
+  rewind(chatId: string, input: { turn: string; code: boolean; conversation: boolean; preview?: boolean; also?: string[] }): Promise<RewindPreview | RewindAnswer>;
   undoRewind(chatId: string, rewind: string): Promise<void>;
   /** Toggles automatic Continue when the usage limit window resets. */
   continueAtReset(chatId: string, on: boolean): ChatState;
@@ -445,7 +458,9 @@ export interface Worktree { path: string; branch: string }
 /** One file a `file-change` step changed. `path` is relative to the project where it is inside it; `to` is where it moved. */
 export interface FileChange { path: string; kind: 'add' | 'delete' | 'update'; to?: string; added?: number; removed?: number;
   /** Codex's own unified diff of the file (`FileUpdateChange.diff`); absent where the agent gave none (Claude's edit keeps its diff in the step's `input`). */
-  diff?: string }
+  diff?: string;
+  /** On a Claude sub-agent's own step, which is written at its end: when it first changed the file. */
+  at?: string }
 /** A question Codex put on a reply without pausing (`agentMessage.questions`). */
 export interface ReplyQuestion { title: string; options: string[] | null }
 
@@ -555,6 +570,8 @@ export type RecordBody =
       turnPatch?: ConversationPatch;
       /** The files a turn changed in the chat's folders, however it changed them, from Git at its start and end (`src/git.ts`, `turnFiles`); paths absolute. */
       turnFiles?: { turn: string; files: FileChange[]; trees?: TurnTree[] };
+      /** A folder of the chat's project has a new name: what `from` held is in `to`. */
+      renamed?: { from: string; to: string };
       /**
        * The chat's folder from its last hand-off on, as its `checkout` record gave it (its worktree, or null for its
        * project's folder), named in each meta record from then on, so that a start finds it however far back that record lies
@@ -762,7 +779,7 @@ export type RecordBody =
   /**
    * A rewind of the chat to before `turn`: its code and/or its conversation (that turn and every later one withdrawn by
    * `rewind` records naming `rewind`). The code: Claude's files by Claude Code's own `rewindFiles` at the turn's
-   * `checkpoint`, every other turn's own files (`turnFiles`) back to their folder's tree at that turn's start
+   * `checkpoint`, then every file the chat changed since as its folder's tree at the turn's start (`turn-trees`) has it
    * (`rewind-service.ts`). `files`: each file the rewind changed, as it was just before (kept in
    * `rewinds/<chat id>/<rewind>/<backup>` while Redo can put it back, `files.json` naming each) and as the rewind left it
    * (`after`, a SHA-256 of its bytes, null where it removed it), so that Redo puts back only what nothing has changed
@@ -796,6 +813,12 @@ export type RecordBody =
       /** The chat moved with its project's folder to `project` on this machine (Codex keeps its thread there). */
       moved?: true }
   /**
+   * Each of the chat's folders as it was when `turn` began, its own first (`src/git.ts`, `turnTrees`): what a rewind to that
+   * turn takes files back to (`rewind-service.ts`). `tree` null for a folder in no repository; `out`: a blob of the names the
+   * tree leaves out (`FolderTree`), null for none, absent in an older log.
+   */
+  | { type: 'turn-trees'; turn: string; trees: { folder: string; tree: string | null; out?: string | null }[] }
+  /**
    * The turn is over. `totals` are the agent's cumulative counters for its session after this turn, which the next
    * turn's usage is the difference from. `cache` is set for Claude only.
    */
@@ -807,7 +830,8 @@ export type RecordBody =
       spend?: Spend | null;
       /**
        * Where this turn stands in its session, as its CLI names it: Claude's last session entry's uuid (what
-       * `resumeSessionAt` keeps up to), Codex's turn id (what `thread/revert` drops from, `beforeTurnId`); absent or null where none.
+       * `resumeSessionAt` keeps up to), Codex's turn id (what `thread/revert` drops from, `beforeTurnId`), Antigravity's last
+       * message (where `session/fork` cuts, `messageId`); absent or null where none.
        */
       anchor?: string | null;
       /**
@@ -864,6 +888,8 @@ export type ForkedChat = ChatSummary & { prompt?: { text: string; images: string
 /** A completed turn: `text`, the message that started it. */
 export interface BranchPoint { turn: string; text: string; at: string; agent: string }
 export interface Engine {
+  /** Tells the pages that the list of projects and chats changed. */
+  index(): void;
   keepRemoteStandalone(machine: string, project: Project): void;
   projectAppearance(id: string, value: ProjectAppearance): Project;
   moveChatProject(chatId: string, target: string | null, options?: { folders?: string[]; mode?: 'keep-folder' | 'switch-folder' }): Promise<{ chat?: ChatSummary; folders?: string[] }>;
@@ -1047,7 +1073,7 @@ export interface LiveTurn {
   retry?: TurnRetry | null;
   /**
    * Stop was sent (`since`), and the CLI has not ended the turn yet; `stuck` once `STUCK_MS` have passed so, when the chat
-   * offers Force quit agent (`forceQuit`). Absent while no Stop was sent.
+   * offers Force restart (`restartSession`). Absent while no Stop was sent.
    */
   stopping?: { since: string; stuck: boolean };
 }
@@ -1366,7 +1392,7 @@ export interface ProjectFolder { path: string; name: string; available: boolean;
 
 /** Poly's harness choices are one app-wide preference. A remote keeps a local copy so it can work while detached. */
 export const GLOBAL_HARNESS_SETTINGS_KEYS = [
-  'order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents', 'atLimit',
+  'order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents', 'atLimit', 'bypassNeverAsks',
 ] as const;
 
 /** Other shared settings may still be overridden on one machine. Global harness settings may not. */
@@ -2046,6 +2072,8 @@ export interface MailboxSenderMeta {
   machine?: string;
   access: { level: number | null; key: string };
 }
+/** Force restart's question to a machine (`Remotes.reach`). */
+export type Reached = { poly: 'answers' } | { poly: 'silent' } | { poly: 'away'; why: string | null };
 /** Outcome returned by `mailboxDeliverIncoming` so the sending machine can record its `To …` notice. */
 export interface MailboxDeliverResult { answer: string; targetTitle: string; targetMachine?: string }
 /** Reverse mailbox RPC sent from a `--remote` engine to the primary Mac engine over the existing SSH stdio pipe. */
@@ -2064,6 +2092,17 @@ export interface Remotes {
   update(connections: Connection[], options?: { stop?: ReadonlySet<string> }): void;
   /** Connects immediately, resetting backoff. Throws `not-found`. */
   connect(id: string): void;
+  /**
+   * Whether Poly's engine there answers on its own socket, asked over a new `ssh` in place of the link it has: `answers`, and
+   * the machine is Connected again with everything there still running; `silent`; or `away`, no `ssh` gets there, with why.
+   */
+  reach(id: string): Promise<Reached>;
+  /**
+   * Force restart where the machine's engine does not answer: asked once more over a new `ssh`, ended there only if it gives
+   * no answer, and started again, every agent and terminal there ended with it. Resolves once Connected (`restarted` false:
+   * it answered after all, and only the link was made again); `unavailable`, with why, if it is not within a minute.
+   */
+  restart(id: string): Promise<{ restarted: boolean }>;
   /** Syncs shared fields now and on future connects. Answers warnings from machines connected for this save. */
   settings(fields: SettingsPatch): Promise<string[]>;
   /**
@@ -2302,13 +2341,8 @@ export interface Engine {
   send(chatId: string, input: SendInput): Promise<{ turn: string; duplicate: boolean; steered: boolean; message?: string }>;
   /** Stop: the CLI's own interrupt, never a kill; its process stays (`LiveTurn.stopping`). */
   stop(chatId: string): void;
-  /** Ends the chat's agent, by force where it does not answer; the next message starts it again on the same session. */
+  /** Force restart: ends the chat's agent now, by force where it does not; the next message starts it again on the same session. */
   restartSession(chatId: string): Promise<void>;
-  /**
-   * Force quit agent: the person's own act once a turn has not ended `STUCK_MS` after Stop (`LiveTurn.stopping.stuck`). Ends
-   * the process of that turn, `turn` by its id, and with it all it holds; refused for a turn not stopped or not running now.
-   */
-  forceQuit(chatId: string, turn: string): void;
   /**
    * Cancel a send still marked "Sending…", by its request id. `withdrawn`: it had not reached the agent, and
    * never will (its send answers `cancelled`); `stopped`: it had started a turn or joined the running one, which is

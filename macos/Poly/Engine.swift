@@ -93,6 +93,10 @@ final class Engine {
     @ObservationIgnored private var feed: AsyncStream<Input>.Continuation?
     /// `start()` is under way, so a second call does nothing.
     @ObservationIgnored private var starting = false
+    /// Force restart is under way (`restart`): the window keeps its page meanwhile.
+    private(set) var restarting = false
+    /// What the engine was last started with, for `restart`, which waits for no shell.
+    @ObservationIgnored private var launched: (node: String, environment: [String: String])?
     /// The app asked it to stop: its end is then not a failure.
     @ObservationIgnored private var stopping = false
     @ObservationIgnored private var lastId = 0
@@ -145,7 +149,7 @@ final class Engine {
         logStage("shell-env")
         let launch: (node: String, environment: [String: String])
         do throws(EngineFailure) {
-            launch = try await EngineLaunch.prepare()
+            if restarting, let launched { launch = launched } else { launch = try await EngineLaunch.prepare() }
         } catch {
             logStage("failed (\(error.kind))")
             closeLog()
@@ -153,6 +157,7 @@ final class Engine {
             state = .failed(error)
             return
         }
+        launched = launch
         // Its files as they are now, which no later change of the checkout reaches (`EngineSnapshot`). The engine that
         // ran before has ended (`process` is nil), so its snapshot is let go first. Where none can be made (a checkout on
         // another volume, or on one that is not APFS), it runs from the checkout, as before snapshots, and says why. A
@@ -344,12 +349,12 @@ final class Engine {
     /// Ends the engine and returns when it has gone. Closing its stdin makes it stop its running turns and exit
     /// (`server/stdio.ts`, `shutdown`), which takes about 11 s at worst (`src/engine.ts:30-34`); past 15 s it is
     /// killed, and its workers then end their own process groups (`src/provider-worker.ts:64-70`). Called when the app
-    /// quits.
-    func stop() async {
+    /// quits, and by `restart`, with a shorter wait.
+    func stop(within wait: Duration = .seconds(15)) async {
         guard let process else { return }
         stopping = true
         try? input?.close()
-        let limit = SuspendingClock.now + .seconds(15)
+        let limit = SuspendingClock.now + wait
         while process.isRunning {
             if SuspendingClock.now > limit {
                 kill(process.processIdentifier, SIGKILL)
@@ -357,6 +362,34 @@ final class Engine {
             }
             try? await Task.sleep(for: .milliseconds(50))
         }
+    }
+
+    /// Force restart, where the engine does not answer (`macAction`, `restartEngine`): ends it, by force where it has not
+    /// ended by itself in 3 s, and starts it again. Its workers end their agents as it goes (`src/provider-worker.ts`);
+    /// what still runs of all that was under it 2 s later is killed, so that no agent of this engine writes in a session
+    /// the next one resumes. Returns once the new one is ready, or has failed.
+    func restart() async {
+        guard let process, !stopping else { return }
+        restarting = true
+        defer { restarting = false }
+        state = .starting
+        let under = Self.under(process.processIdentifier)
+        await stop(within: .seconds(3))
+        let limit = SuspendingClock.now + .seconds(2)
+        while SuspendingClock.now < limit, under.contains(where: { kill($0, 0) == 0 }) {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        for one in under { kill(one, SIGKILL) }
+        while self.process != nil { try? await Task.sleep(for: .milliseconds(20)) }
+        await start()
+        while state == .starting { try? await Task.sleep(for: .milliseconds(20)) }
+    }
+
+    /// Every process under `pid`.
+    private static func under(_ pid: pid_t) -> [pid_t] {
+        var found = [pid_t](repeating: 0, count: 1024)
+        let count = proc_listchildpids(pid, &found, Int32(found.count * MemoryLayout<pid_t>.size))
+        return found.prefix(Int(max(0, count))).flatMap { [$0] + under($0) }
     }
 
     private func receive(_ item: Input) {

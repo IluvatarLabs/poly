@@ -11,8 +11,11 @@ import type { Agent, EndedSubagent, FileChange, StepKind, SubagentRecord } from 
 import type { SessionRecord } from './session-records.ts';
 import type { EventItem, TaskInfo, WorkerCallbacks } from './worker-types.ts';
 
-/** Antigravity ACP notices that signal a failed turn even when `session/prompt` answers `end_turn` (Orca `antigravity-dialect.ts`). */
-export const AGY_TURN_FAILURE_NOTICE = /^\s*(?:\u26a0 (?:UNAUTHENTICATED \(code 401\)|agent executor error): [^\n]*|API key not valid\. Please pass a valid API key\.|Agent execution error: failed to create Gemini client: [^\n]*|Agent connection was lost and could not be re-established: Failed to rebuild agent: [\s\S]*)\s*$/;
+/**
+ * Failures agy says as a reply, whole, and ends the turn `end_turn` with (Orca `antigravity-dialect.ts`). Its others are
+ * notices (`failedNotice`).
+ */
+export const AGY_TURN_FAILURE_NOTICE = /^\s*(?:API key not valid\. Please pass a valid API key\.|Agent execution error: failed to create Gemini client: [^\n]*|Agent connection was lost and could not be re-established: Failed to rebuild agent: [\s\S]*)\s*$/;
 export const AGY_SAFE_ID = /^[A-Za-z0-9_-]+$/;
 
 const AGY_FILE_TOOLS = new Set(['write_file', 'edit_file', 'replace_file_content', 'multi_replace_file_content']);
@@ -159,7 +162,7 @@ function commandOutputText(update: Record<string, unknown>, merged: Record<strin
   return { text, exitCode };
 }
 
-function readLogTailSync(filePath: string, maxBytes = 65_536): string | null {
+export function readLogTailSync(filePath: string, maxBytes = 65_536): string | null {
   try {
     const stat = fsSync.statSync(filePath);
     if (!stat.isFile() || stat.size === 0) return null;
@@ -327,6 +330,32 @@ export function listAgySubagents(sessionId: string): AgySubagentMeta[] {
     } catch { /* Ignore unreadable entry. */ }
   }
   return out.sort((a, b) => (a.spawnStepIndex ?? Number.MAX_SAFE_INTEGER) - (b.spawnStepIndex ?? Number.MAX_SAFE_INTEGER));
+}
+
+/** A message of agy's own to the person (a failure of its own, or a hook's `errorMessage`), not its model's: one chunk, whole. */
+export const AGY_NOTICE = /^\n\u26a0 [\s\S]*\n$/;
+
+/**
+ * What the person's own hook said as it refused a message of theirs (`PreInvocation` with `terminationBehavior`
+ * "terminate"), where the turn closed with that notice, `messageId`: agy's transcript has it as the hook's (`SYSTEM_SDK`)
+ * right after the message (`message`), which its model was not given. Null for any other notice. One that refuses with no
+ * words ends the turn in silence, there too (agy 1.6.3).
+ */
+export function refusedByHook(session: string, messageId: unknown): { said: string; message: string } | null {
+  const steps = readAgyTranscriptSync(session);
+  let at = steps.findLastIndex(step => `step-${step.step_index}` === messageId);
+  const said: string[] = [];
+  for (; steps[at]?.source === 'SYSTEM_SDK'; at--) if (steps[at].type === 'ERROR_MESSAGE') said.unshift(String(steps[at].error ?? ''));
+  return said.length && steps[at]?.type === 'USER_INPUT' ? { said: said.join('\n'), message: String(steps[at].content ?? '') } : null;
+}
+
+/**
+ * Whether a notice that closes a turn says it failed, in whatever words: agy's transcript has a step, by the message's id, for
+ * a hook's words and for a reply that reads like a notice, and none for agy's own failure (1.6.3).
+ */
+export function failedNotice(session: string, messageId: unknown): boolean {
+  const steps = readAgyTranscriptSync(session);
+  return steps.length > 0 && !steps.some(step => `step-${step.step_index}` === messageId);
 }
 
 const agyTranscriptCache = new Map<string, { mtimeMs: number; size: number; steps: AgyTranscriptStep[] }>();
@@ -573,6 +602,8 @@ export interface TrackedCliSub {
   id: string; agent: Agent; title: string; command: string; model: string | null;
   startedAt: string; endedAt: string | null; state: TaskInfo['state'];
   bgTaskId: string | null; logPath: string | null; output: string | null; reportedEnd: boolean;
+  /** Started to outlast its turn (`IsDaemon`): it ends only where agy says its call did. */
+  daemon: boolean;
 }
 
 type PromptResult = { stopReason?: string; usage?: Record<string, unknown> } | null;
@@ -584,6 +615,7 @@ export interface AgyTrackerContext {
   startupMs: number;
   getSessionId: () => string | null;
   subWaiting: (id: string) => boolean;
+  inTurn: () => boolean;
   send: (msg: Record<string, unknown>) => void;
   request: <T>(method: string, params: Record<string, unknown>, timeoutMs: number | null) => Promise<T>;
   event: WorkerCallbacks['event'];
@@ -595,6 +627,12 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
   const pendingSpawns: PendingAgySpawn[] = [];
   const subs = new Map<string, TrackedAgySub>();
   const cliSubs = new Map<string, TrackedCliSub>();
+  // The commands agy keeps running past their turn (`run_command` with `IsDaemon`: a dev server), by tool call, from the
+  // call to the update that ends it, which agy sends whenever that is (agy 1.6.3). `step`: its call's step is still open.
+  // Any other background command keeps the turn itself open.
+  const daemons = new Map<string, { task: TaskInfo; step: boolean; log?: string }>();
+  // Those a Stop between turns ends (`endDaemons`): their end is the list's alone, and starts no turn (`daemonStopped`).
+  const stoppedDaemons = new Set<string>();
   const stoppedSubs = new Set<string>();
   const loadedSubs = new Set<string>();
   const activeSubPrompts = new Map<string, Promise<PromptResult>>();
@@ -737,6 +775,7 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
           stoppable: false, output: false,
           type: null, task: cli.command, startedAt: cli.startedAt, canMessage: false,
         })),
+      ...[...daemons.values()].map(daemon => daemon.task),
     ];
     const nextJson = JSON.stringify(activeList);
     if (nextJson !== lastTasksJson) {
@@ -761,6 +800,13 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
     if (!ctx.enabled || !session) return;
     const key = `cli:${toolCallId}`;
     let sub = cliSubs.get(key);
+    const isCanceled = update.status === 'cancelled' || update.status === 'canceled';
+    const over = update.status === 'completed' || update.status === 'failed' || isCanceled;
+    if (daemons.has(toolCallId)) {
+      // `pending`: it waits for the person's approval, and has not started.
+      if (over || update.status === 'pending') { daemons.delete(toolCallId); sync(false); }
+      return;
+    }
     if (!sub) {
       const input = (merged.rawInput ?? merged.args) as Record<string, unknown> | undefined;
       const command = input && (
@@ -778,17 +824,28 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
           ? merged.title.trim()
           : undefined;
       const detected = detectCrossHarnessCli(command, 'antigravity', summary);
-      if (!detected) return;
+      const daemon = input?.IsDaemon === true && update.status === 'in_progress';
+      if (!detected) {
+        if (!daemon) return;
+        daemons.set(toolCallId, {
+          step: true,
+          task: {
+            id: toolCallId, kind: 'command', title: command.trim(), cwd: typeof input?.Cwd === 'string' ? input.Cwd : ctx.workspace, sub: null,
+            state: 'running', stoppable: false, output: true, startedAt: new Date().toISOString(),
+          },
+        });
+        sync(false);
+        return;
+      }
       sub = {
         id: key, agent: detected.agent, title: detected.label, command: command.trim(), model: detected.model,
         startedAt: new Date().toISOString(), endedAt: null, state: 'running',
-        bgTaskId: null, logPath: null, output: null, reportedEnd: false,
+        bgTaskId: null, logPath: null, output: null, reportedEnd: false, daemon,
       };
       cliSubs.set(key, sub);
       emitCliSub(session, sub, false);
     }
-    const isCanceled = update.status === 'cancelled' || update.status === 'canceled';
-    if ((update.status === 'completed' || update.status === 'failed' || isCanceled) && !sub.reportedEnd) {
+    if (over && !sub.reportedEnd) {
       const { text, exitCode } = commandOutputText(update, merged);
       const bgMatch = !isCanceled ? BG_TASK_ID_RE.exec(text) : null;
       if (bgMatch) {
@@ -822,8 +879,14 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
     const session = ctx.getSessionId();
     if (!ctx.enabled || !session) return;
     let changed = false;
+    // The turn is over and a dev server runs on: its call is done, not cut (`turn.ts` `end` marks an open step interrupted).
+    for (const [toolCallId, daemon] of daemons) {
+      if (!daemon.step) continue;
+      daemon.step = false;
+      ctx.event({ type: 'acp', session_id: session, item: { sessionUpdate: 'tool_call_update', toolCallId, status: 'completed' } as unknown as EventItem });
+    }
     for (const cli of cliSubs.values()) {
-      if (cli.reportedEnd || cli.bgTaskId) continue;
+      if (cli.reportedEnd || cli.bgTaskId || cli.daemon) continue;
       finishCliSub(session, cli, interrupted ? 'stopped' : 'done');
       changed = true;
     }
@@ -886,7 +949,19 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
     sync(false);
   };
 
+  /** `session/cancel`, sent with no turn of the person's running, ends every background command (agy 1.6.3). */
+  const endDaemons = () => { for (const id of daemons.keys()) stoppedDaemons.add(id); };
+
+  // agy has no request that ends one background command: `session/cancel` ends them all, and the turn with them, so it is
+  // sent for them only between turns.
   const stopAll = async (options: { sub?: string; agents?: boolean }) => {
+    const session = ctx.getSessionId();
+    if (!options.sub && !options.agents && daemons.size && session) {
+      if (ctx.inTurn()) throw new Error('Antigravity ends its background commands only together with its turn. Stop the turn, or ask it to end the command.');
+      endDaemons();
+      ctx.send({ method: 'session/cancel', params: { sessionId: session } });
+      return;
+    }
     if (options.sub) {
       if (!AGY_SAFE_ID.test(options.sub)) throw new Error('Invalid Antigravity sub-agent id.');
       stoppedSubs.add(options.sub);
@@ -900,6 +975,29 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
       ctx.send({ method: 'session/cancel', params: { sessionId: sub.id } });
     }
     sync(false);
+  };
+
+  /** Takes an update of a command a Stop between turns ended (`endDaemons`); false for any other. */
+  const daemonStopped = (update: Record<string, unknown>): boolean => {
+    const id = String(update.toolCallId ?? '');
+    if (!stoppedDaemons.has(id)) return false;
+    recordCommandCall(id, update, update);
+    return true;
+  };
+
+  /** A background command's latest output: agy's own log of it, which its transcript names under the command. */
+  const taskOutput = async (session: string, id: string): Promise<string> => {
+    const daemon = daemons.get(id);
+    if (!daemon) throw new Error('This command is no longer running.');
+    // The same command may run twice: each has the first log begun since it was (agy's times are whole seconds) that no other has.
+    const steps = daemon.log ? [] : readAgyTranscriptSync(session);
+    for (const item of daemons.values()) {
+      const since = new Date(Date.parse(item.task.startedAt!) - 1_000).toISOString().slice(0, 19);
+      item.log ??= steps.filter(step => String(step.created_at) >= since && String(step.content).includes(`Task Description: ${item.task.title}`))
+        .map(step => uriToPath(BG_TASK_LOG_RE.exec(step.content!)?.[1]))
+        .find(log => log && ![...daemons.values()].some(other => other.log === log)) ?? undefined;
+    }
+    return (daemon.log && readLogTailSync(daemon.log)) || '';
   };
 
   const messageSubagent = async (
@@ -978,5 +1076,5 @@ export function createAgySubagentTracker(ctx: AgyTrackerContext) {
     return { sessionId: id };
   };
 
-  return { subs, loadedSubs, stopPoll, sync, recordInvokeCall, recordCommandCall, recordManageTask, settleForeground, readCliSubagent, markExisting, stopTask, stopAll, messageSubagent };
+  return { subs, loadedSubs, stopPoll, sync, recordInvokeCall, recordCommandCall, recordManageTask, settleForeground, readCliSubagent, markExisting, stopTask, stopAll, endDaemons, daemonStopped, taskOutput, messageSubagent };
 }

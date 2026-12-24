@@ -5,6 +5,7 @@ import { execFile, type ExecFileException } from 'node:child_process';
 import { withBinaryPath } from '../binaries.ts';
 import type { CodexClient } from '../codex.ts';
 import { PolyError } from '../contract.ts';
+import { readBytes } from '../log.ts';
 import type { IntegrationInput } from './integrations.ts';
 
 type ObjectValue = Record<string, unknown>;
@@ -167,7 +168,7 @@ function parseServerSpec(raw: unknown): ParsedServer {
 
 function readJsonFile(file: string): { exists: boolean; data: ObjectValue | null; error: string | null } {
   let raw: string;
-  try { raw = fs.readFileSync(file, 'utf8'); }
+  try { raw = readBytes(file).toString('utf8'); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { exists: false, data: null, error: null };
     return { exists: true, data: null, error: `Could not read ${file}: ${(error as Error).message}` };

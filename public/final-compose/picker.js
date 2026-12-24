@@ -2,7 +2,8 @@
 // `model-picker.js` imports this module on first use.
 export function pickerParts({ view, composer, heading, effort, levels, speeds, poly, agents, show, trigger, ordered, rowsOf, nameOf, idOf, choose, wordsOf, effortName }) {
   // Effort and speed menu (pointer or keyboard): Default first, then each effort level (current ticked), followed by
-  // available service tiers (Standard with `Selection.speed` null, then each CLI-advertised speed). Anchored at the
+  // available service tiers (Standard with `Selection.speed` null, or Default naming the tier the model runs at with none
+  // chosen, `speeds`' `standard`; then each CLI-advertised speed). Anchored at the
   // effort button, or at the target element when opened via `/reasoning`.
   function openEffort(anchor = effort) {
     // `current` and `word`: the level picked and a level's name, an ACP agent's its own (`model-picker.js` `levels`).
@@ -12,9 +13,9 @@ export function pickerParts({ view, composer, heading, effort, levels, speeds, p
     const defaultLabel = standard ? `Default (${word(standard)})` : 'Default';
     const items = offered ? [{ value: null, label: defaultLabel }, ...shown].map(item => ({ label: item.label, checked: current === item.value, run: () => composer.setEffort(item.value) })) : [];
     if (fast.offered) {
-      const speed = composer.selection().speed || null;
-      items.push('-', { heading: 'Speed' }, ...[{ value: null, label: 'Standard' }, ...fast.list].map(item => ({
-        label: item.label, detail: item.detail, checked: speed === item.value, run: () => composer.setSpeed(item.value),
+      const own = fast.list.find(item => item.value === fast.standard);
+      items.push('-', { heading: 'Speed' }, ...[{ value: null, label: own ? `Default (${own.label})` : 'Standard' }, ...fast.list].map(item => ({
+        label: item.label, detail: item.detail, checked: fast.current === item.value, run: () => composer.setSpeed(item.value),
       })));
     }
     poly.ui.menu(anchor, heading ? [{ heading }, ...items] : items);

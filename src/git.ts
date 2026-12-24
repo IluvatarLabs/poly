@@ -5,12 +5,14 @@
 // and credentials. Every Git invocation runs as an async child process (`execFile`), with reads serialized per folder.
 // Requested paths must pass the file panel's path restrictions.
 import { execFile, type ChildProcess, type ExecFileException } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { gitExecutable, onPath } from './binaries.ts';
 import type { CloneRepoInput, FileChange, GitCommit, GitContents, GitPatch, GitPatchSource, GitReadingAdded, GitView, GithubRepository, HunkInput, PrInput, TurnTree, UpdateFromBaseResult } from './contract.ts';
 import { imageMime as imageType } from './final-files/images.ts';
+import { onDisk, removeTree } from './log.ts';
 import { checkRelative, confirmAbove, refusedPaths, veryLarge } from '../server/explorer.ts';
 
 // An error with the HTTP status the server returns for it.
@@ -69,11 +71,11 @@ export function endGit(): Promise<void> {
 
 // Review's reads of one folder, one Git at a time. A read never rejects, so one that fails does not hold the next.
 const reads = new Map<string, Promise<GitResult>>();
-export function gitIn(folderPath: string, { timeout = 5000, maxBuffer = 1024 * 1024 } = {}): Run {
+export function gitIn(folderPath: string, { timeout = 5000, maxBuffer = 1024 * 1024, input }: { timeout?: number; maxBuffer?: number; input?: string } = {}): Run {
   const key = path.resolve(folderPath);
   return (args, extra = []) => {
     const turn = (reads.get(key) ?? Promise.resolve(null)).then(() =>
-      exec(gitExecutable(), key, [...SAFE, ...extra, ...args], { ...process.env, ...ISOLATED }, { timeout, maxBuffer }));
+      exec(gitExecutable(), key, [...SAFE, ...extra, ...args], { ...process.env, ...ISOLATED }, { timeout, maxBuffer, input }));
     reads.set(key, turn);
     void turn.then(() => { if (reads.get(key) === turn) reads.delete(key); });
     return turn;
@@ -224,60 +226,105 @@ export async function gitTurnPatch(cwd: string, patch: string, undo: boolean): P
   await must(ownGit(cwd, ['apply', '--whitespace=nowarn', ...(undo ? ['--reverse'] : []), ...directory, '-'], 30_000, { input }));
 }
 
+/** Scratch files' end, waited for by no one. */
+export function removed(scratch: string): void {
+  removeTree(scratch).catch(error => console.error(`Poly could not remove ${scratch}:`, (error as Error).message));
+}
+
+/**
+ * This process's own folder for what every turn needs, made once and not a turn: each change is one more to wait for on a
+ * saturated disk. Made again where the system cleared it away.
+ */
+const SCRATCH = path.join(os.tmpdir(), `poly-git-${randomUUID()}`);
+async function scratchFolder(name: string): Promise<string> {
+  const folder = path.join(SCRATCH, name);
+  if (!fs.existsSync(folder)) await onDisk(() => fs.promises.mkdir(folder, { recursive: true, mode: 0o700 }));
+  return folder;
+}
+process.on('exit', () => { try { fs.rmSync(SCRATCH, { recursive: true, force: true }); } catch { /* The system clears it. */ } });
+
+/** A copy of the person's index to work on, its time set back for Git's racy check (`treeOf`); by the system, as a large repository's runs to many megabytes. */
+export async function copyIndex(own: string, index: string): Promise<void> {
+  const time = Math.floor(fs.statSync(own).mtimeMs / 1000) - 1;
+  await onDisk(async () => { await fs.promises.copyFile(own, index); await fs.promises.utimes(index, time, time); });
+}
+
+/** A folder as Git saw it: its tree, and `out`, a blob naming what the tree leaves out of it, null where that is nothing (`treeOf`). */
+export interface FolderTree { tree: string; out: string | null }
+
 /**
  * A folder's whole working tree as Git would commit it (tracked and untracked files, ignored ones left out), written as
  * a tree object through a scratch index, as T3 Code's turn checkpoints capture it (`apps/server/src/vcs/GitVcsDriver.ts`,
  * `captureCheckpoint`: a copy of the user's index, its time set back for Git's racy check, under `GIT_INDEX_FILE`, then
- * `add -A` and `write-tree`); the user's own index is never touched. Null where the folder is in no repository; a Git
- * that fails throws.
+ * `add -A` and `write-tree`); the user's own index is never touched. By the person's own settings and filters, as `checkOut`
+ * writes it back. `out`: what was there and is not in the tree, the ignored files and folders and the repositories inside it,
+ * each folder ending in `/`. Null where the folder is in no repository; a Git that fails throws.
  */
-async function treeOf(folderPath: string): Promise<string | null> {
+async function treeOf(folderPath: string): Promise<FolderTree | null> {
   const run = gitIn(folderPath);
   if (await repository(run) === null) return null;
-  const filters = await filterOverrides(run);
-  if (filters.overrides === undefined) throw new Error(filters.error);
   const own = text(await run(['rev-parse', '--path-format=absolute', '--git-path', 'index'])).trim();
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'poly-turn-'));
-  const index = path.join(scratch, 'index');
+  const index = path.join(await scratchFolder('indexes'), randomUUID());
   try {
-    if (own && fs.existsSync(own)) {
-      const time = Math.floor(fs.statSync(own).mtimeMs / 1000) - 1;
-      fs.copyFileSync(own, index);
-      fs.utimesSync(index, time, time);
-    }
+    if (own && fs.existsSync(own)) await copyIndex(own, index);
     const root = path.resolve(folderPath);
-    const env = { ...process.env, ...ISOLATED, GIT_INDEX_FILE: index };
-    const config = ['-c', 'core.splitIndex=false', '-c', 'splitIndex.sharedIndexExpire=never', ...filters.overrides];
+    const git = (args: string[], { flags = SAFE, env = {}, input }: { flags?: string[]; env?: Record<string, string>; input?: string } = {}) =>
+      exec(gitExecutable(), root, [...flags, '-c', 'core.splitIndex=false', '-c', 'splitIndex.sharedIndexExpire=never', '-c', 'core.safecrlf=false', '-c', 'core.sparseCheckout=false', ...args],
+        { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0', GIT_INDEX_FILE: index, ...env }, { timeout: 60_000, maxBuffer: 64 * 1024 * 1024, input });
+    const [others, ignored] = (await Promise.all([[], ['--ignored', '--directory']].map(more => git(['ls-files', '--others', '--exclude-standard', ...more, '-z'])))).map(listed => {
+      if (listed.status !== 0) throw refusal(listed);
+      return text(listed).split('\0').filter(Boolean);
+    });
     // An untracked nested Git repo with no commits yet cannot be added as a gitlink and makes `git add -A` fail;
     // detect any such unborn nested repos (`ls-files --others` lists nested repos with a trailing `/`) and exclude them.
-    const listed = await exec(gitExecutable(), root, [...SAFE, ...config, 'ls-files', '--others', '--exclude-standard', '-z'], env, { timeout: 60_000, maxBuffer: 8 * 1024 * 1024 });
-    const nested = listed.status === 0 ? text(listed).split('\0').filter(entry => entry.endsWith('/')) : [];
+    const nested = others.filter(entry => entry.endsWith('/'));
     const unborn: string[] = [];
-    if (nested.length) {
-      const nestedEnv: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))), ...ISOLATED };
-      for (const entry of nested) {
-        const head = await exec(gitExecutable(), path.join(root, entry), [...SAFE, 'rev-parse', '--verify', '-q', 'HEAD'], nestedEnv, { timeout: 10_000 });
-        if (head.status !== 0) unborn.push(entry);
-      }
+    const nestedEnv: NodeJS.ProcessEnv = { ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_'))), ...ISOLATED };
+    for (const entry of nested) {
+      const head = await exec(gitExecutable(), path.join(root, entry), [...SAFE, 'rev-parse', '--verify', '-q', 'HEAD'], nestedEnv, { timeout: 10_000 });
+      if (head.status !== 0) unborn.push(entry);
     }
-    const add = unborn.length
-      ? await exec(gitExecutable(), root, [...SAFE_MAGIC, ...config, 'add', '-A', '--', '.', ...unborn.map(entry => `:(exclude,literal)${entry.replace(/\/+$/, '')}`)], { ...env, GIT_LITERAL_PATHSPECS: '0' }, { timeout: 60_000 })
-      : await exec(gitExecutable(), root, [...SAFE, ...config, 'add', '-A', '--', '.'], env, { timeout: 60_000 });
+    const all = (extra: string[]) => (unborn.length
+      ? git([...extra, 'add', '-A', '--', '.', ...unborn.map(entry => `:(exclude,literal)${entry.replace(/\/+$/, '')}`)], { flags: SAFE_MAGIC, env: { GIT_LITERAL_PATHSPECS: '0' } })
+      : git([...extra, 'add', '-A', '--', '.']));
+    let off: string[] = [];
+    let add = await all(off);
+    // A filter that cannot run here (its program gone) is left out, rather than the whole folder; `write-tree` runs them too.
+    if (add.status !== 0) add = await all(off = (await filterOverrides(args => git(args))).overrides ?? []);
     if (add.status !== 0) throw refusal(add);
-    const written = await exec(gitExecutable(), root, [...SAFE, ...config, 'write-tree'], env, { timeout: 60_000 });
+    const written = await git([...off, 'write-tree']);
     if (written.status !== 0) throw refusal(written);
-    return text(written).trim() || null;
+    // Git names a folder that holds only ignored files, then each of them: they alone are left out.
+    const out = [...ignored, ...nested].sort().filter((one, at, all) => !(one.endsWith('/') && all[at + 1]?.startsWith(one)));
+    const kept = out.length ? await git(['hash-object', '-w', '--stdin'], { input: out.join('\0') }) : null;
+    if (kept && kept.status !== 0) throw refusal(kept);
+    return { tree: text(written).trim(), out: kept && text(kept).trim() };
   } finally {
-    fs.rmSync(scratch, { recursive: true, force: true });
+    removed(index);
   }
 }
 
 /** A turn's start, as T3 Code checkpoints it: each folder's tree (`treeOf`), null for one in no repository. */
-export function turnTrees(folders: string[]): Promise<[string, string | null][]> {
-  return Promise.all(folders.map(async (folder): Promise<[string, string | null]> => [folder, await treeOf(folder).catch(error => {
+export function turnTrees(folders: string[]): Promise<[string, FolderTree | null][]> {
+  return Promise.all(folders.map(async (folder): Promise<[string, FolderTree | null]> => [folder, await treeOf(folder).catch(error => {
     console.error(`Poly could not read ${folder} at a turn's start:`, (error as Error).message);
     return null;
   })]));
+}
+
+/**
+ * Files of a folder's tree (`treeOf`), named from the folder, written under `dir` as the person's own Git checks them out,
+ * by the attributes the tree itself holds; hooks off. Answers the folder's place there.
+ */
+export async function checkOut(folderPath: string, tree: string, names: string[], dir: string): Promise<string> {
+  const run = gitIn(folderPath);
+  const prefix = await placeIn(run);
+  await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+  const env = { GIT_DIR: text(await run(['rev-parse', '--path-format=absolute', '--git-dir'])).trim(), GIT_WORK_TREE: dir, GIT_INDEX_FILE: path.join(dir, randomUUID()) };
+  const git = (args: string[], input?: string) => must(ownGit(dir, [...SAFE, '-c', 'core.splitIndex=false', ...args], 300_000, { env, input }));
+  await git(['read-tree', tree]);
+  await git(['checkout-index', '-z', '--stdin'], names.map(name => `${prefix}${name}\0`).join(''));
+  return path.join(dir, prefix);
 }
 
 /**
@@ -286,12 +333,13 @@ export function turnTrees(folders: string[]): Promise<[string, string | null][]>
  * two, `GitVcsDriver.ts`, the checkpoint diff), with Git's own status and line counts; each path absolute. `trees`:
  * each changed folder's two trees, kept so that a file's own change in the turn is diffed from them (`sourceOf`, `turn`).
  */
-export async function turnFiles(start: Promise<[string, string | null][]>): Promise<{ files: FileChange[]; trees: TurnTree[] }> {
+export async function turnFiles(start: Promise<[string, FolderTree | null][]>): Promise<{ files: FileChange[]; trees: TurnTree[] }> {
   const files: FileChange[] = [];
   const trees: TurnTree[] = [];
-  for (const [folder, from] of await start) {
-    if (!from) continue;
-    const to = await treeOf(folder);
+  for (const [folder, began] of await start) {
+    if (!began) continue;
+    const from = began.tree;
+    const to = (await treeOf(folder))?.tree;
     if (!to || to === from) continue;
     trees.push({ folder, from, to });
     const run = gitIn(folder, { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 });
@@ -374,28 +422,24 @@ async function untrackedLines(run: Run, overrides: string[], root: string, files
   const counted = (result: GitResult) => result.status === 0 || result.status === 1;
   let batched = noIndexPathspecs;
   let empty: string | null = null;
-  try {
-    for (const paths of batches) {
-      if (batched && paths.length > 1) {
-        try { empty ??= fs.mkdtempSync(path.join(os.tmpdir(), 'poly-empty-')); } catch { batched = false; }
-      }
-      if (batched && empty && paths.length > 1) {
-        const result = await run([...diff, empty, root, ...paths], overrides);
-        if (counted(result)) {
-          for (const row of numstat(text(result))) counts.set(path.relative(root, row.path), row.added);
-          continue;
-        }
-        if (result.status === 129 && /Limiting comparison with pathspecs|usage: git diff --no-index/.test(result.stderr)) noIndexPathspecs = false;
-        batched = false;
-      }
-      for (const file of paths) {
-        const result = await run([...diff, '/dev/null', file], overrides);
-        const row = counted(result) ? numstat(text(result))[0] : undefined;
-        if (row) counts.set(file, row.added);
-      }
+  for (const paths of batches) {
+    if (batched && paths.length > 1) {
+      try { empty ??= await scratchFolder('empty'); } catch { batched = false; }
     }
-  } finally {
-    if (empty) fs.rmSync(empty, { recursive: true, force: true });
+    if (batched && empty && paths.length > 1) {
+      const result = await run([...diff, empty, root, ...paths], overrides);
+      if (counted(result)) {
+        for (const row of numstat(text(result))) counts.set(path.relative(root, row.path), row.added);
+        continue;
+      }
+      if (result.status === 129 && /Limiting comparison with pathspecs|usage: git diff --no-index/.test(result.stderr)) noIndexPathspecs = false;
+      batched = false;
+    }
+    for (const file of paths) {
+      const result = await run([...diff, '/dev/null', file], overrides);
+      const row = counted(result) ? numstat(text(result))[0] : undefined;
+      if (row) counts.set(file, row.added);
+    }
   }
   return counts;
 }

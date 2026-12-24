@@ -34,7 +34,7 @@ import {
 import { chatsOn } from '../final-machines/chats.ts';
 import { MAILBOX_TEXT_LIMIT } from '../final-machines/chats-mcp.ts';
 import type { IntegrationInput } from '../final-machines/integrations.ts';
-import { writeFileAtomic } from '../log.ts';
+import { onDisk, replaceFile, saveJson } from '../log.ts';
 import { profileOf, settled } from '../permission-modes.ts';
 import { ownPlanPicked } from '../providers.ts';
 import type { Turn } from '../turn.ts';
@@ -51,7 +51,7 @@ import {
   type Run,
   type StoredProject,
 } from './engine-types.ts';
-import { checkSelection, derive, shown, storedFollowUp, withdrawnOf, type Derived } from './log-derive.ts';
+import { checkSelection, derive, shown, storedFollowUp, untold, type Derived } from './log-derive.ts';
 
 /** Orca's bounds on reading another agent's transcript: 40 messages unless asked, at most 50, at most 512 KB in all. */
 const READ_DEFAULT = 40;
@@ -327,13 +327,7 @@ export class MailboxService {
   }
 
   private saveSpawned(): void {
-    if (this.closed) return;
-    try {
-      fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-      writeFileAtomic(this.spawnedFile, JSON.stringify([...this.spawned.values()]), { mode: 0o600 });
-    } catch (error) {
-      console.error('Poly could not save spawned chat state:', (error as Error).message);
-    }
+    if (!this.closed) saveJson(this.spawnedFile, [...this.spawned.values()]);
   }
 
   private async notifyParent(record: SpawnRecord, text: string): Promise<void> {
@@ -382,7 +376,7 @@ export class MailboxService {
         this.again = false;
         let names: string[] = [];
         // In the order they came: by the time each was written (its `.part`, renamed whole), then by name.
-        try { names = fs.readdirSync(this.inbox).filter(name => name.endsWith('.json')); } catch { names = []; }
+        try { names = (await fs.promises.readdir(this.inbox)).filter(name => name.endsWith('.json')); } catch { names = []; }
         const written = new Map(names.map(name => {
           try { return [name, fs.lstatSync(path.join(this.inbox, name)).mtimeMs] as const; } catch { return [name, 0] as const; }
         }));
@@ -396,37 +390,35 @@ export class MailboxService {
   private async take(name: string): Promise<void> {
     const file = path.join(this.inbox, name);
     const id = name.slice(0, -'.json'.length);
-    let raw: string;
+    let raw: string | null;
     try {
       const stat = fs.lstatSync(file);
       // Only a plain file of this user's, of a request's size, is read; anything else goes unread.
-      if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid()) || stat.size > FILE_BYTES) {
-        fs.rmSync(file, { force: true });
-        return;
-      }
-      raw = fs.readFileSync(file, 'utf8');
-      fs.rmSync(file, { force: true });
+      const plain = stat.isFile() && (!process.getuid || stat.uid === process.getuid()) && stat.size <= FILE_BYTES;
+      raw = plain ? await fs.promises.readFile(file, 'utf8') : null;
+      await onDisk(() => fs.promises.rm(file, { force: true }));
     } catch {
       return;
     }
+    if (raw === null) return;
     if (!/^[0-9a-f-]{36}$/.test(id)) return;
     let request: Request;
     try {
       request = JSON.parse(raw) as Request;
     } catch {
-      this.answer(id, false, 'The request could not be read.');
+      await this.answer(id, false, 'The request could not be read.');
       return;
     }
     try {
-      this.answer(id, true, await this.handle(request));
+      await this.answer(id, true, await this.handle(request));
     } catch (error) {
-      this.answer(id, false, (error as Error).message);
+      await this.answer(id, false, (error as Error).message);
     }
   }
 
-  private answer(id: string, ok: boolean, text: string): void {
+  private async answer(id: string, ok: boolean, text: string): Promise<void> {
     try {
-      writeFileAtomic(path.join(this.outbox, `${id}.json`), JSON.stringify({ ok, text }), { mode: 0o600 });
+      await replaceFile(path.join(this.outbox, `${id}.json`), JSON.stringify({ ok, text }));
     } catch (error) {
       console.error('Poly could not answer a chat\'s request:', (error as Error).message);
     }
@@ -817,7 +809,7 @@ export class MailboxCoordinator {
   localMessages(chatId: string): { title: string; messages: MailboxMessage[] } {
     const entry = this.reachableEntry(chatId);
     const records = this.host.load(entry);
-    const messages = drawnOrder(shown(records, withdrawnOf(records))).flatMap((record): MailboxMessage[] => (
+    const messages = drawnOrder(shown(records, untold(derive(records)))).flatMap((record): MailboxMessage[] => (
       record.type === 'message' && (record.role === 'user' || record.role === 'assistant') && !record.displayOnly
         ? [{ role: record.role, from: record.from?.name ?? null, agent: record.agent ? this.host.name(record.agent) : null, text: record.from?.text ?? record.text }]
         : []));

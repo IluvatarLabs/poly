@@ -146,7 +146,8 @@ const HARNESSES: Harness[] = [
     // Its package's `engines` `{ node: '>=24.9.0' }` (0.2.2-rc.5); on Node 22 or 20 it ends at once, saying nothing.
     needs: 'Node.js 24.9 or later' },
   { id: 'github-copilot-cli', name: 'GitHub Copilot CLI', commands: ['copilot'], args: ['--acp'], install: 'curl -fsSL https://gh.io/copilot-install | bash', freeAllowance: true,
-    signIn: { line: 'copilot login' },
+    // Its Plan is "for creating and executing multi-step plans", so no Read only; running without asking is its `allow_all` option.
+    signIn: { line: 'copilot login' }, modes: { plan: 'https://agentclientprotocol.com/protocol/session-modes#plan' },
     // Its ACP sessions are in its session history (`github/copilot-cli` changelog 1.0.107), which `--resume` opens
     // (docs.github.com, "Work with multiple sessions").
     resume: 'copilot --resume {session}' },
@@ -155,7 +156,8 @@ const HARNESSES: Harness[] = [
   // https://docs.x.ai/build/cli/reference). Its settings: its last session's (no list command of its own verified yet).
   { id: 'grok', name: 'Grok Build', commands: ['grok'], args: ['agent', 'stdio'], install: 'curl -fsSL https://x.ai/cli/unified/install.sh | bash',
     // Sessions "work the same in the TUI, headless mode, and over ACP" (docs.grok.com/build/features/sessions).
-    signIn: { line: 'grok login' }, resume: 'grok --resume {session}' },
+    // Its session's `modes`: "Agent", "Plan", "Ask", none described (2.0.25).
+    signIn: { line: 'grok login' }, modes: { plan: 'plan' }, resume: 'grok --resume {session}' },
   { id: 'pi-acp', name: 'Pi', commands: ['pi-acp'], args: [], install: 'npm install -g @earendil-works/pi-coding-agent pi-acp',
     // pi-acp's README ("Launch pi in a terminal for interactive login/setup"), and Pi's ("run /login inside Pi to connect a
     // subscription or API key"): https://github.com/svkozak/pi-acp, https://github.com/badlogic/pi-mono
@@ -185,7 +187,9 @@ const HARNESSES: Harness[] = [
     // `kiro-cli chat --list-models --format json` (https://kiro.dev/docs/reference/cli-commands/; Orca `kiro-model-listing.ts`).
     settings: { list: 'kiro' } },
   { id: 'junie', name: 'Junie', commands: ['junie'], args: ['--acp=true'], install: 'curl -fsSL https://junie.jetbrains.com/install.sh | bash', freeAllowance: true,
-    signIn: { line: 'junie', then: '/account' } },
+    // Its `mode` option (26.12.2): Plan "prepares a plan and waits for your approval before implementing". Running without asking is
+    // its Brave Mode, an option of its own.
+    signIn: { line: 'junie', then: '/account' }, modes: { plan: 'plan' } },
   { id: 'kilo', name: 'Kilo', commands: ['kilo'], args: ['acp'], install: 'curl -fsSL https://kilo.ai/cli/install | bash', freeAllowance: true, freeModels: true,
     connect: { line: 'kilo auth login' }, // https://kilo.ai/docs/code-with-ai/platforms/cli-reference ("kilo auth login [url] log in to a provider")
     settings: { list: 'kilo' }, // `kilo models --verbose`, `kilo agent list` and its server (an OpenCode 1.x fork's same, `acp-settings.ts` `openCodeLike`)
@@ -194,32 +198,50 @@ const HARNESSES: Harness[] = [
     modes: { read: 'ask', plan: 'plan' }, compact: true, todos: 'todowrite', resume: 'kilo --session {session}',
     fullEnv: { KILO_PERMISSION: '{"*":"allow"}' } },
   { id: 'devin', name: 'Devin', commands: ['devin'], args: ['acp'], install: 'curl -fsSL https://cli.devin.ai/install.sh | bash', freeAllowance: true,
+    // `ask` "Answer questions without code changes", `smart` "Auto-approve actions the model judges safe", `bypass` "Auto-approve all
+    // tool calls unless your organization's policy requires approval" (3000.18.2).
     signIn: { line: 'devin auth login', remoteLine: 'devin auth login --force-manual-token-flow' },
+    modes: { read: 'ask', plan: 'plan', auto: 'smart', full: 'bypass' }, fullModes: ['bypass'],
     // One sessions database for the CLI, its ACP side and Devin Desktop (docs.devin.ai/cli/changelog), opened by `--resume`.
     resume: 'devin --resume {session}' },
   { id: 'autohand', name: 'Autohand Code', commands: ['autohand'], args: ['--acp'], install: 'curl -fsSL https://autohand.ai/install.sh | bash', freeAllowance: true,
     connect: { line: 'autohand --setup' }, // https://github.com/autohandai/code-cli/blob/main/docs/guides/ACP.md
+    // `default` "Ask before actions that need approval", `plan` "Inspect and plan without making changes", `yolo` "Auto-approve
+    // actions without interruption" (0.9.16).
+    modes: { read: 'plan', plan: 'plan', manual: 'default', full: 'yolo' }, fullModes: ['yolo'],
     // Its ACP session id is the saved session's own (`src/modes/acp/adapter.ts`), which `--resume` finds (`src/startup/resumeCommand.ts`).
     resume: 'autohand --resume {session}' },
   { id: 'sigit', name: 'siGit Code', commands: ['sigit'], args: [], install: 'npm install -g @getsigit/sigit', freeAllowance: true,
-    signIn: { line: 'sigit', then: '/login' } },
+    // "Ask before running mutating tools", "Research only; no edits or commands", and Auto: "Run tools without asking, subject to
+    // settings.toml rules" (1.7.12), which is Full access here.
+    signIn: { line: 'sigit', then: '/login' }, modes: { read: 'permission-mode-plan', plan: 'permission-mode-plan', manual: 'permission-mode-manual', full: 'permission-mode-auto' },
+    fullModes: ['permission-mode-auto'] },
   // Each of the agents below answered ACP `initialize` with these arguments (probes 2026-12-09). Multi-provider agents
   // carry `connect`; single-vendor agents carry `signIn`; a resume line only where its own docs or source show that its
   // ACP session is the CLI's own.
   // Moonshot's Kimi Code (github.com/MoonshotAI/kimi-code): its README's installer, `kimi acp` (ACP Registry `kimi-code`),
   // `kimi login` (its command reference). The archived Kimi CLI (MoonshotAI/kimi-cli, 1.x) installs the same `kimi`.
   { id: 'kimi-code', name: 'Kimi Code', commands: ['kimi'], args: ['acp'], install: 'curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash',
-    signIn: { line: 'kimi login' }, archived: { below: 2, name: 'Kimi CLI' } },
+    // `plan` "Read-only planning; no tool execution", `default` "Manual approvals", `auto` "Run unattended, including sensitive
+    // operations"; its `yolo` can still ask (2.10.2).
+    // Resume line: its own on exit, "To resume this session: kimi -r session_…" (2.10.2).
+    signIn: { line: 'kimi login' }, archived: { below: 2, name: 'Kimi CLI' }, resume: 'kimi -r {session}',
+    modes: { read: 'plan', plan: 'plan', manual: 'default', full: 'auto' }, fullModes: ['auto'] },
   // Qwen Code (github.com/QwenLM/qwen-code): its README's standalone installer; the ACP Registry's `qwen-code` arguments; no
   // login command of its own: `qwen`, then `/auth` (qwenlm.github.io/qwen-code-docs, Authentication).
   { id: 'qwen-code', name: 'Qwen Code', commands: ['qwen'], args: ['--acp', '--experimental-skills'],
     install: 'curl -fsSL https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.sh | bash',
-    signIn: { line: 'qwen', then: '/auth', fixed: true } },
+    // `plan` "Analyze only, do not modify files or execute commands", `default` "Require approval for file edits or shell commands",
+    // `auto-edit`, `auto` "LLM classifier auto-approves safe actions", `yolo` "Automatically approve all tools" (0.31.0).
+    signIn: { line: 'qwen', then: '/auth', fixed: true },
+    modes: { read: 'plan', plan: 'plan', manual: 'default', edits: 'auto-edit', auto: 'auto', full: 'yolo' }, fullModes: ['yolo'] },
   // MiniMax Code (github.com/MiniMax-AI/minimax-code): its README's installer, `mcode acp` (code.minimax.io, Integrations;
   // the registry's `code-acp` launcher runs the same), `mcode login --region global` (README: a Global account; its
   // `authMethods` puts `--region cn` first and omits `acp` separation, so `fixed` keeps the verified line).
   { id: 'minimax-code', name: 'MiniMax Code', commands: ['mcode', 'code-acp'], args: ['acp'], install: 'curl -fsSL https://filecdn.minimax.chat/public/install.sh | bash',
-    signIn: { line: 'mcode login --region global', fixed: true } },
+    // Its session's `modes`: `plan` "Research and prepare an implementation plan before making changes" (0.9.2). Running without
+    // asking is its `permissionMode` option.
+    signIn: { line: 'mcode login --region global', fixed: true }, modes: { plan: 'plan' } },
   // Qoder CLI (qoder.com/cli): `qoder --acp` (docs.qoder.com, ACP; `qodercli` is its npm package's program, `qoder` a
   // dispatcher that also opens the Qoder IDE, so `qodercli` first), `qoder login` (same page); a free plan (Pricing).
   { id: 'qoder', name: 'Qoder CLI', commands: ['qodercli', 'qoder'], args: ['--acp'], install: 'curl -fsSL https://qoder.com/install | bash', freeAllowance: true,
@@ -230,7 +252,10 @@ const HARNESSES: Harness[] = [
   // Tencent's CodeBuddy Code (codebuddy.cn/docs/cli): its recommended npm install, `codebuddy --acp` (docs/cli/acp), its
   // login screen at first run or `/login`; a free plan (Tencent Cloud's CodeBuddy pricing).
   { id: 'codebuddy-code', name: 'CodeBuddy Code', commands: ['codebuddy'], args: ['--acp'], install: 'npm install -g @tencent-ai/codebuddy-code', freeAllowance: true,
-    signIn: { line: 'codebuddy', then: '/login' } },
+    // Claude Code's names: `plan` "can analyze but not modify files or execute commands", `default` "Always Ask", `bypassPermissions`
+    // "Skips all permission prompts"; `fullAccess` skips the checks too.
+    signIn: { line: 'codebuddy', then: '/login' },
+    modes: { read: 'plan', plan: 'plan', manual: 'default', edits: 'acceptEdits', auto: 'auto', full: 'bypassPermissions' }, fullModes: ['bypassPermissions', 'fullAccess'] },
   // Xiaomi's MiMo Code (github.com/XiaomiMiMo/MiMo-Code, an OpenCode fork): its README's installer, `mimo acp`, `mimo auth
   // login`. Not `freeModels`: its README's anonymous "MiMo Auto" is in no list of 0.1.18, whose default model refused a
   // turn with no key ("Invalid API Key", 2026-12-10). Its ACP session id is its own session's (`src/acp/agent.ts`; `mimo
@@ -241,11 +266,15 @@ const HARNESSES: Harness[] = [
   // Mistral Vibe (github.com/mistralai/mistral-vibe): its README's installer, its ACP program `vibe-acp` (docs/acp-setup.md),
   // `vibe-acp --setup` ("Sign in to Mistral or register an API key"); Vibe on Mistral's Free plan (mistral.ai/pricing).
   { id: 'mistral-vibe', name: 'Mistral Vibe', commands: ['vibe-acp'], args: [], install: 'curl -LsSf https://mistral.ai/vibe/install.sh | bash', freeAllowance: true,
-    signIn: { line: 'vibe-acp --setup' } },
+    // `ask` "Requires approval for tool executions", `accept-edits` "Auto-approves file edits only", `auto-approve` "Auto-approves all
+    // tool executions" (3.2.8); no plan.
+    signIn: { line: 'vibe-acp --setup' }, modes: { manual: 'ask', edits: 'accept-edits', full: 'auto-approve' }, fullModes: ['auto-approve'] },
   // goose (github.com/aaif-goose/goose): its README's installer, `goose acp` (goose-docs.ai, ACP), `goose configure`;
   // $10 of credits at first sign-in to Tetrate (goose-docs.ai, Providers).
   { id: 'goose', name: 'goose', commands: ['goose'], args: ['acp'], install: 'curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | bash',
-    freeAllowance: true, connect: { line: 'goose configure' } },
+    // `approve` "Ask before every tool call", `smart_approve` "Ask only for sensitive tool calls", `auto` "Automatically approve tool
+    // calls" (1.64.0), its own default; no plan.
+    freeAllowance: true, connect: { line: 'goose configure' }, modes: { manual: 'approve', auto: 'smart_approve', full: 'auto' }, fullModes: ['auto'] },
   // Factory Droid (docs.factory.ai, CLI reference): its installer, `droid exec --output-format acp` (droid exec's
   // documented format; the registry's `acp-daemon` runs the same code), `droid` then `/login`.
   { id: 'factory-droid', name: 'Factory Droid', commands: ['droid'], args: ['exec', '--output-format', 'acp'], install: 'curl -fsSL https://app.factory.ai/cli | sh',
@@ -259,7 +288,9 @@ const HARNESSES: Harness[] = [
   // Meta's Muse Code (dev.meta.ai/docs/muse-code): its installer, `muse acp` (on by default since 1.4.16, its changelog),
   // its sign-in at first run or `/login` (Auth).
   { id: 'muse-code', name: 'Muse Code', commands: ['muse'], args: ['acp'], install: 'curl -fsSL https://dev.meta.ai/install.sh | bash',
-    signIn: { line: 'muse', then: '/login' } },
+    // `promptUnmatched` "Ask for approval when no permission rule covers the action", `allowAll` "Run every action without asking for
+    // approval" (1.5.4); no plan.
+    signIn: { line: 'muse', then: '/login' }, modes: { manual: 'promptUnmatched', full: 'allowAll' }, fullModes: ['allowAll'] },
   // Command Code (commandcode.ai/docs): its quickstart's npm install, `cmd acp` and `command-code login` (docs/acp); its
   // own program name first, `cmd` being a name other programs have too; `fixed` prevents `authMethods` producing `acp login`.
   { id: 'command-code', name: 'Command Code', commands: ['command-code', 'cmd'], args: ['acp'], install: 'npm i -g command-code@latest',
@@ -271,7 +302,8 @@ const HARNESSES: Harness[] = [
   // OMP, oh-my-pi (omp.sh, a Pi fork): its README's installer, `omp acp` (omp.sh/docs/acp), `omp` then `/login` (or its
   // reported `omp acp --acp-terminal-auth`); modes `default`/`plan`.
   { id: 'omp', name: 'OMP', commands: ['omp'], args: ['acp'], install: 'curl -fsSL https://omp.sh/install | sh',
-    connect: { line: 'omp', then: '/login' }, modes: { read: 'plan', plan: 'plan' } },
+    // Resume line: its own on a stop, "[Recovery] … omp --resume <session>", the id its ACP session has (19.8.11).
+    connect: { line: 'omp', then: '/login' }, modes: { read: 'plan', plan: 'plan' }, resume: 'omp --resume {session}' },
   // GitLab Duo CLI (docs.gitlab.com/user/gitlab_duo_cli): its install script, `duo acp` (an experiment), `duo` (its first
   // run's configuration screen saves a token, which its ACP side reads; else `glab auth login`).
   { id: 'gitlab-duo', name: 'GitLab Duo', commands: ['duo'], args: ['acp'],
@@ -438,9 +470,14 @@ const ERROR_CATEGORIES: [string, RegExp][] = [
   // TUI's `unarchive_prompt.rs`), read before "not found" names a missing install. Poly's own refusal to ask an ACP agent
   // that offers neither `session/load` nor `session/resume` to open an earlier session (`acp.ts` `runAcp`) is gone too:
   // reached only for a session recorded before that was noted on it, or a live process `give` ended (`unresumable`).
-  ['session-gone', /No conversation found with session ID|No message found with message\.uuid|no rollout found for thread id|thread not found|Session not found[:.]|Failed to rebuild agent:|session is not resumable:|cannot resume its earlier session/i],
+  // Gone too, for this chat: a session whose reasoning OpenAI will not read for the account signed in now
+  // (`invalid_encrypted_content`), and a Codex thread it cannot take back to before an edited message (`codex.ts`,
+  // `thread/revert`), which every later turn would ask again.
+  ['session-gone', /invalid_encrypted_content|encrypted content [^\n]*could not be verified|could not take the thread back|No conversation found with session ID|No message found with message\.uuid|no rollout found for thread id|thread not found|Session not found[:.]|Failed to rebuild agent:|session is not resumable:|cannot resume its earlier session/i],
   ['session-archived', /session [^\n]{0,120}is archived|thread [^\n]{0,120}is archived/i],
-  ['session-busy', /already has an active writer|Session is running in another Freehand process/i],
+  // Codex; Freehand "Session is running in another Freehand process", Kimi "This session is in use by another Kimi Code CLI
+  // instance", Mistral Vibe "This session is open in another Vibe window".
+  ['session-busy', /already has an active writer|\bsession is (?:running in|in use by|open in) another\b/i],
   // An empty pay-per-token balance is a limit too, matching each catalogue maker's documented error messages as well as
   // Anthropic's and OpenAI's (`provider-catalogue.json`): DeepSeek's and MiniMax's "insufficient balance", MiniMax's
   // "insufficient credit", Kimi's "balance is insufficient", Anthropic's "credit balance is too low", HTTP "402 Payment
@@ -479,8 +516,10 @@ const DIAGNOSES: [Diagnosis, [RegExp, number][]][] = [
     [/approval required|missing approval|requires approval/i, 140],
   ]],
   ['auth', [
-    [/\b401\b|unauthori[sz]ed/i, 130], [/(?:expired|invalid)\s+(?:(?:access|refresh|id)\s+)?token|token\s+(?:has\s+)?expired|invalid_api_key|MISSING_CREDENTIAL|INVALID_CREDENTIAL/i, 140],
+    [/\b401\b|unauthori[sz]ed|invalid authentication credentials/i, 130], [/(?:expired|invalid)\s+(?:(?:access|refresh|id)\s+)?token|token\s+(?:has\s+)?expired|invalid_api_key|MISSING_CREDENTIAL|INVALID_CREDENTIAL/i, 140],
     [/failed refresh|refresh token|sign in/i, 120], [/account mismatch|wrong account/i, 120],
+    // The provider's words for a wrong key, which siGit, DeepSeek Harness and Mistral Vibe pass on without its 401.
+    [/\b(?:incorrect|invalid) api key\b/i, 130],
     // ACP's own refusal for want of a sign-in (`RequestError.authRequired`, code -32000, "Authentication required").
     [/\bauthentication required\b|\bauth_required\b|\bunauthenticated\b|\bnot (?:authenticated|signed in|logged in)\b/i, 130],
   ]],
@@ -792,10 +831,12 @@ const AGY_LEVEL_SUFFIX = /^(.*)-(low|medium|high|xhigh|max)$/;
 async function readAntigravityAccount(bin: string, workspace: string): Promise<UsageAccount | undefined> {
   try {
     const { stdout } = await execFileAsync(bin, ['login', '--status'], { cwd: workspace, timeout: 5_000, maxBuffer: 32 * 1024 });
-    const match = /Signed in as\s+([^\s(]+)(?:\s*\(([^)]+)\))?/i.exec(stdout);
-    if (match) {
-      const email = cleanText(match[1]);
-      const authMethod = cleanText(match[2]);
+    // agy 1.6.3's forms: "Signed in as <email> (<method>).", "Signed in as <email>.", "Signed in via <method> (<detail>).", "Signed in."
+    const match = /Signed in as\s+([^\s(]+?)\.?(?:\s*\(([^)]+)\))?\.?\s*$/im.exec(stdout);
+    const via = /Signed in via\s+([^(\n]*[^(\n\s.])/i.exec(stdout);
+    if (match || via) {
+      const email = cleanText(match?.[1]);
+      const authMethod = cleanText(match ? match[2] : via![1]);
       return { loggedIn: true, ...(email ? { email } : {}), ...(authMethod ? { authMethod } : {}) };
     }
     if (/not signed in|signed out|logged out/i.test(stdout)) return { loggedIn: false };

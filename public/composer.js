@@ -136,9 +136,6 @@ export function computeModelSelectPatch({ view, picker, sel, chat, nextAgent, mo
   let nextEffort = sel.effort;
   if (changed) {
     nextEffort = chat?.agents?.[nextAgent]?.effort ?? (applyDefaults ? defaults?.effort : null) ?? null;
-  } else if (nextEffort == null && applyDefaults && defaults?.effort) {
-    const allowed = picker.supportedEfforts(nextAgent, nextModel);
-    if (!Array.isArray(allowed) || allowed.includes(defaults.effort)) nextEffort = defaults.effort;
   }
   const allowed = picker.supportedEfforts(nextAgent, nextModel);
   if (nextEffort && Array.isArray(allowed) && !allowed.includes(nextEffort)) nextEffort = null;
@@ -653,6 +650,7 @@ export function followUpRows(view, { list, paused, pausedReason = null, steerabl
     const from = item.from && typeof item.from.name === 'string' ? item.from : null;
     const shownText = from ? `${from.name}: ${String(from.text).split('\n')[0]}` : item.text ? String(item.text).split('\n')[0] : `${count} image${count === 1 ? '' : 's'}`;
     const words = make('span', 'follow-up-text', shownText);
+    if (item.going) { row.append(words, make('span', 'follow-up-going', 'Sending…')); rows.push(row); continue; }
     words.title = failed ? ['This queued message could not be sent', item.error, 'Retry, edit, or delete it to continue the queue'].filter(Boolean).join('. ')
       : from ? `${item.held ? 'Waits for you to send it\n\n' : ''}From ${from.name}: ${from.text}` : item.text || '';
     const go = failed ? tool('refresh', 'Retry', () => send(item), 'Try sending this queued message again')
@@ -682,8 +680,8 @@ export function createComposer(view) {
   // (`unsettled`). The summary of a chat carries none, and the new chat's defaults are never another chat's.
   let selOf = 'new';
   let picked = false;
-  let saving = 0;
-  let saves = Promise.resolve();
+  // Each chat's picks on their way to it (`save`), by its id.
+  const saves = new Map();
   // Per-chat pending & in-flight draft state so sending in Chat A never locks Chat B or bleeds across chats.
   const pendingByChat = new Map();
   const flightByChat = new Map();
@@ -735,7 +733,7 @@ export function createComposer(view) {
   const running = () => view.chat()?.status === 'running';
   // A message was taken and the chat not read since, a round trip on another machine: its turn runs, not drawn yet.
   const starting = () => { const sent = view.sendingFor(); return Boolean(sent?.taken) && !sent.turnless && !running(); };
-  const locked = () => Boolean(currentPending()) || saving > 0;
+  const locked = () => Boolean(currentPending()) || saves.has(poly.state.chatId);
   // Disable the composer when the active project's remote machine is disconnected or the chat failed to load.
   const away = () => Boolean(view.away() || view.failed());
   // Nothing can be sent: no project, a new chat whose project folder is gone, an archived chat, or disconnected/unloaded.
@@ -841,23 +839,29 @@ export function createComposer(view) {
   // The chat on screen is one whose own selection the box does not hold yet: a chat just switched to, read from its
   // machine; never a chat made from this box's draft, which holds its selection.
   const unsettled = () => Boolean(poly.state.chatId) && selOf !== poly.state.chatId && !(selOf === 'new' && shell.chatSummary(poly.state.chatId)?.empty === true);
-  // What the box does waits as for an unread chat while the chat on screen is drawn from what was kept of it and not read
-  // since (`view.unconfirmed`): a message typed goes, queues or steers, and a pick is kept, by the chat as it is, not as it
-  // was when it left the screen. Its chips stay drawn meanwhile. What answers the chat as drawn (Continue, Retry, a reply
-  // to a question) is not held here but where every request on the chat is (`core.js` `heldForRead`).
+  // The box does not know the chat as it is: unread, or drawn from what was kept of it and not read since
+  // (`view.unconfirmed`). A message typed then goes at once, naming no selection: the engine gives it to the running turn or
+  // starts the next with the chat's own. A pick is not kept, its chips drawn as they were. What answers the chat as drawn
+  // (Continue, Retry, a reply to a question) is held where every request on the chat is (`core.js` `heldForRead`).
   const held = () => unsettled() || Boolean(view.unconfirmed?.());
   // Waits until the box holds the chat's own selection (`waiting`: `held`, or `unsettled` alone): true then, false where
   // another chat comes on screen meanwhile or the chat cannot be read (the person's words stay in the box).
   async function selectionReady(waiting = held) {
     const chatId = poly.state.chatId;
-    const until = Date.now() + 15000;
     while (waiting()) {
       if (poly.state.chatId !== chatId || poly.state.failedChat === chatId) return false;
-      if (Date.now() > until) { view.fail('This chat is still loading. Try again in a moment.'); return false; }
-      await new Promise(resolve => setTimeout(resolve, 20));
+      await new Promise(resolve => { const off = poly.on('chat', () => { off(); resolve(); }); });
       syncSelection();
     }
     return poly.state.chatId === chatId;
+  }
+  // The turn a message meets: the chat's running one; for a chat not read yet (`held`), the one its live summary names.
+  function turnNow() {
+    const chat = view.chat();
+    const drawn = chat?.status === 'running' ? chat.turn : null;
+    if (!poly.state.chatId || !held()) return drawn;
+    const summary = shell.chatSummary(poly.state.chatId);
+    return summary?.status === 'running' ? drawn || { agent: summary.agent, steerable: !view.isAcp(summary.agent) } : null;
   }
   // The selection a request names, the chat's own; null where it never comes (`selectionReady`).
   const ownSelection = async () => ((await selectionReady()) ? selectionBody() : null);
@@ -877,13 +881,13 @@ export function createComposer(view) {
     picker.remember();
     const chatId = poly.state.chatId;
     if (!chatId) { update(); return Promise.resolve(); }
-    saving += 1;
-    update();
     const body = selectionBody();
-    saves = saves.catch(() => {}).then(() => poly.post(view.chatPath(chatId, 'select'), body)).catch(error => {
+    const saved = Promise.resolve(saves.get(chatId)).then(() => poly.post(view.chatPath(chatId, 'select'), body)).catch(error => {
       if (chatId === poly.state.chatId) { view.fail(`Couldn't save. ${error.message}`); adopt(); }
-    }).finally(() => { saving -= 1; update(); });
-    return saves;
+    }).finally(() => { if (saves.get(chatId) === saved) saves.delete(chatId); update(); });
+    saves.set(chatId, saved);
+    update();
+    return saved;
   }
   // Switching agents restores the model and effort last used with that agent in this chat, or its Settings default when
   // "When switching agents" is set to "Use Settings defaults", with the CLI's default speed.
@@ -2308,8 +2312,7 @@ export function createComposer(view) {
     const ownPlan = isGenericAcp(sel.agent) && Boolean(infoOf(sel.agent)?.modes?.plan);
     if (sel.agent === 'codex' || sel.agent === 'antigravity' || ownPlan || sel.plan) add('plan', sel.plan ? 'Turn plan mode off' : 'Turn plan mode on', () => setPlan(!sel.plan), stuck);
     const fast = picker.fastSpeed();
-    const on = fast && sel.speed === fast.value;
-    add('fast', on ? `Turn off ${fast.label} and return to standard speed` : fast?.detail || `Turn on ${fast?.label || 'Fast'}`, () => setSpeed(on ? null : fast.value), stuck || !fast);
+    add('fast', fast?.on ? `Turn off ${fast.label} and return to standard speed` : fast?.detail || `Turn on ${fast?.label || 'Fast'}`, () => setSpeed(fast.on ? fast.off : fast.value), stuck || !fast);
     if (sel.agent === 'codex') add('review', 'Review uncommitted changes or compare against a branch', () => reviewMenu(), stuck || Boolean(currentPending()) || !reviewOffered());
     // Local `/rewind` timeline for Claude Code (headless CLI cannot render its interactive TUI).
     add('rewind', 'Rewind the code and/or conversation to before a message', () => poly.commands.run('chat.rewind'), !made || running());
@@ -2330,7 +2333,7 @@ export function createComposer(view) {
       try {
         const id = poly.state.chatId || await poly.ensureChat();
         if (!id) return;
-        await saves;
+        await saves.get(poly.state.chatId);
         const body = await ownSelection();
         if (!body) return;
         await poly.post(view.chatPath(id, 'init-instructions'), body);
@@ -2568,10 +2571,10 @@ export function createComposer(view) {
   // queued for its running turn's end, never given to that turn as words; normal messages wait while only a user shell
   // command is running.
   const opensCommand = () => { const text = composedText().trim(); return text.startsWith('!') && !/^!\d+(?:\s|$)/.test(text); };
-  const runsNow = () => { const chat = view.chat(); return chat?.status === 'running' && chat.turn?.agent === 'codex' && Boolean(chat.turn.steerable) && opensCommand(); };
-  const commandWaits = () => { const chat = view.chat(); return chat?.status === 'running' && chat.turn?.agent === 'claude' && opensCommand(); };
+  const runsNow = () => { const turn = turnNow(); return turn?.agent === 'codex' && Boolean(turn.steerable) && opensCommand(); };
+  const commandWaits = () => turnNow()?.agent === 'claude' && opensCommand();
   const commandTurn = () => { const turn = view.chat()?.turn?.id; return Boolean(turn) && (poly.state.records || []).some(record => record.type === 'message' && record.turn === turn && record.shell && !record.steer); };
-  const returnQueues = () => { const chat = view.chat(); return chat?.status === 'running' && !runsNow() && (followUpMode(poly.store) === 'queue' || !chat.turn?.steerable || commandTurn() || commandWaits()); };
+  const returnQueues = () => { const turn = turnNow(); return Boolean(turn) && !runsNow() && (followUpMode(poly.store) === 'queue' || !turn.steerable || commandTurn() || commandWaits()); };
   const shellMode = () => {
     if (picker.comparePicks()) return false;
     const agent = unsettled() ? shell.chatSummary(poly.state.chatId)?.agent : sel?.agent;
@@ -2676,10 +2679,9 @@ export function createComposer(view) {
     return name && !put && appCommandOf(name) ? null : picks;
   }
   // Return, the round button and Tab: a comparison while the model menu compares; broadcast when Compare broadcast
-  // applies; else to the queue or `send`. `queueing` decides as the message goes: a chat drawn from what was kept of it
-  // goes once read (`held`), queued only where it still runs then.
+  // applies; else to the queue or `send`. A command is one of the chat's own agent, known once its selection is read.
   const submit = (queueing = returnQueues, { broadcastOverride = null } = {}) => {
-    if (view.unconfirmed?.()) return selectionReady().then(ready => (ready ? submit(queueing, { broadcastOverride }) : undefined));
+    if (unsettled() && composedText().trim().startsWith('/')) return selectionReady(unsettled).then(ready => (ready ? submit(queueing, { broadcastOverride }) : undefined));
     if (comparing()) return sendCompare();
     if (picker.comparePicks()) return dispatchAppCommand(composedText().trim());
     if (shouldBroadcast(broadcastOverride)) return sendBroadcast();
@@ -3016,23 +3018,23 @@ export function createComposer(view) {
   // typing on refusal (`giveBack`). Preserves original image filenames. When editing the last message, submits via
   // `POST …/edit` (`EditInput`); retries (`conversation.js` `retry`) reuse engine-saved `images` and `imageNames`.
   async function send({ continuing = false, offer = null, text: given = null, images: again = null, imageNames: againNames = null, selection: chosen = null, background = false, plan = undefined, clearContext = false } = {}) {
-    // A message right after another chat comes on screen goes once that chat's own agent, model, effort and permissions
-    // are read, never with the new chat's defaults the box held meanwhile; one typed, once a chat drawn from what was kept
-    // of it is read (`held`).
-    const waiting = given === null && !continuing ? held : unsettled;
-    if (waiting() && !(await selectionReady(waiting))) return;
+    const fromBox = given === null && !continuing;
+    // What is not typed goes once the chat's own agent, model, effort and permissions are read, never with the new chat's
+    // defaults the box held meanwhile; what is typed goes at once, naming none (`held`), but an edit of the last message.
+    if (!fromBox && unsettled() && !(await selectionReady(unsettled))) return;
+    if (fromBox && editing && held() && !(await selectionReady())) return;
     const project = poly.state.project;
     const startChatId = poly.state.chatId;
     const startKey = chatKeyOf(startChatId, project?.id);
     const startDraftKey = draftKey();
     const chat = view.chat();
-    const busyTurn = chat?.status === 'running';
+    const turn = turnNow();
+    const busyTurn = Boolean(turn);
     const text = continuing ? '' : String(given ?? composedText()).trim();
     // Block all send paths when no agent CLI is installed (`noAgent`) without creating a chat or clearing the draft.
     if (!startKey || pendingByChat.has(startKey) || off() || noAgent()) return;
-    const fromBox = given === null && !continuing;
     if (fromBox && dispatchAppCommand(text)) return;
-    if (fromBox && !busyTurn && missingDefault()) {
+    if (fromBox && !busyTurn && !held() && missingDefault()) {
       view.fail(`${view.agentName(sel.agent)} isn’t installed on this machine. Choose an installed agent or set it up in Settings.`);
       picker.open();
       return;
@@ -3040,11 +3042,11 @@ export function createComposer(view) {
     // Allow image-only messages with no text.
     const resent = !fromBox && !continuing && !busyTurn && Array.isArray(again) && again.length ? again : null;
     if (continuing ? busyTurn : !text && !(fromBox && attachments.length) && !resent) return;
-    if (busyTurn && !chat.turn?.steerable) { view.fail(`${view.agentName(chat.turn?.agent)} cannot take a message right now.`); return; }
+    if (busyTurn && !turn.steerable) { view.fail(`${view.agentName(turn.agent)} cannot take a message right now.`); return; }
     const edits = fromBox && !busyTurn && editing?.chat === startChatId ? editing.turn : null;
     let body;
     if (offer) body = { continue: true, agent: offer };
-    else if (busyTurn) body = text ? { text } : {};
+    else if (busyTurn || (fromBox && startChatId && held())) body = text ? { text } : {};
     else body = { ...(chosen || selectionBody()), ...(continuing ? { continue: true } : text ? { text } : {}), ...(edits ? { turn: edits } : {}), ...(plan !== undefined ? { plan } : {}), ...(clearContext ? { clearContext: true } : {}) };
     if (resent && !offer) Object.assign(body, { images: resent, imageNames: resent.map((file, at) => (typeof againNames?.[at] === 'string' ? againNames[at] : file)) });
     if (continuing && !offer && body.agent && body.agent === (chat?.last?.agent || chat?.turn?.agent)) {
@@ -3060,7 +3062,7 @@ export function createComposer(view) {
     // it waited for its machine (`unsent`, kept beside its draft until it is taken, refused or cancelled).
     const requestId = retry?.key === fingerprint ? retry.id : fromBox && unsent?.text === body.text ? unsent.id : randomId();
     retry = { key: fingerprint, id: requestId };
-    const name = view.agentName(offer || (busyTurn ? chat.turn.agent : body.agent));
+    const name = view.agentName(offer || turn?.agent || body.agent || shell.chatSummary(startChatId)?.agent);
     const after = poly.state.records?.at(-1)?.seq ?? 0;
 
     // Track in-flight sends per chat (`pendingByChat`, `view.setSending`) so sending in one chat never locks others.
@@ -3136,7 +3138,7 @@ export function createComposer(view) {
     if (sendingEntry) view.setSending(activeKey, sendingEntry);
     view.render();
     try {
-      await saves.catch(() => {});
+      await saves.get(startChatId);
       if (settled) return;
       let chatId = startChatId;
       if (!chatId) {
@@ -3330,7 +3332,7 @@ export function createComposer(view) {
     update();
     let made = null;
     try {
-      await saves.catch(() => {});
+      await saves.get(poly.state.chatId);
       let chatId = poly.state.chatId;
       if (!chatId) {
         chatId = made = await poly.ensureChat();
@@ -3463,14 +3465,13 @@ export function createComposer(view) {
   };
   const followUpPath = (chatId, id, action) => view.chatPath(chatId, `follow-ups/${enc(id)}/${action}`);
   async function queue() {
-    const chat = view.chat();
+    const { chatId } = poly.state;
     const text = composedText().trim();
     if (dispatchAppCommand(text)) return;
     const qKey = chatKeyOf();
-    if (!qKey || pendingByChat.has(qKey) || off() || !chat || (!text && !attachments.length)) return;
-    const chatId = chat.id;
+    if (!qKey || pendingByChat.has(qKey) || off() || !chatId || (!text && !attachments.length)) return;
     const sending = attachments.slice();
-    const entry = { kind: 'queue' };
+    const entry = { kind: 'queue', item: { text, images: sending.map(item => item.name), going: true }, after: followUps().length };
     pendingByChat.set(qKey, entry);
     const flightEntry = takeOff(draftKey());
     update();
@@ -3517,6 +3518,9 @@ export function createComposer(view) {
   function drawFollowUps() {
     const chat = view.chat();
     const list = followUps();
+    const { item: going, after } = currentPending() || {};
+    // One on its way stands last, till the engine lists it.
+    if (going && list.length <= after) list.push(going);
     const summary = chat ? shell.chatSummary(chat.id) : null;
     const paused = Boolean(summary?.followUpsPaused) && list.length > 0;
     const pausedReason = paused ? (summary?.followUpsPausedReason === 'restart' ? 'restart' : 'interrupted') : null;
@@ -3940,7 +3944,7 @@ export function createComposer(view) {
       action.disabled = currentPending().cancelling;
     } else if (stopping) {
       action.title = pKind === 'stop' ? 'Stopping…' : stopWords();
-      action.disabled = Boolean(pKind) || Boolean(view.unconfirmed?.());
+      action.disabled = Boolean(pKind);
     } else {
       const keys = sendKey() === 'cmd' || (sendKey() === 'cmd-multiline' && multiline()) ? '⌘⏎' : '⏎';
       const gone = missing();
@@ -3966,7 +3970,7 @@ export function createComposer(view) {
     if (!stopButton.hidden) {
       stopButton.title = pKind === 'stop' ? 'Stopping…' : stopWords();
       stopButton.setAttribute('aria-label', stopButton.title);
-      stopButton.disabled = Boolean(pKind) || Boolean(view.unconfirmed?.());
+      stopButton.disabled = Boolean(pKind);
     }
     broadcast?.onStateChange?.({
       localOnly: Boolean(localReason || comparePicks),
@@ -3999,7 +4003,7 @@ export function createComposer(view) {
   // reflect the chat's actual agent rather than the previously viewed chat's.
   function syncSelection() {
     const chat = view.chat();
-    if (!sel || (chat && (selOf !== chat.id || (saving === 0 && JSON.stringify(chat.selection || null) !== seen)))) adopt();
+    if (!sel || (chat && (selOf !== chat.id || (!saves.has(chat.id) && JSON.stringify(chat.selection || null) !== seen)))) adopt();
   }
   function update() {
     dropSent();

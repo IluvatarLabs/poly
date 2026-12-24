@@ -488,6 +488,7 @@ function chatMenuItems(anchor, chatId, extra, tail = []) {
   const project = shell.projectById(chat.project);
   const running = chat.status === 'running';
   const why = resumeRefusal(chat);
+  const off = Boolean(project?.connection) && connectionOf(project.connection)?.state === 'off';
   const canSwitchWorktree = Boolean(project && project.repo && !project.standalone);
   return [...(shell.columns.items?.(chatId) || []),
     { label: 'Rename chat…', key: side ? null : keyOf('chat.rename'), run: () => renameChat(chatId) },
@@ -501,9 +502,10 @@ function chatMenuItems(anchor, chatId, extra, tail = []) {
     ...(side ? [] : [{ label: 'Move to project…', disabled: running, run: () => moveChatProject(chatId).catch(shell.fail) }]),
     // Fork chat… handles both full-history forks and fresh-context forks in one dialog (details shown via tooltip).
     ...(!chat.empty && !side ? [{ label: 'Fork chat…', title: 'A new chat of its own', run: () => forkChat(chatId).catch(shell.fail) }] : []),
+    ...(!chat.empty && !side && !chat.archived ? [{ label: 'Rewind chat…', title: 'Go back to before one of your messages', reason: running ? 'Wait for this reply to finish' : '', run: () => rewindChat(chatId).catch(shell.fail) }] : []),
     // Open the chat's native CLI session in a Poly terminal tab (retiring any idle worker first).
     { label: 'Open in terminal', key: side ? null : keyOf('chat.open-terminal'), disabled: Boolean(why), title: why, run: () => openChatInTerminal(chatId).catch(shell.fail) },
-    ...(!chat.empty && !chat.archived ? [{ label: 'Restart session', run: () => restartSession(chatId).catch(shell.fail) }] : []),
+    ...(!chat.empty && !chat.archived ? [{ label: 'Force restart…', disabled: off, title: off ? `${machineName(project.connection)} is not connected` : null, run: () => forceRestart(chatId).catch(shell.fail) }] : []),
     { label: 'Copy', items: [
       { label: 'Resume command', disabled: Boolean(why), title: why, run: () => copyResumeCommand(chatId) },
       ...chatCopyItems(chatId).filter(item => !side || item.label !== 'Deep link'),
@@ -532,6 +534,11 @@ function chatMenuItems(anchor, chatId, extra, tail = []) {
 export const titleOf = chatId => summaryOf(chatId)?.title || '';
 export function chooseChatFolder(...args) { return import('./final-projects/dialogs.js').then(module => module.chooseChatFolder(...args)); }
 export function moveChatProject(...args) { return import('./final-projects/dialogs.js').then(module => module.moveChatProject(...args)); }
+// The chat's own Rewind (`conversation.js`, `chat.rewind`) lists its messages to go back to, the chat opened first.
+async function rewindChat(chatId) {
+  if (poly.state.chatId !== chatId) await poly.openChat(chatId, { reveal: false });
+  if (poly.state.chatId === chatId) poly.commands.run('chat.rewind');
+}
 export function forkChat(...args) { return import('./final-projects/dialogs.js').then(module => module.forkChat(...args)); }
 export function renameChat(...args) { return import('./final-projects/dialogs.js').then(module => module.renameChat(...args)); }
 // User renames take precedence over agent auto-titling; undo restores the previous title when non-empty.
@@ -657,14 +664,24 @@ export async function withOwnTask(chats) {
 }
 // Serialize chat-specific confirmations (Archive, Delete) one at a time, auto-cancelling if the target chat leaves the
 // list while the dialog is open (e.g. deleted/archived elsewhere) so a stale prompt can never apply to another chat.
+// `known`: what it asks is still being found out: it can be confirmed once `{ words }` come, not where `cannot` is set.
 let asking = null;
-async function askAbout(chatId, { title, body, confirm, danger = false }) {
+async function askAbout(chatId, { title, body, confirm, danger = false, known = null }) {
   if (asking) return false;
   const listed = () => listedNow(chatId);
   const was = listed();
   let offs = [];
-  asking = shell.dialog({ title, body: el('p', { class: 'dialog-body' }, body), submit: confirm, danger, focusCancel: danger,
+  const said = el('p', { class: 'dialog-body' }, body);
+  asking = shell.dialog({ title, body: said, submit: confirm, danger, focusCancel: danger,
     onOpen: (node, finish) => {
+      const go = node.querySelector('[type="submit"]');
+      go.disabled = Boolean(known);
+      known?.catch(error => ({ words: error.message, cannot: true })).then(({ words, cannot }) => {
+        said.textContent = words;
+        go.hidden = Boolean(cannot);
+        go.disabled = false;
+        if (!node.querySelector('form').contains(document.activeElement)) (cannot ? go.previousElementSibling : go).focus();
+      });
       const check = () => { if (was && !listed()) finish(null); };
       offs = [poly.on('index', check), poly.on('summary', check)];
     } });
@@ -695,24 +712,85 @@ export async function manyArchiveWords(chats, running = chats.some(holdsWork)) {
     scheduled,
   };
 }
-// Ends the chat's agent, hung or not; its next message starts it again on the same session.
-async function restartSession(chatId) {
+// Force restart: one act for a stuck chat, whatever is stuck. Its agent ends, by force where it does not end, and its next
+// message starts it again on the same session (`engine.ts` `restartSession`). Where Poly's engine on the chat's machine gives
+// no answer in `ANSWERS_IN`, that engine ends and starts again instead, by what does not need it: the app on this Mac
+// (`Engine.swift` `restart`), this Mac's engine over an `ssh` of its own on a host (`remote.ts` `restart`). That stops every
+// agent there, so the question says it, then alone. A host is asked over a new `ssh` first (`reach`): where its engine
+// answers, only the link had failed, and it is made again; where no `ssh` gets there, nothing can be restarted.
+const ANSWERS_IN = 3_000;
+const ENDS_IN = 15_000;
+const answers = path => poly.raw(path, { signal: AbortSignal.timeout(ANSWERS_IN) }).then(() => true, () => false);
+const reach = host => poly.post(`/api/connections/${enc(host)}/reach`, {});
+const cannotReach = (host, why) => ({ words: `Poly can't reach ${machineName(host)}${why ? `: ${why}` : '.'}`, cannot: true });
+// What to restart: the `agent`, or Poly on the `host` or on this `mac`, or nothing, a host `away`; `silent`, the engine asked to end the agent never said it had.
+async function stuckAt(host, silent) {
+  const [here, there] = await Promise.all([answers('/api/running'), host && !silent ? answers(`/api/agents?connection=${enc(host)}`) : !silent]);
+  if (!here || there || !host) return { at: here && there ? 'agent' : 'mac' };
+  const found = await reach(host);
+  return found.poly === 'answers' ? { at: 'agent' } : found.poly === 'silent' ? { at: 'host' } : { at: 'away', why: found.why };
+}
+const answersAgain = host => `Poly answers on ${machineName(host)} again. Nothing there was stopped.`;
+const stopsAll = where => `Poly isn't answering on ${where}. Restarting it stops every agent and terminal on ${where}.`;
+async function restartHost(host) {
+  const resume = shell.holdReads(1_000);
+  let done;
+  try { done = await poly.post(`/api/connections/${enc(host)}/restart`, {}); } finally { resume(); }
+  toast(done.restarted ? `Poly restarted on ${machineName(host)}` : answersAgain(host));
+}
+// On a host's own menu while Poly cannot reach its engine: its chats may not be listed yet.
+export async function forceRestartHost(host) {
+  const known = reach(host).then(found => (found.poly === 'silent' ? { words: stopsAll(machineName(host)) } : found.poly === 'away' ? cannotReach(host, found.why)
+    : { words: answersAgain(host), cannot: true }));
+  if (await askAbout(null, { title: 'Force restart?', confirm: 'Force restart', body: 'Checking whether Poly answers…', known })) await restartHost(host);
+}
+async function forceRestart(chatId, silent = false) {
   const chat = summaryOf(chatId);
   if (!chat || chat.empty || chat.archived) return;
-  if (holdsWork(chat) && !(await askAbout(chatId, { title: 'Restart this session?', confirm: 'Stop and restart', body: `This stops what ${quoted(chatId)} is doing.` }))) return;
-  const at = `/api/chats/${enc(chatId)}`;
-  await poly.post(`${at}/restart`, {}).catch(async error => {
+  const host = shell.projectById(chat.project)?.connection || null;
+  const app = window.webkit?.messageHandlers?.mac;
+  const held = [shell.holdReads(1_000)];
+  try {
+    let stuck;
+    const known = stuckAt(host, silent).then(({ at, why }) => {
+      stuck = at;
+      if (stuck === 'away') return cannotReach(host, why);
+      if (stuck === 'agent') return { words: `This stops ${agentName(chat.agent)} and anything it is running in ${quoted(chatId)}. The conversation stays.` };
+      if (stuck === 'mac' && !app) return { words: "Poly isn't answering, and a browser can't restart it. Quit Poly on its Mac and start it again.", cannot: true };
+      return { words: stopsAll(stuck === 'host' ? machineName(host) : 'this Mac') };
+    });
+    // An engine that answers does so within this, and the question opens with its words.
+    await Promise.race([known, new Promise(resolve => { setTimeout(resolve, 250); })]);
+    if (!(await askAbout(chatId, { title: 'Force restart?', confirm: 'Force restart', body: 'Checking whether Poly answers…', known }))) return;
+    if (stuck === 'host') return await restartHost(host);
+    if (stuck === 'mac') {
+      held.push(shell.holdReads());
+      await app.postMessage({ action: 'restartEngine' });
+      shell.reconnect();
+      toast('Poly restarted on this Mac');
+      return;
+    }
+    if (await restartAgent(chat, host)) { toast(`${agentName(chat.agent)} restarted`); return; }
+  } finally { for (const resume of held) resume(); }
+  await forceRestart(chatId, true);
+}
+// Whether the chat's engine said its agent has ended.
+async function restartAgent(chat, host) {
+  const at = `/api/chats/${enc(chat.id)}`;
+  try { await poly.post(`${at}/restart`, {}, { signal: AbortSignal.timeout(ENDS_IN) }); }
+  catch (error) {
+    if (!error.status) return false;
     // A host still on an engine from before Restart: its Stop and Force quit do the same to a turn that runs.
     if (error.status !== 404) throw error;
-    const older = new Error(`Poly on ${machineName(shell.projectById(chat.project)?.connection)} is older. It updates when idle.`);
+    const older = new Error(`Poly on ${machineName(host)} is older. It updates when idle.`);
     const turn = (await poly.get(`${at}?window=1`)).chat.turn?.id;
     if (!turn) throw older;
     try {
       await poly.post(`${at}/stop`, {});
       await poly.post(`${at}/force-quit`, { turn });
     } catch (failure) { throw failure.code === 'idle' ? older : failure; }
-  });
-  toast('Session restarted');
+  }
+  return true;
 }
 // Archives one chat, passing `stop` if the user already confirmed stopping active work. If the engine rejects with
 // `running` because work started in the meantime, prompts "Stop and archive this chat?" and retries with `stop`.
@@ -918,7 +996,7 @@ export function mount() {
     run: () => runAction((poly.state.project?.actions || [])[0]),
   });
   commands.register('chat.rename', { title: 'Rename Chat…', key: '⌥⌘R', run: () => (poly.state.chatId ? renameChat(poly.state.chatId) : false) });
-  commands.register('chat.restart-session', { title: 'Restart Session', run: () => (poly.state.chatId ? restartSession(poly.state.chatId).catch(shell.fail) : false) });
+  commands.register('chat.restart-session', { title: 'Force Restart…', run: (chatId = poly.state.chatId) => (chatId ? forceRestart(chatId).catch(shell.fail) : false) });
   commands.register('chat.pin', { title: 'Pin Chat', key: '⌥⌘P', run: () => (poly.state.chatId ? pinChat(poly.state.chatId) : false) });
   commands.register('chat.archive', { title: 'Archive Chat', key: '⇧⌘A', run: () => (poly.state.chatId ? archiveChat(poly.state.chatId) : false) });
   commands.register('chat.tag', {

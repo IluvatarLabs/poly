@@ -6,10 +6,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PolyError } from '../contract.ts';
-import type { AcpFacts } from '../acp.ts';
+import type { AcpFacts } from '../acp-client.ts';
 import { CUA_HELPER_APP } from '../final-machines/cua-mcp.ts';
 import type { Calls, Failure } from '../importer.ts';
-import { writeFileAtomic } from '../log.ts';
+import { onDisk, replaceFile } from '../log.ts';
 import { killProcessGroup } from '../platform/index.ts';
 
 const IMPORTER = fileURLToPath(new URL('../importer.ts', import.meta.url));
@@ -218,10 +218,10 @@ export class ReaderPool {
     if (this.closed || (disk && !disk.valid(value))) return;
     this.readCache.set(key, { at: performance.now(), value });
     if (!disk) return;
-    try {
-      fs.mkdirSync(path.dirname(disk.file), { recursive: true });
-      writeFileAtomic(disk.file, JSON.stringify({ version: DISK_CACHE_VERSION, at: Date.now(), value }), { mode: 0o600 });
-    } catch (error) { console.error(`Poly could not keep ${disk.file}:`, (error as Error).message); }
+    const text = JSON.stringify({ version: DISK_CACHE_VERSION, at: Date.now(), value });
+    const idle = () => true;
+    onDisk(() => fs.promises.mkdir(path.dirname(disk.file), { recursive: true }), idle).then(() => replaceFile(disk.file, text, undefined, idle))
+      .catch(error => console.error(`Poly could not keep ${disk.file}:`, (error as Error).message));
   }
 
   /** Reads the key again behind the answer kept for it. */

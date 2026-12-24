@@ -127,6 +127,9 @@ extension AppDelegate {
             guard updates.pendingUpdate != nil else { return (nil, "No downloaded update is ready to install.") }
             updates.restartToUpdate()
             return (true, nil)
+        case "restartEngine":
+            await engine.restart()
+            return (true, nil)
         case "show":
             show()
             return (true, nil)

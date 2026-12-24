@@ -128,7 +128,7 @@ export interface Run {
   key?: TurnKey;
   /** Stopped explicitly via `stopRun` (including during `keyRetry`'s cancel window), so `keyRefused` will not rotate or continue. */
   userStopped?: boolean;
-  /** From Stop until the turn ends: marks the Stop unanswered once `STUCK_MS` pass, when Force quit is offered (`engine.ts` `cancel`). */
+  /** From Stop until the turn ends: marks the Stop unanswered once `STUCK_MS` pass, when Force restart is offered (`engine.ts` `cancel`). */
   stuck?: NodeJS.Timeout;
 }
 
@@ -188,8 +188,10 @@ export interface Proc {
    * and any other end says it went (`give`).
    */
   granted?: true;
-  /** In-memory account epoch for `agent` when this process started (`engine.ts` `accountEpoch`). */
-  accountEpoch?: number;
+  /** Its agent was signed in to another account, or set up again, since it started: its first turn with no work of its own under way goes to a new process (`engine.ts` `renew`). */
+  renew?: true;
+  /** Claude's: the point it took its session back to (`WorkerConfig.rewind`, `keep`) with no turn since, and whether it could (`engine.ts` `takenBack`). */
+  rewound?: { keep: string; done: Promise<boolean> };
 }
 
 export type OwnRecord = {
@@ -218,8 +220,6 @@ export interface ChatEntry {
   agent: Agent | null;
   chain: Agent[];
   limited: boolean;
-  /** In-memory account epoch per agent as of its last default-account turn (`engine.ts` `accountEpoch`). */
-  accountEpoch?: Partial<Record<Agent, number>>;
   switching?: boolean;
   /** A refused key's next key being put in place, before the turn goes on (`engine.ts` `keyRefused`): no limit is offered
    *  meanwhile; `stopped`, the user's Stop pressed meanwhile, which the Continue then does not begin. */
@@ -244,6 +244,8 @@ export interface ChatEntry {
   outputs: Map<string, string>;
   mcp: Map<Agent, McpStatus[]>;
   liveTimer?: NodeJS.Timeout;
+  /** The files its ended turns changed, still being listed (`engine.ts` `finish`). */
+  listing?: Promise<void>;
 }
 
 export const invalid = (message: string) => new PolyError('invalid', message);

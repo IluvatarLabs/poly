@@ -19,9 +19,9 @@ import type { IntegrationInput } from '../final-machines/integrations.ts';
 import { keyText, ProviderKeys } from '../final-machines/keys.ts';
 import { claudeKeyHeld, claudeProviderChanges, isEffort, type ClaudeProviderChoice } from '../final-machines/permissions.ts';
 import { askedFields, chosen, filled, gatewayGroup, keyGroup } from '../final-machines/provider-catalogue.ts';
-import { readJson, writeJson } from '../log.ts';
+import { oneAtATime, onDisk, outside, readJson, replaceJson, saved, saveJson } from '../log.ts';
 import { acpModels, agentFiles, forgetAcpSettings, modelLabel, modelProvider, remember, rememberedOf, unreported, type RememberedSettings } from '../acp-settings.ts';
-import type { AcpFacts } from '../acp.ts';
+import type { AcpFacts } from '../acp-client.ts';
 import { agentInfos, archivedAs, fixedSignIn, harnessModes, invalidateAgentProbes, invalidateCodexModels, listModels, othersProgram, providerUsage } from '../providers.ts';
 import { agentModels, setModels, type AgentModelsView, type ModelChange } from '../final-machines/agent-models.ts';
 import { isKeyAgent, loginKey, logoutKey, offeredProviders, providerId, providerTitle, readAgentCredentialsAndOffers, type AgentProgram, type KeyAgent } from '../final-machines/agent-keys.ts';
@@ -89,6 +89,7 @@ export function checkSettings(settings: Settings, known: Set<Agent> | null): voi
   }
   if (typeof settings.worktreeRoot !== 'string' || settings.worktreeRoot.length > 1000) throw invalid('The worktree root is a folder\'s path, or empty for the default.');
   if (settings.deleteAgentHistory !== undefined && typeof settings.deleteAgentHistory !== 'boolean') throw invalid('Delete agent history with a chat is on or off.');
+  if (settings.bypassNeverAsks !== undefined && typeof settings.bypassNeverAsks !== 'boolean') throw invalid('Never ask in Bypass permissions is on or off.');
   const provider = settings.provider;
   if (provider !== undefined && (!plain(provider)
     || (provider.claude !== undefined && (!plain(provider.claude) || !['account', 'bedrock', 'vertex', 'gateway'].includes(provider.claude.kind as string)
@@ -192,40 +193,39 @@ function patchCodexPluginCatalog(
  * which has no command for it): the folder `<file>.lock` made by `mkdir` (proper-lockfile's, stale after 10 s), tried every
  * 25 ms for up to 2 s while Claude Code holds it, the engine taking other requests meanwhile. Its release.
  */
-async function claudeLock(): Promise<() => void> {
+async function claudeLock(): Promise<() => Promise<void>> {
   const lock = `${claudeJsonFile()}.lock`;
   for (const until = Date.now() + CLAUDE_LOCK_MS; ;) {
     try {
-      fs.mkdirSync(lock);
+      await onDisk(() => fs.promises.mkdir(lock));
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       let held: number;
       try { held = Date.now() - fs.statSync(lock).mtimeMs; } catch { continue; }
       if (held > CLAUDE_LOCK_STALE_MS) {
-        fs.rmSync(lock, { recursive: true, force: true });
+        await onDisk(() => fs.promises.rm(lock, { recursive: true, force: true }));
         continue;
       }
       if (Date.now() > until) throw new PolyError('unavailable', 'Claude Code is saving its settings. Try again in a moment.');
       await new Promise(done => setTimeout(done, 25));
     }
   }
-  return () => {
-    try { fs.rmdirSync(lock); } catch (error) { console.error(`Poly could not release Claude Code's lock ${lock}:`, (error as Error).message); }
-  };
+  return () => onDisk(() => fs.promises.rmdir(lock))
+    .catch(error => console.error(`Poly could not release Claude Code's lock ${lock}:`, (error as Error).message));
 }
 
 /**
  * One key of Claude Code's global config changed under its lock (`claudeLock`, held by the caller): the file is read
  * again and replaced whole at its real path, 0600, so a write of Claude Code's own is kept and a symlink stays one.
  */
-function setClaudeGlobal(key: string, value: unknown): void {
+function setClaudeGlobal(key: string, value: unknown): Promise<void> {
   const file = claudeJsonFile();
   let real = file;
   try { real = fs.realpathSync(file); } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
-  writeJson(real, { ...claudeGlobal(), [key]: value });
+  return replaceJson(real, { ...claudeGlobal(), [key]: value });
 }
 
 export interface SettingsHost {
@@ -368,10 +368,11 @@ export class SettingsService {
       });
     }
   }
-  /** Stops watching the agents' files (the engine's `close`). */
-  close(): void {
+  /** Stops watching the agents' files, and waits for the saves asked for (the engine's `close`). */
+  close(): Promise<void> {
     for (const file of this.watchedFiles.keys()) fs.unwatchFile(file);
     this.watchedFiles.clear();
+    return this.saving(async () => {});
   }
 
   /**
@@ -404,14 +405,37 @@ export class SettingsService {
     return this.infosValue;
   }
 
-  saveConnections(connections: Connection[]): void {
-    const next = { ...this.currentValue, connections };
-    writeJson(this.settingsFile, next);
-    this.currentValue = next;
+  /** Saves of settings.json, each from what the one before it left; the engine goes on meanwhile. */
+  private readonly saving = oneAtATime();
+
+  /** Thrown where the disk refuses it, and nothing changed then: what is saved holds only once this is done. */
+  private async write(next: Settings): Promise<void> {
+    const refused = await saved(this.settingsFile);
+    if (refused) throw refused;
+    await replaceJson(this.settingsFile, next);
+  }
+
+  /** The connections as given from now on, saved behind (`saveJson`): for a request answered at once. */
+  keepConnections(connections: Connection[]): void {
+    this.currentValue = { ...this.currentValue, connections };
+    void this.saving(async () => saveJson(this.settingsFile, this.currentValue));
+  }
+
+  /** The connections as `change` makes them, once saved. */
+  saveConnections(change: (connections: Connection[]) => Connection[]): Promise<void> {
+    return this.saving(async () => {
+      await this.write({ ...this.currentValue, connections: change(this.currentValue.connections) });
+      this.currentValue = { ...this.currentValue, connections: change(this.currentValue.connections) };
+    });
   }
 
   settings(): SettingsAnswer {
-    return { ...structuredClone(this.currentValue), claudeChrome: this.claudeChrome(), worktreeRootDefault: path.join(this.root, 'worktrees') };
+    return { ...structuredClone(this.currentValue), bypassNeverAsks: this.bypassNeverAsks(), claudeChrome: this.claudeChrome(), worktreeRootDefault: path.join(this.root, 'worktrees') };
+  }
+
+  /** The person's choice, else Claude Code's own switch for it, read as Claude Code reads it (`1` or `true` in the environment). */
+  bypassNeverAsks(): boolean {
+    return this.currentValue.bypassNeverAsks ?? /^(1|true)$/.test(process.env.CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS ?? '');
   }
 
   /**
@@ -483,7 +507,8 @@ export class SettingsService {
     let saved: unknown = null;
     try { saved = readJson(file); } catch (error) {
       console.error('Poly could not read agent-options.json, so it is kept as agent-options.json.unreadable and each agent\'s last reported settings start again:', (error as Error).message);
-      try { fs.renameSync(file, `${file}.unreadable`); } catch { /* Left where it is; the next write replaces it. */ }
+      // Before the next write, which replaces it where this fails.
+      onDisk(() => fs.promises.rename(file, `${file}.unreadable`)).catch(() => {});
     }
     // Without a prototype, so that an added agent named "constructor" finds only its own entry; an entry not of the shape
     // `remember` writes is read as absent, and said once (the next report writes it whole again).
@@ -525,9 +550,7 @@ export class SettingsService {
     const { at: _now, ...is } = next;
     if (JSON.stringify(was) === JSON.stringify(is)) return;
     all[agent] = next;
-    try { writeJson(path.join(this.root, 'agent-options.json'), all); } catch (error) {
-      console.error(`Poly could not keep ${this.name(agent)}'s reported settings in agent-options.json:`, (error as Error).message);
-    }
+    saveJson(path.join(this.root, 'agent-options.json'), all);
     this.host?.onLists(agent);
   }
   /** A key-carrying agent's program, as its chats run it, where installed. */
@@ -655,7 +678,7 @@ export class SettingsService {
     return { forcePush: patch.forcePush ?? this.currentValue.forcePush ?? false };
   }
 
-  private rootAt(given: unknown): string {
+  private async rootAt(given: unknown): Promise<string> {
     if (typeof given !== 'string' || given.length > 1000) throw invalid('The worktree root is a folder\'s path, or empty for the default.');
     const root = given.trim();
     if (!root) return '';
@@ -673,8 +696,7 @@ export class SettingsService {
     try { leads = path.join(fs.realpathSync(there), ...rest); } catch { throw cannot(); }
     if (refusedPaths([leads]).length) throw refused();
     try {
-      fs.mkdirSync(leads, { recursive: true });
-      if (!isDirectory(leads)) throw new Error('Not a folder.');
+      if (!isDirectory(leads)) await outside(() => fs.promises.mkdir(leads, { recursive: true }));
       fs.accessSync(leads, fs.constants.W_OK | fs.constants.X_OK);
     } catch {
       throw cannot();
@@ -688,7 +710,7 @@ export class SettingsService {
   }
 
   /** Removes the plugin lists kept on disk that `gone` names, and any past its time. */
-  private prunePluginDiskCache(gone: (name: string) => boolean = () => false): void {
+  private async prunePluginDiskCache(gone: (name: string) => boolean = () => false): Promise<void> {
     const dir = path.join(this.root, 'cache');
     let names: string[];
     try { names = fs.readdirSync(dir); } catch { return; }
@@ -696,33 +718,35 @@ export class SettingsService {
       if (!name.startsWith('plugins-')) continue;
       const file = path.join(dir, name);
       const at = fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
-      if (gone(name) || Date.now() - at >= ReaderPool.DISK_STALE_MS) fs.rmSync(file, { force: true });
+      if (gone(name) || Date.now() - at >= ReaderPool.DISK_STALE_MS) await onDisk(() => fs.promises.rm(file, { force: true }));
     }
   }
   /** One agent's kept plugin lists, else every agent's, but `except`. */
-  private clearPluginDiskCache(agent?: string, except?: string): void {
-    this.prunePluginDiskCache(name => (!agent || name.startsWith(`plugins-${agent}-`)) && (!except || name !== path.basename(except)));
+  private clearPluginDiskCache(agent?: string, except?: string): Promise<void> {
+    return this.prunePluginDiskCache(name => (!agent || name.startsWith(`plugins-${agent}-`)) && (!except || name !== path.basename(except)));
   }
 
   /**
-   * Where Claude in Chrome changes, wait for Claude Code's lock on its global config first, without holding
-   * the engine (`claudeLock`); the rest is done in one step under it, as before, so two saves never interleave.
+   * Where Claude in Chrome changes, wait for Claude Code's lock on its global config first (`claudeLock`); the rest is
+   * done under it. Two saves never interleave (`saving`).
    */
   async setSettings(patch: SettingsPatch): Promise<SettingsAnswer> {
     if (!patch || typeof patch !== 'object') throw invalid('Send an object.');
-    const chrome = (patch as SettingsPatch & { claudeChrome?: unknown }).claudeChrome;
-    const release = typeof chrome === 'boolean' && chrome !== this.claudeChrome() ? await claudeLock() : null;
-    let answer: SettingsAnswer;
-    try {
-      answer = this.saveSettings(patch, release !== null);
-    } finally {
-      release?.();
-    }
-    if (patch.programs !== undefined) this.clearPluginDiskCache();
-    return answer;
+    return this.saving(async () => {
+      const chrome = (patch as SettingsPatch & { claudeChrome?: unknown }).claudeChrome;
+      const release = typeof chrome === 'boolean' && chrome !== this.claudeChrome() ? await claudeLock() : null;
+      let answer: SettingsAnswer;
+      try {
+        answer = await this.saveSettings(patch, release !== null);
+      } finally {
+        await release?.();
+      }
+      if (patch.programs !== undefined) await this.clearPluginDiskCache();
+      return answer;
+    });
   }
 
-  private saveSettings(patch: SettingsPatch, locked: boolean): SettingsAnswer {
+  private async saveSettings(patch: SettingsPatch, locked: boolean): Promise<SettingsAnswer> {
     const raw = patch as Record<string, unknown>;
     const sharedSync = raw._sharedSync === true;
     const markOverride = raw._markOverride === true;
@@ -745,11 +769,11 @@ export class SettingsService {
       const backupFile = path.join(this.root, GLOBAL_HARNESS_BACKUP);
       if (changed.length && !fs.existsSync(backupFile)) {
         const values = Object.fromEntries(changed.map(key => [key, structuredClone(prior[key])]));
-        writeJson(backupFile, { version: 1, localOverrides: changed.filter(key => currentOverrides.has(key)), settings: values });
+        await replaceJson(backupFile, { version: 1, localOverrides: changed.filter(key => currentOverrides.has(key)), settings: values });
       }
       // Written before settings.json: if its write fails, the next sync still applies the primary values, while any
       // prior differing values remain in the backup and are never overwritten.
-      writeJson(migrationFile, { version: 1 });
+      await replaceJson(migrationFile, { version: 1 });
     }
     if (sharedSync) {
       delete effectiveRaw.localOverrides;
@@ -801,13 +825,16 @@ export class SettingsService {
       worktreesToKeep: given('worktreesToKeep') ? effective.worktreesToKeep as number : this.currentValue.worktreesToKeep,
       largeFileMb: given('largeFileMb') ? effective.largeFileMb as number : this.currentValue.largeFileMb,
       agentDefaults: given('agentDefaults') ? effective.agentDefaults as Settings['agentDefaults'] : this.currentValue.agentDefaults,
-      worktreeRoot: given('worktreeRoot') ? this.rootAt(effective.worktreeRoot) : this.currentValue.worktreeRoot,
+      worktreeRoot: given('worktreeRoot') ? await this.rootAt(effective.worktreeRoot) : this.currentValue.worktreeRoot,
       upstreamRefresh: effective.upstreamRefresh ?? this.currentValue.upstreamRefresh ?? false,
       projectlessFolder: effective.projectlessFolder ?? this.currentValue.projectlessFolder ?? '',
+      ...(given('bypassNeverAsks') ? { bypassNeverAsks: effective.bypassNeverAsks } : {}),
       ...(given('deleteAgentHistory') ? { deleteAgentHistory: effective.deleteAgentHistory } : {}),
       ...(given('provider') ? { provider: effective.provider } : {}),
       ...(given('sitrep') ? { sitrep: effective.sitrep && typeof effective.sitrep === 'object' ? { on: effective.sitrep.on, url: typeof effective.sitrep.url === 'string' ? effective.sitrep.url.trim() : effective.sitrep.url } : effective.sitrep } : {}),
     };
+    // The primary Mac's copy without it: nothing is chosen there now, so what an earlier copy left here goes too.
+    if (sharedSync && !given('bypassNeverAsks')) delete next.bypassNeverAsks;
     if (nextOverrides.length) next.localOverrides = nextOverrides;
     else delete next.localOverrides;
     delete next.claudeChrome;
@@ -825,19 +852,20 @@ export class SettingsService {
         next.start = { agent: next.order[0], model: null, effort: null };
       }
       checkSettings(next, catalog);
-      writeJson(this.settingsFile, next);
-    } catch (error) {
+    } finally {
       setPrograms(this.currentValue.programs);
-      throw error;
     }
+    await this.write(next);
     // Written where Claude Code keeps it, as its `/chrome` "Enabled by default" writes it, the rest of the file kept,
     // under Claude Code's lock (`setSettings`).
     if (claudeChrome !== undefined && claudeChrome !== this.claudeChrome()) {
       if (!locked) throw new PolyError('unavailable', 'Claude Code is saving its settings. Try again in a moment.');
-      setClaudeGlobal('claudeInChromeDefaultEnabled', claudeChrome);
+      await setClaudeGlobal('claudeInChromeDefaultEnabled', claudeChrome);
     }
     const before = this.currentValue;
-    this.currentValue = structuredClone(next);
+    setPrograms(next.programs);
+    // A connection added meanwhile is there, and saved next (`keepConnections`).
+    this.currentValue = { ...structuredClone(next), connections: before.connections };
     this.infosValue = infos;
     const host = this.host!;
     // An added agent changed or removed is read again at its next ask (`src/acp-settings.ts`), the others' readings kept.
@@ -963,17 +991,17 @@ export class SettingsService {
     // Codex returns marketplaces at all (`[]` vs populated) and must invalidate and reload live.
     const isCodexPluginPatch = input.kind === 'plugins' && agent === 'codex' && input.action === 'toggle';
     const pluginDisk = input.kind === 'plugins' ? this.pluginDiskCache(agent, agentBin, cwd) : undefined;
-    if (input.kind === 'plugins' && input.action === 'list') this.prunePluginDiskCache();
+    if (input.kind === 'plugins' && input.action === 'list') void this.prunePluginDiskCache().catch(error => console.error('Poly could not remove an old plugin list:', (error as Error).message));
 
     if (mutates && !isCodexPluginPatch) {
       if (input.kind === 'plugins') {
         host.reader.invalidateReadCache(`integrations:plugins:${agent}:`);
-        this.clearPluginDiskCache(agent);
+        await this.clearPluginDiskCache(agent);
       } else if (input.kind === 'mcp') {
         host.reader.invalidateReadCache(`integrations:mcp:${agent}:`);
       } else {
         host.reader.invalidateReadCache('integrations:');
-        this.clearPluginDiskCache();
+        await this.clearPluginDiskCache();
       }
     }
 
@@ -989,7 +1017,7 @@ export class SettingsService {
       // Invalidate on any failure except pure client input validation (e.g. `okOverridden` still bumps config.toml version).
       if (isCodexPluginPatch && !(error instanceof PolyError && error.code === 'invalid')) {
         host.reader.invalidateReadCache('integrations:plugins:codex:');
-        this.clearPluginDiskCache('codex');
+        await this.clearPluginDiskCache('codex');
       }
       throw error;
     }
@@ -1002,21 +1030,21 @@ export class SettingsService {
         const patched = patchCodexPluginCatalog(cached, input, result);
         host.reader.invalidateReadCache('integrations:plugins:codex:');
         host.reader.primeCachedRead(targetKey, patched, pluginDisk);
-        this.clearPluginDiskCache('codex', pluginDisk.file);
+        await this.clearPluginDiskCache('codex', pluginDisk.file);
         host.reader.revalidateCachedRead(targetKey, () => host.reader.read('integrations', cwd, { kind: 'plugins', agent: 'codex', action: 'list' }, programs), pluginDisk);
       } else {
         host.reader.invalidateReadCache('integrations:plugins:codex:');
-        this.clearPluginDiskCache('codex');
+        await this.clearPluginDiskCache('codex');
       }
     } else if (mutates) {
       if (input.kind === 'plugins') {
         host.reader.invalidateReadCache(`integrations:plugins:${agent}:`);
-        this.clearPluginDiskCache(agent);
+        await this.clearPluginDiskCache(agent);
       } else if (input.kind === 'mcp') {
         host.reader.invalidateReadCache(`integrations:mcp:${agent}:`);
       } else {
         host.reader.invalidateReadCache('integrations:');
-        this.clearPluginDiskCache();
+        await this.clearPluginDiskCache();
       }
     }
     if (mutates) {

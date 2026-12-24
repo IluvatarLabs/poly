@@ -79,6 +79,7 @@ final class MainWindow {
     private func watch() {
         withObservationTracking {
             _ = engine.state
+            _ = engine.restarting
             _ = engine.notice
         } onChange: { [weak self] in
             // Told before the change: read on the next turn, where it has been made.
@@ -90,7 +91,13 @@ final class MainWindow {
     }
 
     private func update() {
-        if engine.state == .ready { showPage() } else { showStatus() }
+        // Force restart keeps the page, and the edits in it that are not on disk: it reads its state again from the new
+        // engine, as the backup's page does.
+        if engine.state == .ready {
+            showPage()
+        } else if !engine.restarting || engine.state != .starting {
+            showStatus()
+        }
         showNotice()
     }
 

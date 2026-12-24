@@ -10,7 +10,7 @@ import {
 import { checkEnvironment, listEnvironments, readEnvironment, saveEnvironment, selectEnvironment, type Environment } from '../final-projects/environments.ts';
 import { measured } from '../final-frame/storage.ts';
 import { ownGit, refusal, type GitResult } from '../git.ts';
-import { readJson, writeJson } from '../log.ts';
+import { outside, readJson, saveJson } from '../log.ts';
 import { projectPorts } from '../ports.ts';
 import { refusedPaths } from '../../server/explorer.ts';
 import { holderFinder, treeOf } from '../worktree.ts';
@@ -67,7 +67,7 @@ export class ProjectService {
     }
     const kept = (projects as StoredProject[]).filter(project => !project.connection || host.settings.current.connections.some(item => item.id === project.connection));
     this.list(kept);
-    if (kept.length !== projects.length) writeJson(host.projectsFile, kept);
+    if (kept.length !== projects.length) saveJson(host.projectsFile, kept);
   }
 
   private list(projects: StoredProject[]): void {
@@ -86,7 +86,7 @@ export class ProjectService {
   }
 
   private saveProjects(list: StoredProject[]): void {
-    writeJson(this.host.projectsFile, list);
+    saveJson(this.host.projectsFile, list);
     this.list(list);
     this.host.index();
   }
@@ -385,6 +385,7 @@ export class ProjectService {
     if (gone.length !== 1 || added.length !== 1) return;
     const [from, to] = [gone[0], added[0]];
     for (const entry of this.host.entries.values()) {
+      if (entry.project === from || this.otherFolders(entry).includes(to)) this.host.append(entry, { type: 'meta', renamed: { from, to } });
       if (entry.worktree || entry.project !== from) continue;
       if (entry.run) continue;
       this.host.append(entry, { type: 'checkout', worktree: null, project: to, moved: true });
@@ -518,9 +519,9 @@ export class ProjectService {
     }
     const target = path.join(this.folderAt(nearest), ...rest);
     if (refusedPaths([folder, target]).length) throw invalid('Choose a project folder outside private and runtime folders.');
-    fs.mkdirSync(path.dirname(target), { recursive: true });
+    await outside(() => fs.promises.mkdir(path.dirname(target), { recursive: true }));
     try {
-      fs.mkdirSync(target);
+      await outside(() => fs.promises.mkdir(target));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       throw invalid(`There is already a ${fs.statSync(target, { throwIfNoEntry: false })?.isDirectory() ? 'folder' : 'file'} at ${target}.`);

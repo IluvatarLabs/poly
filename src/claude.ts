@@ -9,9 +9,9 @@ import os from 'node:os';
 import type {
   CanUseTool, EffortLevel, Options, PermissionMode, PermissionResult, PermissionUpdate, Query, SDKUserMessage, SlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
-import type { ApprovalChoice, PlanUsage, SubagentRecord } from './contract.ts';
+import type { ApprovalChoice, ConversationHook, PlanUsage, SubagentRecord } from './contract.ts';
 import { claudeRequestContext } from './context-state.ts';
-import { claudeWindow, cleanClaudeEnv, offered } from './providers.ts';
+import { askClaude, claudeWindow, cleanClaudeEnv, offered } from './providers.ts';
 import { cannotShow, claudeAnswers, claudeQuestions, elicitationQuestions, type ElicitationParams } from './questions.ts';
 import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
 import { cutOutput, resultText } from './turn.ts';
@@ -56,7 +56,7 @@ export function launchOptions(config: Pick<WorkerConfig, 'mode' | 'approvalPolic
   };
 }
 
-import { conversationHook } from './final-conversation/hooks.ts';
+import { conversationHook, ORIGINAL_PROMPT } from './final-conversation/hooks.ts';
 // Claude Code's own words when the user refuses a tool use: two sentences, then a third, or with what the user typed
 // the line that leads into it. A skipped question is refused the same way.
 const REFUSED = "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file).";
@@ -67,13 +67,13 @@ const refusal = (note?: string) => (note?.trim()
 // The settings files a lasting rule can name, by the short names Claude Code's program gives them.
 const SETTINGS: Partial<Record<string, string>> = { userSettings: 'user', projectSettings: 'project', localSettings: 'local' };
 // Claude's permission modes by the names the Claude app gives them.
-/**
- * Claude Code's own switch for running a dangerous removal unasked in Bypass permissions, set as Claude Code reads it
- * (`1` or `true`, in the environment the process is started with: `cleanClaudeEnv`).
- */
-const skipsRemovalAsk = (): boolean => /^(1|true)$/.test(process.env.CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS ?? '');
 const MODES: Partial<Record<string, string>> = { default: 'Manual', acceptEdits: 'Accept edits', plan: 'Plan', auto: 'Auto', bypassPermissions: 'Bypass permissions' };
 const BEHAVIOURS = { allow: 'Allow', deny: 'Deny', ask: 'Ask before' } as const;
+/** Whether a PreToolUse hook's answer asks the person, read as Claude Code reads it: one JSON object, else plain words. One begun but not whole counts as asking. */
+function hookAsks(answer: string): boolean {
+  if (!answer.trimStart().startsWith('{')) return false;
+  try { return (JSON.parse(answer) as { hookSpecificOutput?: { permissionDecision?: string } }).hookSpecificOutput?.permissionDecision === 'ask'; } catch { return true; }
+}
 
 /**
  * What a suggestion Claude Code sent with a request grants, in its terms: a rule as its settings write one, `Tool(content)`.
@@ -509,7 +509,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   // for a Stop button (`sdk.d.ts:4876-4878`). This CLI advertises it (`interrupt_cancel_queued_v1`) and honours it, where
   // a plain interrupt would let a queued note run after the stop. The declared `Query.interrupt()` takes no argument;
   // the SDK's bundle sends `cancel_queued` for `{ cancelQueued: true }`. An interrupt that is not honoured leaves the
-  // turn running, and the chat offers Force quit agent 10 s after Stop (`engine.ts` `STUCK_MS`); nothing is killed.
+  // turn running, and the chat offers Force restart 10 s after Stop (`engine.ts` `STUCK_MS`); nothing is killed.
   // Background sub-agents are spared, as Esc spares them in Claude Code's terminal (`perTaskStopAffordance`, below).
   // Once it is answered no queued note can run, so a turn with no request of the main thread under way (`busy`) ends
   // there (`review`): no result is to come to end it. Unless the turn's own prompt is still on its way: an interrupt sent
@@ -573,8 +573,9 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   // the first with an empty result (`num_turns` 0; Stop all on two, 2.1.340 and 2.1.353); its terminal shows no such run,
   // so the run after it goes on in the same turn. Idle or Stop ends one that nothing follows.
   let quiet = false;
-  // The turn's own message that Claude Code said it will not run (`receipt`): the turn ends failed, saying so.
-  let unrun: string | null = null;
+  // Why the turn's own message did not run: Claude Code said it will not run it (`receipt`), or it was never sent (`unsent`).
+  // The turn ends failed, saying so.
+  let unrun: Error | null = null;
   // MCP forms put to the person and not yet answered (`elicit`): the turn waits for them. A turn opened for one holds only
   // forms (`formOnly`) until the model is asked: a hook its Notification runs is not a run of the model's.
   let asking = 0;
@@ -588,6 +589,30 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   // The uuid of every user message Poly gives the CLI, so that its replay (`--replay-user-messages`) is told apart
   // from a message the CLI took from another device by Remote Control.
   const own = new Set<string>();
+  // What Claude Code's own rewind of this session needs (`rewind`, below): the first message each turn's prompt went with (the
+  // note's, where one went before it) and how often the session had been compacted by then, by the prompt's uuid; and the last
+  // message Claude Code wrote back, which it wants named, so that no message another device sent since is taken back unseen.
+  const prompts = new Map<string, { first: string; compactions: number }>();
+  let compactions = 0;
+  let lastPrompt = '';
+  // The messages given to the running turn that Claude Code has not written back as taken, by uuid: `message`, how the log
+  // knows each (`ConversationHook.message`).
+  const given = new Map<string, { words: string; message: string; peer: boolean }>();
+  // Which of them Claude Code's line about a prompt it ended is of. It names no id: it quotes the prompt, but for one no
+  // person typed, which is `notice` (another chat's message; a background report or a timer, none of the chat's messages).
+  // With no line (`unsaid`), the only one not taken.
+  const endedPrompt = (line: { level?: unknown; content?: unknown } | null, kept = false): string | null | undefined => {
+    if (kept || !given.size) return null;
+    const said = String(line?.content ?? '').trimEnd();
+    const found = [...given].find(([, item]) => (!line ? given.size === 1 : line.level === 'notice' ? item.peer : said.endsWith(`${ORIGINAL_PROMPT}${item.words.trim()}`)));
+    if (!found) return line?.level === 'notice' ? null : undefined;
+    given.delete(found[0]);
+    if (queued.has(found[0])) took([found[0]]);
+    return found[1].message;
+  };
+  // A hook's run that refused a message, until Claude Code's line says which, or the reply or result that follows shows it
+  // is a Claude Code that has no such line.
+  let unsaid: ConversationHook | null = null;
   // Background sub-agents' ends (`LiveTask.background`) Claude Code reported, each as its terminal's line for it ("Agent "…" finished · 15s",
   // `agentEnded`), until Claude Code takes them to the model, where its terminal shows them (2.1.340 and 2.1.353): at the
   // running turn's next request, or leading the turn it starts by itself for them (`agentEnd`). Idle lets them go.
@@ -601,13 +626,24 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     for (const id of now) sending.delete(id);
     if (now.length) callbacks.taken(now);
   };
-  const steer = async (text: string, id: string, joined = false, images: string[] = []) => {
+  // The switch's note, apart from a message that opens with a command, as Claude Code's own user message that is kept
+  // in the transcript and starts no request (`sdk.d.ts`, `SDKUserMessage.shouldQuery`), so that the command is read as one.
+  const giveNote = (note: string | undefined, prompt: string | undefined) => {
+    const uuid = note ? randomUUID() : prompt;
+    if (prompt) prompts.set(prompt, { first: uuid!, compactions });
+    if (!note) return;
+    own.add(uuid!);
+    deliver({ type: 'user', uuid: uuid as UUID, parent_tool_use_id: null, shouldQuery: false, message: { role: 'user', content: note } });
+  };
+  const steer = async (text: string, id: string, joined = false, images: string[] = [], note?: string) => {
     if (!open || !inTurn || cancelled()) throw new Error('This turn has finished.');
     // Images go as image blocks beside text, as Claude Code queues a message with a pasted image while it works.
     const content = await userContent(text, images);
     if (!open || !inTurn || cancelled()) throw new Error('This turn has finished.');
+    giveNote(note, joined ? id : undefined);
     queued.set(id, !joined);
     own.add(id);
+    given.set(id, { words: text, message: joined ? 'prompt' : id, peer: false });
     // Its uuid is the engine's id for it: Claude Code names it so in the replies that take it (`user_message_uuids`),
     // drops it by it (`cancel_async_message`), and Stop cancels it by it while it is still queued (`interrupt`).
     // The user's typed words are stamped as a host wrapping keyboard input must stamp them (`sdk.d.ts`, `SDKMessageOrigin`).
@@ -627,7 +663,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   const models: string[] = [];
   // A turn begins: with the worker's message, or with none when the CLI started it by itself. The message goes under the
   // engine's uuid for the turn's prompt (`checkpoint`), which names Claude Code's file checkpoint at it.
-  const begin = (content?: SDKUserMessage['message']['content'], peer?: WorkerConfig['peer'], checkpoint?: string) => {
+  const begin = (content?: SDKUserMessage['message']['content'], words = '', peer?: WorkerConfig['peer'], checkpoint?: string) => {
     inTurn = true;
     turnOver = false;
     quiet = false;
@@ -638,6 +674,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     const uuid = checkpoint ?? randomUUID();
     own.add(uuid);
     queued.set(uuid, false);
+    given.set(uuid, { words, message: 'prompt', peer: Boolean(peer) });
     deliver({ type: 'user', uuid: uuid as UUID, parent_tool_use_id: null, message: { role: 'user', content }, origin: originOf(peer) });
   };
   // What the CLI runs with: what it was started with, and for the model, where the start named none, what a resumed
@@ -645,54 +682,112 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   // its own at a start, the flag layer's being a process's alone, so the first turn's is given as a change.
   let current: TurnInput = { ...config, model: config.model ?? (resumed ? config.held?.model : null) ?? null, speed: null };
   let fastTold = '';
-  // A change the CLI refused, or an image that could not be read: the process ends, and the turn fails with the words of
-  // the refusal.
+  // The process ends, and its turn fails with these words.
   let refused: Error | null = null;
+  // What a new session of the person's in this folder would start with now, on `model`, as Claude Code itself says with no
+  // prompt given: its permission mode (undeclared in `sdk.d.ts`, as `getSettings` is) and its effort. CLI settings and the
+  // Default effort are these: a live process has no request that gives it back its own.
+  const starts = (model: string | null): Promise<{ mode?: PermissionMode; effort: EffortLevel | null }> => askClaude(config.bin, config.workspace, async claude => {
+    const { current_permission_mode: mode } = await claude.initializationResult() as { current_permission_mode?: PermissionMode };
+    const { applied } = await (claude as unknown as { getSettings(): Promise<{ applied?: { effort?: EffortLevel | null } }> }).getSettings();
+    return { mode, effort: applied?.effort ?? null };
+  }, 30_000, { settingSources: ['user', 'project', 'local'], ...(model ? { model } : {}), ...(config.agentType ? { agent: config.agentType } : {}) });
+  // A permission choice given to the live session by the Agent SDK's `setPermissionMode`, as Claude Code's ⇧Tab changes its
+  // mode at any time: the next call runs by it, a background sub-agent's too. One the person picks is always given; one that
+  // comes with a turn only where it is not the last given, or that was refused, so that a mode the session was put in for
+  // itself (an approval's "for this session") stays. CLI settings, whose mode Claude Code has yet to say (`starts`), are given
+  // from Manual where the session's mode asks less than that, so that no call runs by the mode just left. One refused throws
+  // Claude Code's words, and the session keeps the mode it had. Each waits for the one before it, and ends by telling the
+  // engine what the session has (`WorkerCallbacks.holds`).
+  let choosing: Promise<void> = Promise.resolve();
+  // Such a choice is being given: the Manual on its way there is not a mode the session was put in.
+  let settling = false;
+  // The last choice given was refused.
+  let turnedDown = false;
+  const choose = (choice: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>, picked = false): Promise<void> => (choosing = choosing.catch(() => {}).then(async () => {
+    const [before, was, given] = [current, named ?? permissionMode(current), permissionMode(choice)];
+    if (!picked && !turnedDown && given === permissionMode(before)) return;
+    let next = given;
+    const looser = !given && was && !['default', 'plan', 'dontAsk'].includes(was);
+    settling = true;
+    current = { ...before, mode: choice.mode, approvalPolicy: choice.approvalPolicy, plan: choice.plan };
+    turnedDown = false;
+    try {
+      if (looser) await stream!.setPermissionMode('default');
+      next ??= (await starts(before.model)).mode ?? null;
+      if (!next) throw new Error('This Claude Code does not say which permission mode its own settings give: update Claude Code, or pick a mode.');
+      named = (await stream!.setPermissionMode(next))?.mode ?? next;
+      if (!given) reported = named;
+    } catch (error) {
+      current = before;
+      turnedDown = true;
+      if (looser) await stream!.setPermissionMode(was);
+      if (next !== 'bypassPermissions' || config.approvalPolicy === 'full') throw error;
+      throw new Error(`${(error as Error).message}. What it has running goes on: send this again when that has finished, or stop it first.`);
+    } finally {
+      await caughtUp();
+      settling = false;
+      callbacks.holds({ mode: current.mode, approvalPolicy: current.approvalPolicy, plan: current.plan }, named, !turnedDown);
+    }
+  }));
   // A change since the last turn (for the first, since what the start and `held` give), given to the CLI before the
   // turn's prompt: the model and the effort in the session's flag layer, which writes no settings file
-  // (`sdk.d.ts:3071-3072`), a model set back to none as `null`, which gives Claude Code's default; the mode chosen, plan
-  // mode included, as the session's permission mode, which a live process takes both into plan mode and out of it. An effort is given only by name: `null` gives the model's default, not the user's, so an effort set back to
-  // none is a new process (`inPlace`), as is a change to or from CLI settings: the CLI's own mode cannot be given back to
-  // a live process, so one asked for here is refused rather than left unsent. Only what changed is sent; the engine gives
-  // a process only a change its CLI takes in place.
+  // (`sdk.d.ts:3071-3072`), each set back to none as the person's own (`ownModel`, `starts`: `null` gives the model's default,
+  // not the person's); the mode chosen, plan mode included, as the session's permission mode (`choose`). Only what changed is
+  // sent, and the Default effort with each model, whose own it is.
+  // The model a new session of the person's would start with, as Claude Code reads it: its environment's, else its
+  // settings'; null, Claude Code's default, where neither names one or the settings cannot be read.
+  const ownModel = async (): Promise<string | null> => {
+    const effective = await sdk.resolveSettings({ cwd: config.workspace }).then(resolved => resolved.effective, (error: Error) => {
+      console.error(`Claude's settings could not be read for its own model: ${error.message}`);
+      return null;
+    });
+    return effective?.env?.ANTHROPIC_MODEL || process.env.ANTHROPIC_MODEL || effective?.model || null;
+  };
+  // The flag layer holds an effort, which a change of model leaves there.
+  let effortGiven = Boolean(config.effort);
   const take = async (turn: TurnInput) => {
     // A live process takes no other folder (its live request takes only one inside a folder it has, `sdk.d.ts:5180`),
     // so a change of the project's folders is a new process, which the engine starts; one given here is refused.
     if (JSON.stringify(turn.folders ?? []) !== JSON.stringify(current.folders ?? [])) throw new Error('A running Claude process cannot be given other folders.');
+    // First, and as the turn comes, so that a choice made after it stands.
+    await choose(turn);
+    const effort = turn.effort !== current.effort || (!turn.effort && effortGiven && turn.model !== current.model)
+      ? (turn.effort as EffortLevel | null) ?? (await starts(turn.model)).effort : undefined;
     const flags = {
-      ...(turn.model !== current.model ? { model: turn.model } : {}),
-      ...(turn.effort && turn.effort !== current.effort ? { effortLevel: turn.effort as EffortLevel } : {}),
+      ...(turn.model !== current.model ? { model: turn.model ?? await ownModel() } : {}),
+      ...(effort !== undefined ? { effortLevel: effort } : {}),
       // Claude Code's own fast mode, in the same flag layer (`sdk.d.ts`, `applyFlagSettings`); `null` clears it, so
       // that the user's own settings decide again.
       ...(fastMode(turn.speed) !== fastMode(current.speed) ? { fastMode: fastMode(turn.speed) } : {}),
     };
     if (Object.keys(flags).length) await stream!.applyFlagSettings(flags);
-    const next = permissionMode(turn);
-    if (next !== permissionMode(current)) {
-      if (!next) throw new Error('A running Claude process cannot be given back the permission mode of its own settings.');
-      await stream!.setPermissionMode(next);
-    }
-    current = turn;
+    if (effort !== undefined) effortGiven = Boolean(effort);
+    const { mode, approvalPolicy, plan } = current;
+    current = { ...turn, mode, approvalPolicy, plan };
+  };
+  const refusing = (error: Error): never => {
+    callbacks.refused();
+    throw error;
+  };
+  // A turn that never reached Claude, a change refused or an image that could not be read: it ends failed in those words, and
+  // the session goes on with what it runs. Work Claude Code started by itself meanwhile is in the turn, and ends it.
+  const unsent = (error: Error) => {
+    unrun = error;
+    if (!inTurn) inTurn = turnOver = true;
+    review();
   };
   // A turn of Poly's, the first included: its images read, its change given, then its message.
   const go = async (turn: TurnInput) => {
     if (typeof turn.shell === 'string') return shellTurn(turn, turn.shell.trim());
     let content: SDKUserMessage['message']['content'];
     try {
-      content = await userContent(turn.prompt, turn.images);
-      await take(turn);
+      [content] = await Promise.all([userContent(turn.prompt, turn.images), take(turn).catch(refusing)]);
     } catch (error) {
-      refused = error as Error;
-      return close();
+      return unsent(error as Error);
     }
-    // The switch's note, apart from a message that opens with a command, as Claude Code's own user message that is kept
-    // in the transcript and starts no request (`sdk.d.ts`, `SDKUserMessage.shouldQuery`), so that the command is read as one.
-    if (turn.note) {
-      const uuid = randomUUID();
-      own.add(uuid);
-      deliver({ type: 'user', uuid: uuid as UUID, parent_tool_use_id: null, shouldQuery: false, message: { role: 'user', content: turn.note } });
-    }
-    begin(content, turn.peer, turn.checkpoint);
+    giveNote(turn.note, turn.checkpoint);
+    begin(content, turn.prompt, turn.peer, turn.checkpoint);
   };
   /**
    * A `!` command (Claude Code's shell mode: its docs, interactive mode, "Shell mode with `!` prefix"), kept in the session
@@ -707,10 +802,9 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
    */
   const shellTurn = async (turn: TurnInput, command: string) => {
     try {
-      await take(turn);
+      await take(turn).catch(refusing);
     } catch (error) {
-      refused = error as Error;
-      return close();
+      return unsent(error as Error);
     }
     inTurn = true;
     turnOver = false;
@@ -793,11 +887,12 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     if (!inTurn) return;
     steerable(null);
     queued.clear();
+    given.clear();
     sending.clear();
     // A turn of Claude Code's own that asked the model nothing (`quiet`), as one that held only forms it put to the
     // person (`formOnly`), ran nothing that could fail: it ends as such, not as a turn cut short (`turn.ts`, `relay.no-request`).
     if ((quiet || formOnly) && !unrun && !cancelled()) event({ type: 'relay.no-request' });
-    const failure = unrun && !cancelled() ? new Error(unrun) : null;
+    const failure = cancelled() ? null : unrun;
     inTurn = false;
     quiet = false;
     formOnly = false;
@@ -884,7 +979,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       if (!busy) turnOver = true;
       review();
     } else if ((frame.state === 'cancelled' || frame.state === 'refused' || frame.state === 'discarded') && !withdrawing.has(id)) {
-      if (queued.get(id) === false && !cancelled()) unrun = `Claude Code did not run this message (${frame.state}).`;
+      if (queued.get(id) === false && !cancelled()) unrun = new Error(`Claude Code did not run this message (${frame.state}).`);
       queued.delete(id);
       sending.delete(id);
       if (!busy) turnOver = true;
@@ -986,6 +1081,32 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   // The session's permission mode as Claude Code last named it (`init`, `status`).
   let named: PermissionMode | null = null;
 
+  // Whether the person's settings hold an ask rule for a tool (`Bash`, `Bash(…)`); taken as one where they cannot be read.
+  const rulesAsk = async (toolName: string): Promise<boolean> => {
+    try {
+      const rules = (await sdk.resolveSettings({ cwd: config.workspace })).effective.permissions?.ask ?? [];
+      return rules.some(rule => rule === toolName || rule.startsWith(`${toolName}(`));
+    } catch { return true; }
+  };
+  // The tools a hook of the person's has asked about in this process. Its answer (`hook_response`) comes before the ask it
+  // leads to but names no call, so from the first one on each ask of that tool waits for them, as with a rule of theirs.
+  const hookAsked = new Set<string>();
+  // The wait for a context reading, the one time the message loop falls behind: an ask can overtake its hook's answer.
+  let measuring: Promise<void> | null = null;
+  const caughtUp = async (): Promise<void> => {
+    do {
+      await measuring;
+      await new Promise(resolve => setImmediate(resolve));
+    } while (measuring);
+  };
+  // Whether an ask is Claude Code's own check in Bypass permissions, and nothing of the person's asks with it (`decide`).
+  const isOwnCheck = async (toolName: string, request: Parameters<CanUseTool>[2]): Promise<boolean> => {
+    const why = (request as { decisionReasonType?: string }).decisionReasonType;
+    if (request.matchedAskRule) return false;
+    if (why !== 'safetyCheck' && (why !== 'subcommandResults' || !request.decisionReason?.trim() || await rulesAsk(toolName))) return false;
+    await caughtUp();
+    return named === 'bypassPermissions' && !hookAsked.has(toolName);
+  };
   const decide = async (toolName: string, input: Record<string, unknown>, request: Parameters<CanUseTool>[2], id: string): Promise<PermissionResult> => {
     // The sub-agent that asks, where one does, by the name Claude Code gave it (`sdk.d.ts:296-297`).
     const sub = request.agentID ? { id: request.agentID, name: subagents.get(request.agentID) ?? request.agentID } : null;
@@ -997,18 +1118,17 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
         ? { behavior: 'allow', updatedInput: { ...input, ...claudeAnswers(input, answers, capabilities.includes('ask_user_question_unanswered_v1')) } }
         : { behavior: 'deny', message: refusal() };
     }
-    // Bypass permissions still asks before a removal Claude Code cannot tell is safe, and its own switch for running
-    // those unasked (`skipsRemovalAsk`) "has no effect" in a session whose host can be asked, as every chat here is:
-    // the ask comes all the same. Where the person set that switch and Claude Code names the session's mode Bypass
-    // permissions, the ask is answered as the switch answers it where nobody can be asked. Claude Code marks it a
+    // Bypass permissions still asks before a removal Claude Code cannot tell is safe, whatever its own switch for running
+    // those unasked says, wherever a host can be asked, as in every chat here. `ownCheck` marks such an ask, which the
+    // engine answers itself where the person chose never to be asked (`Settings.bypassNeverAsks`). Claude Code marks it a
     // safety check (`decisionReasonType`, given at run time and not in `sdk.d.ts`), or, for a removal inside a longer
     // command, `subcommandResults` with that check's own warning as the reason ("the wrapper itself has no text",
     // `sdk.d.ts`, `decision_reason`). An ask the person's own rule or hook demands comes as `rule`, `hook` or a
     // `subcommandResults` with no reason, and a safety check their rule also matched carries `matchedAskRule` ("the
-    // user's stated intent is a human prompt", `sdk.d.ts`): each waits for them as before.
-    const why = (request as { decisionReasonType?: string }).decisionReasonType;
-    if (named === 'bypassPermissions' && skipsRemovalAsk() && !request.matchedAskRule
-      && (why === 'safetyCheck' || (why === 'subcommandResults' && request.decisionReason?.trim()))) return { behavior: 'allow', updatedInput: input };
+    // user's stated intent is a human prompt", `sdk.d.ts`): each waits for them. A `subcommandResults` says nothing of a
+    // rule that matched another part of the command, nor either kind of a hook that asked about the same call, so where
+    // they have such a rule or hook for the tool it waits too (`rulesAsk`, `hookAsked`).
+    const ownCheck = await isOwnCheck(toolName, request);
     // The request as Claude Code puts it: its own words where it gives them, and whether it opens on its decline
     // (`sdk.d.ts:262-290`). Every refusal takes the user's note, as the CLI's own "No, and tell Claude what to do
     // differently" does.
@@ -1020,7 +1140,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     const ask = {
       id, kind: toolName, input, sub,
       title: request.title ?? null, description, displayName: request.displayName ?? null,
-      defaultDeny: request.defaultToNo === true, note: true,
+      defaultDeny: request.defaultToNo === true, note: true, ownCheck,
     };
     if (toolName === 'ExitPlanMode') {
       // Claude asks to leave plan mode with its plan (which Claude Code reads from its plan file into the request) and
@@ -1072,18 +1192,8 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     const updates = answer.choice ? offered.get(answer.choice) : undefined;
     return { behavior: 'allow', updatedInput: input, ...(updates ? { updatedPermissions: updates } : {}) };
   };
-  // The session's own permission mode, as it last reported one outside plan mode (`reported`), else as its settings give it.
+  // The session's own permission mode, as it last reported one outside plan mode while on CLI settings.
   let reported: PermissionMode | null = null;
-  const ownMode = async (): Promise<PermissionMode | null> => {
-    if (reported) return reported;
-    try {
-      const resolved = await sdk.resolveSettings({ cwd: config.workspace });
-      const mode = sdk.filterEscalatingDefaultMode(resolved)?.permissions?.defaultMode;
-      return mode && mode !== 'plan' ? mode as PermissionMode : null;
-    } catch {
-      return null;
-    }
-  };
   // The model the session runs, as each turn's `init` names it.
   let sessionModel: string | null = null;
   // What the plan dialog offers this session, by Claude Code's own tests. Bypass: the process was started able to
@@ -1105,7 +1215,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
         auto = row?.supportsAutoMode === true;
       } catch (error) { console.error(`Claude's models could not be read for its plan's choices: ${(error as Error).message}`); }
     }
-    const resumeAuto = !written && auto && (permissionMode({ mode: 'edit', approvalPolicy: current.approvalPolicy }) ?? await ownMode()) === 'auto';
+    const resumeAuto = !written && auto && (permissionMode({ mode: 'edit', approvalPolicy: current.approvalPolicy }) ?? reported ?? (await starts(current.model).catch(() => null))?.mode) === 'auto';
     return { bypass, auto, resumeAuto };
   };
   const canUseTool: CanUseTool = async (toolName, input, request) => {
@@ -1288,8 +1398,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       // A sub-agent continued as a session of its own runs as its own agent type (`WorkerConfig.agentType`).
       ...(config.agentType ? { agent: config.agentType } : {}),
       // A model or effort that was not chosen is not given at the start, so Claude Code's own setting applies. Where a
-      // resumed session held a model, `go` then gives `null` for it before the first message (`take`), which gives Claude
-      // Code's default (not always the model the user's settings name).
+      // resumed session held a model, `go` then gives the person's own before the first message (`take`, `ownModel`).
       ...(config.model ? { model: config.model } : {}),
       // `agentProgressSummaries` stays off: it forks a sub-agent's conversation about every 30 s, making extra model
       // requests that a terminal session would not make (`sdk.d.ts:2150-2165`).
@@ -1340,6 +1449,24 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
         if (!session || asked !== session) return { other: true };
         return claude.rewindFiles(checkpoint, { dryRun });
       },
+      // Claude Code's own rewind of a running session (`rewind_conversation`, undeclared in `sdk.d.ts` as `send_now` is),
+      // which its terminal's Esc right after sending and `/rewind` match (measured, 2.1.357): what it had running before that
+      // point runs on, and a sub-agent started after it is stopped. A prompt it never took is not found, and nothing of it is
+      // to take back. One before a compaction is left to a start (`takenBack`): the summary, which a later resume of the
+      // session is given, holds it.
+      rewind: async (asked, turns) => {
+        if (asked !== session || inTurn) return false;
+        for (const { prompt, answered } of turns) {
+          const at = prompt ? prompts.get(prompt) : undefined;
+          if (answered && !prompt || compactions > (at?.compactions ?? (answered ? 0 : compactions))) return false;
+          if (!prompt) continue;
+          const { response } = await (claude as unknown as { request(body: Record<string, unknown>): Promise<{ response?: { rewound?: unknown; reason?: unknown } }> })
+            .request({ subtype: 'rewind_conversation', target_message_uuid: at?.first ?? prompt, ...(lastPrompt ? { last_seen_user_message_uuid: lastPrompt } : {}) });
+          if (response?.rewound === true) return true;
+          if (answered || response?.reason !== 'target_not_found') return false;
+        }
+        return true;
+      },
       // The session's name, as the app that hosts Claude Code renames it: its `rename_session` with `source: 'host'`,
       // which Claude Code counts as the user's own rename (`sdk.d.ts`, `SDKControlRenameSessionRequest`), and refuses for
       // a session this process has moved off.
@@ -1348,21 +1475,8 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
         await (claude as unknown as { renameSession(title: string, sessionId: string): Promise<void> }).renameSession(title, asked);
         return undefined;
       },
-      // A permission choice made while a turn runs, given to the live query at once by the Agent SDK's own
-      // `setPermissionMode` (`sdk.d.ts`, `Query.setPermissionMode`), as Claude Code's ⇧Tab changes its mode at any time;
-      // the engine sends only changes this process takes in place (`inPlace`). The mode in force is reported as the
-      // session's own report of it would be (`mode`).
-      setMode: async part => {
-        const turn = { mode: part.mode, approvalPolicy: part.approvalPolicy, plan: part.plan === true };
-        const next = permissionMode(turn);
-        if (!next) throw new Error('A running Claude process cannot be given back the permission mode of its own settings.');
-        // The process runs with the choice from the moment it is asked, so that a mode its session reports meanwhile is
-        // not taken for the CLI's own (`reported`); the SDK's refusal, in its words, puts back what it ran with.
-        const before = current;
-        current = { ...current, ...turn };
-        try { await claude.setPermissionMode(next); } catch (error) { current = before; throw error; }
-        mode(next);
-      },
+      // A permission choice, given to the live session at once, in a turn or between two.
+      setMode: part => choose(part, true),
       // The session's MCP servers now, and reconnecting one, by Claude Code's own calls (`sdk.d.ts:3139`, `:3278`), as
       // `/mcp` shows and reconnects them; a reconnect that fails throws Claude Code's own words.
       mcpStatus: async () => (await claude.mcpServerStatus()).map(server => ({ name: server.name, status: server.status })),
@@ -1490,7 +1604,9 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       const frame = raw as unknown as Replayed & { type: string; subtype?: string; isReplay?: boolean; isSynthetic?: boolean; uuid?: string; parent_tool_use_id?: string | null; state?: unknown; detail?: unknown };
       if (frame.type === 'user' && frame.isReplay) {
         const uuid = String(frame.uuid ?? '');
+        if (uuid && !frame.parent_tool_use_id) lastPrompt = uuid;
         const sentByPoly = own.delete(uuid);
+        given.delete(uuid);
         // A note of Poly's that Claude Code wrote back has been taken (`receipt`).
         if (sentByPoly && queued.has(uuid)) took([uuid]);
         const current = activeHold();
@@ -1508,6 +1624,10 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
           event({ type: 'relay.remote-message', id: String(frame.uuid || randomUUID()), text: words, ...(from ? { from } : {}) });
         }
         continue;
+      }
+      const answered = raw as unknown as { subtype?: string; hook_event?: string; hook_name?: string; stdout?: string; output?: string };
+      if (answered.subtype === 'hook_response' && answered.hook_event === 'PreToolUse' && hookAsks(answered.stdout || answered.output || '')) {
+        hookAsked.add(String(answered.hook_name).replace(/^PreToolUse:/, ''));
       }
       // Claude Code's answer to the note given at the start (`config.note`), up to its result: belongs to the note, which
       // starts no turn (nothing else can come before it: no turn is given and Remote Control is off until it is in).
@@ -1574,6 +1694,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       }
       const moved = worktreeCalls.size ? movedTo(message, worktreeCalls) : null;
       if (moved) callbacks.folder?.(moved);
+      if (message.type === 'system' && message.subtype === 'compact_boundary') compactions++;
       if (message.type === 'system' && message.subtype === 'init') capabilities = Array.isArray(message.capabilities) ? message.capabilities : [];
       // A command list replaced whole, or the terminal-bound names as each turn's `init` gives them.
       if (message.type === 'system' && message.subtype === 'commands_changed' && Array.isArray(message.commands)) {
@@ -1612,7 +1733,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       if (message.type === 'system' && message.subtype === 'status' && message.status === 'compacting') event({ type: 'relay.progress', phase: 'compacting' });
       // The session's permission mode, each time Claude Code names it (`init` at each turn's start, or `status` on any
       // change: Accept edits after a choice for the session that sets it, or the mode a plan's approval set).
-      if (message.type === 'system' && (message.subtype === 'status' || message.subtype === 'init') && message.permissionMode) {
+      if (message.type === 'system' && (message.subtype === 'status' || message.subtype === 'init') && message.permissionMode && !settling) {
         // If the session left plan mode externally (e.g., approved in SITREP or over Remote Control), follow it here as
         // we do for local approvals (`canUseTool`) so the next turn does not re-enter plan mode (`take`).
         if (message.permissionMode !== 'plan' && permissionMode(current) === 'plan') current = { ...current, mode: 'edit', plan: false };
@@ -1664,7 +1785,9 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
         lastModelUsage = message.modelUsage || null;
         seenUsage.clear();
         // Read context summary before the turn ends so it attaches to this turn.
-        await contextLeft(claude);
+        measuring = contextLeft(claude);
+        await measuring;
+        measuring = null;
       }
       // The sub-agent a message belongs to, where Claude Code names it: its own messages carry `agent_id` or
       // `parent_tool_use_id`, and a task message names a sub-agent by its task id, which is its agent id. With it the
@@ -1673,7 +1796,17 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
         ?? (message.task_id && subagents.has(message.task_id) ? message.task_id : undefined)
         ?? (typeof message.parent_tool_use_id === 'string' && message.parent_tool_use_id ? message.parent_tool_use_id : undefined);
       const hook = !sub ? conversationHook(message, 'claude') : null;
-      if (hook) event({ type: 'conversation.hook', hook });
+      if (hook?.status === 'blocked' && message.subtype === 'hook_response') unsaid = hook;
+      else if (hook) {
+        if (message.subtype === 'informational') {
+          unsaid = null;
+          hook.message = endedPrompt(raw as { level?: unknown; content?: unknown }, hook.status === 'stopped');
+        }
+        event({ type: 'conversation.hook', hook });
+      } else if (unsaid && !sub && (message.type === 'assistant' || message.type === 'result')) {
+        event({ type: 'conversation.hook', hook: { ...unsaid, message: endedPrompt(null) } });
+        unsaid = null;
+      }
       // Passed on before the list it changed (a task's end before the list without it) and before `follow`, which can end
       // the turn on this message (a result, or the idle state).
       // Claude Code omits `isReplay` for `<bash-stdout>` messages, but still names the message uuid on `init`, `result`,

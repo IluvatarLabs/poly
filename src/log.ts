@@ -1,11 +1,13 @@
-// The files Poly keeps: each chat's log, one JSON record per line, appended whole and synced in groups; and the small
-// JSON files of the data folder, replaced atomically.
+// The files Poly keeps: each chat's log, one JSON record per line, appended whole; and the small JSON files of the data
+// folder, replaced atomically. A chat's activity never waits for the disk: what it writes is taken in memory at once and
+// written behind it, in order (`onDisk`, `appendRecord`, `saveJson`).
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { constants as zlibConstants, gunzipSync } from 'node:zlib';
 import type { LogRecord } from './contract.ts';
 
+const { O_RDONLY, O_WRONLY, O_CREAT, O_NOATIME } = fs.constants;
 /** How much of a log one read takes when it is read from an end (`scanLog`). */
 const CHUNK = 64 * 1024;
 const gzipped = (bytes: Buffer) => bytes[0] === 0x1f && bytes[1] === 0x8b;
@@ -14,16 +16,9 @@ export function decodeLog(bytes: Buffer): Buffer {
   const plain = gunzipSync(bytes);
   if (!plain.length || plain.at(-1) === 10) return plain;
   // Never join the next append to a complete, unterminated record. A malformed gzip tail must fail
-  // before expand() can replace the original file.
+  // before `tailOf` can replace the original file.
   JSON.parse(plain.toString('utf8', plain.lastIndexOf(10) + 1));
   return Buffer.concat([plain, Buffer.from('\n')]);
-}
-function compressed(file: string): boolean {
-  flushLog(file);
-  let fd: number;
-  try { fd = fs.openSync(file, 'r'); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
-  try { return fs.fstatSync(fd).size >= 2 && gzipped(readAt(fd, 0, 2)); }
-  finally { fs.closeSync(fd); }
 }
 
 /** Positional reads keep the handle at the start for readFile, including when the header takes two reads. */
@@ -38,115 +33,356 @@ export async function compressedLog(handle: fs.promises.FileHandle, size: number
   return gzipped(head);
 }
 
-// ---- Group commit ------------------------------------------------------------------------------------------------
-// A record is written as it comes, so the OS holds it even if the process dies, but it is synced in groups: one fsync
-// per log every `SYNC_DELAY`, and one at once before any read of the log or the end of the process.
+// ---- The disk, not waited for --------------------------------------------------------------------------------------
+// The engine is one thread for every chat of its machine. A call that changes a file and is waited for (`writeSync`,
+// `renameSync`, `mkdirSync`, an `openSync` that creates…) holds them all for as long as the disk takes: on a saturated one
+// seconds to minutes, since on ext4 any change first waits for the journal, not its fsync alone. So what chats do to the
+// disk goes to libuv's threads, one write of records and one other change at a time: two of its four at most, however long
+// the disk takes, a copy of the person's own files one more (`outside`), and one stays free for reads and name lookups.
 
-/** How long a written record may wait for its fsync: a power loss can lose this much, a process crash nothing. */
+/** Acts one at a time, in the order asked for, but one no one waits for (`idle`, asked as its turn comes) lets the others go first. */
+export function oneAtATime(): <T>(act: () => Promise<T>, idle?: () => boolean) => Promise<T> {
+  const queue: { run: () => Promise<void>; idle?: () => boolean }[] = [];
+  let busy = false;
+  const next = async () => {
+    while (queue.length) await queue.splice(Math.max(queue.findIndex(one => !one.idle?.()), 0), 1)[0].run();
+    busy = false;
+  };
+  return <T>(act: () => Promise<T>, idle?: () => boolean) => new Promise<T>((done, fail) => {
+    queue.push({ run: async () => { try { done(await act()); } catch (error) { fail(error); } }, idle });
+    if (!busy) queueMicrotask(next);
+    busy = true;
+  });
+}
+const always = () => true;
+/** Writes of records, apart: they wait for one another alone. */
+const onLog = oneAtATime();
+/** Makes any other change to Poly's own files, or an fsync. Never called within another's `act`, which it would wait for. */
+export const onDisk = oneAtATime();
+/** What is copied or made in the person's own folders, apart: one on a disk gone quiet, as a network's, holds up no chat. */
+export const outside = oneAtATime();
+/** Removes a file, or a folder a file at a time, other changes between them: `fs.promises.rm` asks for all of a folder at once, on every thread. */
+export async function removeTree(target: string, on = onDisk): Promise<void> {
+  const stat = fs.lstatSync(target, { throwIfNoEntry: false });
+  if (!stat) return;
+  if (!stat.isDirectory()) { await on(() => fs.promises.unlink(target), always); return; }
+  for (const name of await fs.promises.readdir(target)) await removeTree(path.join(target, name), on);
+  await on(() => fs.promises.rmdir(target), always);
+}
+const pause = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms).unref(); });
+
+/** How long until a write the disk refused is tried again. */
+const RETRY = 1000;
+type Unsaved = (file: string, error: Error) => void;
+let unsaved: Unsaved = () => {};
+/** Hears of each file kept here that the disk refuses, once until it takes it: what was to be written stays in memory meanwhile. */
+export function onUnsaved(listener: Unsaved): void { unsaved = listener; }
+function refused(file: string, error: Error): void {
+  console.error(`Poly could not write ${file}, and tries again: ${error.message}`);
+  try { unsaved(file, error); } catch (failure) { console.error('Poly could not act on that:', failure); }
+}
+
+/** Reading a file just written updates its access time (Linux's `relatime`), a change that waits as any other: not asked for. */
+function openRead(file: string): number {
+  try { return fs.openSync(file, O_RDONLY | (O_NOATIME ?? 0)); } catch (error) {
+    // Another account's file.
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+    return fs.openSync(file, 'r');
+  }
+}
+export function readBytes(file: string): Buffer {
+  const fd = openRead(file);
+  try { return fs.readFileSync(fd); } finally { fs.closeSync(fd); }
+}
+
+// ---- A log's tail --------------------------------------------------------------------------------------------------
+// A record appended is a line in memory, which every reader here sees at once, and is with the OS as soon as the disk takes
+// it: on an idle disk within a millisecond or so, then synced within `SYNC_DELAY`. Until then a kill or a crash of the
+// process (not its exit, which writes what waits) loses it, as a power loss does until the fsync.
+
+/** How long a written record may wait for its fsync. */
 const SYNC_DELAY = 100;
+/** How much one write takes at most. */
+const PIECE = 4 * 1024 * 1024;
+/** What may wait in memory for a disk that takes nothing for `STUCK` ms: past it, no more is appended (`unwritable`). */
+const HELD = 128 * 1024 * 1024;
+const STUCK = 10_000;
 
-/** One log's open append file: the fd kept between records, and whether written bytes still wait for their fsync. */
-interface Appending { fd: number; unsynced: boolean; timer: NodeJS.Timeout | null; closed: boolean }
-const appending = new Map<string, Appending>();
-const keyOf = (file: string): string => path.resolve(file);
+interface Tail {
+  readonly file: string;
+  readonly id: number;
+  /** The bytes of the file the OS has whole, and the lines after them, in order: `waiting` bytes. */
+  taken: number;
+  lines: Buffer[];
+  waiting: number;
+  /** A legacy compressed log on its way to plain: `lines` is all of it, to take the file's place by way of this temporary. */
+  whole: string | null;
+  /** Where the file still is, on its way here (`moveLog`). */
+  from: string | null;
+  handle: fs.promises.FileHandle | null;
+  writing: boolean;
+  unsynced: boolean;
+  syncing: Promise<void> | null;
+  failed: Error | null;
+  /** Who waits for the file to hold the bytes up to `size`. */
+  waiters: { size: number; done: (error: Error | null) => void }[];
+}
+const tails = new Map<string, Tail>();
+let made = 0;
+/** What waits of all logs, and when the OS last took any of it, or it began to wait. */
+let held = 0;
+let moved = 0;
 
-function opened(file: string): Appending {
-  const entry: Appending = { fd: fs.openSync(file, 'a', 0o600), unsynced: false, timer: null, closed: false };
-  appending.set(keyOf(file), entry);
-  return entry;
+function tailOf(file: string, from = file): Tail {
+  const key = path.resolve(file);
+  const kept = tails.get(key);
+  if (kept) return kept;
+  const size = fs.statSync(from, { throwIfNoEntry: false })?.size ?? 0;
+  // A legacy compressed log is made plain before its first append; new logs are always stored uncompressed.
+  const plain = size >= 2 ? look(from, view => (view.compressed ? view.read(0, view.size) : null)) : null;
+  const tail: Tail = {
+    file, id: ++made, taken: plain ? 0 : size, lines: [], waiting: 0, whole: plain ? temporaryOf(file) : null, from: from === file ? null : from,
+    handle: null, writing: false, unsynced: false, syncing: null, failed: null, waiters: [],
+  };
+  tails.set(key, tail);
+  if (plain) add(tail, plain);
+  return tail;
 }
 
-/** Forgets a log and closes its fd: nothing is kept for it any more (so hundreds of chats hold no hundreds of fds). */
-function closed(file: string, entry: Appending): void {
-  if (entry.closed) return;
-  entry.closed = true;
-  if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
-  if (appending.get(keyOf(file)) === entry) appending.delete(keyOf(file));
-  try { fs.closeSync(entry.fd); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'EBADF') {
-      console.error(`Poly could not close the chat log ${file}: ${(error as Error).message}`);
+/** Moves a log to `file`, where it is read and written on at once: a deleted chat's, brought back. */
+export function moveLog(from: string, file: string): void {
+  // The tail of its writes before it was deleted, still to be synced, is of the file as it was.
+  tails.delete(path.resolve(file));
+  const tail = tailOf(file, from);
+  if (!tail.writing) void write(tail);
+  tail.syncing ??= sync(tail);
+}
+
+function add(tail: Tail, bytes: Buffer): void {
+  if (!held) moved = performance.now();
+  tail.lines.push(bytes);
+  tail.waiting += bytes.length;
+  held += bytes.length;
+  if (!tail.writing) void write(tail);
+  tail.syncing ??= sync(tail);
+}
+
+/** The lines that wait, joined into pieces: one write takes many, and a reader finds its place in few. */
+function pieces(tail: Tail): Buffer[] {
+  const joined: Buffer[] = [];
+  let part: Buffer[] = [];
+  let size = 0;
+  const join = () => { if (part.length) joined.push(part.length > 1 ? Buffer.concat(part, size) : part[0]); part = []; size = 0; };
+  for (const line of tail.lines) {
+    if (size + line.length > PIECE) join();
+    part.push(line);
+    size += line.length;
+  }
+  join();
+  tail.lines = joined;
+  return joined;
+}
+
+function took(tail: Tail, written: number): void {
+  // None are left where the log was let go meanwhile (`closeLog`).
+  const bytes = Math.min(written, tail.waiting);
+  tail.taken += bytes;
+  tail.waiting -= bytes;
+  held -= bytes;
+  moved = performance.now();
+  tail.failed = null;
+  for (let left = bytes; left > 0;) {
+    const first = tail.lines[0];
+    if (first.length > left) tail.lines[0] = first.subarray(left);
+    else tail.lines.shift();
+    left -= first.length;
+  }
+  tellWaiters(tail);
+}
+
+function tellWaiters(tail: Tail): void {
+  const done = tail.waiters.filter(waiter => tail.failed || (!tail.from && waiter.size <= tail.taken));
+  tail.waiters = tail.waiters.filter(waiter => !done.includes(waiter));
+  for (const waiter of done) waiter.done(tail.failed);
+}
+
+/** The log's one writer, while lines wait. Written at their place, so that a write that failed part-way is written over. */
+async function write(tail: Tail): Promise<void> {
+  tail.writing = true;
+  while (tail.waiting || tail.from) {
+    try {
+      if (tail.from) {
+        await onLog(() => fs.promises.rename(tail.from!, tail.file));
+        tail.from = tail.failed = null;
+        tellWaiters(tail);
+      } else if (tail.whole) {
+        const all = [...pieces(tail)];
+        await replaceFile(tail.file, all, tail.whole);
+        tail.whole = null;
+        took(tail, all.reduce((sum, piece) => sum + piece.length, 0));
+      } else {
+        await onLog(async () => {
+          const [piece] = pieces(tail);
+          // Let go while it waited its turn (`closeLog`).
+          if (!piece) return;
+          tail.handle ??= await fs.promises.open(tail.file, tail.taken ? O_WRONLY : O_WRONLY | O_CREAT, 0o600);
+          for (let at = 0; at < piece.length;) {
+            const { bytesWritten } = await tail.handle.write(piece, at, piece.length - at, tail.taken + at);
+            if (!bytesWritten) throw new Error('The chat log write made no progress.');
+            at += bytesWritten;
+          }
+          tail.unsynced = true;
+          took(tail, piece.length);
+        }, () => !tail.waiters.length);
+      }
+    } catch (error) {
+      const first = !tail.failed;
+      tail.failed = error as Error;
+      if (first) refused(tail.file, tail.failed);
+      tellWaiters(tail);
+      const { handle } = tail;
+      tail.handle = null;
+      await handle?.close().catch(() => {});
+      await pause(RETRY);
     }
   }
+  tail.writing = false;
 }
 
-/** Syncs written bytes; transient failures retry on the next tick, while invalid/missing fds stop retrying and close. */
-function syncOut(file: string, entry: Appending): Error | null {
-  if (!entry.unsynced) return null;
-  try { fs.fsyncSync(entry.fd); entry.unsynced = false; return null; }
-  catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    console.error(`Poly could not sync the chat log ${file}: ${(error as Error).message}`);
-    if (code === 'EBADF' || code === 'ENOENT') {
-      entry.unsynced = false;
-      closed(file, entry);
+/** One fsync for what was written in `SYNC_DELAY`, again while more is; then the file is let go, so that hundreds of chats hold no hundreds of fds. */
+async function sync(tail: Tail): Promise<void> {
+  do {
+    await pause(tail.failed ? RETRY : SYNC_DELAY);
+    const { handle } = tail;
+    if (!tail.unsynced || !handle) continue;
+    tail.unsynced = false;
+    try { await onDisk(() => handle.sync(), always); } catch (error) {
+      tail.unsynced = true;
+      // Closed meanwhile, after a write that failed (`write`): synced once it is open again.
+      if (tail.handle !== handle) continue;
+      console.error(`Poly could not sync the chat log ${tail.file}, and tries again: ${(error as Error).message}`);
+      await pause(RETRY);
     }
-    return error as Error;
-  }
-}
-
-/** The next try, `SYNC_DELAY` on, for bytes that still wait to be synced; it does not hold the process. */
-function retryLater(file: string, entry: Appending): void {
-  if (entry.timer || entry.closed) return;
-  entry.timer = setTimeout(() => {
-    entry.timer = null;
-    syncOut(file, entry);
-    if (entry.unsynced && !entry.closed) retryLater(file, entry);
-    else closed(file, entry);
-  }, SYNC_DELAY);
-  entry.timer.unref();
+  } while (tail.waiting || tail.writing || tail.unsynced);
+  if (tails.get(path.resolve(tail.file)) === tail) tails.delete(path.resolve(tail.file));
+  await tail.handle?.close().catch((error: Error) => console.error(`Poly could not close the chat log ${tail.file}: ${error.message}`));
 }
 
 /**
- * Syncs everything written for a log and closes its fd once synced: a failed fsync is reported and retried unless
- * the fd is invalid or gone, the bytes being readable from the OS page cache all the same.
+ * When the OS has every record appended to a log so far, so that whoever is given the file finds them there and a crash
+ * of Poly loses none: null then, or the error where the disk refused them (they stay in memory, tried again).
  */
-export function flushLog(file: string): void {
-  const entry = appending.get(keyOf(file));
-  if (!entry) return;
-  syncOut(file, entry);
-  if (entry.unsynced && !entry.closed) retryLater(file, entry);
-  else closed(file, entry);
+export function written(file: string): Promise<Error | null> {
+  const tail = tails.get(path.resolve(file));
+  if (!tail?.waiting && !tail?.from) return Promise.resolve(null);
+  if (tail.failed) return Promise.resolve(tail.failed);
+  return new Promise(done => { tail.waiters.push({ size: tail.taken + tail.waiting, done }); });
 }
 
-/** Syncs and unconditionally closes a log's open fd (before renaming, deleting, or rewriting the file). */
-export function closeLog(file: string): void {
-  const entry = appending.get(keyOf(file));
-  if (!entry) return;
-  syncOut(file, entry);
-  closed(file, entry);
+/** Why no more is to be appended to a log: the disk refused its last records, or has taken nothing for long while much waits. */
+export function unwritable(file: string): Error | null {
+  const tail = tails.get(path.resolve(file));
+  if (tail?.failed) return tail.failed;
+  return held > HELD && performance.now() - moved > STUCK
+    ? new Error('The disk has stopped taking what Poly writes, and too much waits for it to keep more.') : null;
 }
 
-/** Syncs and closes every open chat log fd (on engine shutdown). */
-export function flushAllLogs(): void {
-  for (const [file, entry] of [...appending]) {
-    syncOut(file, entry);
-    closed(file, entry);
-  }
+/** Before a log is moved or deleted: written, or what the disk refuses of it let go. */
+export async function closeLog(file: string): Promise<void> {
+  const error = await written(file);
+  const tail = tails.get(path.resolve(file));
+  if (!error || !tail) return;
+  console.error(`Poly lets go of ${tail.waiting} bytes of the chat log ${file} the disk did not take: ${error.message}`);
+  held -= tail.waiting;
+  Object.assign(tail, { lines: [], waiting: 0, unsynced: false, failed: null });
+  // A try of them under way ends before the file is moved.
+  await onLog(async () => {});
 }
 
-// What waits when Poly ends: each open log synced and closed, a failed one reported and left to the OS.
+/** Everything kept here with the OS, as Poly ends; the exit syncs it, and tries once more what the disk refused. */
+export async function flushAll(): Promise<void> {
+  await Promise.all([...[...tails.values()].map(tail => written(tail.file)), ...[...saving.keys()].map(saved)]);
+  // What else was asked for before now: a deleted chat's log moved to the Trash.
+  await onDisk(async () => {}, always);
+}
+
+// What still waits when the process exits, a crash of its own code included, is written and synced then, waited for: the
+// same bytes at the same place as a write still under way, or a whole file whose older write can no longer land.
 process.on('exit', () => {
-  flushAllLogs();
+  for (const tail of tails.values()) {
+    if (!tail.waiting && !tail.unsynced && !tail.from) continue;
+    try {
+      if (tail.from) try { fs.renameSync(tail.from, tail.file); } catch (error) {
+        // The move under way was made meanwhile.
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+      if (tail.whole) {
+        fs.rmSync(tail.whole, { force: true });
+        writeFileAtomic(tail.file, Buffer.concat(tail.lines), { mode: 0o600 });
+        continue;
+      }
+      const fd = fs.openSync(tail.file, tail.taken ? O_WRONLY : O_WRONLY | O_CREAT, 0o600);
+      try {
+        let place = tail.taken;
+        for (const piece of pieces(tail)) for (let at = 0; at < piece.length;) {
+          const count = fs.writeSync(fd, piece, at, piece.length - at, place);
+          at += count;
+          place += count;
+        }
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+    } catch (error) {
+      console.error(`Poly could not write the last ${tail.waiting} bytes of the chat log ${tail.file}: ${(error as Error).message}`);
+    }
+  }
+  for (const [file, { text, temporary }] of saving) {
+    if (text === null) continue;
+    try {
+      fs.rmSync(temporary, { force: true });
+      writeFileAtomic(file, text, { mode: 0o600 });
+    } catch (error) { console.error(`Poly could not write ${file}: ${(error as Error).message}`); }
+  }
 });
 
-/**
- * Decompress a legacy compressed log back into plain JSONL lines before appending or handing its path to an external
- * reader (`@` chat mention, Copy chat log path). What waits to be written for it is written first. New logs are always
- * stored uncompressed; legacy compressed logs remain readable (`decodeLog`, `scanLog`) and are expanded on demand here.
- */
-export function expandLog(file: string): void {
-  flushLog(file);
-  expand(file);
+/** Appends one record, as `appendLines`. */
+export function appendRecord(file: string, record: LogRecord): number {
+  expandMentioned(file, record);
+  return appendLines(file, [`${JSON.stringify(record)}\n`]);
+}
+
+/** Appends records, each a line already made (`JSON.stringify` and `\n`), without waiting for the disk (`Tail`). Returns the log's size after them. */
+export function appendLines(file: string, lines: readonly string[]): number {
+  const tail = tailOf(file);
+  for (let at = 0; at < lines.length;) {
+    let piece = '';
+    while (at < lines.length && (piece.length < PIECE || !piece)) piece += lines[at++];
+    add(tail, Buffer.from(piece));
+  }
+  return tail.taken + tail.waiting;
 }
 
 /**
- * `expandLog`'s work, for a caller that has just flushed: a log with records kept for it is already plain, since only
- * plain lines are kept and a compressed log is expanded before its first one (`appendRecord`).
+ * Makes a legacy compressed log plain, before its path is given to an external reader (`@` chat mention, Copy chat log
+ * path): done once `written`. Until then, and for one never asked for, readers here decode it (`look`).
  */
-function expand(file: string): void {
-  if (appending.has(keyOf(file))) return;
-  if (compressed(file)) writeFileAtomic(file, decodeLog(fs.readFileSync(file)), { mode: 0o600 });
+export function expandLog(file: string): void {
+  if (!tails.has(path.resolve(file)) && fs.existsSync(file) && look(file, view => view.compressed)) tailOf(file);
 }
+
+/** The logs a text names beside `file` (an `@` mention of a chat puts its log's path in the message), which its agent reads itself. */
+export function logsNamed(file: string, text: string): string[] {
+  const folder = path.dirname(file) + path.sep;
+  return text.split(folder).slice(1).flatMap(rest => {
+    const name = /^[\w-]+\.jsonl/.exec(rest)?.[0];
+    return name ? [folder + name] : [];
+  });
+}
+/** Those a user's message names made plain as it is kept, before any turn starts on it. */
+export function expandMentioned(file: string, record: LogRecord): void {
+  if (record.type === 'message' && record.role === 'user') for (const log of logsNamed(file, record.text)) expandLog(log);
+}
+
+// ---- Reading a log ---------------------------------------------------------------------------------------------------
 
 /** A short read must never become a torn record, especially during last-line repair. */
 function readAt(fd: number, position: number, length: number): Buffer {
@@ -159,36 +395,98 @@ function readAt(fd: number, position: number, length: number): Buffer {
   return bytes;
 }
 
+/** A log's plain bytes as they stand: the file's, then those that wait to be written to it. */
+interface View {
+  size: number;
+  dev: number;
+  ino: number;
+  /** Compressed on the disk, and no plain copy on its way: `size` and `read` are of its decoded bytes, read whole at the first use. */
+  compressed: boolean;
+  head: (length: number) => Buffer;
+  read: (position: number, length: number) => Buffer;
+}
+
+/** Opens a log for one reading, a handle for all of it. One whose first record is not written yet has no file. */
+function look<T>(file: string, visit: (view: View) => T): T {
+  const tail = tails.get(path.resolve(file));
+  let fd: number | null = null;
+  if (tail?.from) try { fd = openRead(tail.from); } catch { /* Here by now. */ }
+  try { fd ??= openRead(file); } catch (error) {
+    if (!tail || tail.taken || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  try {
+    const { dev, ino, size } = fd === null ? { dev: 0, ino: 0, size: 0 } : fs.fstatSync(fd);
+    const head = (length: number) => readAt(fd!, 0, Math.min(length, size));
+    if (!tail) {
+      const compressed = size >= 2 && gzipped(readAt(fd!, 0, 2));
+      let plain: Buffer | null = null;
+      const decoded = () => (plain ??= decodeLog(head(size)));
+      return visit({
+        dev, ino, compressed, head,
+        get size() { return compressed ? decoded().length : size; },
+        read: (position, length) => (compressed ? decoded().subarray(position, position + length) : readAt(fd!, position, length)),
+      });
+    }
+    const lines = pieces(tail);
+    return visit({
+      dev, ino, compressed: false, head, size: tail.taken + tail.waiting,
+      read(position, length) {
+        const end = position + length;
+        const parts = position < tail.taken ? [readAt(fd!, position, Math.min(length, tail.taken - position))] : [];
+        let at = tail.taken;
+        for (const line of lines) {
+          if (at >= end) break;
+          if (at + line.length > position) parts.push(line.subarray(Math.max(position - at, 0), end - at));
+          at += line.length;
+        }
+        if (at < end) throw new Error('The chat log ended during a read.');
+        return parts.length === 1 ? parts[0] : Buffer.concat(parts);
+      },
+    });
+  } finally { if (fd !== null) fs.closeSync(fd); }
+}
+
+/** Which file a log is, and a name for its bytes as they stand: changed once they are. */
+export function logStamp(file: string): { version: string; dev: number; ino: number } {
+  const tail = tails.get(path.resolve(file));
+  if (tail) {
+    const { dev, ino } = [file, tail.from ?? file].map(at => fs.statSync(at, { throwIfNoEntry: false })).find(stat => stat) ?? { dev: 0, ino: 0 };
+    return { dev, ino, version: `${tail.id}:${tail.taken + tail.waiting}` };
+  }
+  const { dev, ino, size, mtimeMs, ctimeMs } = fs.statSync(file);
+  return { dev, ino, version: `${dev}:${ino}:${size}:${mtimeMs}:${ctimeMs}` };
+}
+
 /**
  * A crash can tear only the last append, so only a last line with no newline is repaired: it gets its newline when it
- * is a complete record and is removed when it is not.
+ * is a complete record and is removed when it is not. A log being appended to is not torn: its next bytes are on their way.
  */
 function repair(file: string): void {
-  flushLog(file);
-  if (compressed(file)) return;
-  const fd = fs.openSync(file, 'r+');
-  try {
-    const size = fs.fstatSync(fd).size;
-    if (!size) return;
-    const last = readAt(fd, size - 1, 1);
-    if (last[0] === 0x0a) return;
+  if (tails.has(path.resolve(file))) return;
+  const torn = look(file, view => {
+    if (view.compressed) return null;
+    const { size, read } = view;
+    if (!size || read(size - 1, 1)[0] === 0x0a) return null;
     // The torn line starts after the last newline before it.
     let start = 0;
     for (let position = size; position > 0 && !start;) {
       const length = Math.min(CHUNK, position);
       position -= length;
-      const chunk = readAt(fd, position, length);
-      const newline = chunk.lastIndexOf(0x0a);
+      const newline = read(position, length).lastIndexOf(0x0a);
       if (newline >= 0) start = position + newline + 1;
     }
-    const line = readAt(fd, start, size - start);
     let whole = true;
-    try { JSON.parse(line.toString('utf8')); } catch (error) {
+    try { JSON.parse(read(start, size - start).toString('utf8')); } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
       whole = false;
     }
-    if (whole) fs.writeSync(fd, '\n', size);
-    else fs.ftruncateSync(fd, start);
+    return { start, size, whole };
+  });
+  if (!torn) return;
+  const fd = fs.openSync(file, 'r+');
+  try {
+    if (torn.whole) fs.writeSync(fd, '\n', torn.size);
+    else fs.ftruncateSync(fd, torn.start);
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
@@ -214,12 +512,7 @@ export function numberedLine(file: string, line: Buffer, seq: number): LogRecord
 
 /** One handle per page. The index addresses decoded JSONL bytes even before a legacy log's first append. */
 export function readLogAt<T>(file: string, visit: (read: (start: number, length: number) => Buffer) => T): T {
-  flushLog(file);
-  const fd = fs.openSync(file, 'r');
-  try {
-    const plain = fs.fstatSync(fd).size >= 2 && gzipped(readAt(fd, 0, 2)) ? decodeLog(fs.readFileSync(fd)) : null;
-    return visit((start, length) => plain ? plain.subarray(start, start + length) : readAt(fd, start, length));
-  } finally { fs.closeSync(fd); }
+  return look(file, view => visit(view.read));
 }
 
 /** A line's record type, read from its first bytes: every record is written with `type` first (`appendRecord`). */
@@ -277,43 +570,27 @@ export async function scanLogReadOnly(file: string, visit: LineVisitor): Promise
 
 /** Scan from either end until the visitor stops. For a full forward read (`all`), inflate a legacy gzip only once. */
 export function scanLog(file: string, from: 'start' | 'end' | 'all', visit: LineVisitor): number {
-  flushLog(file);
   repair(file);
-  if (compressed(file)) {
-    if (from === 'start') {
+  return look(file, view => {
+    if (view.compressed && from === 'start') {
       // A compressed log's first lines are decoded from the start of its bytes alone, zlib's sync flush taking a cut
       // stream, more only where the visitor reads on; so the engine's start decodes each compressed log once, for its end.
-      const fd = fs.openSync(file, 'r');
-      try {
-        const size = fs.fstatSync(fd).size;
-        let start = 0;
-        for (let take = CHUNK; ; take *= 4) {
-          const head = readAt(fd, 0, Math.min(take, size));
-          const bytes = head.length < size ? gunzipSync(head, { finishFlush: zlibConstants.Z_SYNC_FLUSH }) : decodeLog(head);
-          for (let end = bytes.indexOf(10, start); end >= 0; end = bytes.indexOf(10, start)) {
-            if (end > start && !visit(bytes.subarray(start, end), end + 1)) return bytes.length;
-            start = end + 1;
-          }
-          if (head.length === size) return bytes.length;
+      let start = 0;
+      for (let take = CHUNK; ; take *= 4) {
+        const head = view.head(take);
+        const bytes = head.length === take ? gunzipSync(head, { finishFlush: zlibConstants.Z_SYNC_FLUSH }) : decodeLog(head);
+        for (let end = bytes.indexOf(10, start); end >= 0; end = bytes.indexOf(10, start)) {
+          if (end > start && !visit(bytes.subarray(start, end), end + 1)) return bytes.length;
+          start = end + 1;
         }
-      } finally { fs.closeSync(fd); }
+        if (head.length < take) return bytes.length;
+      }
     }
-    const bytes = decodeLog(fs.readFileSync(file));
-    if (from === 'all') forwardLines(visit)(bytes, 0, true);
-    else for (let end = bytes.length - 1; end > 0;) {
-      const start = bytes.lastIndexOf(10, end - 1) + 1;
-      if (end > start && !visit(bytes.subarray(start, end), end + 1)) break;
-      end = start - 1;
-    }
-    return bytes.length;
-  }
-  const fd = fs.openSync(file, 'r');
-  try {
-    const size = fs.fstatSync(fd).size;
+    const { size } = view;
     if (from !== 'end') {
       const feed = forwardLines(visit);
       for (let offset = 0; offset < size; offset += CHUNK) {
-        const chunk = readAt(fd, offset, Math.min(CHUNK, size - offset));
+        const chunk = view.read(offset, Math.min(CHUNK, size - offset));
         if (!feed(chunk, offset, offset + chunk.length === size)) break;
       }
       return size;
@@ -324,7 +601,7 @@ export function scanLog(file: string, from: 'start' | 'end' | 'all', visit: Line
     for (let position = size; position > 0;) {
       const length = Math.min(CHUNK, position);
       position -= length;
-      const chunk = readAt(fd, position, length);
+      const chunk = view.read(position, length);
       for (let tail = length; tail > 0;) {
         const newline = chunk.lastIndexOf(10, tail - 1);
         const head = chunk.subarray(newline + 1, tail);
@@ -337,9 +614,7 @@ export function scanLog(file: string, from: 'start' | 'end' | 'all', visit: Line
       }
     }
     return size;
-  } finally {
-    fs.closeSync(fd);
-  }
+  });
 }
 
 /** How much of a log `scanLogFrom` shows of the line before where it reads on. */
@@ -352,123 +627,96 @@ const TAIL = 256;
  * the one read there (`last`, given the bytes before `from`, at most `TAIL`). Returns the log's size.
  */
 export function scanLogFrom(file: string, from: number, same: { dev: number; ino: number; last: (tail: Buffer) => boolean }, visit: LineVisitor): number | null {
-  flushLog(file);
   repair(file);
-  const fd = fs.openSync(file, 'r');
-  try {
-    const stat = fs.fstatSync(fd);
-    if (stat.dev !== same.dev || stat.ino !== same.ino || stat.size < from) return null;
-    if (stat.size >= 2 && gzipped(readAt(fd, 0, 2))) return null;
+  return look(file, view => {
+    if (view.compressed || view.dev !== same.dev || view.ino !== same.ino || view.size < from) return null;
     if (from > 0) {
-      const tail = readAt(fd, from - Math.min(TAIL, from), Math.min(TAIL, from));
+      const tail = view.read(from - Math.min(TAIL, from), Math.min(TAIL, from));
       if (tail.at(-1) !== 10 || !same.last(tail)) return null;
     }
     const feed = forwardLines(visit);
-    for (let offset = from; offset < stat.size; offset += CHUNK) {
-      const chunk = readAt(fd, offset, Math.min(CHUNK, stat.size - offset));
-      if (!feed(chunk, offset, offset + chunk.length === stat.size)) break;
+    for (let offset = from; offset < view.size; offset += CHUNK) {
+      const chunk = view.read(offset, Math.min(CHUNK, view.size - offset));
+      if (!feed(chunk, offset, offset + chunk.length === view.size)) break;
     }
-    return stat.size;
-  } finally {
-    fs.closeSync(fd);
-  }
+    return view.size;
+  });
 }
 
-/**
- * Appends one record: its bytes written synchronously as it comes, its fsync batched in a group (see Group commit),
- * so a power loss can lose the last records while a process crash loses none. A failed write truncates any partial
- * bytes back to `start` and throws immediately without buffering or retrying the rejected record. Returns the log's
- * size after the append.
- */
-export function appendRecord(file: string, record: LogRecord): number {
-  expand(file);
-  expandMentioned(file, record);
-  const entry = appending.get(keyOf(file)) ?? opened(file);
-  const line = Buffer.from(`${JSON.stringify(record)}\n`);
-  let start = -1;
-  let written = 0;
-  try {
-    start = fs.fstatSync(entry.fd).size;
-    while (written < line.length) {
-      const count = fs.writeSync(entry.fd, line, written, line.length - written);
-      if (!count) throw new Error('The chat log write made no progress.');
-      written += count;
-    }
-    entry.unsynced = true;
-    retryLater(file, entry);
-    return start + line.length;
-  } catch (error) {
-    if (start >= 0 && written > 0) {
-      try { fs.ftruncateSync(entry.fd, start); } catch { /* The original error is the one to report. */ }
-    }
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'EBADF' || code === 'ENOENT' || !entry.unsynced) closed(file, entry);
-    else retryLater(file, entry);
-    console.error(`Poly could not write the chat log ${file}: ${(error as Error).message}`);
-    throw error;
-  }
-}
+// ---- The small files -------------------------------------------------------------------------------------------------
 
-/**
- * A log that a user's message references (an `@` mention of a chat puts its log path in the text) is read by the agent
- * itself: one compressed before is made plain as the message is kept, before any turn starts on it.
- */
-export function expandMentioned(file: string, record: LogRecord): void {
-  if (record.type !== 'message' || record.role !== 'user') return;
-  const folder = path.dirname(file) + path.sep;
-  for (let at = record.text.indexOf(folder); at >= 0; at = record.text.indexOf(folder, at + folder.length)) {
-    const name = /^[\w-]+\.jsonl/.exec(record.text.slice(at + folder.length))?.[0];
-    if (name) expandLog(folder + name);
-  }
-}
-
-/**
- * Appends many records at once (an imported session's), each a line already made (`JSON.stringify` and `\n`): all of
- * them or none, written in pieces of a few MiB, then one fsync. Returns the log's size after them.
- */
-export function appendLines(file: string, lines: readonly string[]): number {
-  closeLog(file);
-  expand(file);
-  const fd = fs.openSync(file, 'a', 0o600);
-  try {
-    const start = fs.fstatSync(fd).size;
-    let size = start;
-    try {
-      for (let at = 0; at < lines.length;) {
-        let piece = '';
-        while (at < lines.length && (piece.length < 4_194_304 || !piece)) piece += lines[at++];
-        const bytes = Buffer.from(piece);
-        for (let offset = 0; offset < bytes.length;) {
-          const written = fs.writeSync(fd, bytes, offset, bytes.length - offset);
-          if (!written) throw new Error('The chat log write made no progress.');
-          offset += written;
-        }
-        size += bytes.length;
-      }
-      fs.fsyncSync(fd);
-      return size;
-    } catch (error) {
-      try { fs.truncateSync(file, start); } catch { /* The original error is the one to report. */ }
-      throw error;
-    }
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-/** A JSON file of the data folder, or null when there is none yet. One that cannot be read is an error. */
+/** A JSON file of the data folder, as last saved, or null when there is none yet. One that cannot be read is an error. */
 export function readJson(file: string): unknown {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
+    return JSON.parse(saving.get(file)?.text ?? readBytes(file).toString('utf8'));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw new Error(`Poly could not read ${file}: ${(error as Error).message}`);
   }
 }
 
-/** Replaces a JSON file of Poly's whole (`writeFileAtomic`), 0600. */
+/** Replaces a JSON file whole, 0600, where it changes: done once the disk has it, thrown where the disk refuses it, and then nothing changed. */
+export async function replaceJson(file: string, value: unknown): Promise<void> {
+  const text = jsonOf(value);
+  if (await fs.promises.readFile(file, 'utf8').catch(() => null) !== text) await replaceFile(file, text);
+}
+/** `replaceJson`, waited for by the engine too. */
 export function writeJson(file: string, value: unknown): void {
-  writeFileAtomic(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  writeFileAtomic(file, jsonOf(value), { mode: 0o600 });
+}
+const jsonOf = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`;
+
+/** A JSON file being saved: its newest contents while they are not on the disk. */
+interface Saving { text: string | null; temporary: string; failed: Error | null; waiters: ((error: Error | null) => void)[] }
+const saving = new Map<string, Saving>();
+
+/** `writeJson` without waiting for the disk: the newest value given is what `readJson` reads at once and what is written, those before it left out. */
+export function saveJson(file: string, value: unknown): void {
+  const under = saving.get(file);
+  const text = jsonOf(value);
+  if (under) { under.text = text; return; }
+  const save: Saving = { text, temporary: temporaryOf(file), failed: null, waiters: [] };
+  saving.set(file, save);
+  void (async () => {
+    while (save.text !== null) {
+      const { text } = save;
+      try {
+        await replaceFile(file, text, save.temporary, () => !save.waiters.length);
+        if (save.text === text) save.text = null;
+        save.failed = null;
+      } catch (error) {
+        const first = !save.failed;
+        save.failed = error as Error;
+        if (first) refused(file, save.failed);
+      }
+      if (save.text === null || save.failed) for (const done of save.waiters.splice(0)) done(save.failed);
+      if (save.failed) await pause(RETRY);
+    }
+    saving.delete(file);
+  })();
+}
+
+/** When a file's newest `saveJson` is on the disk: null then, or the error where the disk refused it (tried again). */
+export function saved(file: string): Promise<Error | null> {
+  const save = saving.get(file);
+  return !save || save.text === null ? Promise.resolve(null) : new Promise(done => { save.waiters.push(done); });
+}
+
+const temporaryOf = (file: string): string => `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+
+/** `writeFileAtomic` without holding the engine: 0600, by way of `temporary`. */
+export async function replaceFile(file: string, data: string | Iterable<Uint8Array>, temporary = temporaryOf(file), idle?: () => boolean): Promise<void> {
+  try {
+    const handle = await onDisk(() => fs.promises.open(temporary, 'wx', 0o600), idle);
+    try {
+      await onDisk(() => handle.writeFile(data as string), idle);
+      await onDisk(() => handle.sync(), idle);
+    } finally { await handle.close(); }
+    await onDisk(() => fs.promises.rename(temporary, file), idle);
+  } catch (error) {
+    await onDisk(() => fs.promises.rm(temporary, { force: true })).catch(() => {});
+    throw error;
+  }
 }
 
 /**
@@ -477,7 +725,7 @@ export function writeJson(file: string, value: unknown): void {
  * over it. A failure removes the temporary and is thrown.
  */
 export function writeFileAtomic(file: string, data: string | Uint8Array, { mode }: { mode?: number } = {}): void {
-  const temporary = `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  const temporary = temporaryOf(file);
   const fd = fs.openSync(temporary, 'wx', mode ?? 0o666);
   try {
     try {

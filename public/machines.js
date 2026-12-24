@@ -1,6 +1,6 @@
 import { poly, shell } from './core.js';
 import { actLabel, connectionLabel, machineState } from './final-sidebar/shared.js';
-import { machineAddItems } from './projects.js';
+import { forceRestartHost, machineAddItems } from './projects.js';
 
 const { el } = poly.ui;
 
@@ -151,7 +151,10 @@ export function machineItems(status, { place = 'sidebar', ...options } = {}) {
   const { busy, problem } = machineState(status);
   const away = connected ? null : `${status.name} is not connected`;
   const act = place === 'settings' ? null : machineAct(status, options);
-  const offWhile = status.on && !connected ? [{ label: 'Disconnect', run: () => disconnectMachine(status, options) }] : [];
+  const offWhile = status.on && !connected ? [
+    { label: 'Disconnect', run: () => disconnectMachine(status, options) },
+    ...(!['connecting', 'reconnecting', 'cannot-connect'].includes(status.state) ? [] : [{ label: 'Force restart…', run: () => forceRestartHost(status.id).catch(error => (options.fail || shell.fail)(error.message)) }]),
+  ] : [];
   const editor = !status.port && !status.identityFile && !/^ssh:\/\//.test(status.host)
     ? [{ label: 'Open in VS Code…', disabled: !connected, title: away, run: () => openHostEditor(status).catch(error => (options.fail || shell.fail)(error.message)) }] : [];
   const items = place === 'settings'

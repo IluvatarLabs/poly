@@ -3,7 +3,7 @@
 // whenever the unread set changes so Mac and paired mobile browsers stay in sync.
 import path from 'node:path';
 import { PolyError, type ChatSummary, type EngineEvent } from '../contract.ts';
-import { readJson, writeJson } from '../log.ts';
+import { readJson, saveJson } from '../log.ts';
 
 export type SummarySnapshot = Pick<ChatSummary, 'status' | 'waitingFor' | 'waitingRequestId'>;
 
@@ -41,7 +41,6 @@ export class UnreadService {
   }
 
   // Read lazily so a damaged or temporarily inaccessible file fails the request, never engine startup.
-  // Only publish changes after atomic replacement succeeds. A retry always sees the last committed set.
   private current(): Set<string> {
     if (!this.unread) {
       const raw = readJson(this.file);
@@ -62,13 +61,13 @@ export class UnreadService {
 
   private commit(next: Set<string>): void {
     const ids = [...next];
-    writeJson(this.file, { ids });
+    saveJson(this.file, { ids });
     this.unread = next;
     this.pending.clear();
     this.emit({ type: 'unread', ids });
   }
 
-  // A turn completion or chat deletion has no caller to retry the write. Keep the intent until
+  // A turn completion or chat deletion has no caller to tell of a file that cannot be read. Keep the intent until
   // the next successful read, presence heartbeat, or change, without ever interrupting the turn.
   private automatic(id: string, on: boolean): void {
     this.pinnedUnread.delete(id);

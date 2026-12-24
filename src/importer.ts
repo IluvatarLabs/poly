@@ -12,7 +12,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
 import { antigravityTranscriptPath, readAntigravityTranscript } from './acp-antigravity.ts';
-import { deleteAcpSession, forkAcpSession, listAcpSessions, onAcpFacts, readAcpSession } from './acp.ts';
+import { onAcpFacts } from './acp-client.ts';
+import { deleteAcpSession, forkAcpSession, listAcpSessions, readAcpSession } from './acp-sessions.ts';
 import { findCommand, resolveBinary, NATIVE_NAMES as NAMES } from './binaries.ts';
 import { CodexClient, codexConfigUserAgent, forkThread } from './codex.ts';
 import { askClaude } from './providers.ts';
@@ -58,7 +59,7 @@ async function forkNative(
   }
   if (agent === 'codex') return forkThread(session, target, anchor, modelProvider);
   if (!acp?.bin) return null;
-  const result = await forkAcpSession(agent, acp.bin, acp.args, session, target);
+  const result = await forkAcpSession(agent, acp.bin, acp.args, session, target, anchor);
   return result.supported ? result.sessionId : null;
 }
 const DAY_MS = 86_400_000;
@@ -1603,7 +1604,8 @@ export async function readSession(
  * Reads the minimal record the engine needs from a session's own store to tell what the session lacks: its messages'
  * roles and text in order, each with its image count (keeping image-only messages so none are missed), and its latest
  * compaction timestamp. For Claude, reads `getSessionMessages` (which starts at the latest `isCompactSummary` entry) and
- * counts `image` content blocks; for Codex, reads `threadItems` and counts `image` / `localImage` inputs.
+ * counts `image` content blocks; for Codex, reads `threadItems`, whose compactions come as the "/compact" that asks for
+ * one, and counts `image` / `localImage` inputs.
  */
 export async function ownRecord(agent: 'claude' | 'codex', id: string, folderPath: string): Promise<{ messages: { role: 'user' | 'assistant'; text: string; images: number; shell?: true }[]; compactedAt: string | null; file: string | null; stamp: string | null }> {
   if (agent === 'claude') {
@@ -1638,6 +1640,9 @@ export async function ownRecord(agent: 'claude' | 'codex', id: string, folderPat
     }
     // A shell command the user ran (`!`, `source: 'userShell'`), keyed by its id, which Poly's step keeps.
     if (item.type === 'commandExecution' && (item as { source?: unknown }).source === 'userShell') return [{ role: 'user', text: String(item.id), images: 0, shell: true }];
+    // A compaction, which is what the thread keeps of the person's "/compact". No `compactedAt` for it: Codex still lists
+    // every item from before it, so what the thread holds is read from those and never taken from the time.
+    if (item.type === 'contextCompaction') return [{ role: 'user', text: '/compact', images: 0 }];
     return item.type === 'agentMessage' && typeof item.text === 'string' && item.text.trim() ? [{ role: 'assistant', text: item.text, images: 0 }] : [];
   });
   return { messages, compactedAt: null, file, stamp };

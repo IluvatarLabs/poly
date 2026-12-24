@@ -30,10 +30,9 @@ function runCmd(bin: string, args: string[], timeoutMs: number, env?: NodeJS.Pro
   });
 }
 
-function systemdPrivateSocket(): string {
-  const uid = process.geteuid ? process.geteuid() : 0;
-  return `/run/user/${uid}/systemd/private`;
-}
+/** The user's own runtime folder, in memory, which no other user can open (`pam_systemd(8)`). */
+const runtimeDir = (): string => `/run/user/${process.geteuid ? process.geteuid() : 0}`;
+const systemdPrivateSocket = (): string => `${runtimeDir()}/systemd/private`;
 
 /**
  * Whether logind ends this user's session processes at logout, decided as logind decides (`manager_shall_kill`,
@@ -75,9 +74,12 @@ function placement(): 'manager' | 'session' | null {
  * `spawn(..., { detached: true })` + `unref()` in that session, whose scope logout abandons without killing it
  * (`logind.conf(5)`); a user manager without lingering would stop it 10 s after the last logout (`UserStopDelaySec=`).
  * Elsewhere on such hosts, as a unit of the user's systemd manager (`systemd-run --user --quiet --collect
- * --unit=poly-remote-<hash>`, `KillMode=process`, the login shell's environment via `--setenv`), outside the session
- * scope logout kills, which outlives the last logout while lingering is on (`checkLinger`). Other hosts, and where
- * `systemd-run` fails: the detached `spawn`.
+ * --unit=poly-remote-<hash>`, `KillMode=process`), outside the session scope logout kills, which outlives the last logout
+ * while lingering is on (`checkLinger`). Its environment, the login shell's, which can hold keys, goes in a mode-0600
+ * `EnvironmentFile=` in the user's own runtime folder, never on a command line, which every user of the machine can read;
+ * the manager reads the file before it starts the unit (`exec_spawn`, systemd 237 to 257), and it is then deleted.
+ * (`--setenv=NAME`, the value left out, is systemd 250's: Ubuntu 22.04 has 249.) Other hosts, and where `systemd-run`
+ * fails: the detached `spawn`. Its answer asks whether the holder started here still runs.
  */
 export async function spawnDetachedHolder(
   nodePath: string,
@@ -85,7 +87,7 @@ export async function spawnDetachedHolder(
   args: string[],
   logPath: string,
   env: NodeJS.ProcessEnv = process.env,
-): Promise<void> {
+): Promise<() => Promise<boolean>> {
   fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
 
   const user = process.platform === 'linux' && placement() === 'session' ? userName() : null;
@@ -93,27 +95,38 @@ export async function spawnDetachedHolder(
     const systemdRun = findCommand('systemd-run');
     if (systemdRun) {
       const hash = `${createHash('sha256').update(logPath).digest('hex').slice(0, 8)}-${randomBytes(3).toString('hex')}`;
-      const setenvArgs: string[] = [];
+      const unit = `poly-remote-${hash}`;
+      const lines: string[] = [];
       for (const [key, value] of Object.entries(env)) {
         if (value === undefined || SKIP_ENV.has(key)) continue;
         if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || /[\0\r\n]/.test(value)) continue;
-        setenvArgs.push(`--setenv=${key}=${value}`);
+        lines.push(`${key}="${value.replace(/["\\$`]/g, '\\$&')}"\n`);
       }
-      const res = await runCmd(
-        systemdRun,
-        [
-          '--user', '--quiet', '--collect',
-          `--unit=poly-remote-${hash}`,
-          '-p', 'KillMode=process',
-          '-p', 'StandardOutput=null',
-          '-p', `StandardError=append:${logPath}`,
-          ...setenvArgs,
-          '--', nodePath, holderScript, ...args,
-        ],
-        5_000,
-        env,
-      );
-      if (res.ok) return;
+      const envFile = path.join(runtimeDir(), `${unit}.env`);
+      let res: Awaited<ReturnType<typeof runCmd>>;
+      try {
+        fs.writeFileSync(envFile, lines.join(''), { mode: 0o600, flag: 'wx' });
+        res = await runCmd(
+          systemdRun,
+          [
+            '--user', '--quiet', '--collect',
+            `--unit=${unit}`,
+            '-p', 'KillMode=process',
+            '-p', 'StandardOutput=null',
+            '-p', `StandardError=append:${logPath}`,
+            '-p', `EnvironmentFile=${envFile}`,
+            '--', nodePath, holderScript, ...args,
+          ],
+          5_000,
+          env,
+        );
+      } catch (error) {
+        res = { ok: false, stdout: '', stderr: (error as Error).message };
+      } finally {
+        fs.rmSync(envFile, { force: true });
+      }
+      // A manager too slow to answer has not said that it ended.
+      if (res.ok) return async () => !/^(?:inactive|failed|unknown)/.test((await runCmd('systemctl', ['--user', 'is-active', unit], 5_000, env)).stdout);
       console.error(`systemd-run failed (${res.stderr.trim() || 'unknown error'}); falling back to detached spawn.`);
     }
   }
@@ -126,6 +139,7 @@ export async function spawnDetachedHolder(
       env,
     });
     child.unref();
+    return async () => child.exitCode === null && child.signalCode === null;
   } finally {
     fs.closeSync(logFd);
   }

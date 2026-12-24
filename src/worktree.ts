@@ -13,7 +13,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PolyError, type Worktree, type WorktreeRecovery, type WorktreeStart } from './contract.ts';
-import { filterOverrides, gitIn, ISOLATED, ownGh, ownGit, refusal, SAFE_MAGIC, UNMERGED, type GitResult } from './git.ts';
+import { copyIndex, filterOverrides, gitIn, ISOLATED, ownGh, ownGit, refusal, removed, SAFE_MAGIC, UNMERGED, type GitResult } from './git.ts';
+import { onDisk, outside, removeTree } from './log.ts';
 import { moveToTrash } from '../server/explorer.ts';
 
 const out = (result: { stdout: Buffer }) => result.stdout.toString('utf8').trim();
@@ -87,11 +88,11 @@ export async function createWorktree(projectPath: string, chatId: string, root: 
   const changes = carry === true ? await localChanges(top) : null;
   const container = path.join(path.resolve(root), chatId);
   const checkout = path.join(container, path.basename(top));
-  fs.mkdirSync(container, { recursive: true, mode: 0o700 });
+  await outside(() => fs.promises.mkdir(container, { recursive: true, mode: 0o700 }));
   // A checkout runs the user's filters and hooks, as a commit does, so it uses a commit timeout (5 minutes).
   const made = await ownGit(projectPath, ['worktree', 'add', '--detach', checkout, commit], LONG);
   if (made.status !== 0) {
-    try { fs.rmdirSync(container); } catch { /* Git left something there; it says what. */ }
+    await emptied(container);
     throw refusal(made);
   }
   try {
@@ -100,11 +101,11 @@ export async function createWorktree(projectPath: string, chatId: string, root: 
   } catch (error) {
     // Nothing of the user's is in it yet, only copies: remove the checkout along with what was copied and its container.
     await ownGit(projectPath, ['worktree', 'remove', '--force', checkout], LONG);
-    try { fs.rmdirSync(container); } catch { /* Git left something there. */ }
+    await emptied(container);
     throw typeof (error as { status?: unknown }).status === 'number' ? error : conflict((error as Error).message);
   }
   const folder = path.join(checkout, prefix);
-  fs.mkdirSync(folder, { recursive: true });
+  await outside(() => fs.promises.mkdir(folder, { recursive: true }));
   return { worktree: { path: fs.realpathSync.native(folder), branch: from }, ...(fetchWarning ? { fetchWarning } : {}) };
 }
 
@@ -133,10 +134,10 @@ export async function createPrWorktree(
 
   const container = path.join(path.resolve(root), chatId);
   const checkout = path.join(container, path.basename(top));
-  fs.mkdirSync(container, { recursive: true, mode: 0o700 });
+  await outside(() => fs.promises.mkdir(container, { recursive: true, mode: 0o700 }));
   const made = await ownGit(projectPath, ['worktree', 'add', '--detach', checkout, head], LONG);
   if (made.status !== 0) {
-    try { fs.rmdirSync(container); } catch { /* Git left something there. */ }
+    await emptied(container);
     throw refusal(made);
   }
   const currentBranch = async () => {
@@ -159,11 +160,11 @@ export async function createPrWorktree(
     if (ownsBranch) {
       await ownGit(projectPath, ['branch', '-D', branchName]);
     }
-    try { fs.rmdirSync(container); } catch { /* Git left something there. */ }
+    await emptied(container);
     throw typeof (error as { status?: unknown }).status === 'number' ? error : conflict((error as Error).message);
   }
   const folder = path.join(checkout, prefix);
-  fs.mkdirSync(folder, { recursive: true });
+  await outside(() => fs.promises.mkdir(folder, { recursive: true }));
   return { worktree: { path: fs.realpathSync.native(folder), branch: branchName } };
 }
 
@@ -188,8 +189,11 @@ async function copyIgnored(top: string, root: string): Promise<void> {
     for (const file of await list(['--exclude-from=.worktreeinclude', '-z'])) if (ignored.has(file)) files.add(file);
   }
   // Ignored symlinks are skipped here; untracked symlinks when carrying local edits are handled by copyFiles.
-  copyFiles(top, root, [...files].sort().filter(file => !fs.lstatSync(path.join(top, file)).isSymbolicLink()));
+  await copyFiles(top, root, [...files].sort().filter(file => !fs.lstatSync(path.join(top, file)).isSymbolicLink()));
 }
+
+/** A container removed where nothing is left in it. */
+const emptied = (container: string): Promise<void> => outside(() => fs.promises.rmdir(container)).catch(() => {});
 
 /** On macOS, use APFS copy-on-write clones when supported (automatically falls back to a regular copy otherwise). */
 const COPY_FLAGS = process.platform === 'darwin'
@@ -200,7 +204,7 @@ const COPY_FLAGS = process.platform === 'darwin'
  * Copies each file from the repository's top folder `top` into the checkout `root` at the same path, used for
  * `.worktreeinclude` copies and carried untracked files. Untracked symlinks preserve their link target verbatim.
  */
-function copyFiles(top: string, root: string, files: string[]): void {
+async function copyFiles(top: string, root: string, files: string[]): Promise<void> {
   for (const file of files) {
     const from = path.join(top, file);
     const stat = fs.lstatSync(from);
@@ -212,12 +216,12 @@ function copyFiles(top: string, root: string, files: string[]): void {
       let stat: fs.Stats | null = null;
       try { stat = fs.lstatSync(into); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
       if (stat?.isSymbolicLink()) { through = false; break; }
-      if (!stat) fs.mkdirSync(into);
+      if (!stat) await outside(() => fs.promises.mkdir(into));
     }
     if (!through) continue;
     try {
-      if (stat.isSymbolicLink()) fs.symlinkSync(fs.readlinkSync(from, { encoding: 'buffer' }), path.join(root, file));
-      else fs.copyFileSync(from, path.join(root, file), COPY_FLAGS);
+      if (stat.isSymbolicLink()) await outside(async () => fs.promises.symlink(await fs.promises.readlink(from, { encoding: 'buffer' }), path.join(root, file)));
+      else await outside(() => fs.promises.copyFile(from, path.join(root, file), COPY_FLAGS));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
     }
@@ -272,17 +276,17 @@ async function localChanges(top: string): Promise<{ patch: Buffer; untracked: st
  */
 async function carryChanges(top: string, root: string, { patch, untracked }: { patch: Buffer; untracked: string[] }): Promise<void> {
   if (patch.length) {
-    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'poly-carry-'));
+    const scratch = await onDisk(() => fs.promises.mkdtemp(path.join(os.tmpdir(), 'poly-carry-')));
     try {
       const file = path.join(scratch, 'changes.patch');
-      fs.writeFileSync(file, patch, { mode: 0o600 });
+      await onDisk(() => fs.promises.writeFile(file, patch, { mode: 0o600 }));
       const applied = await ownGit(root, ['apply', '--whitespace=nowarn', file], LONG);
       if (applied.status !== 0) throw refusal(applied);
     } finally {
-      fs.rmSync(scratch, { recursive: true, force: true });
+      removed(scratch);
     }
   }
-  copyFiles(top, root, untracked);
+  await copyFiles(top, root, untracked);
 }
 
 /**
@@ -388,10 +392,10 @@ export async function removeCheckout(top: string, container: string, id: string,
   let common: string;
   try {
     common = fs.realpathSync.native(path.resolve(top, out(await git(['rev-parse', '--git-common-dir']))));
-    scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'poly-snapshot-'));
+    scratch = await onDisk(() => fs.promises.mkdtemp(path.join(os.tmpdir(), 'poly-snapshot-')));
     const own = path.resolve(top, out(await git(['rev-parse', '--git-path', 'index'])));
     const index = path.join(scratch, 'index');
-    if (fs.existsSync(own)) fs.copyFileSync(own, index);
+    if (fs.existsSync(own)) await copyIndex(own, index);
     else await git(['read-tree', 'HEAD'], { env: { GIT_INDEX_FILE: index } });
     const head = out(await git(['rev-parse', 'HEAD']));
     const headTree = out(await git(['rev-parse', 'HEAD^{tree}']));
@@ -417,7 +421,7 @@ export async function removeCheckout(top: string, container: string, id: string,
   } catch (error) {
     return (error as Error).message;
   } finally {
-    if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
+    if (scratch) removed(scratch);
   }
   // Move the folder to the Trash whole (`moveToTrash`), then tell Git to forget this worktree (`forget`, run with
   // `GIT_DIR` set to the shared repository). If the Trash rejects it, nothing is removed and the worktree stays.
@@ -425,7 +429,7 @@ export async function removeCheckout(top: string, container: string, id: string,
   if (!trashed.trashed) return trashed.reason ?? 'It couldn’t be moved to the Trash.';
   const kept = await forget(madeIn(container), args => ownGit(container, args, LONG, { env: { GIT_DIR: common } }));
   if (kept !== null) console.error(`Poly moved the worktree of ${id} to the Trash; Git still lists it: ${kept}`);
-  try { fs.rmdirSync(container); } catch { /* Not empty. */ }
+  await emptied(container);
   return null;
 }
 
@@ -440,14 +444,14 @@ export async function finishRemoval(container: string, projectPath: string | nul
   if (!fs.lstatSync(aside).isDirectory()) return;
   let named = path.join(container, `Poly worktree ${path.basename(container)}`);
   for (let count = 2; fs.existsSync(named); count++) named = path.join(container, `Poly worktree ${path.basename(container)} ${count}`);
-  fs.renameSync(aside, named);
+  await outside(() => fs.promises.rename(aside, named));
   const trashed = await moveToTrash(named);
   if (!trashed.trashed) {
-    fs.renameSync(named, aside);
+    await outside(() => fs.promises.rename(named, aside));
     throw new Error(`it couldn't be moved to the Trash, and stays at ${aside}. ${trashed.reason ?? ''}`.trim());
   }
   if (projectPath && isDirectory(projectPath)) await forget(madeIn(container), args => ownGit(projectPath, args, LONG));
-  try { fs.rmdirSync(container); } catch { /* Not empty: a worktree restored there since. */ }
+  await emptied(container);
 }
 
 /**
@@ -727,18 +731,18 @@ export async function restoreRecoveredWorktree(recovery: WorktreeRecovery, folde
   for (let cur = container; cur && !fs.existsSync(cur) && cur !== path.dirname(cur); cur = path.dirname(cur)) {
     createdDirs.push(cur);
   }
-  fs.mkdirSync(container, { recursive: true, mode: 0o700 });
+  await outside(() => fs.promises.mkdir(container, { recursive: true, mode: 0o700 }));
   const forgetError = await forget(one => sameMissingPath(one, top), args => ownGit(repository, args, LONG));
   if (forgetError) {
-    for (const dir of createdDirs) try { fs.rmdirSync(dir); } catch { /* Not empty. */ }
+    for (const dir of createdDirs) await emptied(dir);
     throw conflict(forgetError);
   }
   const undo = async () => {
     if (fs.existsSync(top)) {
-      fs.rmSync(top, { recursive: true, force: true });
+      await removeTree(top, outside);
       await forget(one => sameMissingPath(one, top), args => ownGit(repository, args, LONG));
     }
-    for (const dir of createdDirs) try { fs.rmdirSync(dir); } catch { /* Not empty. */ }
+    for (const dir of createdDirs) await emptied(dir);
   };
   let args: string[];
   if (source === 'poly-stash') {
@@ -755,7 +759,7 @@ export async function restoreRecoveredWorktree(recovery: WorktreeRecovery, folde
     const applied = await ownGit(top, ['stash', 'apply', '--index', ref], LONG);
     if (applied.status !== 0) { await undo(); throw refusal(applied); }
   }
-  if (!isDirectory(folder)) fs.mkdirSync(folder, { recursive: true });
+  if (!isDirectory(folder)) await outside(() => fs.promises.mkdir(folder, { recursive: true }));
 }
 
 export async function reviewWorktreeInfo(folder: string): Promise<{ repository: string; branch: string | null; locked: boolean }> {
@@ -858,16 +862,16 @@ async function openScratchObjectStore(repository: string, runGit: AnalysisGit): 
   const raw = out(commonRes);
   if (!raw) return null;
   const commonDir = realOf(path.resolve(repository, raw));
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'poly-wt-obj-'));
+  const dir = await onDisk(() => fs.promises.mkdtemp(path.join(os.tmpdir(), 'poly-wt-obj-')));
   const objects = path.join(dir, 'objects');
-  fs.mkdirSync(objects, { recursive: true });
+  await onDisk(() => fs.promises.mkdir(objects, { recursive: true }));
   const env: Record<string, string> = {
     GIT_OBJECT_DIRECTORY: objects,
     GIT_ALTERNATE_OBJECT_DIRECTORIES: formatAlternateObjectDirs(path.join(commonDir, 'objects')),
   };
   return {
     env,
-    cleanup: () => { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* Best effort. */ } },
+    cleanup: () => removed(dir),
   };
 }
 
@@ -1104,7 +1108,7 @@ async function snapshotWorktree(
   if (!uncommitted || unmerged || filterArgs === null) return head;
   let scratch: string | null = null;
   try {
-    scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'poly-wt-snap-'));
+    scratch = await onDisk(() => fs.promises.mkdtemp(path.join(os.tmpdir(), 'poly-wt-snap-')));
     const tmpIndex = path.join(scratch, 'index');
     const config = ['-c', 'core.splitIndex=false', '-c', 'splitIndex.sharedIndexExpire=never', ...filterArgs];
     const objEnv = store.env;
@@ -1112,11 +1116,8 @@ async function snapshotWorktree(
     const idxPathRes = await runGit(item.path, ['rev-parse', '--git-path', 'index']);
     if (idxPathRes.status !== 0) return head;
     const ownIndex = path.resolve(item.path, out(idxPathRes));
-    if (fs.existsSync(ownIndex)) {
-      const time = Math.floor(fs.statSync(ownIndex).mtimeMs / 1000) - 1;
-      fs.copyFileSync(ownIndex, tmpIndex);
-      fs.utimesSync(tmpIndex, time, time);
-    } else {
+    if (fs.existsSync(ownIndex)) await copyIndex(ownIndex, tmpIndex);
+    else {
       const readRes = await runGit(item.path, ['read-tree', head], { env: idxEnv, extra: config });
       if (readRes.status !== 0) return head;
     }
@@ -1151,7 +1152,7 @@ async function snapshotWorktree(
   } catch {
     return head;
   } finally {
-    if (scratch) try { fs.rmSync(scratch, { recursive: true, force: true }); } catch { /* Best effort. */ }
+    if (scratch) removed(scratch);
   }
 }
 
@@ -1666,7 +1667,7 @@ export async function handOffToWorktree(projectPath: string, chatId: string, roo
     const undone = made ? await ownGit(projectPath, ['worktree', 'remove', '--force', into.top], LONG)
       : moved && into.at !== null ? await ownGit(into.top, ['checkout', '--quiet', '--detach', into.at], LONG) : null;
     if (undone && undone.status !== 0) problems.push(refusal(undone).message);
-    else if (made) try { fs.rmdirSync(path.dirname(into.top)); } catch { /* Not empty. */ }
+    else if (made) await emptied(path.dirname(into.top));
   };
   // (2)
   let stash: string | null;
@@ -1722,7 +1723,7 @@ export async function handOffToWorktree(projectPath: string, chatId: string, roo
     }
     await stashDrop(local, stash);
   }
-  fs.mkdirSync(into.folder, { recursive: true });
+  await outside(() => fs.promises.mkdir(into.folder, { recursive: true }));
   return { worktree: { path: into.folder, branch }, made: made !== null, ...(made?.fetchWarning ? { fetchWarning: made.fetchWarning } : {}),
     ...(kept !== null ? { stashed: keptWords(kept) } : {}) };
 }

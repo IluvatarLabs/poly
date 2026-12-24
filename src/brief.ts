@@ -128,10 +128,19 @@ function standing(records: LogRecord[]): LogRecord[] {
   return withdrawn.size ? records.filter(record => !withdrawn.has((record as { turn?: unknown }).turn as string)) : records;
 }
 
-/** The message the user typed to start the last turn; none once the agent has started a turn by itself after it. */
+/** The agents whose own command for it is "/compress" (Qwen Code's "/compress-fast" too), as their sessions name it. */
+const COMPRESS = new Set(['qwen-code', 'junie', 'hermes']);
+/** Whether a person's words are their agent's own command to compact its session, with any words that guide the summary; Codex takes "/compact" alone. */
+export const compacts = (agent: string | null | undefined, text: string | null | undefined, images?: readonly unknown[]): boolean => !images?.length
+  && (agent === 'codex' ? /^\/compact$/ : COMPRESS.has(agent ?? '') ? /^\/(?:compact|compress(?:-fast)?)(?:\s|$)/ : /^\/compact(?:\s|$)/).test((text ?? '').trim());
+/** A message that is that command: the person's to the CLI, which no model was given and no note tells as a request. */
+export const isCompact = (record: LogRecord): boolean =>
+  record.type === 'message' && record.role === 'user' && compacts(record.agent, record.text, record.images);
+
+/** The message the user typed to start the last turn; none once the agent has started a turn by itself after it, or for "/compact". */
 function lastRequest(records: LogRecord[]): Message | undefined {
   const found = records.findLast(record => (record.type === 'message' && record.role === 'user' && !record.steer) || (record.type === 'turn' && record.cause === 'agent'));
-  return found?.type === 'message' ? found : undefined;
+  return found?.type === 'message' && !isCompact(found) ? found : undefined;
 }
 
 /**
@@ -431,7 +440,7 @@ export function brief({ records: all, kind, lacked, unread, afterEdit = false, c
   const words: Words = { names, attachments, ...(parent ? { parent: parent.attachments } : {}) };
   const records = standing(all).filter(record => record.type !== 'message' || (!record.displayOnly && (!record.autoReview || record.autoReview.approved === true)));
   const range = kind === 'full' ? records : records.filter(record => lacked?.has(record.seq));
-  const talk = range.filter((record): record is Message => record.type === 'message' && record.role !== 'notice');
+  const talk = range.filter((record): record is Message => record.type === 'message' && record.role !== 'notice' && !isCompact(record));
   // A plan update is not work done; an unfinished plan is named with the unfinished task. Work done lists the agent's own
   // steps and not its sub-agents'. An agent's reasoning is not work done, and goes in no brief.
   const work = range.filter(record => (record.type === 'step' && record.kind !== 'plan' && record.kind !== 'reasoning' && !record.sub) || record.type === 'answer' || (record.type === 'message' && record.role === 'notice'));

@@ -2,7 +2,7 @@
 // Reference: Orca AutomationService.runNow/runDueAutomations; Codex automations.md, Manage scheduled tasks.
 import { randomUUID } from 'node:crypto';
 import { PolyError } from './contract.ts';
-import { readJson, writeJson } from './log.ts';
+import { readJson, saved, saveJson } from './log.ts';
 
 export type Cadence = { kind: 'once'; at: string } | { kind: 'interval'; minutes: number }
   | { kind: 'daily' | 'weekly'; time: string; days: number[]; timeZone?: string };
@@ -153,7 +153,7 @@ export class Schedules {
   private change(edit: (state: ScheduleSnapshot) => void): void {
     const next = structuredClone(this.state);
     edit(next);
-    writeJson(this.file, next);
+    saveJson(this.file, next);
     this.state = next;
     this.runtime.changed();
   }
@@ -248,6 +248,12 @@ export class Schedules {
       }
     });
     let launched: { chatId: string; turn: string };
+    // On the disk before it launches, so that a crash never runs it twice.
+    const unsaved = await saved(this.file);
+    if (unsaved) {
+      this.finish(run.id, 'failed', unsaved.message);
+      throw unsaved;
+    }
     try {
       launched = await this.runtime.launch(task, run, chatId => {
         this.change(state => { state.runs.find(item => item.id === run.id)!.chatId = chatId; });
@@ -256,7 +262,6 @@ export class Schedules {
       this.finish(run.id, 'failed', (error as Error).message);
       return structuredClone(this.state.runs.find(item => item.id === run.id)!);
     }
-    // A receipt-write failure after launch must not claim that the running turn failed.
     this.change(state => {
       const stored = state.runs.find(item => item.id === run.id)!;
       Object.assign(stored, launched);

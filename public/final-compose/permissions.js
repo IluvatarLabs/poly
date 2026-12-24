@@ -175,6 +175,7 @@ export function cliEntry(answer, prev = null) {
   const efforts = kept('modelEfforts');
   const entry = {
     mode: answer?.mode ?? null, label: answer?.label ?? null, defaultModel: kept('defaultModel') || null, defaultEffort: kept('defaultEffort') || null,
+    defaultSpeed: kept('defaultSpeed') || null, planEffort: kept('planEffort') || null,
     modelEfforts: efforts && typeof efforts === 'object' && Object.keys(efforts).length ? efforts : null,
     auto: kept('auto'), bypass: kept('bypass'), approveForMe: kept('approveForMe'), profiles: Array.isArray(kept('profiles')) ? kept('profiles') : null,
     builtins: kept('builtins') && typeof kept('builtins') === 'object' ? kept('builtins') : null,

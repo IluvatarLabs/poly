@@ -43,6 +43,11 @@ export interface WorkerConfig {
   images: string[];
   /** For an ACP agent: what the user picked among its selectors (`Selection.options`). */
   options: Record<string, string>;
+  /**
+   * For an ACP session opened again: the values the agent's new sessions open with (`agent-options.json`) and what this chat's earlier
+   * turns on it chose, since the session reports what it was left on: a choice gone back to "Default" goes back to those (`acp.ts`).
+   */
+  left?: { opens: Record<string, string>; chose: Pick<TurnInput, 'model' | 'effort' | 'options' | 'mode' | 'approvalPolicy' | 'plan'>[] };
   /** The agent's name as Poly shows it, for what an ACP agent's adapter says in the chat ("OpenCode doesn't offer …"). */
   name?: string;
   /** A Codex chat's first message, when the thread has no title yet: the adapter makes the title thread. */
@@ -68,7 +73,8 @@ export interface WorkerConfig {
   review?: ReviewTarget | null;
   /**
    * The session resumed as it stood before a withdrawn turn: Claude resumes at `keep` (`resumeSessionAt`; null, a new
-   * session); Codex resumes the thread, then `thread/revert` with `beforeTurnId` `drop`. Each is that turn's `anchor`.
+   * session); Codex resumes the thread, then `thread/revert` with `beforeTurnId` `drop`; Antigravity
+   * forks the session at its message `keep` (`session/fork`). Each is that turn's `anchor`.
    */
   rewind?: { keep: string | null; drop: string } | null;
   /**
@@ -127,6 +133,8 @@ export interface ProviderEvent { server?: string; reason?: 'elsewhere' | 'withdr
  * `kept` with `anchor`, the uuid of the last message the session was given of it, the turn's place in the session.
  */
 export interface ProviderEvent { command?: string; output?: string; exitCode?: number | null; outcome?: 'ok' | 'failed' | 'interrupted'; anchor?: string }
+/** An ACP agent's word that it waits to ask its provider again, or that the wait is over (`acp.ts` `retryOf`). */
+export interface ProviderEvent { retry?: import('./contract.ts').LiveTurn['retry'] }
 /** An ACP agent whose `initialize` offers neither `session/load` nor `session/resume` (`acp.ts` `runAcp`), on its session's report. */
 export interface ProviderEvent { unresumable?: true }
 /**
@@ -188,6 +196,12 @@ export interface AdapterControls { remoteControl?(on: boolean): Promise<RemoteSt
  * `{ other: true }` where this process holds another session. With `dryRun`, what it would change.
  */
 export interface AdapterControls { rewindFiles?(session: string, checkpoint: string, dryRun: boolean): Promise<ClaudeRewindFiles | { other: true }> }
+/**
+ * Claude's: its session's conversation taken back, in this process, to before the first of `turns` it holds (Poly's turns
+ * since the point kept, in order, each by its prompt's uuid, `checkpoint`, and whether Claude answered it), as Claude Code's
+ * terminal takes it back at Esc right after sending and at `/rewind`. Whether nothing of them is left in it.
+ */
+export interface AdapterControls { rewind?(session: string, turns: { prompt: string | null; answered: boolean }[]): Promise<boolean> }
 /** Claude Code's answer to `rewindFiles` (`sdk.d.ts`, `RewindFilesResult`). */
 export interface ClaudeRewindFiles { canRewind: boolean; error?: string; filesChanged?: string[]; insertions?: number; deletions?: number; skippedLinks?: number }
 /**
@@ -274,6 +288,8 @@ export interface ApprovalAsk {
   choices?: ApprovalChoice[]; defaultDeny?: boolean; note?: boolean;
   sub?: { id: string; name: string } | null;
   plan?: string;
+  /** Claude Code's own safety check in Bypass permissions, nothing the person set asking for it (`claude.ts`, `decide`). */
+  ownCheck?: boolean;
   [field: string]: unknown;
 }
 /** The user's answer: `choice` is the `ApprovalChoice.id` taken (absent: plain approve or deny); `note` goes with a refusal. */
@@ -346,7 +362,7 @@ export interface WorkerCallbacks {
    * `taken` and `takeBack` name it. `joined`: the note is a turn's own prompt, which the worker joined to a turn the
    * agent started by itself, its record the turn's and `id` the worker's own; it is never withdrawn.
    */
-  steerable(handler: ((text: string, id: string, joined?: boolean, images?: string[]) => Promise<void>) | null): void;
+  steerable(handler: ((text: string, id: string, joined?: boolean, images?: string[], note?: string) => Promise<void>) | null): void;
   /**
    * The agent took these notes (by their `steer` id) into its work: Claude Code's `user_message_uuids` on a reply or a
    * result, or its first model request after them; Codex's `userMessage` item that carries the id. Reported once each,
@@ -378,6 +394,13 @@ export interface WorkerCallbacks {
   controls(handlers: AdapterControls | null): void;
   /** The permission mode the CLI reports for the session, each time it changes (Claude's `system/status`). */
   mode(mode: string): void;
+  /**
+   * After each permission choice given to a live Claude session, `taken` or refused: the last choice it took, and the mode
+   * it is in now, which an approval for the session, or Claude itself, can have moved from that choice.
+   */
+  holds(choice: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>, mode: string | null, taken: boolean): void;
+  /** A live session refused a turn's settings, and the turn never ran (Claude's). */
+  refused(): void;
   /**
    * An ACP agent's selectors, whole, each time its session reports them; `opened`, the report of a new session as it
    * opened, before any pick (`src/acp-settings.ts`, `remember`).
@@ -505,10 +528,10 @@ export type ParentMessage =
    * `mcp-status` answers `McpStatus[]`; `mcp-reconnect` takes the server's name as `arg`; `take-back` takes the
    * waiting messages' `steer` ids as `ids` and answers `string[]`, those the agent dropped; `send-now` takes one
    * such id as `ids` and answers `SendNowOutcome`. `rewind-files` takes the checkpoint as `arg` and `{ session, dryRun }`
-   * as `value`; `rename`, the session as `arg` and the name as `value`. `reload-hooks` takes the hook keys approved
+   * as `value`; `rewind`, the session as `arg` and the turns as `value`; `rename`, the session as `arg` and the name as `value`. `reload-hooks` takes the hook keys approved
    * in a different Codex process as `ids`.
    */
-  | { type: 'control'; id: string; op: 'stop-task' | 'stop-all' | 'task-output' | 'subagent' | 'set-option' | 'mcp-status' | 'mcp-reconnect' | 'take-back' | 'send-now' | 'approve-denied' | 'message-subagent' | 'review-hooks' | 'reload-hooks' | 'compose-goal' | 'remote-control' | 'set-mode' | 'set-selection' | 'memory-mode' | 'set-name' | 'rewind-files' | 'rename'; arg?: string; value?: string; sub?: string; agents?: boolean; ids?: string[]; images?: string[] }
+  | { type: 'control'; id: string; op: 'stop-task' | 'stop-all' | 'task-output' | 'subagent' | 'set-option' | 'mcp-status' | 'mcp-reconnect' | 'take-back' | 'send-now' | 'approve-denied' | 'message-subagent' | 'review-hooks' | 'reload-hooks' | 'compose-goal' | 'remote-control' | 'set-mode' | 'set-selection' | 'memory-mode' | 'set-name' | 'rewind-files' | 'rewind' | 'rename'; arg?: string; value?: string; sub?: string; agents?: boolean; ids?: string[]; images?: string[] }
   | { type: 'cancel' }
   | { type: 'close' };
 
@@ -530,6 +553,8 @@ export type ChildMessage =
   | { type: 'tasks'; list: TaskInfo[] }
   | { type: 'scheduled'; count: number | null }
   | { type: 'mode'; mode: string }
+  | { type: 'holds'; choice: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>; mode: string | null; taken: boolean }
+  | { type: 'refused' }
   | { type: 'selectors'; list: AgentSelector[]; opened?: true }
   | { type: 'usage'; reading: PlanUsage }
   | { type: 'title'; text: string }
@@ -540,7 +565,7 @@ export type ChildMessage =
   /** As `WorkerCallbacks.server`, once at the process's start. */
   | { type: 'server'; report: ServerAuth | null }
   /** What an ACP agent's `initialize` said of it (`acp.ts` `AcpFacts`), kept by the engine for its `AgentInfo`. */
-  | { type: 'facts'; agent: string; facts: import('./acp.ts').AcpFacts }
+  | { type: 'facts'; agent: string; facts: import('./acp-client.ts').AcpFacts }
   /**
    * An ACP agent's context reading (`usage_update`) while no turn runs: the meter shows it until the next turn's
    * (`src/engine.ts`, `ChatEntry.idleContext`).

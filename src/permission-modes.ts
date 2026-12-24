@@ -123,6 +123,20 @@ export async function codexApproveForMe(client: { request(method: string, params
 }
 
 /**
+ * The effort Codex's plan mode runs at where none is chosen, as its terminal sets it: `ultra` where the thread's own is
+ * (`tui/src/chatwidget/session_flow.rs`), else config.toml's `plan_mode_reasoning_effort`, else the Plan mode's own in
+ * `collaborationMode/list` (`tui/src/chatwidget/settings.rs`, `set_collaboration_mask`); null where Codex cannot say.
+ */
+export async function codexPlanEffort(client: { request(method: string, params: unknown): Promise<unknown> }, config: { plan_mode_reasoning_effort?: unknown } | null, own: string | null): Promise<string | null> {
+  if (own === 'ultra') return own;
+  if (typeof config?.plan_mode_reasoning_effort === 'string') return config.plan_mode_reasoning_effort;
+  try {
+    const { data } = await client.request('collaborationMode/list', {}) as { data?: { mode?: string | null; reasoning_effort?: string | null }[] };
+    return data?.find(each => each.mode === 'plan')?.reasoning_effort ?? null;
+  } catch { return null; }
+}
+
+/**
  * Antigravity's own `mode` (its ACP session modes `default`, `accept-edits`, `auto` and `plan`, as `agy --help` and its
  * changelog name them) for a turn; null keeps the session's own, for CLI settings and for Full access, which is its
  * `--dangerously-skip-permissions` at launch (`acp.ts`, `isAntigravityFull`). A Codex profile is its `default`.

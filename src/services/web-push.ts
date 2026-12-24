@@ -8,7 +8,7 @@ import https from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import path from 'node:path';
 import { PolyError } from '../contract.ts';
-import { readJson, writeJson } from '../log.ts';
+import { readJson, saveJson, writeJson } from '../log.ts';
 
 export type PushKind = 'approval' | 'question' | 'limit' | 'setup' | 'done' | 'test';
 
@@ -366,7 +366,7 @@ export class WebPushService {
   }
 
   private saveSubscriptions(next: StoredPushSubscription[]): void {
-    writeJson(this.subsFile, next);
+    saveJson(this.subsFile, next);
     this.subscriptions = next;
   }
 

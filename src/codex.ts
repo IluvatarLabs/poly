@@ -13,13 +13,13 @@ import {
   toolQuestionRequest, type CommandParams, type ElicitationParams, type Offer, type PermissionsParams,
 } from './questions.ts';
 import { JsonRpcStdioClient, type RpcError, type RpcMessage as Message } from './json-rpc-stdio.ts';
-import { codexApproveForMe, codexPermissions } from './permission-modes.ts';
+import { codexApproveForMe, codexPermissions, codexPlanEffort } from './permission-modes.ts';
 import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
 import { POLY_VERSION } from './version.ts';
 import type { AgentCommand, ApprovalAsk, RunMetadata, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
 
 import type { ComposeGoal, ComposeGoalInput } from './contract.ts';
-function composeGoalTurns(callbacks: WorkerCallbacks, hooks: { start(id: string): void; stop(): void; steer(text: string, id: string): Promise<void> }) {
+function composeGoalTurns(callbacks: WorkerCallbacks, hooks: { start(id: string): void; stop(): void; steer(text: string, id: string, joined?: boolean): Promise<void> }) {
   let autonomous = false;
   let settling: Promise<void> | null = null;
   let settled = () => {};
@@ -206,13 +206,16 @@ function conversationNotice(method: string, params: CodexParams): string | null 
   }
   return null;
 }
-function emitConversationEvent(method: string, params: CodexParams, emit: WorkerCallbacks['event']): void {
+/** `opening`: the turn's own message is not yet in the thread. A refused message never is (no `userMessage` item), and one
+ *  refused after it goes back to the box, never a record of the chat's. */
+function emitConversationEvent(method: string, params: CodexParams, opening: boolean, emit: WorkerCallbacks['event']): void {
   const notice = conversationNotice(method, params);
   if (notice) emit({ type: 'relay.notice', text: notice, displayOnly: true });
   if (method === 'turn/diff/updated' && typeof params.diff === 'string') emit({ type: 'conversation.patch', text: params.diff });
   if (method === 'hook/started' || method === 'hook/completed') {
     const hook = conversationHook(params.run, 'codex');
     if (hook) {
+      if (hook.event.toLowerCase() === 'userpromptsubmit' && ['blocked', 'stopped'].includes(hook.status)) hook.message = opening ? 'prompt' : null;
       if (method === 'hook/started') hook.status = 'running';
       emit({ type: 'conversation.hook', hook });
     }
@@ -694,7 +697,7 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
   const goalTurns = composeGoalTurns(callbacks, {
     start: id => { turnId = id; stopping = false; stopSent = false; metadata({ ...running }); },
     stop: () => { stopping = true; interrupt(); },
-    steer: async (text, id) => { await client.request('turn/steer', { threadId, expectedTurnId: turnId, clientUserMessageId: id, input: await inputOf(text, []) }); },
+    steer: async (text, id, joined) => { if (joined) opening = true; await client.request('turn/steer', { threadId, expectedTurnId: turnId, clientUserMessageId: id, input: await inputOf(text, []) }); },
   });
   let turnId: string | undefined;
   let compactionId: string | null = null;
@@ -737,6 +740,8 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
   const waiting = new Map<string, Record<string, unknown>[]>();
   // Those of them Codex accepted (`turn/steer` answered), the only ones Send now sends again.
   const accepted = new Set<string>();
+  // Whether the turn's own message is still to be put into the thread, as its `userMessage` item says it is.
+  let opening = false;
   const noteText = (input: Record<string, unknown>[]) => String(input.find(part => part.type === 'text')?.text ?? '');
   // Send now, as Codex's own screen sends its waiting notes at once (Esc: "Messages to be submitted after next tool call
   // (press Esc to interrupt and send immediately)", `tui/src/bottom_pane/pending_input_preview.rs:101-107`): asked
@@ -824,12 +829,15 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
   let approves: Promise<boolean> | undefined;
   const permissionsNow = async (turn: Pick<TurnInput, 'mode' | 'approvalPolicy'>): Promise<Record<string, string>> =>
     permissions(turn, turn.approvalPolicy !== 'auto' || await (approves ??= codexApproveForMe(client).then(on => on !== false)));
-  // What a new thread on a model runs at where config.toml names no effort: its default, as Codex lists it.
-  const defaultEffort = async (name: string): Promise<string> => {
-    const listed = (await client.list<{ id: string; model: string; defaultReasoningEffort: string }>('model/list', { includeHidden: true }))
+  // A model as Codex lists it (`model/list`), with its own default effort and speed; undefined for one it does not list.
+  const modelRow = async (name: string) =>
+    (await client.list<{ id: string; model: string; defaultReasoningEffort: string; defaultServiceTier?: string | null }>('model/list', { includeHidden: true }))
       .find(entry => entry.id === name || entry.model === name);
-    if (listed) return listed.defaultReasoningEffort;
-    throw new Error(`Codex does not list the model "${name}", so the effort a new thread on it runs at is not known. Choose an effort.`);
+  // What a new thread on a model runs at where config.toml names no effort: its default.
+  const defaultEffort = async (name: string): Promise<string> => {
+    const effort = (await modelRow(name))?.defaultReasoningEffort;
+    if (!effort) throw new Error(`Codex does not list the model "${name}", so the effort a new thread on it runs at is not known. Choose an effort.`);
+    return effort;
   };
 
   // ---- Sub-agents ----
@@ -1248,7 +1256,7 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       }
       goalTurns.before(method, p, endTurn !== null);
       const now = !p.turnId || p.turnId === turnId;
-      if (now) emitConversationEvent(method, p, event);
+      if (now) emitConversationEvent(method, p, opening, event);
       if (/reasoning.*(?:Delta|delta)|reasoning\//i.test(method)) event({ type: 'relay.progress', phase: 'reasoning' });
       if (method === 'item/commandExecution/outputDelta') {
         keep(p.itemId, p.delta);
@@ -1294,10 +1302,13 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
         spawned(p.item);
         // A note Codex has put into the turn.
         if (p.item.type === 'userMessage' && waiting.size) tookNote(p.item);
+        if (p.item.type === 'userMessage') opening = false;
         if (method === 'item/completed' && p.item.type === 'commandExecution' && p.item.id) lines.delete(p.item.id);
-        // The chat's first message is taken: its title thread starts now, as the TUI's does.
-        if (method === 'item/completed' && p.item.type === 'userMessage' && titleFor) {
-          void makeTitle(titleFor);
+        // The chat's first message is taken: its title thread starts now, as the TUI's does, and from that message's own
+        // words, so that one the person's hook refused before it is told to no model.
+        const first = method === 'item/completed' && p.item.type === 'userMessage' && titleFor ? noteText(p.item.content ?? []) : '';
+        if (first.trim()) {
+          void makeTitle(first);
           titleFor = null;
         }
         const at = method === 'item/completed' ? p.completedAtMs : p.startedAtMs;
@@ -1318,6 +1329,7 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
           return;
         }
         // A note Codex did not put into the turn is given to no agent.
+        opening = false;
         waiting.clear();
         accepted.clear();
         joined = null;
@@ -1370,7 +1382,7 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
     // hydration triggers a deprecation warning on paginated threads (`thread_processor.rs`). Older Codex ignores the
     // field (`v2/thread.rs`, no `deny_unknown_fields`).
     const history = config.sessionId ? { excludeTurns: true } : {};
-    const started = await client.request<{ thread: { id: string; model?: string }; collaborationMode?: { mode?: string } | null; activePermissionProfile?: { id?: string } | null } & Partial<OwnSettings>>(
+    const started = await client.request<{ thread: { id: string; model?: string }; modelProvider?: string; collaborationMode?: { mode?: string } | null; activePermissionProfile?: { id?: string } | null } & Partial<OwnSettings>>(
       config.side && config.sessionId ? 'thread/fork' : config.sessionId ? 'thread/resume' : 'thread/start',
       config.side ? { ...roots, ...provider, ...sideFork(config), ...history }
         : { ...roots, ...provider, ...(config.sessionId ? { threadId: config.sessionId, cwd: config.workspace } : {}), ...history },
@@ -1404,15 +1416,45 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
     // effort are). A thread whose own has no tier (one started before Poly read it, or one Poly did not start) takes the
     // tier this process opened it with, as before.
     const ownTier = own && own.serviceTier !== undefined ? own.serviceTier : threadTier;
+    // What Codex's terminal gives a thread where the person chose nothing, read from Codex as the terminal reads it and
+    // given by Poly, since the app-server gives none of it by itself:
+    // - the reasoning summary: config.toml's, else `auto` on OpenAI's own provider (`tui/src/app_server_session.rs`,
+    //   `reasoning_summary_from_config`), given once to the thread;
+    // - the speed: config.toml's `service_tier`, else `default` for a person who opted out of fast defaults, else the
+    //   model's own in `model/list` (`tui/src/service_tier_resolution.rs`, `effective_service_tier`), read once a model.
+    //   Codex leaves out one its features turn off (`core/src/session/mod.rs`, `get_service_tier`);
+    // - plan mode's effort (`codexPlanEffort`).
+    // What Codex cannot answer is not given, as before.
+    type Effective = {
+      model_provider?: string | null; model_providers?: Record<string, { name?: string | null } | null> | null; model_reasoning_effort?: string | null;
+      model_reasoning_summary?: string | null; plan_mode_reasoning_effort?: string | null; service_tier?: string | null; notice?: { fast_default_opt_out?: boolean | null } | null;
+    };
+    const effective = (await client.request<{ config?: Effective }>('config/read', { includeLayers: false, cwd: config.workspace }).catch(() => null))?.config ?? null;
+    const openedOn = started.modelProvider ?? effective?.model_provider ?? 'openai';
+    const byOpenAI = (effective?.model_providers?.[openedOn]?.name ?? (openedOn === 'openai' ? 'OpenAI' : null)) === 'OpenAI';
+    let summary = effective ? effective.model_reasoning_summary ?? (byOpenAI ? 'auto' : null) : null;
+    const configuredTier = ownTier ?? effective?.service_tier ?? (effective?.notice?.fast_default_opt_out ? 'default' : null);
+    const modelTiers = new Map<string, Promise<string | null>>();
+    const standingTier = async (model: string): Promise<string | null> => {
+      if (configuredTier || !effective) return configuredTier;
+      if (!modelTiers.has(model)) modelTiers.set(model, modelRow(model).then(row => row?.defaultServiceTier ?? null, () => null));
+      return modelTiers.get(model)!;
+    };
+    const ownEffort = own ? own.reasoningEffort : inPlan ? effective?.model_reasoning_effort ?? null : started.reasoningEffort ?? null;
     // The turn the user withdrew by editing its message leaves the thread before this process's first turn, by
     // Codex's own `thread/revert` of it and every turn after it (`v2/thread.rs`, `ThreadRevertParams`), on the thread this
     // process has just resumed, as Codex's screen reverts one for a prompt edited (`tui/src/app/event_dispatch.rs`,
     // `revert_thread`) and as T3 Code does once the thread is loaded (`CodexAdapterV2.ts`, `rollbackThread`). It changes
     // the thread's history and no file. Codex shuts the thread down and loads it again for it, waiting up to 10 s for the
     // shutdown alone (`app-server/src/request_processors/thread_processor.rs`, `thread_revert_response`), and is waited for
-    // as long as it takes. Refused (a thread of Codex's legacy history, say), the process ends and the turn fails in
-    // Codex's words. A side chat's fork was made at the kept turn already (`sideFork`).
-    if (config.sessionId && config.rewind && !config.side) await client.request('thread/revert', { threadId: thread, beforeTurnId: config.rewind.drop });
+    // as long as it takes. A turn the thread no longer has needs none: a revert asked before, cut as it ended. Refused
+    // otherwise (a thread of Codex's legacy history, say), the process ends and the turn goes on in a new thread
+    // (`session-gone`). A side chat's fork was made at the kept turn already (`sideFork`).
+    if (config.sessionId && config.rewind && !config.side) {
+      await client.request('thread/revert', { threadId: thread, beforeTurnId: config.rewind.drop }).catch((error: Error) => {
+        if (!/turn not found/.test(error.message)) throw new Error(`Codex could not take the thread back to before the edited message: ${error.message}`);
+      });
+    }
     // Prepare an approved plan on a fresh thread ("Yes, clear context and implement"), as Codex's own TUI does
     // (`thread/prepareApprovedPlan`): injects the plan into the fresh thread's context and returns the initial prompt.
     // Done before emitting `thread.started` so a failure or unsupported method leaves the chat's prior session intact.
@@ -1431,16 +1473,16 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       if (byName instanceof Error) return byName;
       // The speed as Codex's own `serviceTier`, for this turn and the thread's later ones (`v2/turn.rs`,
       // `TurnStartParams.serviceTier`), using the tier id from Codex's `model/list` (`serviceTiers`). With none chosen,
-      // restores the thread's own tier (`ownTier`) if the thread is currently on another, otherwise omits it so threads
-      // without a chosen speed stay unchanged. Codex treats an omitted tier as `"default"`
+      // gives the thread the tier it runs at with none (`standingTier`) if it is currently on another, otherwise omits it so
+      // threads without a chosen speed stay unchanged. Codex treats an omitted tier as `"default"`
       // (`core/src/session/step_settings.rs`, `apply`), so both normalize to `"default"` here.
       const standard = (value: string | null) => value ?? 'default';
-      const tier = next.speed ? next.speed : standard(threadTier) !== standard(ownTier) ? ownTier : undefined;
-      const runsAt = byName || next.effort || running.effectiveEffort;
-      const mode = next.plan || inPlan ? {
-        mode: next.plan ? 'plan' : 'default',
-        settings: { model: own && back.model ? own.model : next.model || running.effectiveModel, ...(runsAt ? { reasoning_effort: runsAt } : {}) },
-      } : null;
+      const model = own && back.model ? own.model : next.model || running.effectiveModel;
+      const standing = next.speed ? null : await standingTier(model);
+      const tier = next.speed ? next.speed : standard(threadTier) !== standard(standing) ? standing : undefined;
+      // Plan mode with no effort chosen runs at its own (`codexPlanEffort`), and leaving it goes back to the thread's.
+      const runsAt = next.effort || (next.plan ? await codexPlanEffort(client, effective, ownEffort) : null) || byName || ownEffort;
+      const mode = next.plan || inPlan ? { mode: next.plan ? 'plan' : 'default', settings: { model, ...(runsAt ? { reasoning_effort: runsAt } : {}) } } : null;
       const chosen = await permissionsNow(next);
       const settings = {
         ...chosen,
@@ -1448,7 +1490,7 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
         ...(own && back.permissions ? ownBack(own) : {}),
         ...(own && back.model ? { model: own.model } : {}),
         ...(byName ? { effort: byName } : {}),
-        ...(tier === undefined ? {} : { serviceTier: tier }),
+        ...(tier === undefined ? {} : { serviceTier: tier }), ...(summary ? { summary } : {}),
         ...(goal && mode ? { collaborationMode: mode } : {}),
       };
       // Send `thread/settings/update` and await its reply alone, matching the CLI (`tui/src/app_server_session.rs`,
@@ -1459,6 +1501,7 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       // already holds (`thread_state.rs`, `note_thread_settings`). No empty update is sent when nothing changed.
       if (Object.keys(settings).length) await client.request('thread/settings/update', { threadId: thread, ...settings });
       holds = next;
+      summary = null;
       if (tier !== undefined) threadTier = standard(tier);
       // Codex's collaboration mode, sent only when the turn has plan mode on, or when the thread is in plan mode and the
       // turn leaves it (by sending Default, matching Codex and T3 Code's `CodexAdapterV2.ts`); the mode persists on the
@@ -1573,6 +1616,9 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
         return 'stopped';
       },
     });
+    const giveNote = async (note: string | undefined): Promise<void> => {
+      if (note) await client.request('thread/inject_items', { threadId: thread, items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: note }] }] });
+    };
     // A `!` shell command sent into a running turn; returns false when the message is not one.
     const ranCommand = async (text: string, id: string): Promise<boolean> => {
       if (!text.startsWith('!') || /^!\d+(?:\s|$)/.test(text)) return false;
@@ -1599,10 +1645,11 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       // (`tui/src/app_server_session.rs:1671-1680`), so that its `userMessage` item names it, and is tracked before
       // the request resolves since Codex may record it before answering.
       const steeredTurn = turnId;
-      steerable(async (text, id, _joined, images = []) => {
+      steerable(async (text, id, _joined, images = [], note) => {
         // "/compact" alone is not sent into a running turn, as Codex's own screen does not run it during a task
         // (`tui/src/slash_command.rs:249-256`), and is refused in its words (`tui/src/bottom_pane/chat_composer.rs:3486-3489`).
         if (isCompact({ prompt: text, images })) throw new Error("'/compact' is disabled while a task is in progress.");
+        await giveNote(note);
         // A `!` command typed while Codex works runs at once (`tui/src/chatwidget/input_submission.rs`,
         // `RunUserShellCommand`): `thread/shellCommand` joins the running turn as its item, and is taken as soon as
         // the request answers (no `userMessage` item names it).
@@ -1653,7 +1700,7 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       // The switch's note apart from a message that opens with a command, as a user item of the thread before it
       // (Codex's own `thread/inject_items`, as T3 Code's `injectHistory` gives a thread its history), so that the command
       // (a skill, `/compact`) is read as one.
-      if (next.note) await client.request('thread/inject_items', { threadId: thread, items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: next.note }] }] });
+      await giveNote(next.note);
       const ended = new Promise<Error | null>(resolve => { endTurn = resolve; });
       // From this check to the handler nothing waits, so a Stop either came before it or reaches the handler.
       stopping = cancelled();
@@ -1696,6 +1743,7 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
         turnId = started.turn.id;
         interrupt();
       } else {
+        opening = true;
         await startTurn(input, mode);
       }
       let failure: Error | null;

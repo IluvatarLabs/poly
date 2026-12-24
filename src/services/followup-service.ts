@@ -171,10 +171,15 @@ export class FollowUpService {
     else void this.drain(entry);
   }
 
-  async drain(entry: ChatEntry): Promise<void> {
-    // A held message goes only by the person's Send: the queue passes over it.
+  /** The queued message that goes next by itself. A held message goes only by the person's Send: the queue passes over it. */
+  due(entry: ChatEntry): FollowUp | undefined {
     const head = entry.meta.followUps.find(each => !each.held);
-    if (this.host.isClosed() || !this.host.holds(entry) || entry.run || entry.meta.followUpsPaused || head?.state !== 'queued') return;
+    return !entry.meta.followUpsPaused && head?.state === 'queued' ? head : undefined;
+  }
+
+  async drain(entry: ChatEntry): Promise<void> {
+    const head = this.due(entry);
+    if (this.host.isClosed() || !this.host.holds(entry) || entry.run || !head) return;
     try {
       await this.startFollowUp(entry.id, head.id, false);
     } catch (error) {

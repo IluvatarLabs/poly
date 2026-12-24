@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { outside } from '../log.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -121,19 +122,21 @@ export async function moveToTrash(target: string, trackChild: (child: ChildProce
   if (process.platform === 'darwin') return by('/usr/bin/trash', ['-s', target]);
   const root = path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'Trash');
   const files = path.join(root, 'files'), info = path.join(root, 'info');
-  let sameDisk = false;
-  try {
-    fs.mkdirSync(files, { recursive: true, mode: 0o700 });
-    fs.mkdirSync(info, { recursive: true, mode: 0o700 });
-    sameDisk = fs.statSync(files).dev === fs.lstatSync(target).dev;
-  } catch { /* No Trash of the account's own here. */ }
-  if (sameDisk) {
+  const { mkdir, rename, writeFile } = fs.promises;
+  // In one act, so that two of one name moved at once take two names.
+  const moved = await outside(async () => {
+    try {
+      await mkdir(files, { recursive: true, mode: 0o700 });
+      await mkdir(info, { recursive: true, mode: 0o700 });
+      if (fs.statSync(files).dev !== fs.lstatSync(target).dev) return false;
+    } catch { return false; /* No Trash of the account's own here. */ }
     const name = freeName(files, path.basename(target), false, false);
     const stamp = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
-    fs.writeFileSync(path.join(info, `${name}.trashinfo`), `[Trash Info]\nPath=${encodeURI(path.resolve(target))}\nDeletionDate=${stamp}\n`, { flag: 'wx', mode: 0o600 });
-    await fs.promises.rename(target, path.join(files, name));
-    return { trashed: true };
-  }
+    await writeFile(path.join(info, `${name}.trashinfo`), `[Trash Info]\nPath=${encodeURI(path.resolve(target))}\nDeletionDate=${stamp}\n`, { flag: 'wx', mode: 0o600 });
+    await rename(target, path.join(files, name));
+    return true;
+  });
+  if (moved) return { trashed: true };
   const gio = findInPath('gio');
   return gio ? by(gio, ['trash', target]) : { trashed: false, reason: 'It is on a disk with no Trash Poly can move it to.' };
 }

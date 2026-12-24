@@ -66,11 +66,10 @@ function emit(type, ...args) {
 // `project` and `chat` are what is on screen: `chatId` null is a new chat in `project`, created on its first send.
 // `records` is the chat's bounded live tail; `more` says whether older records remain. `usage` is each agent's last
 // plan-usage reading, kept across restarts. `connected`: whether the engine's event stream is open.
-// `failedChat`: the id of the chat whose read failed, until a chat is opened (`openChat`); `failedReason`: that failure's
-// words, where the screen had moved to the chat, which the conversation then shows in its own place. `unconfirmed`: the id
-// of a chat drawn from what was kept of it (`keptChats`) until a read of it lands, or fails and leaves nothing of it on
-// screen; nothing acts on that chat's requests, offers or running turn till then (`heldForRead`; what it shows meanwhile,
-// `conversation.js` `view.unconfirmed`).
+// `failedChat`: the id of the chat whose read failed, until one lands or a chat is opened (`openChat`); `failedReason`:
+// that failure's words, where the screen had moved to the chat, which the conversation then shows in its own place.
+// `unconfirmed`: the id of a chat drawn from what was kept of it (`keptChats`) until a read of it lands, or is refused and
+// leaves nothing of it on screen; what is asked of its requests, offers or running turn waits till then (`heldForRead`).
 const state = {
   projects: [], settings: null, agents: [], project: null, chatId: null, chat: null, records: [],
   usage: store.get('usage', {}) || {}, more: false, connected: false, failedChat: null, failedReason: null,
@@ -174,21 +173,38 @@ function redirectToPair() {
   const target = state.chatId ? `/pair?chat=${enc(state.chatId)}` : '/pair';
   location.replace(target);
 }
+// Force restart takes back the reads that wait on an engine it may end (`holdReads`, those `age` ms old or more), and each is
+// asked again once it is over (the answer, called): none fails for an engine that is well again by then, and in a browser,
+// whose page has six connections, they leave it some to ask by.
+const waiting = new Set();
+function holdReads(age = 0) {
+  let resume;
+  const over = new Promise(resolve => { resume = resolve; });
+  for (const read of waiting) if (performance.now() - read.at >= age) { read.over = over; read.stop.abort(); }
+  return resume;
+}
 async function call(path, init = {}) {
   const headers = {};
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
   if (init.method && init.method !== 'GET') headers['X-Poly'] = '1';
   if (token) headers['X-Poly-Token'] = token;
   const unloadSignal = unloading.signal;
-  const combined = init.signal ? combineSignals(init.signal, unloadSignal) : { signal: unloadSignal, cleanup: () => {} };
+  const own = init.signal ? combineSignals(init.signal, unloadSignal) : { signal: unloadSignal, cleanup: () => {} };
+  const read = headers['X-Poly'] ? null : { at: performance.now(), stop: new AbortController(), over: null };
+  const combined = read ? combineSignals(read.stop.signal, own.signal) : own;
+  if (read) waiting.add(read);
   let response;
   try { response = await fetch(address(path), { ...init, headers, signal: combined.signal }); }
   catch (error) {
-    if (unloadSignal.aborted && !init.signal?.aborted) return new Promise(() => {});
-    if (error?.name === 'AbortError') throw Object.assign(new Error('Cancelled.'), { name: 'AbortError', aborted: true, status: 0 });
+    // The page is going and tells nobody; one still here after all (a link another app took, the browser's Back) does.
+    if (unloadSignal.aborted && !init.signal?.aborted) await new Promise(back => setTimeout(back, 1000));
+    else if (read?.over && !init.signal?.aborted) return read.over.then(() => call(path, init));
+    else if (error?.name === 'AbortError') throw Object.assign(new Error('Cancelled.'), { name: 'AbortError', aborted: true, status: 0 });
     throw Object.assign(new Error('Poly is not responding.'), { status: 0 });
   } finally {
+    waiting.delete(read);
     combined.cleanup();
+    own.cleanup();
   }
   if (response.ok) return response;
   if (!app.native && response.status === 401 && location.pathname !== '/pair') {
@@ -252,21 +268,20 @@ const CONNECTION_WRITE = /^\/api\/connections(?:\/[^/?]+\/(update|remove|connect
 // reset, which Stop ends too (`engine.ts` `stop`), as Send now on a queued message stops that turn to send it
 // (`followup-service.ts` `sendFollowUpNow`); an answer, its request, still waiting; anything else, the chat's log, its
 // running and last turn, and what waits for an answer. What goes at once (`GOES_AT_ONCE`): what acts on nothing the chat
-// holds (its name, pin, tags, archiving, deleting or moving it, whatever runs ending with it; choices, notes, pins,
+// holds (its name, pin, tags, archiving, deleting, moving or restarting it, whatever runs ending with it; choices, notes, pins,
 // files, images and terminals given it); a chat made from it (a side chat, a fork at a reply read from `branch-points`,
 // Continue in new chat); what names its own target (a queued message of the live list, `ChatSummary.followUps`; one
 // waiting in the running turn, `queued`, sent now or, with the rest, taken back into the box; a sub-agent; a background
-// task, or all of them stopped); the cancel of a send this page made (named by its request); and a rewind's preview. A
-// message typed in the box, and its `/init`, wait for the read in the box (`composer.js` `held`, `ownSelection`) and go
-// by the chat as read, a message as a follow-up where it runs.
+// task, or all of them stopped); the cancel of a send this page made (named by its request); a rewind's preview; and a
+// message that names no agent, model or permission: the engine gives it to the running turn or starts the next with the
+// chat's own, whatever the page last read (`composer.js` `send`).
 const CHAT_REQUEST = /^\/api\/chats\/([^/?#]+)\/([^?#]+)/;
 const GOES_AT_ONCE = new Set(['select', 'images', 'trust', 'notes', 'brief', 'brief-pins', 'brief-unpin', 'remote-control', 'terminals',
   'mcp/reconnect', 'resume-command', 'memories', 'branch-points', 'update', 'delete', 'folder', 'restore', 'move-project',
-  'side-conversation', 'fork', 'continue-chat', 'follow-ups', 'follow-ups/resume', 'send-now', 'take-back', 'tasks/stop-all']);
+  'side-conversation', 'fork', 'continue-chat', 'follow-ups', 'follow-ups/resume', 'send-now', 'take-back', 'tasks/stop-all', 'restart']);
 const GOES_NAMED = /^(?:follow-ups\/[^/]+\/(?:update|delete|send)|subagents\/[^/]+\/(?:message|session)|tasks\/[^/]+\/stop)$/;
 const BY_TURN = /^(?:stop|follow-ups\/[^/]+\/send-now)$/;
-// Why nothing was done: the read came and what it acts on is not as drawn; no read came (failed, or none in 30 s); the
-// chat left the screen first.
+// Why nothing was done: the read came and what it acts on is not as drawn; it was refused; the chat left the screen first.
 const DROPPED = {
   changed: 'This chat changed while it was loading, so nothing was done. Check it and try again.',
   unread: "This chat couldn't be loaded, so nothing was done. Try again once it loads.",
@@ -288,19 +303,19 @@ async function heldForRead(path, body, signal) {
   try { id = decodeURIComponent(asked[1]); } catch { return; }
   if (!awaitingRead(id)) return;
   const act = asked[2];
-  if (GOES_AT_ONCE.has(act) || GOES_NAMED.test(act) || (act === 'stop' && body?.requestId !== undefined) || (act === 'rewind' && body?.preview === true)) return;
+  if (GOES_AT_ONCE.has(act) || GOES_NAMED.test(act) || (act === 'stop' && body?.requestId !== undefined) || (act === 'rewind' && body?.preview === true)
+    || (act === 'send' && !body?.continue && body?.agent === undefined)) return;
   const drawn = chatShown(id);
-  // The read comes, fails (nothing of the chat left on screen) or the chat leaves the screen first; at most 30 s.
-  const until = Date.now() + 30_000;
-  while (awaitingRead(id) && Date.now() < until && !signal?.aborted) await new Promise(resolve => setTimeout(resolve, 25));
+  // The read comes, however long its engine is silent, is refused (nothing of the chat left on screen), or the chat leaves
+  // the screen first.
+  while (awaitingRead(id) && !signal?.aborted) await new Promise(resolve => setTimeout(resolve, 25));
   if (signal?.aborted) throw Object.assign(new Error('Cancelled.'), { name: 'AbortError', aborted: true, status: 0 });
-  const unread = awaitingRead(id);
-  const read = unread ? null : chatShown(id);
+  const read = chatShown(id);
   const goes = Boolean(read && drawn) && (act === 'answer'
     ? [...(read.turn?.requests || []), ...(read.pending || [])].some(request => request.id === body?.requestId)
     : BY_TURN.test(act) ? turnMark(read) === turnMark(drawn) : chatMark(read) === chatMark(drawn));
   if (goes) return;
-  const why = read && drawn ? 'changed' : unread || chatsShown().some(own => own.chatId === id) ? 'unread' : 'left';
+  const why = read && drawn ? 'changed' : chatsShown().some(own => own.chatId === id) ? 'unread' : 'left';
   throw Object.assign(new Error(DROPPED[why]), { code: 'changed', status: 0 });
 }
 async function post(path, body = {}, init = {}) {
@@ -308,7 +323,7 @@ async function post(path, body = {}, init = {}) {
   const since = toldCount;
   const answer = await call(path, { ...init, method: 'POST', body: JSON.stringify(body ?? {}) }).then(parsed);
   const write = CONNECTION_WRITE.exec(path);
-  if (write?.[1] === 'remove') readConnections().catch(fail);
+  if (write?.[1] === 'remove') readConnections().catch(() => {});
   else if (write && answer?.id && answer.state && !toldSince(answer.id, since)) takeConnection(answer);
   return answer;
 }
@@ -1448,8 +1463,6 @@ function speak(text) {
 // ---- Navigation -------------------------------------------------------------------------------------------------------
 // `route` increments on every navigation so stale async reads arriving after the user moved on are discarded.
 let route = 0;
-let loading = false;
-let pendingRefresh = false;
 // The middle's own chat, whose panes the next start shows again with the chats beside it.
 function remember() {
   const own = scopes.length ? ownOf(scopes[0]) : state;
@@ -1484,72 +1497,37 @@ async function openChat(id, { reveal = false, focus = false } = {}) {
   const kept = takeKept(id, summary);
   const keptProject = kept && (summary ? null : projectById(kept.chat.project));
   const drawKept = Boolean(kept) && (Boolean(summary) || Boolean(keptProject));
-  // A refresh asked for by the chat leaving (`scheduleRefresh`) is not this chat's read: this one's is below.
-  clearTimeout(refreshTimer);
-  refreshTimer = 0;
-  Object.assign(state, { chatId: id, chat: null, records: [], more: false, failedChat: null, failedReason: null, unconfirmed: null });
+  const bare = { chat: null, records: [], more: false, failedChat: null, failedReason: null, unconfirmed: null };
+  const drawn = drawKept ? { chat: kept.chat, records: kept.records, more: kept.more, unconfirmed: id } : null;
+  Object.assign(state, bare, { chatId: id }, drawn);
   // Re-check worktree recovery status whenever opening a chat whose summary marks its worktree as removed.
   removed = null;
   // The chat's read goes out first, before the requests the parts of the page make as the screen moves (Git, branches,
-  // terminals, ports), so on another machine's link it is not queued behind them. A chat kept is read from after its
-  // last record, as `refresh` reads the chat on screen; one that is not, or is more than a page behind, whole.
-  const after = drawKept ? kept.records.at(-1)?.seq ?? 0 : null;
-  const reading = get(`/api/chats/${enc(id)}?window=1${drawKept ? `&after=${after}` : ''}`);
+  // terminals, ports), so on another machine's link it is not queued behind them.
+  arriving = { id, reveal, told: Boolean(summary || drawKept) };
+  const reading = chatLevel(id).read();
   // Refresh project folder status only if our cached list is older than the engine's latest `index` event, avoiding a
   // redundant full-list fetch on startup.
-  if (listSeq < indexSeq) readProjects().catch(fail);
+  if (listSeq < indexSeq) readProjects().catch(() => {});
   // A chat the sidebar lists moves the screen at once; one it does not (archived, found by search) once it is read, or at
   // once where it was kept. Every part is told of the new route with no chat in hand, as before it is read, and then
-  // given the chat kept, in the same task: the screen is drawn once, never emptied first. Drawn, not confirmed: what it
-  // asks or offers and its running turn wait for the read (`unconfirmed`), as they wait for it on a chat opened anew.
-  const take = () => { if (drawKept) Object.assign(state, { chat: kept.chat, records: kept.records, more: kept.more, unconfirmed: id }); };
-  if (summary) { state.project = projectById(summary.project) || state.project; askRemoved(); announceRoute({ reveal }); take(); emit('chat', { replace: true }); if (focus) focusOpened(); }
-  else if (drawKept) { state.project = keptProject; announceRoute({ reveal }); take(); emit('chat', { replace: true }); if (focus) focusOpened(); }
-  if (drawKept) speak(`Opened ${kept.chat.title || 'New chat'}.`);
-  loading = true;
-  try {
-    let view = await reading;
-    if (version !== route) return;
-    // More than a page came after it, or the log is shorter than what was kept (`ChatState.lastSeq`, a log cut back): the
-    // whole window is read again and replaces it.
-    const whole = !drawKept || Boolean(view.more) || !(view.chat?.lastSeq >= after);
-    if (drawKept && whole) {
-      view = await get(`/api/chats/${enc(id)}?window=1`);
-      if (version !== route) return;
-    }
-    // Nothing came while it was away and the chat reads as it did: what is on screen is the chat as it is, not drawn again
-    // (`same`: the parts that waited for the read are told it came).
-    const same = drawKept && !whole && !view.records?.length && JSON.stringify(view.chat) === JSON.stringify(state.chat);
-    state.unconfirmed = null;
-    if (!same) takeTail(state, view, whole);
-    const project = projectById(view.chat?.project);
-    if ((!summary && !drawKept) || (project && project !== state.project)) { state.project = project || state.project; askRemoved(); announceRoute({ reveal }); }
-    else if (view.chat?.folderMissing) askRemoved();
-    // `kept`: what was drawn is brought up to date, not a chat newly come; the conversation says nothing of a turn that
-    // ended while the chat was away, as it says nothing of one that ended before it was opened.
-    emit('chat', same ? { kept: true, same: true } : { replace: whole, kept: drawKept });
-    if (focus && !summary && !drawKept) focusOpened();
-    if (!drawKept) speak(`Opened ${view.chat?.title || 'New chat'}.`);
-  } catch (error) {
-    // If the screen is on this chat, notify views that the read failed so the conversation renders the offline state or
-    // error with Retry inline; otherwise surface a toast notice. A chat drawn from what was kept is put back to what
-    // a failed read shows, nothing of it left on screen unconfirmed.
-    if (version === route) {
-      Object.assign(state, { chat: null, records: [], more: false, failedChat: id, unconfirmed: null });
-      if (summary || drawKept) { state.failedReason = error.message; emit('chat', {}); }
-      else toast(error.message, { action: 'Retry', run: () => openChat(id, { reveal, focus }) });
-    }
-  } finally {
-    if (version === route) {
-      loading = false;
-      if (pendingRefresh) { pendingRefresh = false; scheduleRefresh(); }
-    } else if (scopes[0]?.nav.route === version) {
-      // The focus went to a chat beside the middle's own while this read was out (`focusScope` keeps the middle's
-      // `loading` in its `nav` then, and has `refreshOther` read it): the read is over there too, or no refresh of the
-      // middle's chat would go once the focus came back, till it was opened again (`scheduleRefresh`).
-      Object.assign(scopes[0].nav, { loading: false, pendingRefresh: false });
-    }
+  // given the chat kept, in the same task: the screen is drawn once, never emptied first. Drawn, not confirmed: what is
+  // asked of it waits for the read (`unconfirmed`).
+  Object.assign(state, bare);
+  if (summary || drawKept) {
+    state.project = (summary ? projectById(summary.project) : keptProject) || state.project;
+    if (summary) askRemoved();
+    announceRoute({ reveal });
+    Object.assign(state, drawn);
+    emit('chat', { replace: true });
+    if (focus) focusOpened();
   }
+  if (drawKept) speak(`Opened ${kept.chat.title || 'New chat'}.`);
+  // A read that fails is told, and made again, by its keeper (`level`).
+  try { await reading; } catch { return; }
+  if (version !== route || !state.chat) return;
+  if (focus && !summary && !drawKept) focusOpened();
+  if (!drawKept) speak(`Opened ${state.chat.title || 'New chat'}.`);
 }
 // A project opens at its most recent chat, or a new one, as today (`selectProject`, `public/app.js:1647` on `main`).
 function openProject(id, { reveal = false, focus = false } = {}) {
@@ -1571,9 +1549,6 @@ async function newChat(projectId, { reveal = false, focus = false } = {}) {
   if (empty) { reopenChat(empty.id); await openChat(empty.id, { reveal }); bringFront('chat'); if (focus) focusOpened(); return; }
   reopenChat(`new:${project.id}`);
   ++route;
-  loading = false;
-  clearTimeout(refreshTimer);
-  refreshTimer = 0;
   keepChat(state);
   Object.assign(state, { project, chatId: null, chat: null, records: [], more: false, unconfirmed: null });
   removed = null;
@@ -1691,7 +1666,7 @@ function ensureChat() {
       // Preserve the panes that were open while this chat was still unsaved.
       rekeyLayout(`new:${project.id}`, summary.id);
       own.chatId = summary.id;
-      if (own === state) remember(); else refreshOther(column);
+      if (own === state) remember(); else refresh(summary.id);
       navMade(project.id, summary.id);
       emit('chat-made', { projectId: project.id, chatId: summary.id });
     }
@@ -1828,7 +1803,7 @@ async function restoreWorktree() {
   if (state.chat?.id === chatId && state.chat.folderMissing) delete state.chat.folderMissing;
   applySummary(summary);
   emit('worktree');
-  if (state.chatId === chatId) await refresh();
+  if (state.chatId === chatId) await refresh(chatId);
   readProjects().catch(fail);
 }
 // A chat moved to another folder (Choose folder…, the worktree switchers, a chat dropped on a worktree): the engine refuses
@@ -1855,7 +1830,7 @@ async function chooseChatFolder(folder) {
   if (state.chat?.id === chatId && state.chat.folderMissing) delete state.chat.folderMissing;
   applySummary(summary);
   emit('worktree');
-  if (state.chatId === chatId) await refresh();
+  if (state.chatId === chatId) await refresh(chatId);
   readProjects().catch(fail);
   return summary;
 }
@@ -1931,58 +1906,152 @@ function takeKept(id, summary = chatSummary(id)) {
   return summary && summary.project !== entry.chat.project ? null : entry;
 }
 
-// ---- Live updates -----------------------------------------------------------------------------------------------------
-// The chat on screen reads the records after the last one it has; one more than a page behind reads the newest again, as
-// today (`refresh`, `public/app.js:1419-1450` on `main`), at most one reading at a time. The active chat always keeps
-// `state.chat` live for companion tabs (files, diffs, sub-agents, outputs), panels and status bar; hidden conversation
-// DOM redraws are deferred in `conversation.js`.
-let refreshTimer = 0;
-let refreshing = null;
-let refreshAgain = false;
-function scheduleRefresh() {
-  if (loading) { pendingRefresh = true; return; }
-  if (refreshTimer) return;
-  // Asked again as it fires: a chat opened meanwhile is being read (`loading`), and its read is the one that brings it.
-  refreshTimer = setTimeout(() => { refreshTimer = 0; if (loading) pendingRefresh = true; else refresh(); }, 120);
-}
-function refresh() {
-  const id = state.chatId;
-  if (!id || !state.chat) return Promise.resolve();
-  if (refreshing) { refreshAgain = true; return refreshing; }
-  const version = route;
-  refreshing = (async () => {
-    try {
-      const after = state.records.at(-1)?.seq ?? 0;
-      let view = await get(`/api/chats/${enc(id)}?window=1&after=${after}`);
-      // A chat drawn from what was kept of it and not read since (its tab given the focus before its own read came,
-      // `refreshOther`): this read is its first, its log checked and what it brings told as `openChat` does.
-      const replace = Boolean(view.more) || (state.unconfirmed === id && !(view.chat?.lastSeq >= after));
-      if (replace) view = await get(`/api/chats/${enc(id)}?window=1`);
-      // A chat no longer drawn (its first read failed meanwhile) takes no tail: Retry or its next opening reads it whole.
-      if (version !== route || !state.chat) return;
-      const first = state.unconfirmed === id;
-      takeTail(state, view, replace);
-      if (first) state.unconfirmed = null;
-      emit('chat', first ? { replace, kept: true } : { replace });
-    } catch (error) {
-      // Disconnected remote chats already show an inline status screen; skip duplicating it as a toast.
-      const off = away(state.project);
-      if (version !== route) return;
-      // The first read of a chat drawn from what was kept of it: nothing of what was kept stays on screen, as `openChat`
-      // leaves a failed read, the middle's own showing the failure with its Retry (`failedChat`, `openChat` again), a
-      // chat beside it telling it.
-      if (state.chatId === id && state.unconfirmed === id) {
-        const middle = !activeScope || activeScope === scopes[0];
-        Object.assign(state, { chat: null, records: [], more: false, unconfirmed: null }, middle ? { failedChat: id, failedReason: error.message } : {});
-        emit('chat', middle ? {} : { replace: true });
-        if (!middle && !off) fail(error);
-      } else if (!off) toast(error.message, { action: 'Retry', run: refresh });
-    } finally {
-      refreshing = null;
-      if (refreshAgain) { refreshAgain = false; scheduleRefresh(); }
+// ---- Level with the engine --------------------------------------------------------------------------------------------
+// Whatever the page shows of the engine is read by a keeper (`level`), which ends with the screen equal to what the engine
+// holds, however long the engine, its machine or the link was silent and whatever was lost meanwhile. A thing is owed a
+// read from when it may have changed until one begun after that lands: `owe` asks for one shortly (a burst of changes is
+// read once), `read` for one now. Each thing has one read out at a time, and waits for no other's; one asked for while it
+// is out is made once, after it, and every asker waits for that one. A read that fails is made again after 1 s, doubling
+// to 30 s, and at once where the engine or its machine is back (`ready`, `connection`); not where the engine refused it
+// (4xx), nor while its machine's link is down. Failures have one notice, once the second try fails too, gone as the last
+// of them lands; none while the event stream or the link is lost, which the bar says (`renderOffline`). `machine`: the
+// connection it is read from; `shown`: whether it is in sight, else it is read as it comes on screen; `failed(error,
+// refused)`: true where what shows it says so itself.
+const levels = new Set();
+const unread = new Set();
+let unreadNotice = null;
+function readAgain() { unreadNotice = null; for (const each of [...unread]) each.read().catch(() => {}); }
+function keeper(read, { machine = () => null, shown = () => true, failed = () => false } = {}) {
+  let running = null;
+  let next = null;
+  let timer = 0;
+  let owed = false;
+  let tries = 0;
+  let again = false;
+  let hidden = false;
+  const later = wait => { clearTimeout(timer); timer = setTimeout(() => { own.read().catch(() => {}); }, wait); };
+  const answered = () => {
+    tries = 0;
+    unread.delete(own);
+    if (!unread.size) { unreadNotice?.(); unreadNotice = null; }
+  };
+  const missed = error => {
+    const refused = error.status >= 400 && error.status < 500 && error.code !== 'unavailable';
+    const told = failed(error, refused);
+    if (refused || (machine() && (dropped.has(machine()) || away({ connection: machine() })))) {
+      answered();
+      if (refused && !told) toast(error.message, { action: 'Retry', run: () => { own.read().catch(() => {}); } });
+      return;
     }
-  })();
-  return refreshing;
+    unread.add(own);
+    if (tries && !told && state.connected) unreadNotice ||= toast(error.message, { action: 'Retry', run: readAgain });
+    later(Math.min(30_000, 1000 * 2 ** tries));
+    tries += 1;
+  };
+  const own = {
+    machine,
+    busy: () => Boolean(running),
+    read() {
+      if (running) return next ||= running.catch(() => {}).then(() => { next = null; return own.read(); });
+      clearTimeout(timer);
+      owed = false;
+      hidden = false;
+      running = read().then(value => { answered(); return value; }, error => { missed(error); throw error; })
+        .finally(() => { running = null; if (again) { again = false; own.owe(); } });
+      return running;
+    },
+    owe() {
+      if (running) again = true;
+      else if (!shown()) hidden = true;
+      else if (!owed) { owed = true; later(120); }
+    },
+    // What shows it may have come on screen, having changed out of sight.
+    look() { if (hidden && shown()) own.read().catch(() => {}); },
+    drop() { clearTimeout(timer); levels.delete(own); answered(); },
+  };
+  return own;
+}
+// A keeper of what the engine's events tell of (a chat on screen, a side chat's tab): read again each time the event
+// stream opens and its machine connects, as what changed meanwhile was not told.
+function level(read, options) {
+  const own = keeper(read, options);
+  levels.add(own);
+  return own;
+}
+const oweAll = (of = () => true) => { for (const each of levels) if (of(each)) each.owe(); };
+for (const type of ['layout', 'tabs']) on(type, () => { for (const each of levels) each.look(); });
+
+// The chats on screen, each by its keeper: the one in focus (`state`) and those in tabs beside it (`scopes`), wherever the
+// focus is as a read lands. A chat reads the records after the last one it has; one more than a page behind, or whose log
+// is shorter than that (`ChatState.lastSeq`, a log cut back), the newest again. The active chat always keeps `state.chat`
+// live for companion tabs (files, diffs, sub-agents, outputs), panels and status bar; hidden conversation DOM redraws are
+// deferred in `conversation.js`.
+const chatLevels = new Map();
+const refresh = id => chatLevel(id).read().catch(() => {});
+// What `openChat` began that the chat's first read ends: the route of a chat no list names, told once its project is known.
+let arriving = null;
+function shownAt(id) {
+  if (state.chatId === id) return { own: state, tell: detail => emit('chat', detail) };
+  const scope = activeScope && scopes.find(each => each.enabled && each !== activeScope && each.own.chatId === id);
+  return scope ? { own: scope.own, scope, tell: detail => scopeEmit(scope, 'chat', detail) } : null;
+}
+function chatLevel(id) {
+  if (!chatLevels.has(id)) {
+    for (const [left, each] of chatLevels) if (!shownAt(left) && !each.busy()) { each.drop(); chatLevels.delete(left); }
+    chatLevels.set(id, level(() => readChat(id), {
+      machine: () => projectById(chatSummary(id)?.project || shownAt(id)?.own.chat?.project || shownAt(id)?.own.project?.id)?.connection || null,
+      // One drawn from what was kept of it is read at once, as what is asked of it waits for the read (`heldForRead`).
+      shown: () => { const at = shownAt(id); return Boolean(at) && (!at.scope || !at.own.chat || at.own.unconfirmed === id || scopeNeedsLive(at.scope)); },
+      failed: (error, refused) => chatUnread(id, error, refused),
+    }));
+  }
+  return chatLevels.get(id);
+}
+const lastSeq = own => own.records.at(-1)?.seq ?? 0;
+async function readChat(id) {
+  const at = shownAt(id);
+  if (!at) return;
+  const after = at.own.chat ? lastSeq(at.own) : null;
+  const machine = chatLevel(id).machine();
+  // Its machine by name: an engine started again knows no other machine's chats before it has read that machine's list.
+  const path = `/api/chats/${enc(id)}?window=1${machine ? `&connection=${enc(machine)}` : ''}`;
+  let view = await get(after === null ? path : `${path}&after=${after}`);
+  const whole = after === null || Boolean(view.more) || view.chat?.lastSeq < after;
+  if (whole && after !== null) view = await get(path);
+  const { own, tell } = shownAt(id) || {};
+  if (!own) return;
+  // Left and opened again meanwhile with less in hand than this tail follows.
+  if (!whole && !(own.chat && lastSeq(own) >= after)) { await readChat(id); return; }
+  // Nothing came while it was away and the chat reads as it did: what is on screen is the chat as it is, not drawn again
+  // (`same`: the parts that waited for the read are told it came). `kept`: what was drawn is brought up to date, not a chat
+  // newly come; the conversation says nothing of a turn that ended while the chat was away, as it says nothing of one that
+  // ended before it was opened.
+  const kept = own.unconfirmed === id;
+  const same = kept && !whole && !view.records?.length && JSON.stringify(view.chat) === JSON.stringify(own.chat);
+  if (!same) takeTail(own, view, whole);
+  Object.assign(own, { failedChat: null, failedReason: null, unconfirmed: null });
+  if (own === state && arriving?.id === id) {
+    const { reveal, told } = arriving;
+    arriving = null;
+    const project = projectById(view.chat?.project);
+    if (!told || (project && project !== state.project)) { state.project = project || state.project; askRemoved(); announceRoute({ reveal }); }
+    else if (view.chat?.folderMissing) askRemoved();
+  }
+  tell(same ? { kept, same } : { replace: whole, kept });
+}
+// A chat's read failed. One drawn stays as it is; one with nothing drawn, or that the engine will not give, says why in its
+// place, with Retry (`conversation.js`, `view.failed`), as a machine that is away does. True where it says so there.
+function chatUnread(id, error, refused) {
+  const { own, tell } = shownAt(id) || {};
+  if (!own) return true;
+  if (own.chat && !(refused && own.unconfirmed === id)) return Boolean(away(own.project));
+  // The middle's own says it in its place; a chat beside it, and one whose route is not told yet, in a notice.
+  const middle = !scopes.length || ownOf(scopes[0]) === own;
+  const says = middle && (arriving?.id !== id || arriving.told);
+  const changed = Boolean(own.chat) || (says && own.failedReason !== error.message);
+  Object.assign(own, { chat: null, records: [], more: false, unconfirmed: null, failedChat: middle ? id : null, failedReason: says ? error.message : null });
+  if (changed) tell({ replace: !middle });
+  return says;
 }
 // Update one chat's summary in place (removing archived chats) and pass both old and new summaries to listeners so they
 // can detect turn completions.
@@ -2023,36 +2092,27 @@ function applySummary(summary) {
 // branch, a connected machine's own list (`src/services/project-service.ts` `toProject`, `server/routes.ts`
 // `projectList`). A read names the version of the list last read (`listVersion`) while the page holds that list as it
 // came, and the engine answers 204 with nothing while its list is still that one (`listReply`): the list is sent, parsed
-// and drawn only when it changed. One read at a time: a read asked for while one is under way is made once, after it,
-// and every asker waits for that one, so a burst of `index` events reads the list twice at most.
-let projectsRead = null;
-let projectsAgain = null;
+// and drawn only when it changed. A burst of `index` events reads the list twice at most (`keeper`).
 let listVersion = null;
 // Connections already known to be `connected` when the latest completed `readProjects()` started.
 const remoteProjectsLoaded = new Set();
 // Count of `index` events received vs the count when the latest list refresh began.
 let indexSeq = 0;
 let listSeq = -1;
-function readProjects() {
-  if (projectsRead) {
-    projectsAgain ||= projectsRead.then(() => {}, () => {}).then(() => { projectsAgain = null; return readProjects(); });
-    return projectsAgain;
-  }
+const projectList = keeper(async () => {
   listSeq = indexSeq;
   const connectedAtStart = state.connections.filter(status => status.state === 'connected').map(status => status.id);
-  const read = call(listVersion ? `/api/projects?unless=${enc(listVersion)}` : '/api/projects').then(async response => {
-    const projects = response.status === 204 ? null : await parsed(response);
-    remoteProjectsLoaded.clear();
-    for (const id of connectedAtStart) remoteProjectsLoaded.add(id);
-    // Unchanged, the list's readers are still told it was read: some read beside it what no event tells (Worktrees'
-    // trees, `sidebar.js`; scheduled tasks, `notify.js`).
-    if (!projects) { emit('index'); return; }
-    listVersion = response.headers.get('X-Poly-List');
-    return takeProjects(projects);
-  }).finally(() => { if (projectsRead === read) projectsRead = null; });
-  projectsRead = read;
-  return read;
-}
+  const response = await call(listVersion ? `/api/projects?unless=${enc(listVersion)}` : '/api/projects');
+  const projects = response.status === 204 ? null : await parsed(response);
+  remoteProjectsLoaded.clear();
+  for (const id of connectedAtStart) remoteProjectsLoaded.add(id);
+  // Unchanged, the list's readers are still told it was read: some read beside it what no event tells (Worktrees'
+  // trees, `sidebar.js`; scheduled tasks, `notify.js`).
+  if (!projects) { emit('index'); return; }
+  listVersion = response.headers.get('X-Poly-List');
+  await takeProjects(projects);
+});
+const readProjects = () => projectList.read();
 // A project's side chats come with its chats (`chats` `{ sides: true }`) and are kept apart from them, in `sides`: every
 // reader of a project's chats takes them as the list's rows, which a side chat is not; the sidebar draws one under its
 // chat where its option asks (`sidebar.js`, working side chats).
@@ -2088,7 +2148,7 @@ async function readSettings() {
 const settingsByHost = new Map(), settingsReadsByHost = new Map();
 // A remote owns its CLI configuration and credentials. Poly's harness preferences always come from this
 // window's primary engine, including while a previous read of a remote's settings is still in flight.
-export const HARNESS_KEYS = new Set(['order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents', 'atLimit']);
+export const HARNESS_KEYS = new Set(['order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents', 'atLimit', 'bypassNeverAsks']);
 export function withHarnessSettings(host) {
   if (!host || !state.settings || host === state.settings) return host;
   const merged = { ...host };
@@ -2133,37 +2193,34 @@ if (window.polyIOS) window.polyIOS.onOpenChat = (chatId, requestId = null) => {
   return ready.then(() => openDeepLinkChat(chatId, { reveal: true, focus: !req, requestId: req })).catch(fail);
 };
 let firstRead = true;
-async function readAll() {
+const lists = keeper(async () => {
+  // Menus and dialogs come from the engine, and Force restart is needed where one no longer answers: loaded first.
+  if (firstRead) hand().catch(() => {});
   // The other machines and engine unread state are read beside the lists without holding the window back.
   // Remote-session identity is awaited before `firstRoute()` so cold-loaded approval cards immediately know remote state.
-  readConnections().catch(fail);
+  readConnections().catch(() => {});
   readUnread();
-  try {
-    await Promise.all([
-      readProjects(),
-      readSettings(),
-      readAgents(),
-      readRemoteSession().catch(error => { fail(error); return null; }),
-    ]);
-  } catch (error) {
-    toast(error.message, { action: 'Retry', run: readAll });
-    return;
-  }
-  if (firstRead) { firstRead = false; await firstRoute(); markReady(); sendPresence(); }
-  else {
-    if (state.chat) scheduleRefresh();
-    else if (state.chatId) openChat(state.chatId, { reveal: false });
-    for (const scope of scopes) if (scope.enabled && scope !== activeScope) refreshOther(scope);
-    if (state.chatId) emit('terminals', { type: 'terminals', chat: state.chatId });
-    sendPresence();
-  }
+  await Promise.all([
+    readProjects(),
+    readSettings(),
+    readAgents(),
+    readRemoteSession().catch(error => { fail(error); return null; }),
+  ]);
+  if (firstRead) { firstRead = false; firstRoute().catch(fail).then(markReady); }
+  else if (state.chatId) emit('terminals', { type: 'terminals', chat: state.chatId });
+  sendPresence();
+});
+// Everything the page shows, as the event stream opens: what changed while it was shut was not told.
+function readAll() {
+  lists.read().catch(() => {});
+  oweAll();
 }
 
 // ---- Remote machines --------------------------------------------------------------------------------------------------
 // `state.connections` tracks `GET /api/connections` kept live by `connection` events; `state.remoteAgents` caches each
 // machine's agents when it reaches Connected (`GET /api/agents?connection=`). Reconnecting refreshes its projects and
 // active chat.
-async function readConnections() {
+const connectionList = keeper(async () => {
   const since = toldCount;
   const list = await get('/api/connections');
   const gone = new Set(state.connections.map(status => status.id));
@@ -2174,13 +2231,16 @@ async function readConnections() {
     for (const id of gone) { delete state.remoteAgents[id]; clearTimeout(dropped.get(id)?.timer); dropped.delete(id); }
     renderOffline();
   }
-}
+});
+const readConnections = () => connectionList.read();
 // A dropped link is mostly back within seconds, so nothing on screen changes for it: the machine stays as it was here
 // and what is asked of it waits for the link (`src/remote.ts` `linked`), the bar alone saying "Reconnecting…" after 5 s
 // (`.offline`). Away a minute, it is shown as not connected; any other state shows at once. VS Code keeps a remote window
 // the same way, its prompt after 40 s (`contrib/remote/browser/remote.ts`, `DISCONNECT_PROMPT_TIME`).
 const AWAY_AFTER = 60_000;
 const dropped = new Map();
+// Each machine's agents, by its id, read as it connects.
+const agentLevels = new Map();
 function takeConnection(status, gone = false) {
   if (!status?.id) return;
   const before = state.connections.find(item => item.id === status.id) || null;
@@ -2199,17 +2259,18 @@ function takeConnection(status, gone = false) {
   renderOffline();
   if (status.state !== 'connected') return;
   if (drop || !(before?.state === 'connected' && state.remoteAgents[status.id])) {
-    get(`/api/agents?connection=${enc(status.id)}`).then(agents => {
-      state.remoteAgents = { ...state.remoteAgents, [status.id]: Array.isArray(agents) ? agents : [] };
+    const { id } = status;
+    if (!agentLevels.has(id)) agentLevels.set(id, keeper(async () => {
+      const agents = await get(`/api/agents?connection=${enc(id)}`);
+      state.remoteAgents = { ...state.remoteAgents, [id]: Array.isArray(agents) ? agents : [] };
       emit('agents', state.agents);
-    }, fail);
+    }, { machine: () => id }));
+    agentLevels.get(id).read().catch(() => {});
   }
   const needsProjects = drop || !remoteProjectsLoaded.has(status.id) || (before !== null && before.state !== 'connected');
   if (!needsProjects) return;
-  readProjects().then(() => {
-    if (!state.chatId || state.project?.connection !== status.id) return;
-    if (state.chat) scheduleRefresh(); else openChat(state.chatId, { reveal: false });
-  }, fail);
+  readProjects().catch(() => {});
+  oweAll(each => each.machine() === status.id);
 }
 // Reconnection bar: "Reconnecting to Poly…" when the engine stream drops, or "Reconnecting to {name}…" when the open
 // chat's remote machine is reconnecting.
@@ -2310,10 +2371,11 @@ async function firstRoute() {
       return openDeepLinkChat(requestedChat, { reveal: true, focus: !focusApproval && focus, requestId: focusApproval || null });
     }
   }
-  if (last.chatId && chatSummary(last.chatId)) return openChat(last.chatId, { reveal: false, focus });
-  if (last.projectId && projectById(last.projectId)) return openProject(last.projectId, { reveal: false, focus });
+  // The chat's read is not waited for: its machine may be silent.
+  if (last.chatId && chatSummary(last.chatId)) { openChat(last.chatId, { reveal: false, focus }); return undefined; }
+  if (last.projectId && projectById(last.projectId)) { openProject(last.projectId, { reveal: false, focus }); return undefined; }
   const first = ordered(state.projects)[0];
-  if (first) return openProject(first.id, { reveal: false, focus });
+  if (first) { openProject(first.id, { reveal: false, focus }); return undefined; }
   announceRoute({ reveal: false });
   emit('chat', { replace: true });
   return undefined;
@@ -2461,8 +2523,8 @@ function connect() {
     // A stream refused before it ever opened says nothing of why; reading the lists once shows the engine's own words.
     if (!opened && !explained) { explained = true; readAll(); }
   });
-  events.addEventListener('chat', event => { if (!live()) return; touch(); const data = parse(event); emit('chat-changed', data); if (data?.chat === state.chatId) scheduleRefresh(); });
-  events.addEventListener('index', () => { if (!live()) return; touch(); indexSeq += 1; readProjects().catch(fail); });
+  events.addEventListener('chat', event => { if (!live()) return; touch(); const data = parse(event); chatLevels.get(data?.chat)?.owe(); emit('chat-changed', data); });
+  events.addEventListener('index', () => { if (!live()) return; touch(); indexSeq += 1; readProjects().catch(() => {}); });
   events.addEventListener('summary', event => { if (!live()) return; touch(); applySummary(parse(event)?.summary); });
   for (const type of ['terminal', 'terminals', 'terminal-reset', 'cua', 'agent-lists', 'unread', 'remote-access', 'speech']) {
     events.addEventListener(type, event => {
@@ -2496,7 +2558,7 @@ function checkStreamHealth() {
     return;
   }
   if (!firstRead) {
-    if (state.chat) scheduleRefresh();
+    chatLevels.get(state.chatId)?.owe();
     readUnread();
   }
 }
@@ -2504,7 +2566,7 @@ function start() {
   connect();
   window.addEventListener('focus', () => {
     sendPresence();
-    if (!firstRead) readProjects().catch(fail);
+    if (!firstRead) readProjects().catch(() => {});
   });
   window.addEventListener('blur', () => sendPresence(false));
   on('route', syncWakeLock);
@@ -5193,7 +5255,7 @@ poly.nav = {
 // moves, and closes like any other tab. Each mounted chat gets its own scoped `poly` (`api`) delegating to its own
 // state, right panel, and focus-scoped commands (`adopt`). The global `state` reflects whichever chat currently has
 // focus so the sidebar, "This chat", right panel and shortcuts target it; background chat scopes keep their own state
-// (`own`, refreshed via `refreshOther`) and isolated navigation counters. While only one chat is open, `activeScope` is
+// (`own`, read by `chatLevel`) and isolated navigation counters. While only one chat is open, `activeScope` is
 // null and the main scope uses the page `api` directly.
 const CHAT_FIELDS = ['project', 'chatId', 'chat', 'records', 'more', 'failedChat', 'failedReason', 'unconfirmed'];
 const SCOPE_EVENTS = new Set(['route', 'chat', 'worktree', 'take-back']);
@@ -5223,8 +5285,7 @@ function createScope({ panel = null } = {}) {
   const scope = {
     panel, record: first ? chatRecord : makeChatRecord(`chat-tab-${scopes.length}`), enabled: first,
     own: Object.assign(Object.create(state), emptyChat()), commands: new Map(), listeners: new Map(), parts: {}, place: null,
-    nav: { route: scopes.length * 1e9, loading: false, pendingRefresh: false, startAsk: null, removed: null },
-    composer: null, workbench: null, refreshing: null, again: false, timer: 0, stale: false,
+    nav: { route: scopes.length * 1e9, startAsk: null, removed: null }, composer: null, workbench: null,
   };
   const mine = () => !activeScope || activeScope === scope;
   // Files, Git and `/api/open` in the chat's own folder where it asks while another has the focus (`address`).
@@ -5296,9 +5357,9 @@ function focusScope(scope, { reveal = false } = {}) {
   const from = activeScope;
   for (const key of CHAT_FIELDS) from.own[key] = state[key];
   from.place = worktreePlace();
-  Object.assign(from.nav, { route, loading, pendingRefresh, startAsk, removed });
+  Object.assign(from.nav, { route, startAsk, removed });
   activeScope = scope;
-  ({ route, loading, pendingRefresh, startAsk, removed } = scope.nav);
+  ({ route, startAsk, removed } = scope.nav);
   for (const key of CHAT_FIELDS) state[key] = scope.own[key];
   chatRecord = scope.record;
   const scopeLeaf = paneHolding(currentLayout(), scope.record.id);
@@ -5313,12 +5374,7 @@ function focusScope(scope, { reveal = false } = {}) {
   askRemoved();
   swapping = true;
   try { announceRoute({ reveal }); emit('chat', {}); } finally { swapping = false; }
-  clearTimeout(refreshTimer);
-  refreshTimer = 0;
-  const wasStale = scope.stale;
-  scope.stale = false;
-  if (state.chat) { if (wasStale) refresh(); else scheduleRefresh(); }
-  refreshOther(from);
+  chatLevels.get(state.chatId)?.look();
   return true;
 }
 const showScope = (scope, options) => { bringFront(scope.record.id); focusScope(scope, options); };
@@ -5337,85 +5393,18 @@ function scopeNeedsLive(scope) {
   return false;
 }
 
-// ---- The chats on screen without the focus, read again as they change (`refresh` reads the one in focus) ---------------
-// What came after its last record, or the whole chat where it has not been read (a read the focus left behind). One out of
-// sight waits to be read till it comes on screen (`stale`), unless drawn from what was kept of it and not read since: that
-// one is read at once, as what is asked of it waits for the read (`heldForRead`).
-function refreshOther(scope) {
-  clearTimeout(scope.timer);
-  scope.timer = 0;
-  if (!scope.enabled || scope === activeScope || !scope.own.chatId) return;
-  if (scope.own.chat && scope.own.unconfirmed !== scope.own.chatId && !scopeNeedsLive(scope)) { scope.stale = true; return; }
-  if (scope.refreshing) { scope.again = true; return; }
-  scope.stale = false;
-  const id = scope.own.chatId;
-  // The first read of a chat drawn from what was kept of it (`enableChatTab`, or the focus leaving before `openChat`'s
-  // read came): what it brings is told as `openChat` tells it, and where it fails, nothing of what was kept stays on screen.
-  const first = scope.own.unconfirmed === id;
-  scope.refreshing = (async () => {
-    try {
-      const whole = !scope.own.chat;
-      const after = scope.own.records.at(-1)?.seq ?? 0;
-      let view = await get(`/api/chats/${enc(id)}?window=1${whole ? '' : `&after=${after}`}`);
-      // More than a page behind, or a log shorter than what is held (`ChatState.lastSeq`, a log cut back): read whole.
-      const replace = whole || Boolean(view.more) || !(view.chat?.lastSeq >= after);
-      if (replace && !whole) view = await get(`/api/chats/${enc(id)}?window=1`);
-      if (scope.own.chatId !== id) return;
-      if (scope === activeScope) {
-        // The focus came to it before its first read landed (opened to the side and given the focus): that read is the
-        // page's, as `openChat` tells it where it was drawn from what was kept (unless `refresh` read it first, or its
-        // read failed); any later one is `refresh`'s.
-        if (state.chatId === id && (whole ? !state.chat : state.unconfirmed === id)) {
-          takeTail(state, view, replace);
-          state.unconfirmed = null;
-          emit('chat', { replace, kept: first });
-        }
-        return;
-      }
-      // What came after a chat no longer drawn (its first read, `refresh`'s while it had the focus, failed): read whole.
-      if (!whole && !scope.own.chat) { scope.again = true; return; }
-      takeTail(scope.own, view, replace);
-      scope.own.unconfirmed = null;
-      scopeEmit(scope, 'chat', { replace, kept: first });
-    } catch (error) {
-      const off = away(scope.own.project);
-      if (scope !== activeScope && scope.own.chatId === id && scope.own.unconfirmed === id) {
-        Object.assign(scope.own, { chat: null, records: [], more: false, unconfirmed: null });
-        scopeEmit(scope, 'chat', { replace: true });
-      }
-      if (scope !== activeScope && scope.own.chatId === id && !off) toast(error.message, { action: 'Retry', run: () => refreshOther(scope) });
-    } finally {
-      scope.refreshing = null;
-      if (scope.again) { scope.again = false; refreshOther(scope); }
-    }
-  })();
-}
-on('chat-changed', data => {
-  if (!activeScope || !data?.chat) return;
-  for (const scope of scopes) {
-    if (!scope.enabled || scope === activeScope || scope.own.chatId !== data.chat) continue;
-    if (!scopeNeedsLive(scope)) { scope.stale = true; continue; }
-    if (!scope.timer) scope.timer = setTimeout(() => refreshOther(scope), 120);
-  }
-});
 // A chat counts as visible (for clearing unread marks and suppressing notifications) only while its tab is active in a
 // visible pane — not behind another tab or hidden by another maximized pane.
 const chatsOnScreen = () => new Set(scopes.filter(scope => scope.enabled && tabOnScreen(scope.record.id)).map(scope => ownOf(scope).chatId).filter(Boolean));
 poly.onScreen = id => Boolean(id) && chatsOnScreen().has(id);
 // A chat that comes on screen is told (`on-screen`, its id), so that the unread mark it took while out of sight clears as
 // it does when the chat is opened (`sidebar.js`), as Orca's scan acknowledges what comes on screen by the same test it
-// marks by (`on-screen-attention-scan.ts`, `startOnScreenAttentionScan`), and any live updates deferred while a non-active
-// chat tab was hidden are read immediately.
+// marks by (`on-screen-attention-scan.ts`, `startOnScreenAttentionScan`).
 let shownChats = new Set();
 on('layout', () => {
   const before = shownChats;
   shownChats = chatsOnScreen();
   for (const id of shownChats) if (!before.has(id)) emit('on-screen', id);
-  for (const scope of scopes) {
-    if (!scope.enabled || scope === activeScope || !scope.stale || !scopeNeedsLive(scope)) continue;
-    scope.stale = false;
-    refreshOther(scope);
-  }
 });
 
 // ---- A chat beside the middle's own: opened, shown with its panes, closed ---------------------------------------------
@@ -5454,11 +5443,11 @@ function enableChatTab(id, chatId) {
   scope.place = null;
   scope.nav.route += 1;
   scopeEmit(scope, 'route', { projectId: scope.own.project?.id ?? null, chatId });
-  // What was kept of the chat is drawn at once, as `openChat` draws it, and brought up to date by `refreshOther`.
+  // What was kept of the chat is drawn at once, as `openChat` draws it, and brought up to date by its read.
   const kept = takeKept(chatId);
   if (kept) Object.assign(scope.own, { chat: kept.chat, records: kept.records, more: kept.more, unconfirmed: chatId });
   scopeEmit(scope, 'chat', { replace: true });
-  refreshOther(scope);
+  refresh(chatId);
   return scope;
 }
 // Unmount a side-by-side chat when closed or navigated away, keeping its tab slots saved and pooling its scope for reuse.
@@ -5469,10 +5458,6 @@ function disableChatTab(scope) {
     const fallback = (ownEntry?.closed && scopes.find((each, index) => index > 0 && each.enabled && each !== scope)) || scopes[0];
     focusScope(fallback);
   }
-  clearTimeout(scope.timer);
-  scope.timer = 0;
-  scope.stale = false;
-  scope.again = false;
   keepChat(scope.own);
   Object.assign(scope.own, emptyChat());
   scope.nav.route += 1;
@@ -5735,8 +5720,8 @@ export const shell = {
   chatTabs,
   // The chat menu's first items for a chat, `items(chatId)`, given by shell.js, read by `projects.js` `chatMenu`.
   columns: {},
-  emit, dialog, askToSave, fail, ordered, applySummary, readProjects, readSettings, readAgents, keyLabel, parseKey, matchesKey, zoomStep, isMac, rightClickSelection, addUnloadVeto,
-  focusBefore, returnFocus, reconnect,
+  emit, dialog, askToSave, fail, ordered, applySummary, level, readProjects, readSettings, readAgents, keyLabel, parseKey, matchesKey, zoomStep, isMac, rightClickSelection, addUnloadVeto,
+  focusBefore, returnFocus, reconnect, holdReads,
   chatSummary, projectById, ready, moveChatFolder,
   panel(name, host) { panelParts[name] = makePanel(name, host); return panelParts[name]; },
   panelParts,

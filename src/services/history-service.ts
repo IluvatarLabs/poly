@@ -103,8 +103,8 @@ export class HistoryService {
   private held: Map<string, string> | null = null;
   private heldRead: Promise<Map<string, string>> | null = null;
   private heldFacts: Map<string, { agent: Agent; at: string }> | null = null;
-  /** The sessions tracked while the held set is being read, which the read does not overwrite. */
-  private tracked: Set<string> | null = null;
+  /** The sessions chats came to hold in this run: a read of their logs goes by what the disk has of them so far. */
+  private readonly tracked = new Map<string, { chat: string; agent: Agent; at: string }>();
 
   constructor(host: HistoryHost) {
     this.host = host;
@@ -128,14 +128,13 @@ export class HistoryService {
   trackSession(id: string, chatId: string, agent: Agent, at: string): void {
     this.held?.set(id, chatId);
     this.heldFacts?.set(id, { agent, at });
-    this.tracked?.add(id);
+    this.tracked.set(id, { chat: chatId, agent, at });
   }
 
   invalidateHeld(): void {
     this.held = null;
     this.heldRead = null;
     this.heldFacts = null;
-    this.tracked = null;
   }
 
   private get db(): string { return path.join(this.host.root, 'cache', 'history.db'); }
@@ -153,7 +152,7 @@ export class HistoryService {
   /**
    * Which chat holds each session, from the `session` (and `remote-fork`) records of every chat's log, read through
    * the index once a run (`chat-logs.ts`, a log read again only where it grew), then kept as such records are written
-   * (`trackSession`); a session written while the read was under way is the write's. Where the index cannot be read or
+   * (`trackSession`), one of this run by that whatever the read found. Where the index cannot be read or
    * written (a full disk), from the logs themselves (`heldInLogs`), as before the index: History, Import, Resume and a
    * chat's deletion with its sessions all go by it.
    */
@@ -161,10 +160,8 @@ export class HistoryService {
     if (!this.heldRead) {
       const held = new Map<string, string>();
       const facts = new Map<string, { agent: Agent; at: string }>();
-      const tracked = new Set<string>();
       this.held = held;
       this.heldFacts = facts;
-      this.tracked = tracked;
       const logs = [...this.host.entries.values()].map(entry => [entry.file, entry.id] as const);
       const fromIndex = this.host.reader.read('chatHeld', this.db, this.logs()).catch((error: unknown) => {
         console.error('Poly could not read its chats\' sessions from History\'s index, so it reads the chat logs:', (error as Error)?.message ?? error);
@@ -173,12 +170,15 @@ export class HistoryService {
       const read: Promise<Map<string, string>> = fromIndex.then(byFile => {
         for (const [file, chat] of logs) {
           for (const [id, agent, at] of byFile[file] ?? []) {
-            if (tracked.has(id)) continue;
             held.set(id, chat);
             if (at !== null) facts.set(id, { agent: agent as Agent, at });
           }
         }
-        if (this.tracked === tracked) this.tracked = null;
+        for (const [id, { chat, agent, at }] of this.tracked) {
+          if (!this.host.entries.has(chat)) continue;
+          held.set(id, chat);
+          facts.set(id, { agent, at });
+        }
         return held;
       }, error => {
         // A failed read is not kept: the next asks again.

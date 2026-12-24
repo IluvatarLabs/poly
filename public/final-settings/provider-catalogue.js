@@ -159,7 +159,7 @@ export function providerSaved(agent, connection = null) {
   poly.usage.refresh(agent, connection);
   poly.get(`/api/integrations?kind=permissions&agent=${agent}${connection ? `&connection=${encodeURIComponent(connection)}` : ''}`).then(answer => shell.emit('cli-permissions', {
     agent, connection, mode: answer?.mode ?? null, label: answer?.label ?? null, defaultModel: answer?.defaultModel ?? null,
-    defaultEffort: answer?.defaultEffort ?? null, modelEfforts: answer?.modelEfforts && typeof answer.modelEfforts === 'object' ? answer.modelEfforts : null,
+    defaultEffort: answer?.defaultEffort ?? null, defaultSpeed: answer?.defaultSpeed ?? null, planEffort: answer?.planEffort ?? null, modelEfforts: answer?.modelEfforts && typeof answer.modelEfforts === 'object' ? answer.modelEfforts : null,
   }), () => {});
 }
 

@@ -1,17 +1,21 @@
 // Live OpenCode / Kilo sub-agent & turn-state tracker for `src/acp.ts`
-// (`task`, `delegate_task`, `background_task` + `opencode/session/child_update` / child-session updates).
+// (`subagent`, `task`, `delegate_task`, `background_task` + `opencode/session/child_update` / child-session updates),
+// and of the commands OpenCode runs in the background.
+import { readLogTailSync } from './acp-antigravity.ts';
 import type { FileChange, StepKind, SubagentRecord } from './contract.ts';
 import type { SessionRecord } from './session-records.ts';
 import type { EventItem, TaskInfo, WorkerCallbacks } from './worker-types.ts';
 
-/** OpenCode / Kilo tool names that launch sub-agent child sessions (built-in `task` and plugin delegation tools). */
-const OC_SUBAGENT_TOOLS = new Set(['task', 'delegate_task', 'background_task']);
+/** OpenCode / Kilo tool names that launch sub-agent child sessions (built-in `subagent`, OpenCode 2.x, and `task`; plugin delegation tools). */
+const OC_SUBAGENT_TOOLS = new Set(['subagent', 'task', 'delegate_task', 'background_task']);
 /** OpenCode / Kilo companion tools that report or cancel a running background sub-agent. */
 const OC_SUBAGENT_FOLLOWUP_TOOLS = new Set(['background_output', 'task_output', 'background_cancel']);
 /** Minimum interval between `session/load` polls for a running OpenCode / Kilo child session without live child updates. */
 const OC_CHILD_READ_THROTTLE_MS = 4_000;
 /** How long a `subagent` ask waits on a child-session read before it falls back; the read itself keeps going and fills the cache. */
 const OC_CHILD_READ_WAIT_MS = 10_000;
+/** How often the commands running in the background are looked at: OpenCode tells a client of a command's start, never of its end. */
+const OC_SHELL_POLL_MS = 1_000;
 
 export function isOpenCodeSubagentAgent(agent: string): boolean {
   return agent === 'opencode' || agent === 'kilo';
@@ -46,7 +50,7 @@ function extractOcSessionId(
     const obj = rawOut as Record<string, unknown>;
     const meta = obj.metadata && typeof obj.metadata === 'object' && !Array.isArray(obj.metadata)
       ? obj.metadata as Record<string, unknown> : null;
-    const found = tryId(meta?.sessionId) ?? tryId(meta?.session_id) ?? tryId(meta?.jobId)
+    const found = tryId(meta?.sessionID) ?? tryId(meta?.sessionId) ?? tryId(meta?.session_id) ?? tryId(meta?.jobId)
       ?? tryId(obj.sessionId) ?? tryId(obj.session_id);
     if (found) return found;
   }
@@ -73,7 +77,7 @@ function extractOcSessionId(
   for (const rawIn of [merged.rawInput, update.rawInput]) {
     if (!rawIn || typeof rawIn !== 'object' || Array.isArray(rawIn)) continue;
     const input = rawIn as Record<string, unknown>;
-    const found = tryId(input.session_id) ?? tryId(input.sessionId) ?? tryId(input.task_id);
+    const found = tryId(input.sessionID) ?? tryId(input.session_id) ?? tryId(input.sessionId) ?? tryId(input.task_id);
     if (found) return found;
   }
   return null;
@@ -106,7 +110,8 @@ function isOcBackgroundTask(
   if (rawInput?.background === true || rawInput?.run_in_background === true) return true;
   const meta = rawOutput?.metadata && typeof rawOutput.metadata === 'object' && !Array.isArray(rawOutput.metadata)
     ? rawOutput.metadata as Record<string, unknown> : null;
-  if (meta?.background === true) return true;
+  // OpenCode 2.x runs every `subagent` in the background, and says so in the call's result.
+  if (meta?.background === true || meta?.status === 'running') return true;
   const body = outputText || (typeof rawOutput?.output === 'string' ? rawOutput.output : '');
   if (body && (/<task\b[^>]*\bstate="running"/i.test(body) || /\bBackground task (?:started|updated|launched)\b/i.test(body))) return true;
   return false;
@@ -182,9 +187,11 @@ export interface OcTrackerContext {
   getInTurn: () => boolean;
   getAutonomous: () => boolean;
   getCanLoadOrResume: () => boolean;
+  getSteers: () => boolean;
   subWaiting: (id: string) => boolean;
   scheduleAutonomousSettle: () => void;
-  send: (msg: Record<string, unknown>) => void;
+  request: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+  buildPrompt: (text: string, images: string[]) => Promise<Record<string, unknown>[]>;
   event: WorkerCallbacks['event'];
   tasks: WorkerCallbacks['tasks'];
   acpStepKind: (kind: unknown) => StepKind;
@@ -203,6 +210,13 @@ export function createOcSubagentTracker(ctx: OcTrackerContext) {
   const aliases = new Map<string, string>();
   const childReads = new Map<string, Promise<SubagentRecord[]>>();
   const childReadMisses = new Map<string, number>();
+  const attached = new Set<string>();
+  // The commands OpenCode runs in the background, by its id for each, from the result of the call that started one
+  // (`metadata.status`, `running`) until its process is gone.
+  const shells = new Map<string, { task: TaskInfo; pid: number; log: string | null }>();
+  let shellPoll: NodeJS.Timeout | null = null;
+  // The open sub-agents and commands whose end OpenCode will not tell of (`lose`), by id.
+  const unheard = new Set<string>();
   let lastTasksJson = '[]';
   let userChunkBuf = '';
 
@@ -228,7 +242,7 @@ export function createOcSubagentTracker(ctx: OcTrackerContext) {
           cwd: ctx.workspace, sub: null, state: ctx.subWaiting(sub.id) ? 'waiting' : 'running',
           stoppable: true, output: false,
           type: sub.typeName, task: sub.task, startedAt: sub.startedAt,
-          tools: sub.tools, tokens: sub.tokens, latest: sub.latest, canMessage: false,
+          tools: sub.tools, tokens: sub.tokens, latest: sub.latest, canMessage: ctx.provider === 'opencode' && ctx.getSteers(),
           ...(sub.pendingId && sub.pendingId !== sub.id ? { pendingId: sub.pendingId } : {}),
         })),
       ...[...pending.values()].map((item): TaskInfo => ({
@@ -238,6 +252,7 @@ export function createOcSubagentTracker(ctx: OcTrackerContext) {
         type: item.typeName, task: item.prompt, startedAt: item.startedAt,
         tools: null, tokens: null, latest: null, canMessage: false,
       })),
+      ...[...shells.values()].map(shell => shell.task),
     ];
     const nextJson = JSON.stringify(activeList);
     if (nextJson !== lastTasksJson) {
@@ -245,6 +260,38 @@ export function createOcSubagentTracker(ctx: OcTrackerContext) {
       ctx.tasks(activeList);
     }
     ctx.scheduleAutonomousSettle();
+  };
+
+  const stopPoll = () => { if (shellPoll) clearInterval(shellPoll); shellPoll = null; };
+  const lookAtShells = () => {
+    const open = shells.size;
+    for (const [id, shell] of shells) {
+      try { process.kill(shell.pid, 0); } catch (error) { if ((error as { code?: string }).code === 'ESRCH') shells.delete(id); }
+    }
+    if (!shells.size) stopPoll();
+    // Only then: each publishing puts off the end of a run the agent began itself (`scheduleAutonomousSettle`).
+    if (shells.size < open) publishTasks();
+  };
+
+  const recordShell = (update: Record<string, unknown>, command: unknown, sub: string | null) => {
+    const meta = (update.rawOutput as { metadata?: { status?: unknown; shellID?: unknown; pid?: unknown } } | null | undefined)?.metadata;
+    if (meta?.status !== 'running' || typeof meta.shellID !== 'string' || typeof meta.pid !== 'number' || shells.has(meta.shellID)) return;
+    shells.set(meta.shellID, {
+      pid: meta.pid, log: /^Output is streaming to: (.+)$/m.exec(ctx.acpTextFromContent(update.content) ?? '')?.[1] ?? null,
+      task: {
+        id: meta.shellID, kind: 'command', title: typeof command === 'string' ? command : String(update.title ?? 'shell'), cwd: ctx.workspace, sub,
+        state: 'running', stoppable: false, output: true, startedAt: new Date().toISOString(),
+      },
+    });
+    publishTasks();
+    shellPoll ??= setInterval(lookAtShells, OC_SHELL_POLL_MS);
+    shellPoll.unref();
+  };
+
+  const taskOutput = async (id: string): Promise<string> => {
+    const shell = shells.get(id);
+    if (!shell) throw new Error('This command is no longer running.');
+    return (shell.log && readLogTailSync(shell.log)) || '';
   };
 
   const emitSubStart = (sub: TrackedOcSub) => {
@@ -458,6 +505,9 @@ export function createOcSubagentTracker(ctx: OcTrackerContext) {
       flushChildText(sub);
       const id = typeof update.toolCallId === 'string' && update.toolCallId ? update.toolCallId : '';
       const existing = id ? sub.liveSteps.get(id) : undefined;
+      // OpenCode puts the sub-agent's name before each of its calls' titles.
+      const named = `${uChildMeta?.title ?? ''}: `;
+      if (uChildMeta?.title && typeof update.title === 'string' && update.title.startsWith(named)) update = { ...update, title: update.title.slice(named.length) };
       const stepTitle = typeof update.title === 'string' && update.title ? update.title : String(update.name ?? 'tool');
       const output = ctx.acpTextFromContent(update.content) ?? (typeof update.rawOutput === 'string' ? update.rawOutput : null);
       const files = ctx.acpFilesFromUpdate(update, ctx.workspace);
@@ -478,6 +528,7 @@ export function createOcSubagentTracker(ctx: OcTrackerContext) {
         sub.tools = (sub.tools ?? 0) + 1;
       }
       if (stepTitle && stepTitle !== 'tool') sub.latest = stepTitle;
+      recordShell(update, ((existing?.input ?? update.rawInput) as { command?: unknown } | null | undefined)?.command, childId);
       publishTasks();
       return;
     }
@@ -630,6 +681,7 @@ export function createOcSubagentTracker(ctx: OcTrackerContext) {
       return false;
     }
     const toolCallId = update.toolCallId;
+    recordShell(update, (merged.rawInput as { command?: unknown } | null | undefined)?.command, null);
     const ocToolName = isOcSubagentCallUpdate(update, merged, callName, taskCalls);
     if (ocToolName) {
       taskCalls.set(toolCallId, ocToolName);
@@ -731,27 +783,81 @@ export function createOcSubagentTracker(ctx: OcTrackerContext) {
     return false;
   };
 
-  const stopTask = async (id: string) => {
-    const sub = subs.get(resolveSubId(id));
-    if (!sub || sub.reportedEnd) throw new Error('There is no such running sub-agent in this session.');
-    ctx.send({ method: 'session/cancel', params: { sessionId: sub.id } });
+  /** Opens a sub-agent's session here, once, so that this client can ask of it. */
+  const attach = async (id: string) => {
+    if (attached.has(id)) return;
+    await ctx.request('session/resume', { sessionId: id, cwd: ctx.workspace, mcpServers: [] });
+    attached.add(id);
+  };
+
+  // `session/cancel` ends a prompt of this client's alone, which a sub-agent's run is not; `session/close` interrupts whatever
+  // the session runs (OpenCode 2.5.1). Kilo closes only a session this client opened (7.11.2).
+  const stopSub = async (sub: TrackedOcSub) => {
+    if (ctx.provider === 'kilo') await attach(sub.id);
+    await ctx.request('session/close', { sessionId: sub.id });
+    attached.delete(sub.id);
     finishSub(sub, 'stopped', null);
   };
 
+  const stopTask = async (id: string) => {
+    const sub = subs.get(resolveSubId(id));
+    if (!sub || sub.reportedEnd) throw new Error('There is no such running sub-agent in this session.');
+    await stopSub(sub);
+  };
+
   const stopAll = async (options: { sub?: string; agents?: boolean }) => {
-    if (options.sub) {
-      const sub = subs.get(resolveSubId(options.sub));
-      if (sub && !sub.reportedEnd) {
-        ctx.send({ method: 'session/cancel', params: { sessionId: sub.id } });
-        finishSub(sub, 'stopped', null);
-      }
-      return;
+    const only = options.sub ? resolveSubId(options.sub) : null;
+    await Promise.all([...subs.values()].filter(sub => !sub.reportedEnd && (!only || sub.id === only)).map(stopSub));
+  };
+
+  /**
+   * A message into a running sub-agent, as OpenCode takes one into any session it runs (`_session/steering`). One that has
+   * ended takes none: OpenCode would run it and then the main agent on its result, and tell this client nothing of either.
+   */
+  const messageSubagent = async (id: string, text: string, images: string[]) => {
+    const sub = subs.get(resolveSubId(id));
+    if (!sub || sub.reportedEnd) throw new Error('This sub-agent has finished, so it takes no message.');
+    const prompt = await ctx.buildPrompt(text, images);
+    await attach(sub.id);
+    const answer = await ctx.request('_session/steering', { sessionId: sub.id, prompt }) as { outcome?: unknown } | null;
+    if (answer?.outcome !== 'injected') throw new Error('This sub-agent has finished, so it takes no message.');
+    flushChildText(sub);
+    sub.liveRecords.push({ type: 'message', role: 'user', text, at: new Date().toISOString() });
+  };
+
+  const open = (): string[] => [...shells.keys(), ...[...subs.values()].filter(sub => !sub.reportedEnd).map(sub => sub.id)];
+  /** OpenCode's reporting of the work now open has ended (`acp.ts` `load`): its end is looked for instead (`look`). */
+  const lose = () => { for (const id of open()) unheard.add(id); };
+  /** Whether OpenCode tells of the runs its session begins by itself: it does while work it reports is open. */
+  const live = (): boolean => open().some(id => !unheard.has(id));
+  /**
+   * Whether work whose end goes untold has ended since the last look; `runs` asks whether a session still runs. Of a sub-agent
+   * that has, its session says the rest: one that ended without a reply failed, its error reaching no client.
+   */
+  const look = async (runs: (id: string) => Promise<boolean>): Promise<boolean> => {
+    if (shells.size) lookAtShells();
+    let ended = false;
+    for (const id of unheard) {
+      const sub = subs.get(id);
+      if (sub ? !sub.reportedEnd && await attach(id).then(() => runs(id), error => (error as { code?: unknown }).code === undefined) : shells.has(id)) continue;
+      unheard.delete(id);
+      ended = true;
+      if (!sub || sub.reportedEnd) continue;
+      Object.assign(sub, { liveRecords: [], liveSteps: new Map(), pendingRole: null, pendingText: '', tools: null });
+      const replied = await ctx.request('session/load', { sessionId: id, cwd: ctx.workspace, mcpServers: [] }).then(() => {
+        const last = liveSnapshot(sub).at(-1);
+        return last?.type === 'message' && last.role === 'assistant';
+      }, () => true);
+      finishSub(sub, replied ? 'done' : 'failed', null);
     }
-    for (const sub of subs.values()) {
-      if (sub.reportedEnd) continue;
-      ctx.send({ method: 'session/cancel', params: { sessionId: sub.id } });
-      finishSub(sub, 'stopped', null);
-    }
+    return ended;
+  };
+
+  /** The sub-agent a request is for: its own session's, or the main session's with the sub-agent's before the call's id (OpenCode 2.x). */
+  const askedBy = (params: Record<string, unknown>): { id: string; name: string } | null => {
+    const call = String((params.toolCall as { toolCallId?: unknown } | undefined)?.toolCallId ?? params.toolCallId ?? '');
+    const sub = [...subs.values()].find(item => item.id === params.sessionId || call.startsWith(`${item.id}:`));
+    return sub ? { id: sub.id, name: sub.title } : null;
   };
 
   return {
@@ -767,5 +873,13 @@ export function createOcSubagentTracker(ctx: OcTrackerContext) {
     readSubagent,
     stopTask,
     stopAll,
+    messageSubagent,
+    unheard,
+    lose,
+    live,
+    look,
+    askedBy,
+    taskOutput,
+    stopPoll,
   };
 }

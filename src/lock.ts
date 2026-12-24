@@ -12,7 +12,8 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { writeFileAtomic } from './log.ts';
+import { onDisk, writeFileAtomic } from './log.ts';
+import { childProcesses } from './platform/index.ts';
 
 /** SQLite's "database is locked" (`SQLITE_BUSY`): the low byte of the extended result code Node sets as `errcode`. */
 const BUSY = 5;
@@ -25,6 +26,9 @@ const PAUSE = new Int32Array(new SharedArrayBuffer(4));
 const OWN_MS = 20_000;
 const TERM_MS = 15_000;
 const KILL_MS = 5_000;
+/** Force restart (`endHolder`): the waits after SIGTERM, then for what ran under the holder to end as it goes (as `macos/Poly/Engine.swift` `restart`). */
+const FORCE_MS = 3_000;
+const UNDER_MS = 2_000;
 
 /** The lock is held by another process; its words are the refusal's. */
 export class FolderInUse extends Error {
@@ -45,10 +49,6 @@ interface Holder {
   mode?: 'holder';
   socket?: string;
   version?: string;
-}
-
-function writeHolder(folder: string, holder: Holder): void {
-  writeFileAtomic(path.join(folder, HOLDER), `${JSON.stringify(holder)}\n`, { mode: 0o600 });
 }
 
 function readHolder(folder: string): (Holder & { heard: number }) | null {
@@ -106,7 +106,8 @@ export function lockDataFolder(
     }
   }
   try {
-    writeHolder(folder, { pid: process.pid, parent: process.ppid, remote, started: new Date().toISOString(), mode, socket, version });
+    const holder: Holder = { pid: process.pid, parent: process.ppid, remote, started: new Date().toISOString(), mode, socket, version };
+    writeFileAtomic(path.join(folder, HOLDER), `${JSON.stringify(holder)}\n`, { mode: 0o600 });
   } catch (error) {
     console.error(`Poly could not write ${path.join(folder, HOLDER)}:`, (error as Error).message);
   }
@@ -116,19 +117,25 @@ export function lockDataFolder(
   };
 }
 
-/** The engine holding `folder` heard its Mac now (the holder file's mtime). */
+let marking = false;
+/** The engine holding `folder` heard its Mac now (the holder file's mtime): one mark at a time, however long the disk takes. */
 export function heard(folder: string): void {
+  if (marking) return;
+  marking = true;
   const now = new Date();
-  fs.utimes(path.join(folder, HOLDER), now, now, () => {});
+  void onDisk(() => fs.promises.utimes(path.join(folder, HOLDER), now, now)).catch(() => {}).finally(() => { marking = false; });
 }
 
-/** The engine holding `folder` is ending: a new one waits for it instead of refusing. */
-export function closing(folder: string): void {
+/** The engine holding `folder` is ending: a new one waits for it instead of refusing. Waited for before the lock is let go. */
+export async function closing(folder: string): Promise<void> {
   const holder = readHolder(folder);
   if (holder?.pid !== process.pid) return;
-  try {
-    writeHolder(folder, { ...holder, closing: true });
-  } catch { /* It ends all the same. */ }
+  const file = path.join(folder, HOLDER), marked = `${file}.closing`;
+  // Not synced: a machine that goes down ends it too. It ends all the same where this fails.
+  await onDisk(async () => {
+    await fs.promises.writeFile(marked, `${JSON.stringify({ ...holder, closing: true })}\n`, { mode: 0o600 });
+    await fs.promises.rename(marked, file);
+  }).catch(() => {});
 }
 
 /** A process's parent and command line; null where it is not there. */
@@ -179,12 +186,19 @@ const ENGINE = /\bserver\/(stdio|main|remote-holder)\.ts\b/;
 const HOLDER_ENGINE = /\bserver\/remote-holder\.ts\b/;
 const REMOTE = /\s--remote\s+(\S+)/;
 
-/** Whether `folder` is currently held by a live persistent remote holder that is not shutting down. */
+/**
+ * Whether `folder` is currently held by a live persistent remote holder that is not shutting down. One whose
+ * socket is not there is starting, or is ending with its mark (`closing`) still on its way to a slow disk: asked again until
+ * it is told.
+ */
 export async function isLiveHolder(folder: string): Promise<boolean> {
-  const written = readHolder(folder);
-  if (!written || written.mode !== 'holder' || written.closing === true || written.pid === process.pid) return false;
-  const now = await processInfo(written.pid);
-  return Boolean(now && HOLDER_ENGINE.test(now.command));
+  for (const end = performance.now() + TERM_MS; ; await new Promise(resolve => setTimeout(resolve, 250))) {
+    const written = readHolder(folder);
+    if (!written || written.mode !== 'holder' || written.closing === true || written.pid === process.pid) return false;
+    const now = await processInfo(written.pid);
+    if (!now || !HOLDER_ENGINE.test(now.command)) return false;
+    if (!written.socket || fs.existsSync(written.socket) || performance.now() >= end) return true;
+  }
 }
 
 async function until(done: () => boolean, ms: number): Promise<boolean> {
@@ -194,6 +208,55 @@ async function until(done: () => boolean, ms: number): Promise<boolean> {
     if (performance.now() >= end) return false;
     await new Promise(resolve => setTimeout(resolve, 250));
   }
+}
+
+interface Found { pid: number; command: string; orphaned: boolean; silent: number | null; closing: boolean; own: boolean; persistent: boolean }
+
+/** The Poly engine that holds `folder`: the process its holder file names, else one with its lock file open, while it runs as Poly's engine; null where none is found. */
+async function findHolder(folder: string, remote: string | null = null): Promise<Found | null> {
+  const written = readHolder(folder);
+  // The process the file names, while it is Poly's engine: an engine that takes the lock rewrites the file, so its pid is
+  // the holder's. (Asking `lsof` as well was tried: on a loaded Mac it took over its 5 s, and the holder went unnamed.)
+  if (written && written.pid !== process.pid) {
+    const now = await processInfo(written.pid);
+    if (now && ENGINE.test(now.command)) {
+      const persistent = written.mode === 'holder' || HOLDER_ENGINE.test(now.command);
+      let parentAlive = true;
+      try { process.kill(written.parent, 0); } catch (error) { parentAlive = (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
+      return {
+        pid: written.pid, command: now.command, orphaned: !persistent && now.ppid !== written.parent && !parentAlive,
+        silent: Date.now() - written.heard, closing: written.closing === true, own: written.remote === remote, persistent,
+      };
+    }
+  }
+  for (const pid of await lockOpeners(folder).catch(() => [] as number[])) {
+    const now = await processInfo(pid);
+    if (now && ENGINE.test(now.command)) {
+      const persistent = HOLDER_ENGINE.test(now.command);
+      return { pid, command: now.command, orphaned: !persistent && now.ppid === 1, silent: null, closing: false, own: false, persistent };
+    }
+  }
+  return null;
+}
+
+/**
+ * Force restart, for a holder that does not answer (`server/remote-bridge.ts --restart`): ends the persistent holder of
+ * `folder` whatever it is doing, and every process that was under it. SIGTERM ends one that can still end in order
+ * (`server/remote-holder.ts` `shutdown`), SIGKILL one that has not by `FORCE_MS`; its workers then end their agents
+ * (`src/provider-worker.ts`), and what still runs `UNDER_MS` later is killed, so that no agent of the last holder writes in
+ * a session the next one resumes. Any other process that holds the folder is left alone.
+ */
+export async function endHolder(folder: string): Promise<void> {
+  const holder = await findHolder(folder);
+  if (!holder?.persistent) return;
+  console.error(`Force restart: Poly ends its engine on ${folder} (process ${holder.pid}) and starts it again.`);
+  const under = await childProcesses(holder.pid).catch(() => [] as number[]);
+  const runs = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const signal = (pid: number, name: NodeJS.Signals) => { try { process.kill(pid, name); } catch { /* Gone already. */ } };
+  signal(holder.pid, 'SIGTERM');
+  if (!await until(() => !runs(holder.pid), FORCE_MS) && (await processInfo(holder.pid))?.command === holder.command) signal(holder.pid, 'SIGKILL');
+  await until(() => !runs(holder.pid) && !under.some(runs), UNDER_MS);
+  for (const pid of under) signal(pid, 'SIGKILL');
 }
 
 /**
@@ -216,32 +279,7 @@ async function until(done: () => boolean, ms: number): Promise<boolean> {
  */
 export async function endStaleHolder(folder: string, remote: string): Promise<{ freed: boolean; words: string }> {
   const busy = `Another Poly is using ${folder}`;
-  const written = readHolder(folder);
-  let found: { pid: number; command: string; orphaned: boolean; silent: number | null; closing: boolean; own: boolean; persistent: boolean } | null = null;
-  // The process the file names, while it is Poly's engine: an engine that takes the lock rewrites the file, so its pid is
-  // the holder's. (Asking `lsof` as well was tried: on a loaded Mac it took over its 5 s, and the holder went unnamed.)
-  if (written && written.pid !== process.pid) {
-    const now = await processInfo(written.pid);
-    if (now && ENGINE.test(now.command)) {
-      const persistent = written.mode === 'holder' || HOLDER_ENGINE.test(now.command);
-      let parentAlive = true;
-      try { process.kill(written.parent, 0); } catch (error) { parentAlive = (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
-      found = {
-        pid: written.pid, command: now.command, orphaned: !persistent && now.ppid !== written.parent && !parentAlive,
-        silent: Date.now() - written.heard, closing: written.closing === true, own: written.remote === remote, persistent,
-      };
-    }
-  }
-  if (!found) {
-    for (const pid of await lockOpeners(folder).catch(() => [] as number[])) {
-      const now = await processInfo(pid);
-      if (now && ENGINE.test(now.command)) {
-        const persistent = HOLDER_ENGINE.test(now.command);
-        found = { pid, command: now.command, orphaned: !persistent && now.ppid === 1, silent: null, closing: false, own: false, persistent };
-        break;
-      }
-    }
-  }
+  const found = await findHolder(folder, remote);
   if (!found) {
     const freed = free(folder);
     return { freed, words: freed ? `The engine that held ${folder} has let it go; this one takes its place.` : `${busy}, and Poly could not tell which process holds it.` };
@@ -254,16 +292,16 @@ export async function endStaleHolder(folder: string, remote: string): Promise<{ 
   }
   const why = found.closing ? 'it was ending' : found.orphaned ? 'its connection had ended' : `nothing had reached it from its Mac for ${Math.round((found.silent ?? 0) / 1000)} s`;
   console.error(`An earlier Poly engine holds ${folder} (process ${found.pid}), and ${why}: Poly ends it and takes its place.`);
-  const signal = (name: NodeJS.Signals) => { try { process.kill(found!.pid, name); } catch { /* Gone already. */ } };
+  const signal = (name: NodeJS.Signals) => { try { process.kill(found.pid, name); } catch { /* Gone already. */ } };
   // Another new engine that took the folder once the earlier one let go (it names itself in the holder file as it takes the
   // lock): looked for before the lock is tried, so that trying it never stands in that one's way.
   const taker = (): number | null => {
     const now = readHolder(folder);
-    if (!now || now.pid === found!.pid || now.pid === process.pid) return null;
+    if (!now || now.pid === found.pid || now.pid === process.pid) return null;
     try { process.kill(now.pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return null; }
     return now.pid;
   };
-  const tookFirst = (pid: number) => ({ freed: false, words: `${busy}: the earlier engine (process ${found!.pid}) ended, and another new engine (process ${pid}) took its place first.` });
+  const tookFirst = (pid: number) => ({ freed: false, words: `${busy}: the earlier engine (process ${found.pid}) ended, and another new engine (process ${pid}) took its place first.` });
   if (!found.closing) signal('SIGTERM');
   if (await until(() => taker() !== null || free(folder), TERM_MS)) {
     const other = taker();

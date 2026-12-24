@@ -8,12 +8,13 @@ import {
 } from '../contract.ts';
 import { drawnOrder } from '../brief.ts';
 import { classifyError } from '../providers.ts';
+import { onDisk } from '../log.ts';
 import { createWorktree } from '../worktree.ts';
 import { readEnvironment } from '../final-projects/environments.ts';
 import {
   IMAGE_NAME, invalid, ofSession, type ChatEntry, type Meta, type Of, type Proc, type Run,
 } from './engine-types.ts';
-import { agentRecordFilter, derive, shown, stateOf, withdrawnOf, type Derived, type TurnInfo } from './log-derive.ts';
+import { agentRecordFilter, carried, checkouts, derive, refuses, shown, stateOf, untold, type Derived, type TurnInfo } from './log-derive.ts';
 import { raised, type ReaderPool } from './reader-pool.ts';
 import type { SettingsService } from './settings-service.ts';
 import { codexModel } from '../final-machines/provider-catalogue.ts';
@@ -59,6 +60,10 @@ const SKIP_FORK_RECORD_TYPES = new Set<LogRecord['type']>([
   'chat', 'meta', 'checkout', 'session', 'remote-fork', 'rewind', 'selection', 'restore', 'rewind-undo', 'note-edit',
 ]);
 
+/** Whether a record is the refusal, by the person's hook, of a message a fork keeps: it may come after the point forked at. */
+const refusesOf = (kept: Set<LogRecord>, record: LogRecord): boolean => record.type === 'message' && refuses(record) && (typeof record.hook?.message !== 'string'
+  || record.hook.message === 'prompt' || [...kept].some(item => item.type === 'message' && item.id === record.hook!.message));
+
 /**
  * Copies standing records into a forked chat as they stand, as before Trace View. Only Trace View's pins are remapped
  * through the new log's sequence numbers (capturing `entry.lastSeq + 1` before each append so automatic `META_SPAN`
@@ -71,8 +76,10 @@ export function copyForkRecords(
   all: LogRecord[],
   afterSeq: number,
   append: (entry: ChatEntry, body: RecordBody) => void,
+  now: Map<string, string>,
 ): void {
   const seqMap = new Map<number, number>();
+  const turns = new Set<string>();
   const copiedPins = new Set<string>();
   const appendOne = (oldSeq: number, body: RecordBody) => {
     const nextSeq = entry.lastSeq + 1;
@@ -82,6 +89,8 @@ export function copyForkRecords(
   for (const record of records) {
     if (SKIP_FORK_RECORD_TYPES.has(record.type)) continue;
     const { seq: oldSeq, at: _at, ...body } = record;
+    if (body.type === 'turn') turns.add(body.turn);
+    if (body.type === 'turn-trees') body.trees = body.trees.map(one => ({ ...one, folder: now.get(one.folder) ?? one.folder }));
     if (body.type === 'brief-pin') {
       const mapped = body.parent ? undefined : seqMap.get(body.recordSeq);
       if (!mapped) continue;
@@ -98,6 +107,12 @@ export function copyForkRecords(
     appendOne(oldSeq, body);
   }
   for (const record of all) {
+    // What a copied turn changed, logged once it had ended.
+    if (record.type === 'meta' && record.turnFiles && turns.has(record.turnFiles.turn)) {
+      const { files, trees, ...rest } = record.turnFiles;
+      append(entry, { type: 'meta', turnFiles: { ...rest, files: files.map(file => ({ ...file, path: carried(file.path, now), ...(file.to ? { to: carried(file.to, now) } : {}) })),
+        ...(trees ? { trees: trees.map(tree => ({ ...tree, folder: now.get(tree.folder) ?? tree.folder })) } : {}) } });
+    }
     if (record.seq <= afterSeq) continue;
     if (record.type === 'brief-pin') {
       const mapped = record.parent ? undefined : seqMap.get(record.recordSeq);
@@ -213,7 +228,7 @@ export class ChatBranchService {
     type Imported = { type: 'message'; role: 'user' | 'assistant'; text: string }
       | { type: 'step'; kind: Of<'step'>['kind']; title: string; input: unknown; output: string | null; status: Of<'step'>['status']; exitCode: number | null; files: Of<'step'>['files']; server?: string };
     const records = (read as { records?: Imported[] }).records;
-    // Written at once, one fsync for all of them (`appendMany`): a long session has hundreds of thousands.
+    // Written at once (`appendMany`): a long session has hundreds of thousands.
     const bodies: RecordBody[] = [];
     if (!Array.isArray(records)) {
       for (const message of read.messages) bodies.push({ type: 'message', id: randomUUID(), turn, role: message.role, agent, text: message.text });
@@ -313,23 +328,18 @@ export class ChatBranchService {
     return this.host.writeIn(chatId, async () => {
       const source = this.host.entry(chatId);
       const whole = this.host.wholeRecords(source);
-      const withdrawn = withdrawnOf(whole);
+      const withdrawn = untold(derive(whole));
       const records = shown(whole, withdrawn);
       if (!records.some(r => r.type === 'message' && r.role === 'user')) throw invalid('There is no conversation to continue.');
       const filter = agentRecordFilter(source, whole, withdrawn);
       const entry = await this.branchDestination(source, input.worktree === true);
       try {
         const directory = this.host.attachments(entry);
-        fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
         const context = path.join(directory, 'prior-conversation.jsonl');
-        this.copyHistoryAttachments(source, entry, records);
-        const fd = fs.openSync(context, 'wx', 0o600);
-        try {
-          for (const record of records) {
-            const kept = filter(record);
-            if (kept) fs.writeFileSync(fd, JSON.stringify(kept) + '\n');
-          }
-        } finally { fs.closeSync(fd); }
+        const lines = records.flatMap(record => filter(record) ?? []).map(kept => Buffer.from(`${JSON.stringify(kept)}\n`));
+        await onDisk(() => fs.promises.mkdir(directory, { recursive: true, mode: 0o700 }));
+        await this.copyHistoryAttachments(source, entry, records);
+        await onDisk(() => fs.promises.writeFile(context, Buffer.concat(lines), { flag: 'wx', mode: 0o600 }));
         const selection = this.host.pick(derive(records), {});
         const reference = `References prior conversation: ${this.host.title(source)}\nPrevious context is saved at ${context}.`;
         const draft = `${reference} Read it when needed to continue this work.`;
@@ -343,23 +353,27 @@ export class ChatBranchService {
     });
   }
 
-  private copyImages(source: ChatEntry, target: ChatEntry, images: string[]): void {
+  private async copyImages(source: ChatEntry, target: ChatEntry, images: string[]): Promise<void> {
     const folder = this.host.attachments(target);
     for (const image of new Set(images)) {
       if (!IMAGE_NAME.test(image)) throw invalid('Invalid image in the source chat.');
-      fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-      fs.copyFileSync(path.join(this.host.attachments(source), image), path.join(folder, image));
+      await onDisk(async () => {
+        await fs.promises.mkdir(folder, { recursive: true, mode: 0o700 });
+        await fs.promises.copyFile(path.join(this.host.attachments(source), image), path.join(folder, image));
+      });
     }
   }
 
-  private copyHistoryAttachments(source: ChatEntry, target: ChatEntry, records: LogRecord[]): void {
+  private async copyHistoryAttachments(source: ChatEntry, target: ChatEntry, records: LogRecord[]): Promise<void> {
     const messages = records.filter((r): r is Of<'message'> => r.type === 'message');
-    this.copyImages(source, target, messages.flatMap(r => r.images ?? []));
+    await this.copyImages(source, target, messages.flatMap(r => r.images ?? []));
     const folder = this.host.attachments(target);
     for (const file of new Set(messages.flatMap(r => r.audio ?? []))) {
       const audio = this.host.audio(source.id, file);
-      fs.mkdirSync(folder, { recursive: true, mode: 0o700 });
-      fs.writeFileSync(path.join(folder, file), audio.data, { mode: 0o600 });
+      await onDisk(async () => {
+        await fs.promises.mkdir(folder, { recursive: true, mode: 0o700 });
+        await fs.promises.writeFile(path.join(folder, file), audio.data, { mode: 0o600 });
+      });
     }
   }
 
@@ -369,8 +383,9 @@ export class ChatBranchService {
     const { agent } = turn.rec, { seq, anchor } = turn.end;
     // A fork's copied turns keep their source's points, which the fork's own session, recorded after them, does not have.
     const then = stateOf(derive(shown(all.filter(r => r.seq <= seq), d.withdrawn)), agent).session;
-    if (then && anchor && (agent === 'claude' || agent === 'codex')) return { session: then, anchor };
-    const now = turn === d.turns.at(-1) ? stateOf(d, agent).session : null;
+    if (then && anchor && (agent === 'claude' || agent === 'codex' || agent === 'antigravity')) return { session: then, anchor };
+    // A session that still holds a turn the chat withdrew (`Derived.rewind`) is not the chat's to its end.
+    const now = turn === d.turns.at(-1) && !d.rewind[agent] ? stateOf(d, agent).session : null;
     return now ? { session: now } : null;
   }
 
@@ -426,8 +441,15 @@ export class ChatBranchService {
     };
   }
 
-  private copyRecordsToFork(entry: ChatEntry, records: LogRecord[], all: LogRecord[], afterSeq: number): void {
-    copyForkRecords(entry, records, all, afterSeq, (target, body) => this.host.append(target, body));
+  private copyRecordsToFork(source: ChatEntry, entry: ChatEntry, records: LogRecord[], all: LogRecord[], afterSeq: number): void {
+    // The folders the source's turns ran in, each by the fork's own in its place: a rewind of the fork never reaches the
+    // folder the source works in where the fork has a worktree of its own.
+    const now = checkouts(all);
+    const own = (chat: ChatEntry) => chat.worktree?.path ?? chat.project;
+    for (const record of all) if (record.type === 'turn-trees') for (const { folder } of record.trees) if (!now.has(folder)) now.set(folder, folder);
+    if (own(entry) !== own(source)) now.set(this.host.cwd(source), own(source));
+    for (const [folder, at] of now) if (at === own(source)) now.set(folder, own(entry));
+    copyForkRecords(entry, records, all, afterSeq, (target, body) => this.host.append(target, body), now);
   }
 
   /**
@@ -438,6 +460,8 @@ export class ChatBranchService {
    */
   async forkChat(chatId: string, input: BranchChatInput): Promise<ForkedChat> {
     if (input.agent !== undefined && (typeof input.agent !== 'string' || !this.host.settings.known(input.agent))) throw invalid('Choose an agent Poly knows.');
+    // The last turn's files are in its log first: the fork takes them too.
+    await this.host.entry(chatId).listing;
     return this.host.writeIn(chatId, async () => {
       const source = this.host.entry(chatId);
       const all = this.host.wholeRecords(source);
@@ -469,13 +493,13 @@ export class ChatBranchService {
       } else if (!point) throw invalid('Choose a finished reply to fork from.');
       if (point && !part) last = (point.end as Of<'turn-end'>).seq;
       const id = point?.rec.turn;
-      const records = shown(all.filter(r => (part && 'turn' in r && r.turn === id ? part.has(r) : point !== undefined && r.seq <= last)), d.withdrawn);
+      const records = shown(all.filter(r => (part && 'turn' in r && r.turn === id ? part.has(r) || refusesOf(part, r) : point !== undefined && r.seq <= last)), d.withdrawn);
       const agent = input.agent ?? point?.rec.agent ?? d.selection?.agent;
       const from = point && !part && agent === point.rec.agent ? this.forkable(all, d, point) : null;
       const entry = (from && point ? await this.forkSession(source, all, records, last, point, from, input.worktree === true) : null)
         ?? await this.forkCopy(source, all, records, last, agent, input.worktree === true, part ? id : undefined);
       if (!prompt) return this.host.summary(entry);
-      try { this.copyImages(source, entry, prompt.images); } catch (error) { await this.host.discardChat(entry.id); throw error; }
+      try { await this.copyImages(source, entry, prompt.images); } catch (error) { await this.host.discardChat(entry.id); throw error; }
       return { ...this.host.summary(entry), prompt };
     });
   }
@@ -484,8 +508,8 @@ export class ChatBranchService {
   private async forkCopy(source: ChatEntry, all: LogRecord[], records: LogRecord[], last: number, agent: Agent | undefined, worktree: boolean, open?: string): Promise<ChatEntry> {
     const entry = await this.branchDestination(source, worktree);
     try {
-      this.copyHistoryAttachments(source, entry, records);
-      this.copyRecordsToFork(entry, records, all, last);
+      await this.copyHistoryAttachments(source, entry, records);
+      this.copyRecordsToFork(source, entry, records, all, last);
       if (open) this.host.append(entry, { type: 'turn-end', turn: open, status: 'completed', error: null, usage: null, totals: null, context: null, cache: null, effectiveModel: null, effectiveEffort: null });
       this.host.append(entry, { type: 'selection', ...this.host.pick(derive(records), { agent }) });
       // Forked before the chat's first message, it is a new chat with that message in its box.
@@ -513,8 +537,8 @@ export class ChatBranchService {
     }
     const entry = early ?? await this.branchDestination(source, false);
     try {
-      this.copyHistoryAttachments(source, entry, records);
-      this.copyRecordsToFork(entry, records, all, last);
+      await this.copyHistoryAttachments(source, entry, records);
+      this.copyRecordsToFork(source, entry, records, all, last);
       // Native fork succeeded (Claude, Codex, or ACP `session/fork`); when an ACP agent does not advertise
       // `sessionCapabilities.fork`, `forked` is null so the first turn opens a new session with the switch note.
       if (forked) {

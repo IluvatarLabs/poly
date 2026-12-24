@@ -1,16 +1,12 @@
 // One validation pass over a chat. Keep line addresses and facts for the live state and navigation, never the
 // transcript. Like Orca's transcript reader, a window stops at a complete record, even if that record alone is large.
-import fs from 'node:fs';
+import { isCompact } from '../brief.ts';
 import type { Agent, ConversationNavigation, FileChange, LogRecord, RecordPage, RecordRange } from '../contract.ts';
-import { numberedLine, readLogAt, scanLog, scanLogFrom } from '../log.ts';
+import { logStamp, numberedLine, readLogAt, scanLog, scanLogFrom } from '../log.ts';
 import { invalid, isNative, ofSession, type ChatEntry, type Of } from './engine-types.ts';
-import { keptRecord, pinsOf, withdrawnOf } from './log-derive.ts';
+import { keptRecord, pinsOf, refuses, withdrawnOf } from './log-derive.ts';
 
 const WINDOW_BYTES = 1024 * 1024;
-export const logVersion = (file: string) => {
-  const s = fs.statSync(file);
-  return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
-};
 
 const CALL_SIG_FIELDS: readonly (readonly [string, number])[] = [
   ['command', 240],
@@ -187,9 +183,10 @@ function fact(record: LogRecord): Fact | null {
   switch (record.type) {
     case 'step': return stepFact(record);
     case 'message': {
-      const { type, seq, at, id, turn, role, agent, steer, images, imageNames, generated, displayOnly, autoReview, findings, continued } = record;
-      const text = record.text.startsWith('Turn ended by Auto-review.') || record.text === 'Usage limits reset' ? record.text : '';
+      const { type, seq, at, id, turn, role, agent, steer, images, imageNames, generated, displayOnly, autoReview, findings, continued, hook } = record;
+      const text = record.text.startsWith('Turn ended by Auto-review.') || record.text === 'Usage limits reset' || isCompact(record) || refuses(record) ? record.text : '';
       return { type, seq, at, id, turn, role, agent, steer, images, imageNames, generated, displayOnly, autoReview, findings, continued, text,
+        ...(hook ? { hook: { ...hook, output: '' } } : {}),
         recall: role === 'user' && !steer && !record.from && !!record.text.trim(), asks: !!record.questions?.length, plan: record.plan,
         preview: role === 'user' ? preview(record.from?.text ?? record.text) : role === 'assistant' && !displayOnly ? preview(record.text) : undefined };
     }
@@ -262,14 +259,14 @@ export class ChatIndex {
   }
 
   private stamp(): void {
-    const s = fs.statSync(this.file);
-    this.version = `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
-    this.dev = s.dev;
-    this.ino = s.ino;
+    const { version, dev, ino } = logStamp(this.file);
+    this.version = version;
+    this.dev = dev;
+    this.ino = ino;
   }
 
   current(entry: ChatEntry): boolean {
-    return entry.lastSeq === this.ends.length && entry.file === this.file && this.version === logVersion(this.file);
+    return entry.lastSeq === this.ends.length && entry.file === this.file && this.version === logStamp(this.file).version;
   }
 
   /** About how much of the heap this index holds, for the engine's budget of kept indexes (`engine.ts` `chatIndex`). */

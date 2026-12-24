@@ -304,7 +304,7 @@ export interface ElicitationParams {
 
 export interface FieldSchema {
   type?: string; title?: unknown; description?: unknown; enum?: unknown[]; enumNames?: unknown[];
-  oneOf?: { title?: unknown; const?: unknown }[]; anyOf?: { title?: unknown; const?: unknown }[]; items?: FieldSchema;
+  oneOf?: { title?: unknown; const?: unknown; description?: unknown }[]; anyOf?: { title?: unknown; const?: unknown; description?: unknown }[]; items?: FieldSchema;
   default?: unknown; minimum?: number; maximum?: number; minLength?: number; maxLength?: number;
   minItems?: number; maxItems?: number; format?: string;
 }
@@ -480,6 +480,37 @@ export function elicitationQuestions(params: ElicitationParams): { questions: un
   };
 }
 export const elicitationCancelled = () => elicitationAnswer('cancel');
+/**
+ * An agent's own questions, which reach a client as a form: Antigravity's `ask_question` (agy 1.6.3), each `qN` with its
+ * choices and beside it `qN_other` for the person's own words; OpenCode's `question` (2.5.1), the same with `qN_custom`, which
+ * it leaves out where the words of the question look like a secret's, and its header as the title over the question; it may have no choices. Shown as
+ * every agent's questions are, and answered by those fields. Null for any other form, which `elicitationQuestions` shows as one.
+ */
+export function formQuestions(params: ElicitationParams): { questions: unknown[]; respond: (answers: string[][] | null) => unknown } | null {
+  const fields = params?.mode === 'form' ? params.requestedSchema?.properties ?? {} : {};
+  const names = Object.keys(fields).filter(name => /^q\d+$/.test(name));
+  const choices = (name: string) => fields[name].oneOf ?? fields[name].items?.anyOf ?? [];
+  const words = (name: string) => [`${name}_other`, `${name}_custom`].find(field => fields[field]);
+  if (!names.length || !names.every(name => choices(name).length || words(name)) || names.length + names.filter(words).length !== Object.keys(fields).length) return null;
+  return {
+    questions: names.map(name => ({
+      id: name, ...(fields[name].description ? { header: fields[name].title, question: fields[name].description } : { question: fields[name].title }),
+      options: choices(name).map(row => ({ label: row.title, description: row.description })), multiple: fields[name].type === 'array', other: Boolean(words(name)),
+    })),
+    respond: answers => {
+      if (!answers) return elicitationAnswer('cancel');
+      const content: Record<string, unknown> = {};
+      names.forEach((name, index) => {
+        const values = answers[index] ?? [];
+        const picked = choices(name).filter(row => values.includes(text(row.title))).map(row => row.const);
+        const own = values.find(value => !choices(name).some(row => text(row.title) === value));
+        if (picked.length) content[name] = fields[name].type === 'array' ? picked : picked[0];
+        if (own && words(name)) content[words(name)!] = own;
+      });
+      return elicitationAnswer('accept', content);
+    },
+  };
+}
 export const cannotShow = (params: ElicitationParams, cli = 'Codex') => {
   const detail = oneLineOf(params?.message, 300);
   return `${serverLabel(params) || 'A connector'} asked for something this app can't show, so it was cancelled${detail ? `: ${detail}` : '.'} To answer it, run this from ${cli} directly.`;

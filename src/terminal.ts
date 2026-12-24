@@ -12,7 +12,7 @@ import path from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import type * as Pty from 'node-pty';
 import { PolyError, type EngineEvent, type TerminalInfo, type TerminalProgramStatus, type TerminalWait, type Terminals } from './contract.ts';
-import { readJson, writeJson } from './log.ts';
+import { readJson, saveJson } from './log.ts';
 import {
   childProcesses,
   defaultLoginShell,
@@ -484,8 +484,7 @@ class ShellTerminals implements Terminals {
       ...(shell.lastCwd && shell.lastCwd !== shell.cwd ? { lastCwd: shell.lastCwd } : {}),
       shell: shell.chosen,
     }));
-    try { writeJson(this.file, { tabs: [...open, ...[...this.waiting.values()].flat()] }); }
-    catch (error) { console.error('Poly could not keep the terminal tabs:', error); }
+    saveJson(this.file, { tabs: [...open, ...[...this.waiting.values()].flat()] });
   }
 
   keptCount(chatId: string): number {

@@ -10,7 +10,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findCommand } from '../src/binaries.ts';
 import { checkLog, issueContext, listReferences, readChecks, sayReadFailure } from '../src/checks.ts';
-import { readImageFile } from '../src/engine.ts';
+import { readImageFile } from '../src/services/image-files.ts';
 import { openExternal, revealInFileManager } from '../src/platform/index.ts';
 import { destination, shellWord } from '../src/remote.ts';
 import { CHAIN_LIMIT } from '../src/services/mailbox-service.ts';
@@ -86,7 +86,7 @@ const STATUS: Record<ErrorCode, number> = {
 const SEND_FIELDS = ['text', 'continue', 'requestId', 'agent', 'model', 'effort', 'access', 'approval', 'options', 'speed', 'plan', 'images', 'imageNames', 'clearContext'];
 // `POST /api/settings`: fields editable in Settings; `connections` is managed via `/api/connections`, and
 // `worktreeRootDefault` is read-only.
-const SETTINGS_FIELDS = ['order', 'atLimit', 'keepAwake', 'agents', 'start', 'programs', 'hidden', 'hiddenModels', 'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'largeFileMb', 'agentDefaults', 'worktreeRoot', 'upstreamRefresh', 'deleteAgentHistory', 'provider', 'sitrep', 'claudeChrome', 'localOverrides', '_sharedSync', '_localOnly', '_markOverride', '_clearOverride'];
+const SETTINGS_FIELDS = ['order', 'atLimit', 'keepAwake', 'agents', 'start', 'programs', 'hidden', 'hiddenModels', 'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'largeFileMb', 'agentDefaults', 'worktreeRoot', 'upstreamRefresh', 'bypassNeverAsks', 'deleteAgentHistory', 'provider', 'sitrep', 'claudeChrome', 'localOverrides', '_sharedSync', '_localOnly', '_markOverride', '_clearOverride'];
 const SELECTION_FIELDS = ['agent', 'model', 'effort', 'access', 'approval', 'options', 'speed', 'plan'];
 
 export function fail(message: string, status: number): never {
@@ -475,14 +475,15 @@ async function zedAddress(poly: Engine, machine: string, url: URL, target: 'edit
 
 /**
  * Returns the remote connection id owning the project, chat, or terminal named by a request (`Project.connection` or
- * `Remotes.machineOf`), or null if the resource is local.
+ * `Remotes.machineOf`), or null if the resource is local. A chat's read names its machine (`?connection=`) for an engine
+ * just started, which has not read that machine's list yet (`public/core.js` `readChat`).
  */
 function machineFor(poly: Engine, url: URL): string | null {
   const where = url.pathname;
   const query = url.searchParams;
   const chat = /^\/api\/chats\/([^/]+)/.exec(where);
   const chatId = chat ? segment(chat[1]) : query.get('chatId');
-  if (chatId) return poly.remotes.machineOf({ chat: chatId });
+  if (chatId) return poly.remotes.machineOf({ chat: chatId }) ?? (chat ? query.get('connection') : null);
   const terminal = /^\/api\/terminals\/([^/]+)/.exec(where);
   if (terminal) return poly.remotes.machineOf({ terminal: segment(terminal[1]) });
   const project = /^\/api\/projects\/([^/]+)\//.exec(where);
@@ -611,26 +612,31 @@ type Listed = Project & { chats: ChatSummary[] };
 const lastListed = new Map<string, Partial<Listed>>();
 // Tracks remote projects also removed on their remote machine so Undo restores them there first.
 const takenOut = new Map<string, { machine: string; path: string }>();
+/** How long the list waits for a machine that is connected: one whose engine is frozen must not keep the others' chats, or its own as last read, off the screen. */
+const LIST_WAIT = 3_000;
 /**
- * Returns local projects with their chats, merged with live `available`, `repo`, `folders`, and `chats` from each
- * connected remote machine. Falls back to `lastListed` if a remote read fails.
+ * Returns local projects with their chats, merged with `available`, `repo`, `folders`, and `chats` from each remote
+ * machine as last read there: now, where it is connected and answers within `LIST_WAIT`. What a later answer changes is
+ * told as any change of the list is.
  */
 async function projectList(poly: Engine): Promise<Listed[]> {
-  let projects = poly.projects();
-  const lists = new Map(await Promise.all(connected(poly).map(async (machine): Promise<[string, Listed[] | null]> => {
-    try {
-      return [machine, await ask<Listed[]>(poly, machine, '/api/projects')];
-    } catch (error) {
+  await Promise.all(connected(poly).map(async machine => {
+    let late = false;
+    const read = ask<Listed[]>(poly, machine, '/api/projects').then(listed => {
+      const before = JSON.stringify(listed.map(project => lastListed.get(project.id)));
+      for (const project of listed) {
+        if (project.standalone) poly.keepRemoteStandalone(machine, project);
+        lastListed.set(project.id, { available: project.available, repo: project.repo, folders: project.folders, chats: project.chats, updatedAt: project.updatedAt });
+      }
+      if (late && JSON.stringify(listed.map(project => lastListed.get(project.id))) !== before) poly.index();
+    }).catch(error => {
       if (!(error instanceof PolyError && error.code === 'unavailable')) console.error(`The projects of connection ${machine} could not be read:`, error);
-      return [machine, null];
-    }
-  })));
-  for (const [machine, listed] of lists) for (const project of listed ?? []) if (project.standalone) poly.keepRemoteStandalone(machine, project);
-  projects = poly.projects();
-  return projects.map(project => {
+    });
+    await Promise.race([read, new Promise(resolve => { setTimeout(resolve, LIST_WAIT).unref(); })]);
+    late = true;
+  }));
+  return poly.projects().map(project => {
     if (!project.connection) return { ...project, chats: poly.chats(project.id, { sides: true }) };
-    const found = lists.get(project.connection)?.find(item => item.id === project.id);
-    if (found) lastListed.set(project.id, { available: found.available, repo: found.repo, folders: found.folders, chats: found.chats, updatedAt: found.updatedAt });
     const there = lastListed.get(project.id);
     return { ...project, chats: [], ...there, updatedAt: [project.updatedAt, there?.updatedAt].filter((v): v is string => Boolean(v)).sort().at(-1) };
   });
@@ -1627,7 +1633,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
   const engineChat = /^\/api\/chats\/([^/]+)\/(checkpoints|sessions|notes|brief-pins|sitrep|subagents\/([^/]+)\/resume-command)$/.exec(where);
   if (engineChat) {
     const id = segment(engineChat[1]);
-    if (engineChat[2] === 'checkpoints') return json(200, poly.checkpoints(id));
+    if (engineChat[2] === 'checkpoints') return json(200, await poly.checkpoints(id));
     if (engineChat[2] === 'sessions') return json(200, poly.chatSessions(id));
     if (engineChat[2] === 'notes') return json(200, poly.chatNotes(id));
     if (engineChat[2] === 'brief-pins') return json(200, poly.briefPins(id));
@@ -2089,8 +2095,9 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     await notListed(poly, body.host, input);
     return json(201, poly.addConnection(input));
   }
-  // Connection actions: `update`, `remove`, and `connect`.
-  const connection = /^\/api\/connections\/([^/]+)\/(update|remove|connect)$/.exec(where);
+  // Connection actions: `update`, `remove`, `connect`, and Force restart's `reach` (whether its engine answers there) and
+  // `restart` (where it does not).
+  const connection = /^\/api\/connections\/([^/]+)\/(update|remove|connect|reach|restart)$/.exec(where);
   if (connection) {
     const blocked = requireLocalAdmin(context);
     if (blocked) return blocked;
@@ -2098,6 +2105,8 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     // Edits connection name, toggle state, host, port, and identity file.
     if (connection[2] === 'update') return json(200, await poly.updateConnection(id, pick(body, ['name', 'on', 'stop', 'host', 'port', 'identityFile']) as Parameters<Engine['updateConnection']>[1]));
     if (connection[2] === 'remove') await poly.removeConnection(id, pick(body, ['stop']) as Parameters<Engine['removeConnection']>[1]);
+    else if (connection[2] === 'reach') return json(200, await poly.remotes.reach(id));
+    else if (connection[2] === 'restart') return json(200, await poly.remotes.restart(id));
     else poly.remotes.connect(id);
     return json(200, {});
   }
@@ -2276,7 +2285,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       case 'brief-pins': return json(201, poly.pinBrief(id, pick(body, ['recordSeq', 'quote', 'role', 'parent']) as unknown as Parameters<Engine['pinBrief']>[1]));
       case 'brief-unpin': poly.unpinBrief(id, body.id as string); return json(200, {});
       case 'notes': return json(200, poly.chatNotes(id, body.text as string));
-      case 'rewind': return json(200, await poly.rewind(id, pick(body, ['turn', 'code', 'conversation', 'preview']) as Parameters<Engine['rewind']>[1]));
+      case 'rewind': return json(200, await poly.rewind(id, pick(body, ['turn', 'code', 'conversation', 'preview', 'also']) as Parameters<Engine['rewind']>[1]));
       case 'rewind-undo': await poly.undoRewind(id, body.rewind as string); return json(200, {});
       default: return json(200, poly.continueAtReset(id, body.on as boolean));
     }
@@ -2486,7 +2495,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     if (chatWrite[2] === 'memories') return requireLocalAdmin(context) ?? json(200, await poly.setCodexMemories(id, pick(body, ['action', 'use', 'generate']) as unknown as CodexMemoriesInput));
     return requireLocalAdmin(context) ?? json(200, await poly.trustFolder(id));
   }
-  const chat = /^\/api\/chats\/([^/]+)\/(send|stop|restart|force-quit|answer|select|update|delete|images|terminals|resume-command|restore|folder|take-back|send-now|setup)$/.exec(where);
+  const chat = /^\/api\/chats\/([^/]+)\/(send|stop|restart|answer|select|update|delete|images|terminals|resume-command|restore|folder|take-back|send-now|setup)$/.exec(where);
   if (!chat) return json(404, { error: 'Not found.' });
   const id = segment(chat[1]);
   switch (chat[2]) {
@@ -2554,8 +2563,6 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       poly.stop(id);
       break;
     case 'restart': await poly.restartSession(id); break;
-    // `{ turn }`: Force quit agent, the stopped turn's process ended (`forceQuit`).
-    case 'force-quit': poly.forceQuit(id, body.turn as string); break;
     // Returns `{ failed }` for any external CLI sessions that failed to delete when delete-with-chat is enabled.
     default: return json(200, await poly.deleteChat(id, { stop: body.stop === true }));
   }

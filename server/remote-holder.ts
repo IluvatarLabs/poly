@@ -7,75 +7,81 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import type { Engine, RemoteMailboxRequest } from '../src/index.ts';
 import type { InflightEntry, LineWriter as Writer, SmallReplyFrame } from './protocol.ts';
-
-/** `holder.log`'s cap, as the Mac's `engine.log` has (`macos/Poly/Engine.swift` `maxLogBytes`). */
-const LOG_CAP = 10 * 1024 * 1024;
-
-/**
- * Caps `file`, the log the bridge opened as this process's stderr (`remote-linger.ts` `spawnDetachedHolder`, the
- * bridge's path), as the Mac caps `engine.log`: a line that would take it to `LOG_CAP` first moves what it holds to the
- * one backup beside it, `holder.1.log` (replacing the last), and it starts again empty, so the lines of the run going on
- * are in the two. Its stderr stays the same open file, written to its end (opened to append), for every writer: these
- * lines, Node's own last words on a crash; so it is copied and emptied, not renamed. Where stderr is not `file` (a holder
- * started by hand), nothing is capped. A copy that fails empties nothing: the next try is `LOG_CAP` on.
- */
-function capLog(file: string): void {
-  const same = (open: fs.Stats): boolean => {
-    try {
-      const named = fs.statSync(file);
-      return named.dev === open.dev && named.ino === open.ino;
-    } catch {
-      return false;
-    }
-  };
-  let size: number;
-  try {
-    const open = fs.fstatSync(2);
-    if (!same(open)) return;
-    size = open.size;
-  } catch {
-    return;
-  }
-  const backup = file.replace(/\.log$/, '.1.log');
-  const write = process.stderr.write.bind(process.stderr) as (...args: unknown[]) => boolean;
-  process.stderr.write = ((chunk: string | Uint8Array, ...rest: unknown[]) => {
-    const bytes = typeof chunk === 'string'
-      ? Buffer.byteLength(chunk, typeof rest[0] === 'string' ? rest[0] as BufferEncoding : 'utf8')
-      : chunk.byteLength;
-    if (size > 0 && size + bytes >= LOG_CAP) {
-      try {
-        // What others wrote to it counts too (Node's own words, another holder refused at its start).
-        const open = fs.fstatSync(2);
-        size = open.size;
-        if (size > 0 && size + bytes >= LOG_CAP) {
-          // Removed or replaced by hand, its lines can no longer be read by name: emptied without a copy.
-          if (same(open)) fs.copyFileSync(file, backup);
-          fs.ftruncateSync(2, 0);
-          size = 0;
-        }
-      } catch {
-        size = 0;
-      }
-    }
-    size += bytes;
-    return write(chunk, ...rest);
-  }) as typeof process.stderr.write;
-}
-
-// All diagnostics go to stderr (`holder.log`, capped). Protocol traffic runs strictly over the Unix domain socket.
-capLog(path.join(path.resolve(process.env.POLY_DATA || path.join(os.homedir(), '.poly')), 'holder.log'));
-process.stdout.write = process.stderr.write.bind(process.stderr);
 
 import { constants, enableCompileCache } from 'node:module';
 const cache = enableCompileCache();
 if (cache.status === constants.compileCacheStatus.FAILED) console.error(`Poly: no module compile cache: ${cache.message}`);
+const { onDisk, writeFileAtomic } = await import('../src/log.ts');
+
+/** `holder.log`'s cap, as the Mac's `engine.log` has (`macos/Poly/Engine.swift` `maxLogBytes`). */
+const LOG_CAP = 10 * 1024 * 1024;
+/** How much of it waits in memory at most while the disk takes none: past it, lines are left out. */
+const LOG_HELD = 1024 * 1024;
+
+/**
+ * Keeps `file`, the log the bridge opened as this process's stderr (`remote-linger.ts` `spawnDetachedHolder`, the
+ * bridge's path), without waiting for the disk (`log.ts` `onDisk`), and caps it as the Mac caps `engine.log`: lines that
+ * would take it to `LOG_CAP` first move what it holds to the one backup beside it, `holder.1.log` (replacing the last),
+ * and it starts again empty, so the lines of the run going on are in the two. Its stderr stays the same open file, written
+ * to its end (opened to append), for every writer: these lines, Node's own last words on a crash, another holder refused at
+ * its start; so it is copied and emptied, not renamed. Where stderr is not `file` (a holder started by hand), nothing is
+ * changed. A copy that fails empties nothing.
+ */
+function keepLog(file: string): void {
+  const same = (open: fs.Stats): boolean => {
+    const named = fs.statSync(file, { throwIfNoEntry: false });
+    return named?.dev === open.dev && named.ino === open.ino;
+  };
+  try { if (!same(fs.fstatSync(2))) return; } catch { return; }
+  const [fstat, ftruncate, append] = [promisify(fs.fstat), promisify(fs.ftruncate), promisify(fs.writeFile)];
+  let waiting: Buffer[] = [];
+  let size = 0;
+  let writing = false;
+  const take = () => {
+    const lines = Buffer.concat(waiting);
+    waiting = [];
+    size = 0;
+    return lines;
+  };
+  const write = async () => {
+    writing = true;
+    while (size) {
+      await onDisk(async () => {
+        const open = await fstat(2);
+        if (open.size && open.size + size >= LOG_CAP) try {
+          // Removed or replaced by hand, its lines can no longer be read by name: emptied without a copy.
+          if (same(open)) await fs.promises.copyFile(file, file.replace(/\.log$/, '.1.log'));
+          await ftruncate(2, 0);
+        } catch { /* Tried again with the next lines. */ }
+        await append(2, take());
+      }, () => true).catch(() => { /* No other place to say it. */ });
+    }
+    writing = false;
+  };
+  process.stderr.write = ((chunk: string | Uint8Array, encoding?: unknown, done?: unknown) => {
+    const bytes = typeof chunk === 'string' ? Buffer.from(chunk, typeof encoding === 'string' ? encoding as BufferEncoding : 'utf8') : Buffer.from(chunk);
+    if (size < LOG_HELD) {
+      waiting.push(bytes);
+      size += bytes.length;
+      if (!writing) void write();
+    }
+    const written = typeof encoding === 'function' ? encoding : done;
+    if (typeof written === 'function') process.nextTick(written as () => void);
+    return true;
+  }) as typeof process.stderr.write;
+  process.on('exit', () => { try { fs.writeSync(2, take()); } catch { /* As above. */ } });
+}
+
+// All diagnostics go to stderr (`holder.log`, capped). Protocol traffic runs strictly over the Unix domain socket.
+keepLog(path.join(path.resolve(process.env.POLY_DATA || path.join(os.homedir(), '.poly')), 'holder.log'));
+process.stdout.write = process.stderr.write.bind(process.stderr);
 
 const { openEngine } = await import('../src/index.ts');
 const { eachLine } = await import('../src/final-machines/lines.ts');
 const { FolderInUse, closing: closingHolder, endStaleHolder, heard: heardHolder, isLiveHolder } = await import('../src/lock.ts');
-const { writeFileAtomic } = await import('../src/log.ts');
 const { LineWriter, answerRequest, errorFrame, removeOtherVersions, smallReplyFrame, writeReply } = await import('./protocol.ts');
 const {
   argValue, HOLDER_IDLE_MS, IDEMPOTENCY_TTL_MS, MAX_IDEMPOTENCY, MAX_REPLAY_BYTES, MAX_REPLAY_EVENTS, PROTOCOL_VERSION,
@@ -636,7 +642,7 @@ async function main(): Promise<void> {
     clearIdleTimer();
     clearInterval(idlePoll);
     lingerMonitor.stop();
-    closingHolder(root);
+    const marked = closingHolder(root);
     engine.setRemoteMailboxBridge(null);
     rejectAllMailbox('Poly is shutting down.');
 
@@ -667,8 +673,7 @@ async function main(): Promise<void> {
 
     // Unlink socket and token BEFORE `engine.close()` releases `engine.lock`, so we can never unlink a replacement
     // holder's newly bound socket/token.
-    fs.rmSync(paths.sock, { force: true });
-    fs.rmSync(paths.token, { force: true });
+    await Promise.all([marked, ...[paths.sock, paths.token].map(file => fs.promises.rm(file, { force: true }))]);
 
     let code = exitCode;
     try {

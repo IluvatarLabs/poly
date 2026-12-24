@@ -33,7 +33,7 @@ export class RemoteService {
    * (`connection`), and its host answers that through `remotes` (`onAwake`), which it holds only once this is made.
    */
   start(): void {
-    this.remotes.update(this.host.settings.current.connections.map(item => ({ ...item })));
+    this.connect();
   }
 
   private connection(id: string): Connection {
@@ -48,9 +48,8 @@ export class RemoteService {
     return found;
   }
 
-  private connect(connections: Connection[], options?: { stop?: ReadonlySet<string> }): void {
-    this.host.settings.saveConnections(connections);
-    this.remotes.update(connections.map(item => ({ ...item })), options);
+  private connect(options?: { stop?: ReadonlySet<string> }): void {
+    this.remotes.update(this.host.settings.current.connections.map(item => ({ ...item })), options);
   }
 
   private async turnsOn(id: string): Promise<number> {
@@ -79,7 +78,8 @@ export class RemoteService {
       throw invalid('That is not a connection\'s id.');
     }
     const connection: Connection = { id: input.id ?? randomUUID(), host, name: input.name?.trim() || host, on: input.on ?? true, ...connectionOptions(input) };
-    this.connect([...connections, connection]);
+    this.host.settings.keepConnections([...connections, connection]);
+    this.connect();
     this.host.onIndex();
     return this.status(connection.id);
   }
@@ -100,14 +100,16 @@ export class RemoteService {
       : null;
     if (patch.name !== undefined && (typeof patch.name !== 'string' || patch.name.length > 200)) throw invalid('A connection\'s name is at most 200 characters.');
     if (patch.on !== undefined && typeof patch.on !== 'boolean') throw invalid('A connection is on or off.');
-    const current = this.connection(id);
-    const { port: _port, identityFile: _identity, ...rest } = current;
-    const next: Connection = {
-      ...(options ? { ...rest, ...options } : current), ...(host !== undefined ? { host } : {}),
-      ...(patch.name !== undefined ? { name: patch.name.trim() || host || current.host } : {}), ...(patch.on !== undefined ? { on: patch.on } : {}),
+    const next = (current: Connection): Connection => {
+      const { port: _port, identityFile: _identity, ...rest } = current;
+      return {
+        ...(options ? { ...rest, ...options } : current), ...(host !== undefined ? { host } : {}),
+        ...(patch.name !== undefined ? { name: patch.name.trim() || host || current.host } : {}), ...(patch.on !== undefined ? { on: patch.on } : {}),
+      };
     };
     const stop = patch.on === false && before.on && patch.stop === true ? new Set([id]) : undefined;
-    this.connect(this.host.settings.current.connections.map(item => (item.id === id ? next : item)), stop ? { stop } : undefined);
+    await this.host.settings.saveConnections(connections => connections.map(item => (item.id === id ? next(item) : item)));
+    this.connect(stop ? { stop } : undefined);
     return this.status(id);
   }
 
@@ -116,14 +118,16 @@ export class RemoteService {
     if (options?.stop !== true && await this.turnsOn(id) > 0) throw new PolyError('running', `Stop the turn on ${before.name} before removing it.`);
     this.connection(id);
     const stop = options?.stop === true ? new Set([id]) : undefined;
-    this.connect(this.host.settings.current.connections.filter(item => item.id !== id), stop ? { stop } : undefined);
+    await this.host.settings.saveConnections(connections => connections.filter(item => item.id !== id));
+    this.connect(stop ? { stop } : undefined);
     this.host.onIndex();
   }
 
   setConnectionColor(id: string, color: string | null): ConnectionStatus {
     const before = this.connection(id);
     if (color !== null && (typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color))) throw invalid('Use a six-digit hex color or null');
-    this.connect(this.host.settings.current.connections.map(item => (item.id === id ? { ...before, color } : item)));
+    this.host.settings.keepConnections(this.host.settings.current.connections.map(item => (item.id === id ? { ...before, color } : item)));
+    this.connect();
     return this.status(id);
   }
 

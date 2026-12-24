@@ -3,7 +3,7 @@
 // last reply (until the user's next message, answered via a normal send). Each card renders the request's `title`,
 // `description`, and `choices` under a heading naming the asking agent with its logo mark.
 import { subagentName } from './final-frame/agents.js';
-import { poly } from './core.js';
+import { poly, shell } from './core.js';
 import { taskNative } from './notify.js';
 const RECOMMENDED = /\s*\(recommended\)\s*$/i;
 
@@ -116,6 +116,8 @@ export function createCards(view) {
   }
   const load = () => (loading ||= import('./final-tasks/cards.js').then(module => { builders = module.cardBuilders(view, { planActions, dismissOffer, markResolved, unmarkResolved }); })
     .catch(error => { loading = null; throw error; }));
+  // At hand before one is asked for: an ask is drawn as it comes, not once the engine has sent its card's code too.
+  shell.ready.then(load).catch(() => {});
   // Check once on the first steerable turn, then on an actual trust failure: a Codex run that failed or blocked is saved
   // as its own record as it happens (`src/turn.ts` `keepConversationHook`), so a running turn's failure is read there;
   // an older chat has it only in its turn's summary.

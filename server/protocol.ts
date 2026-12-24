@@ -8,6 +8,7 @@ import { performance } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import type { Engine } from '../src/index.ts';
+import { removeTree } from '../src/log.ts';
 import { PIECE } from './explorer.ts';
 import { SECURITY_HEADERS, errorReply, get, json, post, type Body, type Reply, type RequestContext } from './routes.ts';
 
@@ -294,6 +295,9 @@ export function removeOtherVersions(): void {
   let deps: string;
   try { deps = path.dirname(fs.realpathSync(path.join(engine, 'node_modules'))); } catch { deps = ''; }
   const now = Date.now();
+  const remove = (target: string) => {
+    removeTree(target).catch(error => console.error(`An old version at ${target} could not be removed:`, (error as Error).message));
+  };
   for (const [folder, own] of [['engine', engine], ['node', node], ['deps', deps]]) {
     if (!own) continue;
     let parent: string;
@@ -316,8 +320,7 @@ export function removeOtherVersions(): void {
             if (now - fs.lstatSync(target).mtimeMs < PARTIAL_GRACE_MS) continue;
           } catch { continue; }
         }
-        fs.promises.rm(target, { recursive: true, force: true })
-          .catch(error => console.error(`An old version at ${target} could not be removed:`, (error as Error).message));
+        remove(target);
         continue;
       }
       // Move out of the live path atomically before background removal so an interrupted holder exit can never
@@ -331,8 +334,7 @@ export function removeOtherVersions(): void {
         }
         continue;
       }
-      fs.promises.rm(doomed, { recursive: true, force: true })
-        .catch(error => console.error(`An old version at ${doomed} could not be removed:`, (error as Error).message));
+      remove(doomed);
     }
   }
 }

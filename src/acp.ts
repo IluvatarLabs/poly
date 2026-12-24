@@ -7,195 +7,45 @@
 // one that is not signed in refuses with its own words (H4). One session per process: a new one, or the chat's own loaded where the agent offers
 // `session/load`; then one `session/prompt` for each turn. Stop is `session/cancel`. The agent's updates go to the core
 // whole, as events of type `acp`; its selectors and its requests for permission go to the user as it sends them.
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import fsSync from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { afterInitialize, startOf, type Start } from './agent-server.ts';
+import { setTimeout as pause } from 'node:timers/promises';
 import {
   AGY_SAFE_ID,
+  AGY_NOTICE,
   AGY_TURN_FAILURE_NOTICE,
   createAgySubagentTracker,
   readAntigravitySubagent,
-  relativeTo,
+  failedNotice,
+  refusedByHook,
 } from './acp-antigravity.ts';
+import {
+  AcpClient, MODELS, MODES, STARTUP_MS, commandsOf, factsOf, isRefusal, selectorsOf, sessionCaps, wantsSignIn,
+  type ConfigOption, type Initialized, type ModelState, type ModeState, type Opened, type RpcMessage,
+} from './acp-client.ts';
 import {
   createOcSubagentTracker,
   isOpenCodeSubagentAgent,
   sanitizeChildSessionId,
 } from './acp-opencode.ts';
-import { killProcessTree } from './platform/index.ts';
-import type { AgentCommand, AgentSelector, ApprovalChoice, FileChange, ServerAuth, StepKind } from './contract.ts';
-import { PolyError } from './contract.ts';
-import type { SessionRecord } from './session-records.ts';
+import { acpFilesFromUpdate, acpStepKind, acpTextFromContent, forkPoint, readAcpSession } from './acp-sessions.ts';
+import type { AgentCommand, AgentSelector, ApprovalChoice, LiveTurn } from './contract.ts';
 
 export { antigravitySubagentInfo, antigravitySubagentsFor, readAntigravitySubagent } from './acp-antigravity.ts';
 import { antigravityFull, antigravityMode, levelOf, profileOf } from './permission-modes.ts';
-import { harnessAcp, harnessModes, harnessNeeds, offered, ownPlanPicked, type HarnessAcp } from './providers.ts';
-import { cursorAnswers, cursorQuestions, type CursorAskQuestionParams } from './questions.ts';
+import { harnessAcp, harnessModes, offered, ownPlanPicked, type HarnessAcp } from './providers.ts';
+import {
+  cannotShow, cursorAnswers, cursorQuestions, elicitationCancelled, elicitationQuestions, formQuestions, type CursorAskQuestionParams, type ElicitationParams,
+} from './questions.ts';
 import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
-import { JsonRpcStdioClient, type RpcError, type RpcMessage as Message } from './json-rpc-stdio.ts';
-import { POLY_VERSION } from './version.ts';
 import type { ApprovalAnswer, ApprovalAsk, EventItem, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
-
-const CLIENT_INFO = { name: 'poly', title: 'Poly', version: POLY_VERSION };
-const NOCA_ACP_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'final-machines', 'noca-acp.ts');
-/**
- * How long the agent may take to answer each request of its start (`initialize`, `session/new`, `session/load`): T3 Code's
- * bound for the same requests, "A live child that never answers the handshake would otherwise hold the start open
- * forever" (`packages/provider-acp/src/server/AcpSessionRuntime.ts:87-89`, `:1404-1420`). Zed sets none and waits for the
- * answer or the agent's exit (`crates/agent_servers/src/acp/runtime.rs:132-161`), so an agent that waits on a question it
- * printed would wait as long as the user does; an agent's exit ends the wait here too (`AcpClient`).
- */
-const STARTUP_MS = 90_000;
-/** The selectors kept from the protocol's older fields, named by the field each comes from (H8). */
-const MODES = 'modes';
-const MODELS = 'models';
-const CATEGORIES: string[] = ['mode', 'model', 'thought_level', 'model_config'];
-/** The protocol's four kinds of permission option, as the contract names what each grants (`tool-calls.mdx:227-241`). */
-const CHOICE_KINDS: Record<string, ApprovalChoice['kind']> = { allow_once: 'once', allow_always: 'always', reject_once: 'deny', reject_always: 'deny' };
-
-interface RpcMessage extends Message { params?: Record<string, unknown> }
-
-interface SelectValue { value: string; name?: string; description?: string | null }
-interface ConfigOption {
-  id: string; name?: string; category?: string | null; type?: string; currentValue?: unknown;
-  options?: (SelectValue | { group?: string; name?: string; options?: SelectValue[] })[];
-}
-interface ModeState { currentModeId: string; availableModes: { id: string; name?: string; description?: string | null }[] }
-interface ModelState { currentModelId: string; availableModels: { modelId: string; name?: string; description?: string | null }[] }
-interface SessionCapabilities {
-  list?: unknown;
-  resume?: unknown;
-  fork?: unknown;
-  close?: unknown;
-  /** `session/delete` (stable): pi-acp, goose, Kimi. */
-  delete?: unknown;
-  additionalDirectories?: unknown;
-  /** The protocol's Preview `session/options` (`docs/rfds/session-options.mdx`), with `configOptions` on a session's start. */
-  options?: unknown;
-}
-interface AuthMethod {
-  id?: string; name?: string; description?: string | null;
-  /** `terminal`: the client runs the agent's own program with `args` in a terminal (`authentication.mdx`, "Terminal authentication"). */
-  type?: string; args?: unknown; env?: unknown;
-  /** Zed's `terminal-auth`: the whole command, `{ command, args, label }` (OpenCode, Kilo, pi-acp, Kimi). */
-  _meta?: Record<string, unknown> | null;
-}
-interface Initialized {
-  protocolVersion?: unknown;
-  agentCapabilities?: {
-    loadSession?: boolean;
-    promptCapabilities?: { image?: boolean; embeddedContext?: boolean };
-    sessionCapabilities?: SessionCapabilities | null;
-    session_capabilities?: SessionCapabilities | null;
-    /** `logout`: the agent offers the protocol's `logout` (`docs/rfds/logout-method.mdx`). */
-    auth?: { logout?: unknown } | null;
-  };
-  authMethods?: AuthMethod[];
-  /** The agent's own name and version (`initialization.mdx`, `agentInfo`), which `src/agent-server.ts` reads. */
-  agentInfo?: { name?: unknown; version?: unknown } | null;
-  /**
-   * The agent's own additions: `steering` (`{ supported }`, pi-acp and OpenCode 2.x), Grok's `agentVersion` and `availableCommands`
-   * (its commands before any session, its `initialize` answer of 2026-12-09).
-   */
-  _meta?: Record<string, unknown> | null;
-}
-interface Opened { sessionId?: string; configOptions?: ConfigOption[]; modes?: ModeState | null; models?: ModelState | null }
-
-/** Merges camelCase and snake_case `sessionCapabilities` reported by ACP agents during `initialize`. */
-function sessionCaps(init: Initialized | null | undefined): SessionCapabilities {
-  const caps = init?.agentCapabilities;
-  return { ...(caps?.session_capabilities ?? {}), ...(caps?.sessionCapabilities ?? {}) };
-}
 
 /** `/compact`, which OpenCode and Kilo run from `session/prompt` though their `available_commands_update` omits it (`HarnessAcp.compact`). */
 const COMPACT: AgentCommand = { name: 'compact', description: 'Compact conversation history', hint: '', aliases: [] };
 
-/** An agent's commands as the protocol names them (`AvailableCommand`, `{ name, description, input?: { hint } }`). */
-function commandsOf(list: unknown): AgentCommand[] {
-  return (Array.isArray(list) ? list as { name?: unknown; description?: unknown; input?: { hint?: unknown } | null }[] : [])
-    .filter(command => typeof command?.name === 'string' && command.name)
-    .map(command => ({
-      name: String(command.name), description: typeof command.description === 'string' ? command.description : '',
-      hint: typeof command.input?.hint === 'string' ? command.input.hint : '', aliases: [],
-    }));
-}
-
-/**
- * What an agent's `initialize` says of it, kept for its row in Settings, the `/` menu and History before any of its
- * sessions runs (`AgentInfo`, `agent-options.json`): its version, the session methods and prompt content it takes, its own
- * way to sign in, whether it offers `logout`, whether it takes a message into a running turn (`_session/steering`), and
- * Grok's commands before any session.
- */
-export interface AcpFacts {
-  version: string | null;
-  session: { fork: boolean; delete: boolean; list: boolean; resume: boolean; load: boolean; close: boolean };
-  prompt: { image: boolean; embeddedContext: boolean };
-  /** `command` absent: the agent's own program with its arguments, then `args` (a `terminal` method). */
-  signIn: { command?: string; args: string[]; env: Record<string, string>; label: string } | null;
-  logout: boolean;
-  steering: boolean;
-  commands: AgentCommand[] | null;
-}
-
-const text = (value: unknown): string | null => (typeof value === 'string' && value.trim() ? value.trim() : null);
-const words = (value: unknown): string[] => (Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []);
-const envOf = (value: unknown): Record<string, string> => Object.fromEntries(Object.entries(value && typeof value === 'object' && !Array.isArray(value) ? value : {})
-  .filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
-
-/** The facts of an `initialize` answer (`AcpFacts`). */
-export function factsOf(init: Initialized): AcpFacts {
-  const caps = sessionCaps(init);
-  const methods = Array.isArray(init.authMethods) ? init.authMethods : [];
-  // The command Zed's `terminal-auth` names first, whole; else a `terminal` method's arguments after the agent's own program.
-  const own = methods.map(method => ({ method, auth: method?._meta?.['terminal-auth'] as { command?: unknown; args?: unknown; env?: unknown; label?: unknown } | undefined }))
-    .find(item => text(item.auth?.command));
-  const terminal = methods.find(method => method?.type === 'terminal' && Array.isArray(method?.args));
-  const signIn = own ? { command: text(own.auth!.command)!, args: words(own.auth!.args), env: envOf(own.auth!.env), label: text(own.auth!.label) ?? text(own.method.name) ?? 'Sign in' }
-    : terminal ? { args: words(terminal.args), env: envOf(terminal.env), label: text(terminal.name) ?? 'Sign in' } : null;
-  const meta = init._meta ?? {};
-  return {
-    version: text(init.agentInfo?.version) ?? text(meta.agentVersion),
-    session: { fork: Boolean(caps.fork), delete: Boolean(caps.delete), list: Boolean(caps.list), resume: Boolean(caps.resume), load: init.agentCapabilities?.loadSession === true, close: Boolean(caps.close) },
-    prompt: { image: init.agentCapabilities?.promptCapabilities?.image === true, embeddedContext: init.agentCapabilities?.promptCapabilities?.embeddedContext === true },
-    signIn,
-    logout: Boolean(init.agentCapabilities?.auth?.logout),
-    steering: (meta.steering as { supported?: unknown } | undefined)?.supported === true,
-    commands: Array.isArray(meta.availableCommands) ? commandsOf(meta.availableCommands) : null,
-  };
-}
-
-/** Who hears each agent's `initialize` facts in this process: the engine keeps them, a worker or a reader passes them on. */
-const factListeners = new Set<(agent: string, facts: AcpFacts) => void>();
-export function onAcpFacts(listener: (agent: string, facts: AcpFacts) => void): () => void {
-  factListeners.add(listener);
-  return () => { factListeners.delete(listener); };
-}
-function heard(agent: string, init: Initialized): void {
-  if (init?.protocolVersion !== 1) return;
-  const facts = factsOf(init);
-  for (const listener of factListeners) {
-    try { listener(agent, facts); } catch (error) { console.error(`Poly could not keep what ${agent} said of itself:`, (error as Error).message); }
-  }
-}
-/** Human-readable detail carried in a JSON-RPC error's `data` field, including Google Cloud Code Assist error JSON. */
-function rpcErrorDetail(data: unknown): string {
-  const raw = typeof data === 'string' ? data
-    : data && typeof data === 'object' ? String((data as { details?: unknown; message?: unknown }).details ?? (data as { message?: unknown }).message ?? '') : '';
-  const text = raw.trim();
-  if (!text) return '';
-  const cloud = /^Cloud Code Assist API error \(\d{3}\):\s*/.exec(text);
-  if (cloud) {
-    try {
-      const parsed = JSON.parse(text.slice(cloud[0].length)) as { error?: { message?: unknown } };
-      if (typeof parsed?.error?.message === 'string' && parsed.error.message.trim()) return parsed.error.message.trim();
-    } catch { /* Fall through to raw detail. */ }
-  }
-  return text;
-}
+/** The protocol's four kinds of permission option, as the contract names what each grants (`tool-calls.mdx:227-241`). */
+const CHOICE_KINDS: Record<string, ApprovalChoice['kind']> = { allow_once: 'once', allow_always: 'always', reject_once: 'deny', reject_always: 'deny' };
 
 /**
  * Poly's permission choice as the agent's own mode id, by its table (`HarnessAcp.modes`): Read only wins, then plan, then
@@ -377,507 +227,15 @@ export async function messageAntigravitySubagent(
 interface PermissionOption { optionId: string; name: string; kind: string; _meta?: Record<string, unknown> }
 
 /**
- * What Poly sends in `initialize`, and as whom (`initialization.mdx`). It can run an agent's own sign-in in a terminal tab
- * (`AgentInfo.signIn`): the protocol's `auth.terminal` (`authentication.mdx`, "Terminal authentication"), and Zed's
- * `_meta["terminal-auth"]`, for which OpenCode, Kilo and pi-acp name their login command (OpenCode 1.19.6
- * `acp/service.ts:102-110`; pi-acp `src/acp/agent.ts:300-302`). `_meta["opencode/child-session-updates"]` is the opt-in
- * OpenCode 2.5.1's ACP server checks before it emits child-session lifecycle and streaming updates on
- * `opencode/session/child_update` notifications instead of `session/update` (verified in OpenCode 2.5.1).
+ * What an agent's chat process is told Poly takes besides. Forms (`elicitation/create`): without them Antigravity's
+ * `ask_question` comes as plain text that ends the turn, the next message taken whole as every answer (agy 1.6.3), and
+ * OpenCode's `question` is cancelled unseen, its model told to assume an answer (2.5.1). OpenCode's compactions, as the
+ * protocol's `compaction_update`.
  */
-const ACP_INIT_PARAMS = {
-  protocolVersion: 1,
-  clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false, auth: { terminal: true }, _meta: { 'terminal-auth': true, 'opencode/child-session-updates': true } },
-  clientInfo: CLIENT_INFO,
+const CHAT_CAPABILITIES: Record<string, Record<string, unknown>> = {
+  antigravity: { elicitation: { form: {} } },
+  opencode: { elicitation: { form: {} }, session: { compaction: {} } },
 };
-
-/**
- * An environment with the agent's own variables added (`HarnessAcp.fullEnv`). An inline JSON configuration the user's
- * environment holds already (`OPENCODE_CONFIG_CONTENT`) keeps its own keys, the added ones over them; one that is not a JSON
- * object is refused, as the CLI would refuse it.
- */
-function withOwn(env: NodeJS.ProcessEnv, own: Record<string, string>): NodeJS.ProcessEnv {
-  const next = { ...env };
-  for (const [name, value] of Object.entries(own)) {
-    const theirs = env[name];
-    if (!theirs || !name.endsWith('_CONFIG_CONTENT')) { next[name] = value; continue; }
-    let parsed: unknown;
-    try { parsed = JSON.parse(theirs); } catch { parsed = null; }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`${name} in your environment is not a JSON object, so Full access cannot be added to it.`);
-    next[name] = JSON.stringify({ ...parsed, ...JSON.parse(value) });
-  }
-  return next;
-}
-
-/** The agent's process over stdio: JSON-RPC 2.0, one message a line, nothing else on stdout (`transports.mdx:14-24`). */
-class AcpClient extends JsonRpcStdioClient {
-  /** The agent's command and the folder it starts in. */
-  private readonly command: { bin: string; args: string[]; cwd: string };
-  /** How this process started: its environment, and the local server password Poly gave it (`src/agent-server.ts`). */
-  private start: Start;
-  /** The process's own report of itself at `initialize`, as OpenCode or Kilo (`afterInitialize`); null for any other. */
-  server: ServerAuth | null = null;
-  /** The agent's id, whose `initialize` facts are told (`heard`). */
-  private readonly agent: string;
-  /** Variables of the agent's own its process starts with besides (`HarnessAcp.fullEnv`, `withOwn`), on each start. */
-  private readonly own: Record<string, string>;
-  protected readonly says = {
-    who: 'The agent',
-    closed: 'The agent\'s process has ended.',
-    timedOut: (method: string, ms: number) => `The agent did not answer ${method} in ${Math.round(ms / 1000)} s.`,
-  };
-
-  constructor(agent: string, bin: string, args: string[], cwd: string, own: Record<string, string> = {}) {
-    super();
-    this.agent = agent;
-    this.command = { bin, args, cwd };
-    this.own = own;
-    this.start = startOf(agent, bin, args);
-    this.spawn();
-  }
-
-  /** Starts the process as `start` says, ending one it replaces; only the current one's output and end are heard. */
-  private spawn(): void {
-    const before = this.child as ChildProcessWithoutNullStreams | undefined;
-    if (before) this.stop(before);
-    const { bin, args, cwd } = this.command;
-    const launchBin = this.agent === 'noca-agent' ? process.execPath : bin;
-    const launchArgs = this.agent === 'noca-agent' ? [NOCA_ACP_SCRIPT, '--bin', bin, ...args] : args;
-    this.attach(spawn(launchBin, launchArgs, { cwd, stdio: ['pipe', 'pipe', 'pipe'], shell: false, env: withOwn(this.start.env, this.own) }));
-  }
-
-  /** A message with no `method` answers a request; any other is the agent's notification or request. */
-  protected isReply(message: RpcMessage): boolean {
-    return message.method === undefined;
-  }
-
-  protected heardMessage(message: RpcMessage): void {
-    this.emit(message.id === undefined ? 'notification' : 'request', message);
-  }
-
-  protected refused(error: RpcError): Error {
-    const base = error.message || 'The agent refused the request.';
-    const detail = rpcErrorDetail(error.data);
-    const full = detail && !base.includes(detail) ? `${base}: ${detail}` : base;
-    return Object.assign(new Error(full), { code: error.code, data: error.data });
-  }
-
-  protected notMessage(line: string): Error | null {
-    if (!line.trim()) return null;
-    // Not a protocol message, which ends the connection, as Coincide's does (`provider_transport.rs:302-303`): it is
-    // the agent's own words, shown as they are, with what the agent wrote before them.
-    this.hear(`${line}\n`);
-    return new Error(`${this.words()}\nThe agent wrote this where an ACP message was due.`);
-  }
-
-  /** An end with no words of the agent's is marked `silent`, which `runAcp` names for what it is where nothing was answered. */
-  protected exitError(code: number | null, signal: NodeJS.Signals | null): Error {
-    return Object.assign(new Error(this.words() || `The agent's process ended (${code ?? signal}).`), this.words() ? {} : { silent: true });
-  }
-
-  /**
-   * The agent's `initialize`. Where what the process says of itself there wants its local server's password otherwise
-   * than it started with (`src/agent-server.ts`), it ends and the agent starts once more with what it wants, before any
-   * session request, and is asked again: its answer is the one returned. An `initialize` that fails is not tried again.
-   */
-  async initialize(timeout: number): Promise<Initialized> {
-    const init = await this.request<Initialized>('initialize', ACP_INIT_PARAMS, timeout).catch((error: unknown) => { throw this.unmet(error); });
-    const { report, again } = afterInitialize(init?.agentInfo, this.start);
-    this.server = report;
-    if (!again) {
-      heard(this.agent, init);
-      return init;
-    }
-    this.start = again;
-    await this.endTree(this.child);
-    this.spawn();
-    const second = await this.request<Initialized>('initialize', ACP_INIT_PARAMS, timeout);
-    this.server = afterInitialize(second?.agentInfo, again).report;
-    heard(this.agent, second);
-    return second;
-  }
-
-  /**
-   * An `initialize` whose process ended silently with no words of the agent's (`silent: true`): what its own package says
-   * it needs (`harnessNeeds`), added in plain words, for an agent that ends so where that is unmet (DeepSeek Harness on a
-   * Node.js older than 24.9 ends at once, saying nothing). Spawn failures (`ENOENT`/`EACCES`) and any other error stay as is.
-   */
-  private unmet(error: unknown): unknown {
-    const needs = harnessNeeds(this.agent);
-    if (!needs || this.words() || !(error instanceof Error) || !(error as { silent?: unknown }).silent) return error;
-    return Object.assign(new Error(`${error.message} ${needs}`), { code: (error as { code?: unknown }).code, silent: true });
-  }
-
-  /** The agent's own words: what it wrote that is not a protocol message, and output it left without a line feed. */
-  words(): string {
-    const left = this.unfinished();
-    const open = left.trimStart().startsWith('{') ? '' : left;
-    return `${this.heard}${open}`.trim();
-  }
-
-  /** Every message with its `jsonrpc` version first, as JSON-RPC 2.0 has it. */
-  send(message: Record<string, unknown>): void {
-    super.send({ jsonrpc: '2.0', ...message });
-  }
-
-  close(): void {
-    if (this.closed) return;
-    this.stop(this.child);
-  }
-
-  /** Ends the process at once with every process under it, as at a restart (`endTree`), for a short read Poly started. */
-  async end(): Promise<void> {
-    this.clearDrain?.();
-    this.clearDrain = null;
-    if (!this.closed) {
-      this.closed = true;
-      for (const entry of this.pending.values()) {
-        clearTimeout(entry.timer);
-        entry.reject(new Error(this.says.closed));
-      }
-      this.pending.clear();
-    }
-    await this.endTree(this.child);
-  }
-
-  /**
-   * Ends the process being replaced at `initialize` at once, with every process under it. Behind a wrapper that does not
-   * `exec` (a script, npm's launcher) the CLI is a grandchild, which a signal to the direct child alone leaves running, its
-   * local server answering with no password until it sees its input close (`src/agent-server.ts`); the processes under it
-   * are listed before any is signalled, since one whose parent has ended is no longer found under it.
-   */
-  private async endTree(child: ChildProcessWithoutNullStreams): Promise<void> {
-    this.retiring = child;
-    await killProcessTree(child.pid);
-  }
-
-  /** Ends a process: its input closed, then SIGTERM, then SIGKILL after 1.5 s where it is still running. */
-  private stop(child: ChildProcessWithoutNullStreams): void {
-    child.stdin.end();
-    child.kill('SIGTERM');
-    setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        try { child.kill('SIGKILL'); } catch { /* Already exited. */ }
-      }
-    }, 1500).unref();
-  }
-}
-
-export interface AcpListedSession {
-  id: string;
-  title: string;
-  folder: string;
-  updatedAt: string;
-}
-
-function acpStepKind(kind: unknown): StepKind {
-  switch (kind) {
-    case 'execute': return 'command';
-    case 'edit':
-    case 'delete':
-    case 'move': return 'file-change';
-    case 'search': return 'search';
-    default: return 'tool';
-  }
-}
-
-function acpTextFromContent(content: unknown): string | null {
-  if (typeof content === 'string') return content || null;
-  if (!Array.isArray(content)) return null;
-  const parts: string[] = [];
-  for (const item of content as Record<string, unknown>[]) {
-    if (!item || typeof item !== 'object') continue;
-    if (item.type === 'content' && item.content && typeof item.content === 'object') {
-      const inner = item.content as { type?: unknown; text?: unknown };
-      if (inner.type === 'text' && typeof inner.text === 'string' && inner.text) parts.push(inner.text);
-    } else if (item.type === 'text' && typeof item.text === 'string' && item.text) {
-      parts.push(item.text);
-    }
-  }
-  return parts.length ? parts.join('\n') : null;
-}
-
-function acpFilesFromUpdate(update: Record<string, unknown>, cwd: string): FileChange[] {
-  const files: FileChange[] = [];
-  const seen = new Set<string>();
-  const add = (raw: unknown, kind: FileChange['kind']) => {
-    if (typeof raw !== 'string' || !raw) return;
-    const rel = relativeTo(cwd, raw);
-    if (seen.has(rel)) return;
-    seen.add(rel);
-    files.push({ path: rel, kind });
-  };
-  if (Array.isArray(update.content)) {
-    for (const item of update.content as Record<string, unknown>[]) {
-      if (item?.type === 'diff') add(item.path, item.oldText === null || item.oldText === undefined ? 'add' : 'update');
-    }
-  }
-  if (Array.isArray(update.locations)) {
-    const kind: FileChange['kind'] = update.kind === 'delete' ? 'delete' : 'update';
-    for (const loc of update.locations as { path?: unknown }[]) add(loc?.path, kind);
-  }
-  return files;
-}
-
-function rejectClientRequests(client: AcpClient): void {
-  client.on('request', (message: RpcMessage) => {
-    client.send({ id: message.id as number | string, error: { code: -32601, message: 'Method not found' } });
-  });
-}
-
-/**
- * Lists sessions from an ACP agent that advertises `sessionCapabilities.list` alongside `loadSession` or
- * `sessionCapabilities.resume`. Returns `{ supported: false, sessions: [] }` silently for ACP agents without session
- * listing so History never blocks or shows errors for non-listing harnesses.
- */
-export async function listAcpSessions(agent: string, bin: string, args: string[]): Promise<{ supported: boolean; sessions: AcpListedSession[]; initFailed?: boolean }> {
-  const client = new AcpClient(agent, bin, args, os.homedir());
-  rejectClientRequests(client);
-  try {
-    let init: Initialized;
-    try {
-      init = await client.initialize(10_000);
-    } catch {
-      return { supported: false, sessions: [], initFailed: true };
-    }
-    if (init?.protocolVersion !== 1) return { supported: false, sessions: [] };
-    const caps = sessionCaps(init);
-    const canList = Boolean(caps.list);
-    const canOpen = init.agentCapabilities?.loadSession === true || Boolean(caps.resume);
-    if (!canList || !canOpen) return { supported: false, sessions: [] };
-
-    const sessions: AcpListedSession[] = [];
-    const seenCursors = new Set<string>();
-    let cursor: string | undefined;
-    for (let page = 0; page < 20; page += 1) {
-      let result: { sessions?: unknown[]; nextCursor?: unknown } | null;
-      try {
-        result = await client.request<{ sessions?: unknown[]; nextCursor?: unknown } | null>(
-          'session/list', cursor ? { cursor } : {}, 15_000,
-        );
-      } catch (error) {
-        if ((error as { code?: unknown }).code === -32601) return { supported: false, sessions: [] };
-        throw error;
-      }
-      for (const raw of Array.isArray(result?.sessions) ? result.sessions : []) {
-        const entry = raw as { sessionId?: unknown; cwd?: unknown; title?: unknown; updatedAt?: unknown } | null;
-        if (typeof entry?.sessionId !== 'string' || !entry.sessionId) continue;
-        if (typeof entry.cwd !== 'string' || !path.isAbsolute(entry.cwd)) continue;
-        const parsedTime = typeof entry.updatedAt === 'string' && entry.updatedAt.trim() ? Date.parse(entry.updatedAt) : NaN;
-        sessions.push({
-          id: entry.sessionId,
-          title: typeof entry.title === 'string' ? entry.title.trim() : '',
-          folder: entry.cwd,
-          updatedAt: Number.isFinite(parsedTime) ? new Date(parsedTime).toISOString() : '',
-        });
-      }
-      const next = typeof result?.nextCursor === 'string' && result.nextCursor ? result.nextCursor : undefined;
-      if (!next || seenCursors.has(next)) break;
-      seenCursors.add(next);
-      cursor = next;
-    }
-    return { supported: true, sessions };
-  } finally {
-    client.close();
-  }
-}
-
-/**
- * An agent's settings read without a chat's session (`src/acp-settings.ts`), in its own process started in `cwd` and
- * ended with everything under it once read: its `initialize`; where it advertises the protocol's Preview `session/options`
- * (`sessionCapabilities.options`), that, which "MUST NOT create or resume a session" nor add an entry to `session/list`
- * (`docs/rfds/session-options.mdx`); else, only with `probe`, for an agent shown to list no session it opened and left
- * unused, a `session/new`. Only the user can request deletion.
- * `none` where its `initialize` offers none of these; null where it speaks no protocol 1; an agent's refusal is
- * thrown in its own words.
- */
-export async function readAcpSettings(agent: string, bin: string, args: string[], cwd: string, { probe = false }: { probe?: boolean } = {}):
-  Promise<{ from: 'options' | 'probe'; selectors: AgentSelector[] } | { from: 'none' } | null> {
-  const client = new AcpClient(agent, bin, args, cwd);
-  rejectClientRequests(client);
-  const read = (answer: Opened | null): AgentSelector[] => selectorsOf(
-    Array.isArray(answer?.configOptions) ? answer.configOptions : [],
-    answer?.modes && Array.isArray(answer.modes.availableModes) ? answer.modes : null,
-    answer?.models && Array.isArray(answer.models.availableModels) ? answer.models : null,
-  );
-  try {
-    const init = await client.initialize(15_000);
-    if (init?.protocolVersion !== 1) return null;
-    if (sessionCaps(init).options) return { from: 'options', selectors: read(await client.request<Opened | null>('session/options', { cwd }, 30_000)) };
-    if (!probe) return { from: 'none' };
-    return { from: 'probe', selectors: read(await client.request<Opened | null>('session/new', { cwd, mcpServers: [] }, 30_000)) };
-  } finally {
-    await client.end();
-  }
-}
-
-/**
- * Reads an ACP session's conversation history by replaying `session/load` (its messages, tool calls and thoughts), or
- * verifies the session via `session/resume` when the agent offers resume without replay (such as DeepSeek Harness `dsh`).
- */
-export async function readAcpSession(
-  agent: string, bin: string, args: string[], sessionId: string, cwd: string,
-): Promise<{ title: string | null; messages: { role: 'user' | 'assistant'; text: string; at: string | null }[]; records: SessionRecord[] }> {
-  const launchCwd = fsSync.existsSync(cwd) ? cwd : os.homedir();
-  const client = new AcpClient(agent, bin, args, launchCwd);
-  rejectClientRequests(client);
-  let title: string | null = null;
-  const records: SessionRecord[] = [];
-  const stepsById = new Map<string, Extract<SessionRecord, { type: 'step' }>>();
-  let pendingRole: 'user' | 'assistant' | 'thought' | null = null;
-  let pendingText = '';
-  // A thought is kept as a live turn writes it (`src/turn.ts`, `acp`): a reasoning step with its whole text, in no brief.
-  const flush = () => {
-    if (pendingRole === 'thought' && pendingText.trim()) {
-      records.push({ type: 'step', kind: 'reasoning', title: 'thinking', input: null, output: pendingText, status: 'ok', exitCode: null, files: [] });
-    } else if (pendingRole && pendingRole !== 'thought' && pendingText.trim()) records.push({ type: 'message', role: pendingRole, text: pendingText, at: null });
-    pendingRole = null;
-    pendingText = '';
-  };
-  client.on('notification', (message: RpcMessage) => {
-    if (message.method !== 'session/update' || !message.params || message.params.sessionId !== sessionId) return;
-    const update = message.params.update as Record<string, unknown> | undefined;
-    if (!update || typeof update !== 'object') return;
-    if (update.sessionUpdate === 'session_info_update' && typeof update.title === 'string' && update.title.trim()) {
-      title = update.title.trim();
-      return;
-    }
-    if (update.sessionUpdate === 'user_message_chunk' || update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') {
-      const role = update.sessionUpdate === 'user_message_chunk' ? 'user' : update.sessionUpdate === 'agent_thought_chunk' ? 'thought' : 'assistant';
-      const content = update.content as { type?: unknown; text?: unknown } | undefined;
-      if (content?.type !== 'text' || typeof content.text !== 'string') return;
-      if (pendingRole !== role) { flush(); pendingRole = role; }
-      pendingText += content.text;
-      return;
-    }
-    if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') {
-      flush();
-      const id = typeof update.toolCallId === 'string' && update.toolCallId ? update.toolCallId : '';
-      const existing = id ? stepsById.get(id) : undefined;
-      const status: 'ok' | 'failed' = update.status === 'failed' ? 'failed' : 'ok';
-      const output = acpTextFromContent(update.content) ?? (typeof update.rawOutput === 'string' ? update.rawOutput : null);
-      const files = acpFilesFromUpdate(update, cwd);
-      if (existing) {
-        if (typeof update.title === 'string' && update.title) existing.title = update.title;
-        if (update.kind !== undefined) existing.kind = acpStepKind(update.kind);
-        if (update.rawInput !== undefined) existing.input = update.rawInput;
-        if (output !== null) existing.output = output;
-        if (update.status === 'failed' || update.status === 'completed') existing.status = status;
-        if (files.length) existing.files = files;
-        return;
-      }
-      const step: Extract<SessionRecord, { type: 'step' }> = {
-        type: 'step',
-        ...(id ? { id } : {}),
-        kind: acpStepKind(update.kind),
-        title: typeof update.title === 'string' && update.title ? update.title : String(update.name ?? 'tool'),
-        input: update.rawInput ?? null,
-        output,
-        status,
-        exitCode: null,
-        files,
-      };
-      if (id) stepsById.set(id, step);
-      records.push(step);
-    }
-  });
-  try {
-    const init = await client.initialize(15_000);
-    if (init?.protocolVersion !== 1) throw new PolyError('unavailable', `The agent speaks ACP version ${String(init?.protocolVersion)}, and Poly speaks version 1.`);
-    const caps = sessionCaps(init);
-    const canLoad = init.agentCapabilities?.loadSession === true;
-    const canResume = Boolean(caps.resume);
-    if (!canLoad && !canResume) throw new PolyError('invalid', 'This agent cannot load or resume its earlier sessions.');
-    await client.request<Opened | null>(canLoad ? 'session/load' : 'session/resume', { sessionId, cwd, mcpServers: [] }, 30_000);
-    flush();
-    const messages = records.flatMap(record => (record.type === 'message' ? [{ role: record.role, text: record.text, at: record.at }] : []));
-    return { title, messages, records };
-  } finally {
-    client.close();
-  }
-}
-
-/**
- * Deletes an ACP session by the agent's own `session/delete` (stable; pi-acp, goose, Kimi), at the user's act alone
- * (History's Delete, a chat deleted with its sessions); refused in words where the agent does not offer it.
- */
-export async function deleteAcpSession(agent: string, bin: string, args: string[], sessionId: string): Promise<void> {
-  const client = new AcpClient(agent, bin, args, os.homedir());
-  rejectClientRequests(client);
-  try {
-    const init = await client.initialize(15_000);
-    if (init?.protocolVersion !== 1) throw new PolyError('unavailable', `The agent speaks ACP version ${String(init?.protocolVersion)}, and Poly speaks version 1.`);
-    if (!sessionCaps(init).delete) throw new PolyError('invalid', 'This agent cannot delete its sessions: it does not offer session/delete.');
-    await client.request('session/delete', { sessionId }, 30_000);
-  } finally {
-    await client.end();
-  }
-}
-
-/**
- * Forks an ACP session natively via `session/fork` when the agent advertises `sessionCapabilities.fork`. Returns
- * `{ supported: false }` when the agent does not advertise fork so the caller can fall back cleanly to a switch note.
- */
-export async function forkAcpSession(
-  agent: string, bin: string, args: string[], sessionId: string, cwd: string,
-): Promise<{ supported: true; sessionId: string } | { supported: false }> {
-  let launchCwd = os.homedir();
-  try {
-    if (fsSync.statSync(cwd).isDirectory()) launchCwd = cwd;
-  } catch { /* Fall back to home directory when cwd is missing or not a directory. */ }
-  const client = new AcpClient(agent, bin, args, launchCwd);
-  rejectClientRequests(client);
-  try {
-    const init = await client.initialize(15_000);
-    if (init?.protocolVersion !== 1) return { supported: false };
-    const caps = sessionCaps(init);
-    if (!caps.fork) return { supported: false };
-    let forked: Opened | null;
-    try {
-      forked = await client.request<Opened | null>('session/fork', { sessionId, cwd, mcpServers: [] }, 30_000);
-    } catch (error) {
-      if ((error as { code?: unknown }).code === -32601) return { supported: false };
-      throw error;
-    }
-    if (typeof forked?.sessionId !== 'string' || !forked.sessionId) throw new Error('The agent forked no session: it sent no session id.');
-    return { supported: true, sessionId: forked.sessionId };
-  } finally {
-    client.close();
-  }
-}
-
-/**
- * The selectors as the protocol says to read them: the session's config options where it sends any, its older `modes`
- * and `models` then left alone ("If the agent sends configOptions, clients SHOULD use them and ignore modes",
- * `session-config-options.mdx:8-13`, `:460-471`): Pi sends its thinking levels both ways, which read twice drew one
- * control twice. An agent that sends no config options, as Hermes, is read by `modes` and `models` (H8). Only `select`
- * options: Poly advertises no other kind, and one of a kind not known is left out (`:251`). A group of values is read as
- * its values.
- */
-function selectorsOf(config: ConfigOption[], modes: ModeState | null, models: ModelState | null): AgentSelector[] {
-  const list = config.filter(option => option?.type === 'select' && typeof option.id === 'string').map((option): AgentSelector => ({
-    id: option.id,
-    name: String(option.name ?? option.id),
-    category: CATEGORIES.includes(String(option.category)) ? option.category as AgentSelector['category'] : 'other',
-    current: String(option.currentValue ?? ''),
-    options: (option.options ?? [])
-      .flatMap(entry => ('options' in entry && Array.isArray(entry.options) ? entry.options : [entry as SelectValue]))
-      .map(value => ({ value: String(value.value), name: String(value.name ?? value.value), description: value.description ?? null })),
-  }));
-  if (config.length) return list;
-  if (modes) {
-    list.push({
-      id: MODES, name: 'Mode', category: 'mode', current: String(modes.currentModeId),
-      options: modes.availableModes.map(mode => ({ value: String(mode.id), name: String(mode.name ?? mode.id), description: mode.description ?? null })),
-    });
-  }
-  if (models) {
-    list.push({
-      id: MODELS, name: 'Model', category: 'model', current: String(models.currentModelId),
-      options: models.availableModels.map(model => ({ value: String(model.modelId), name: String(model.name ?? model.modelId), description: model.description ?? null })),
-    });
-  }
-  return list;
-}
 
 /**
  * The agent's refusal in its own words, with the ways to sign in that it lists (`authMethods`): an agent that is not
@@ -890,6 +248,52 @@ function withSignIn(error: unknown, methods: Initialized['authMethods']): Error 
     .filter(Boolean);
   if (!ways.length) return failure;
   return Object.assign(new Error(`${failure.message}\nThe agent lists these ways to sign in: ${ways.join('; ')}.`), { code: (failure as { code?: unknown }).code });
+}
+
+/** The words Qwen Code writes, as a reply, where the person's `UserPromptSubmit` hook refused their message. */
+const QWEN_REFUSED = /^\u2717 \*\*UserPromptSubmit blocked\*\*: /;
+const metaOf = (value: unknown): Record<string, any> => ((value as { _meta?: unknown } | null | undefined)?._meta ?? {}) as Record<string, any>;
+const codeBuddyRefused = (update: unknown) => { const hook = metaOf(update)['codebuddy.ai/hook']; return hook?.event === 'UserPromptSubmit' && hook.status === 'blocked' ? hook : null; };
+/** Whether a message chunk is the agent's own word of such a refusal, held till the prompt's answer says so (`hookRefusal`). */
+const saysRefused = (update: Record<string, unknown>): boolean => QWEN_REFUSED.test(String((update.content as { text?: unknown } | undefined)?.text ?? '')) || Boolean(codeBuddyRefused(update));
+/**
+ * What the person's own hook said as it refused their message, by the mark each agent puts on that and nothing else (recorded runs,
+ * 2026-12-23): Grok's `cancellationCategory` `HookDenied` and Qwen's `qwen.promptBlocked` on the prompt's answer, CodeBuddy's
+ * `codebuddy.ai/hook` on the message with the words. Null for any other end. Copilot, Kimi, MiniMax and Autohand mark none.
+ */
+function hookRefusal(answer: unknown, held: EventItem[]): { said: string; message?: string } | null {
+  const meta = metaOf(answer);
+  const denied = meta.cancellationContext as { reason?: unknown; hook_name?: unknown } | undefined;
+  if (meta.cancellationCategory === 'HookDenied' && /user_prompt_submit/.test(String(denied?.hook_name))) return { said: String(denied?.reason ?? '') };
+  if (meta['qwen.promptBlocked'] === true) return { said: held.map(item => String((item as { content?: { text?: unknown } }).content?.text ?? '').replace(QWEN_REFUSED, '')).join('\n') };
+  const hook = held.map(codeBuddyRefused).find(Boolean);
+  return hook ? { said: (Array.isArray(hook.blocking) ? hook.blocking : []).map((run: { reason?: unknown }) => String(run?.reason ?? '')).filter(Boolean).join('\n') } : null;
+}
+
+/**
+ * Copilot (1.0.129) says a failure as a message and ends the turn as done. Its own lines carry no `messageId`, the model's always do
+ * (all 343 pieces recorded 2026-12-23), so one of its own that says "Error: " is no reply: held, and the turn's failure where it is the last.
+ */
+const COPILOT_ERROR = /^Error: /;
+const copilotError = (agent: string, update: Record<string, unknown>): boolean => agent === 'github-copilot-cli' && !update.messageId
+  && COPILOT_ERROR.test(String((update.content as { text?: unknown } | undefined)?.text ?? ''));
+
+/** Words for a session that is not there; -32002 is the protocol's own code for it. Kilo names what it could not read, the session (`acp/service.ts` `loadSession`). */
+const GONE = /\b(?:session|conversation|thread)\b[^\n]{0,160}\b(?:not found|not loaded|does(?: not|n't) exist)\b|\b(?:no such|unknown) (?:session|conversation|thread)(?:Id)?\b/i;
+/**
+ * An agent's refusal to open or fork an earlier session. For want of a sign-in, the ways to it; one open in another window of the
+ * agent's (`session-busy`), or a load that failed for any other cause (a server down for a moment), its own words, the session kept for
+ * the next message. A load of a session the agent says it does not have, and any refused fork, is a session gone for this chat, in
+ * the words `providers.ts` knows, so that the chat goes on once in a new session with the note (`engine.ts`, `sessionGone`): siGit's
+ * "session … not found" (-32002) for a fork it never kept, Kimi's and Vibe's refusal to fork a session their own process holds, Junie's
+ * "Session is not loaded", Autohand's "Source session not found" (recorded runs, 2026-12-23).
+ */
+function notOpened(error: Error, name: string, methods: Initialized['authMethods'], fork: boolean): Error {
+  if (!isRefusal(error)) return error;
+  if (wantsSignIn(error)) return withSignIn(error, methods);
+  const { code, data } = error as { code?: unknown; data?: { service?: unknown } };
+  if (!fork && code !== -32002 && data?.service !== 'session' && !GONE.test(error.message)) return error;
+  return new Error(`${name} cannot resume its earlier session: ${error.message}`);
 }
 
 /**
@@ -966,6 +370,31 @@ const AUTONOMOUS_META_STALE_MS = 15_000;
 const AUTONOMOUS_STALE_MS = 300_000;
 /** Brief suppression window after user-cancelling an autonomous turn so late in-flight frames do not spawn a second turn. */
 const AUTONOMOUS_CANCEL_QUIET_MS = 1_500;
+/**
+ * The protocol has an agent send all of a turn before it answers the prompt; some send the end of it just after (2026-12-23: MiMo
+ * the rest of a word 2 to 10 ms later, Kimi what `/compact` did 27 to 48 ms later). Waited for until this long passes with none.
+ */
+const LATE_MS = 150;
+/** How long a prompt may go unanswered before its message counts as the agent's (a refusal for sign-in came within 413 ms), and how long an agent that says it is still reading its account is given. */
+const TAKEN_MS = 1_000, ACCOUNT_MS = 3_000;
+/**
+ * An agent's word that it waits to ask its provider again, or that the wait is over (null), as the running turn shows it
+ * (`LiveTurn.retry`), each as recorded 2026-12-23: Qwen Code 0.31.0, OMP, Grok 2.0.25 (no time given), Mistral Vibe 3.2.8 and
+ * CodeBuddy (neither time nor count). Undefined for any other notification.
+ */
+function retryOf(method: string | undefined, params: Record<string, unknown>): LiveTurn['retry'] | undefined {
+  const update = params.update as { sessionUpdate?: unknown; type?: unknown; attempt?: unknown; max_retries?: unknown; error_type?: unknown; _meta?: Record<string, { phase?: unknown } | undefined> } | undefined;
+  const phase = update?._meta?.['codebuddy.ai/agentPhase']?.phase;
+  const waiting = method === 'qwen/notify/session/retry-status' ? params.active === true
+    : method === '_omp/retry/start' || method === '_session/retrying' ? true : method === '_omp/retry/end' ? false
+      : method === '_x.ai/session_notification' && update?.sessionUpdate === 'retry_state' ? update.type === 'retrying'
+        : phase !== undefined ? phase === 'retrying' : undefined;
+  if (!waiting) return waiting === undefined ? undefined : null;
+  const count = (...values: unknown[]) => values.find((value): value is number => typeof value === 'number' && Number.isFinite(value)) ?? null;
+  const at = count(params.retryAt) ?? (count(params.delayMs) === null ? null : Date.now() + count(params.delayMs)!);
+  const code = params.statusCode ?? params.category ?? update?.error_type;
+  return { attempt: count(params.attempt, update?.attempt), max: count(params.maxRetries, params.maxAttempts, update?.max_retries), at: at === null ? null : new Date(at).toISOString(), code: code === undefined ? null : String(code) };
+}
 /** Substantive ACP session updates that signal an autonomous turn is active when no client `session/prompt` is running. */
 const AUTONOMOUS_UPDATES = new Set(['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']);
 
@@ -1003,7 +432,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   const skipPermissions = launchArgs.includes('--dangerously-skip-permissions');
   // OpenCode's and Kilo's Full access: their own permission configuration in the process's environment (`fullEnv`).
   const fullLaunch = Boolean(own.fullEnv) && wantsFull(config, config.provider);
-  const client = new AcpClient(config.provider, config.bin, launchArgs, config.workspace, fullLaunch ? own.fullEnv : {});
+  const client = new AcpClient(config.provider, config.bin, launchArgs, config.workspace, fullLaunch ? own.fullEnv : {}, CHAT_CAPABILITIES[config.provider]);
   metadata({ cliStartedAt: new Date().toISOString() });
   // The agent's process closing, or a message this adapter could not handle, ends the process.
   let die!: (error: Error) => void;
@@ -1016,6 +445,13 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   let canClose = false;
   // `session/load` replays the conversation before it answers (`session-setup.mdx:136`): the chat's log holds it already.
   let replaying = false;
+  let roots: { additionalDirectories?: string[] } = {};
+  // OpenCode 2.x runs what it tells this client nothing of (`followRun`): the messages and calls of its session told of, by id;
+  // what a load holds besides them (`load`); and whether that is still to be shown, so that the next turn begins with one.
+  let openCode2 = false;
+  const told = new Set<string>();
+  let fresh: Record<string, unknown>[] | null = null;
+  let behind = false;
   let configOptions: ConfigOption[] = [];
   let modes: ModeState | null = null;
   let models: ModelState | null = null;
@@ -1055,13 +491,29 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   // conversation", its `acp-server-*.log`, 2026-12-05), so a steer it accepted is taken then: held instead until no
   // tool call was open, it stayed "Waiting" while agy ran a command in the background and answered it (94 minutes in
   // one chat), was put back in the box at a Stop though agy kept it, and so was sent twice.
-  type PromptResult = { stopReason?: string; usage?: Record<string, unknown> } | null;
+  type PromptResult = { stopReason?: string; usage?: Record<string, unknown>; _meta?: unknown } | null;
   interface ActivePrompt { request: Promise<PromptResult>; settled: Promise<void> }
   let inTurn = false;
+  // Counts the turns, the agent's own too: a message sent into one is given to no later one (`steerHandler`). `settling`: the
+  // agent has answered this one, which is about to end.
+  let round = 0;
+  let settling = false;
   let betweenTurns = false;
   let autonomous = false;
+  let following = false;
+  let halted = false;
+  let attending = false;
+  // What the next turn waits for: a run followed between turns, or a session closed and opened again (`halt`).
+  let reopened: Promise<unknown> = Promise.resolve();
   let autonomousSettleTimer: NodeJS.Timeout | null = null;
   let autonomousCancelledUntil = 0;
+  // Counts the substantive updates; `taken` reports the running turn's session at the first; what the agent last said of its account
+  // (Junie's `_auth/status_update`: `none` while it reads it, 10 to 361 ms after a session opens). OpenCode, Kilo and Antigravity have
+  // runs of their own followed apart (`oc`, `agy`), so none of the three waits here is theirs.
+  let updates = 0;
+  let taken: (() => void) | null = null;
+  let account: string | null = null;
+  const waits = !isAntigravity && !isOpenCodeLike;
   let activePrompt: ActivePrompt | null = null;
   let handover: Promise<void> | null = null;
   let pendingPermissions = 0;
@@ -1071,14 +523,26 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   /** Active pending permission request count per child session ID (drives live `'waiting'` state). */
   const waitingSubIds = new Map<string, number>();
   const subWaiting = (id: string): boolean => (waitingSubIds.get(id) ?? 0) > 0;
+  /** Whether the agent takes a message into a running turn (`_session/steering`), once `initialize` answers. */
+  let steers = false;
   /** Set once `initialize` answers, used by `readOcSubagent` to know whether `session/load` or `session/resume` is offered. */
   let sessionCanLoadOrResume = false;
   // Text chunks streamed in the current segment of the turn, so Antigravity fatal notice lines are detected on `end_turn`.
   let streamedText = '';
   let resetSegment = false;
+  // The message those chunks are of (`messageId`): Antigravity's notices are each a message of their own.
+  let streamedMessage: unknown;
+  // The failure a turn agy ends as a success (`end_turn`) closed with, in its notice's own words.
+  const closingNotice = (): Error | null => (isAntigravity && sessionId
+    && (AGY_TURN_FAILURE_NOTICE.test(streamedText) || (AGY_NOTICE.test(streamedText) && failedNotice(sessionId, streamedMessage))) ? new Error(streamedText.trim()) : null);
+  // An agent's own notices not yet followed by anything else: a hook's that refused the person's message is no reply (`turn`).
+  const notices: EventItem[] = [];
+  const release = () => { for (const item of notices.splice(0)) event({ type: 'acp', session_id: sessionId ?? undefined, item }); };
   // Whether the agent has shown anything for this turn (text, thinking, a tool call or a plan). A turn it ends, or a process
   // that ends, with nothing of it shown and no words is said plainly (`unanswered`) rather than leaving the chat blank.
   let answered = false;
+  let compacted = false;
+  let compactionFailed: string | null = null;
   const unanswered = () => new Error(`${config.name ?? 'The agent'} ended without answering.`);
   const quiet = (error: unknown): unknown => (error as { silent?: unknown } | null)?.silent === true && !answered ? unanswered() : error;
 
@@ -1091,11 +555,20 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     startupMs: STARTUP_MS,
     getSessionId: () => sessionId,
     subWaiting,
+    inTurn: () => inTurn || autonomous,
     send: msg => client.send(msg),
     request: (method, params, timeoutMs) => client.request(method, params, timeoutMs),
     event,
     tasks: callbacks.tasks,
   });
+
+  // A note given apart from a command (`WorkerConfig.note`): OpenCode 2.x puts a block for the model alone into the
+  // session before the message, and reads the command from the rest. Any other takes both as one text.
+  const buildPrompt = async (text: string, images: string[], note?: string): Promise<Record<string, unknown>[]> => [
+    ...(note && steers ? [{ type: 'text', text: note, annotations: { audience: ['assistant'] } }] : []),
+    ...(text || !images.length ? [{ type: 'text', text: note && !steers ? `${note}\n\n${text}` : text }] : []),
+    ...await Promise.all(images.map(imageBlock)),
+  ];
 
   const oc = createOcSubagentTracker({
     enabled: isOpenCodeLike,
@@ -1108,9 +581,11 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     getInTurn: () => inTurn,
     getAutonomous: () => autonomous,
     getCanLoadOrResume: () => sessionCanLoadOrResume,
+    getSteers: () => steers,
     subWaiting,
     scheduleAutonomousSettle: () => scheduleAutonomousSettle(),
-    send: msg => client.send(msg),
+    request: (method, params) => client.request(method, params, STARTUP_MS),
+    buildPrompt,
     event,
     tasks: callbacks.tasks,
     acpStepKind,
@@ -1130,7 +605,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   const clearAutonomousSettle = () => {
     if (autonomousSettleTimer) { clearTimeout(autonomousSettleTimer); autonomousSettleTimer = null; }
   };
-  const autonomousHeld = (): boolean => !autonomous || steerInFlight > 0 || pendingPermissions > 0 || waitingSubIds.size > 0;
+  const autonomousHeld = (): boolean => !autonomous || following || cancelled() || steerInFlight > 0 || pendingPermissions > 0 || waitingSubIds.size > 0;
   const canSettleAutonomous = (): boolean => !autonomousHeld() && staleAt() <= Date.now();
 
   const launchPrompt = (prompt: Record<string, unknown>[]): ActivePrompt => {
@@ -1138,29 +613,119 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     const settled = request.then(() => {}, () => {});
     return { request, settled };
   };
-  let steerHandler: ((text: string, id: string, joined?: boolean, images?: string[]) => Promise<void>) | null = null;
+  let steerHandler: ((text: string, id: string, joined?: boolean, images?: string[], note?: string) => Promise<void>) | null = null;
   const updateSteerable = () => {
     if (!steerHandler) return;
     const activeForSteer = isAntigravity ? (inTurn && Boolean(activePrompt)) : (inTurn || autonomous);
-    callbacks.steerable(activeForSteer && !cancelled() && pendingPermissions === 0 ? steerHandler : null);
+    // OpenCode's main agent waits while its sub-agent asks the person, and takes no message.
+    callbacks.steerable(activeForSteer && !cancelled() && pendingPermissions === 0 && !(openCode2 && waitingSubIds.size) ? steerHandler : null);
   };
 
+  // Whether OpenCode still runs a session. It tells a client of no run's end but a prompt's (2.5.1), and a model may think for
+  // longer than any wait here. Its `_session/steering` answers `promptRequired` where nothing runs, before it reads the
+  // message; an image with nothing in it, which it refuses by that field while it runs, asks that and sends nothing.
+  const stillRuns = async (id = sessionId): Promise<boolean> => {
+    if (!openCode2) return false;
+    const prompt = [{ type: 'image', data: '', mimeType: 'image/png' }];
+    return client.request('_session/steering', { sessionId: id, prompt }, 5_000).then(() => false,
+      error => !client.closed && (isTimeoutError(error) || (error as { data?: { field?: unknown } }).data?.field === 'prompt'));
+  };
+  /**
+   * Reads OpenCode's session whole and shows what this client was not told of. It ends OpenCode's reporting of the work open.
+   * False where another run had begun meanwhile, which the reading may have cut: nothing is shown yet.
+   */
+  const load = async (): Promise<boolean> => {
+    const found: Record<string, unknown>[] = fresh = [];
+    replaying = behind = true;
+    const failure = await client.request('session/load', { sessionId, cwd: config.workspace, mcpServers, ...roots }, STARTUP_MS)
+      .then(() => null, error => notOpened(error as Error, 'OpenCode', undefined, false));
+    replaying = false;
+    fresh = null;
+    behind = Boolean(failure) || await stillRuns();
+    if (!behind) {
+      autonomousCancelledUntil = 0;
+      for (const update of found) handleNotification({ method: 'session/update', params: { sessionId, update } });
+    }
+    lose();
+    if (failure) throw failure;
+    return !behind;
+  };
+  /**
+   * OpenCode tells this client of a run only while a prompt of its own is answered, or while a sub-agent or background command
+   * it told of is open, and no longer once the session is loaded or closed (2.5.1 `acp/turn.ts`). A command's prompt it answers
+   * before the run. So such a run is waited for, and only where nothing was told of it is the session read, once, at its end.
+   */
+  const followRun = async (): Promise<void> => {
+    following = true;
+    halted = false;
+    try {
+      do {
+        for (let idle = 0; idle < 2;) {
+          await pause(250);
+          idle = await stillRuns() ? 0 : idle + 1;
+          if (halted) return;
+          if (!idle) startAutonomous();
+        }
+      } while (!answered && !await load());
+    } finally {
+      following = false;
+    }
+  };
+  /**
+   * Stops a run no prompt of this client's waits for. `session/cancel` ends a prompt of its own alone (OpenCode 2.5.1), so the
+   * session is closed, then opened again by a load, which gives what the run had written; waited for a second at most.
+   */
+  const halt = (): Promise<unknown> => {
+    halted = true;
+    if (!openCode2) {
+      client.send({ method: 'session/cancel', params: { sessionId } });
+      return Promise.resolve();
+    }
+    const before = reopened;
+    reopened = client.request('session/close', { sessionId }, STARTUP_MS).catch(die).then(() => before).then(load).catch(() => {});
+    return Promise.race([reopened, pause(1_000)]);
+  };
+  /** OpenCode tells no more of the work now open: its end is looked for each second, and the run that end begins followed, as a turn of the agent's own. */
+  const lose = async () => {
+    oc.lose();
+    if (attending) return;
+    attending = true;
+    for (let ended = false; (ended || oc.unheard.size) && !client.closed;) {
+      await pause(1_000, undefined, { ref: false });
+      await reopened;
+      ended = await oc.look(stillRuns) || ended;
+      if (!ended || !betweenTurns || autonomous) continue;
+      ended = false;
+      if (oc.live()) continue;
+      answered = false;
+      reopened = followRun().then(() => null, error => error as Error).then(failure => { if (!halted) endAutonomous(failure); });
+      await reopened;
+    }
+    attending = false;
+  };
   let endAutonomous!: (failure: Error | null, reason?: string) => void;
   scheduleAutonomousSettle = () => {
     clearAutonomousSettle();
     if (autonomousHeld()) return;
-    autonomousSettleTimer = setTimeout(() => {
+    autonomousSettleTimer = setTimeout(async () => {
       autonomousSettleTimer = null;
-      if (canSettleAutonomous()) endAutonomous(null, 'end_turn');
+      const runs = canSettleAutonomous() && await stillRuns();
+      if (autonomousSettleTimer) return;
+      if (!runs && canSettleAutonomous()) endAutonomous(null, 'end_turn');
       else scheduleAutonomousSettle();
     }, Math.max(AUTONOMOUS_SETTLE_MS, staleAt() - Date.now()));
     autonomousSettleTimer.unref?.();
   };
   endAutonomous = (failure: Error | null, reason = 'end_turn') => {
     if (!autonomous || !sessionId) return;
+    if (reason === 'end_turn') failure ??= closingNotice();
+    release();
     autonomous = false;
     clearAutonomousSettle();
-    if (reason === 'cancelled') autonomousCancelledUntil = Date.now() + AUTONOMOUS_CANCEL_QUIET_MS;
+    if (reason === 'cancelled') {
+      autonomousCancelledUntil = Date.now() + AUTONOMOUS_CANCEL_QUIET_MS;
+      agy.endDaemons();
+    }
     updateSteerable();
     callbacks.stopped(null);
     event({ type: 'acp', session_id: sessionId, result: reason });
@@ -1173,6 +738,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   const startAutonomous = () => {
     if (!betweenTurns || inTurn || autonomous || !sessionId || Date.now() < autonomousCancelledUntil) return;
     autonomous = true;
+    round += 1;
     streamedText = '';
     resetSegment = false;
     answered = false;
@@ -1184,9 +750,9 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     const model = nowSelectors.find(selector => selector.category === 'model')?.current;
     const effort = nowSelectors.find(selector => selector.category === 'thought_level')?.current;
     if (model || effort) metadata({ ...(model ? { effectiveModel: model } : {}), ...(effort ? { effectiveEffort: effort } : {}) });
-    callbacks.stopped(() => {
+    callbacks.stopped(async () => {
       updateSteerable();
-      client.send({ method: 'session/cancel', params: { sessionId: session } });
+      await halt();
       endAutonomous(new Error('Run interrupted.'), 'cancelled');
     });
     updateSteerable();
@@ -1206,6 +772,9 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       if (!replaying && !replayed) oc.handleChildNotification(params, childUpdate);
       return;
     }
+    const retry = inTurn && params.sessionId === session ? retryOf(message.method, params) : undefined;
+    if (retry) taken?.();
+    if (retry !== undefined) event({ type: 'acp', retry });
     if (message.method !== 'session/update') return;
     const update = params.update as Record<string, unknown> | undefined;
     if (!update || typeof update !== 'object') return;
@@ -1249,13 +818,28 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     if (update.sessionUpdate === 'available_commands_update' && Array.isArray(update.availableCommands)) {
       emitCommands(commandsOf(update.availableCommands));
     }
-    if ((update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && typeof update.toolCallId === 'string') {
+    if (!fresh && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') && typeof update.toolCallId === 'string') {
       calls.set(update.toolCallId, { ...calls.get(update.toolCallId), ...update });
+      // Kilo (7.11.2) waits for the answer to a question it sends its client no request for.
+      if (config.provider === 'kilo' && !replaying && update.title === 'question' && update.status === 'in_progress') {
+        const asks = ((update.rawInput as { questions?: { question?: unknown }[] } | undefined)?.questions ?? []).map(item => String(item.question ?? '')).filter(Boolean);
+        event({ type: 'relay.notice', text: `Kilo asks: ${asks.join(' ')} Poly cannot answer it here yet: press Stop, then answer in your next message.` });
+      }
     }
     // Coincide also leaves out what an agent marks as replayed (`provider_acp.rs:558-566`). A context reading is the
     // session's state, not its history: the one an agent sends as it loads (pi-acp, `session.ts:84-95`) fills the meter.
     const replayed = (params._meta as { isReplay?: unknown } | undefined)?.isReplay === true
       || (update._meta as { isReplay?: unknown } | undefined)?.isReplay === true;
+    const named = update.messageId ?? update.toolCallId ?? update.compactionId;
+    if (config.provider === 'opencode' && typeof named === 'string') {
+      const text = String((update.content as { text?: unknown } | undefined)?.text ?? '');
+      if (!fresh) told.add(named);
+      else if (!told.has(named)) { if (update.sessionUpdate !== 'user_message_chunk') fresh.push(update); }
+      // Of the reply a Stop cut, the last words, which OpenCode had not sent when it closed.
+      else if ((inTurn || autonomous) && named === streamedMessage && streamedText && text.startsWith(streamedText)) {
+        fresh.push({ ...update, content: { type: 'text', text: text.slice(streamedText.length) } });
+      }
+    }
     if (replaying || replayed) {
       if (update.sessionUpdate === 'usage_update') event({ type: 'acp', session_id: session, item: update as unknown as EventItem });
       return;
@@ -1268,8 +852,8 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // An ACP agent (such as OpenCode with plugins or background task wakes) can initiate a turn on the session while
     // no client `session/prompt` is active. Promote substantive updates into an autonomous turn instead of dropping them.
     if (betweenTurns && !inTurn && !autonomous) {
-      if (Date.now() < autonomousCancelledUntil) return;
-      if (AUTONOMOUS_UPDATES.has(updateKind)) startAutonomous();
+      if ((isAntigravity && agy.daemonStopped(update)) || Date.now() < autonomousCancelledUntil) return;
+      if (AUTONOMOUS_UPDATES.has(updateKind) || (update._meta as { 'opencode/retry'?: unknown } | undefined)?.['opencode/retry']) startAutonomous();
     }
     if ((updateKind === 'tool_call' || updateKind === 'tool_call_update') && typeof update.toolCallId === 'string') {
       const mergedStatus = calls.get(update.toolCallId)?.status;
@@ -1279,11 +863,16 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         openTools.set(update.toolCallId, Date.now());
       }
     }
-    if (AUTONOMOUS_UPDATES.has(updateKind)) answered = true;
+    if (AUTONOMOUS_UPDATES.has(updateKind)) { answered = true; updates += 1; taken?.(); }
+    if (updateKind === 'compaction_update') {
+      compacted = true;
+      compactionFailed = update.status === 'failed' ? String(update.error || 'Compaction failed') : null;
+    }
     if (update.sessionUpdate === 'agent_message_chunk') {
       const content = update.content as { type?: string; text?: unknown } | undefined;
       if (content?.type === 'text' && typeof content.text === 'string') {
-        if (resetSegment) { streamedText = ''; resetSegment = false; }
+        if (resetSegment || update.messageId !== streamedMessage) { streamedText = ''; resetSegment = false; }
+        streamedMessage = update.messageId;
         streamedText += content.text;
         if (isAntigravity && content.text.includes('conversation://')) agy.sync(false);
       }
@@ -1366,11 +955,16 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // has reached the worker (`cancelled`): agy sends one 5 ms after `session/cancel`, mid-reply, and the reply stopped
     // there is cut short, which the turn's end marks (`partial`) only where it is still unwritten (review, 2026-12-06).
     const replyEnded = isAntigravity && update.sessionUpdate === 'usage_update' && typeof update.used === 'number' && update.used > 0
-      && !AGY_TURN_FAILURE_NOTICE.test(streamedText) && !cancelled();
+      && !closingNotice() && !cancelled();
     // Suppress raw sub-agent launch calls (`invoke_subagent` for Antigravity, `task`/`delegate_task`/`background_task` for
     // OpenCode/Kilo) unless they failed without a tracked child; they appear as `kind: 'agent'` sub-agent steps instead.
     if ((!isAgySubagentCall || update.status === 'failed') && !suppressOcCall && !isAgySteps && (!isTodos || update.status === 'failed')) {
-      event({ type: 'acp', session_id: session, item: update as unknown as EventItem, ...(replyEnded ? { replyEnded: true as const } : {}) });
+      const item = update as unknown as EventItem;
+      if (updateKind === 'agent_message_chunk' && (isAntigravity ? AGY_NOTICE.test(streamedText) : saysRefused(update) || copilotError(config.provider, update))) notices.push(item);
+      else {
+        if (AUTONOMOUS_UPDATES.has(updateKind)) release();
+        event({ type: 'acp', session_id: session, item, ...(replyEnded ? { replyEnded: true as const } : {}) });
+      }
     }
     if (isAgySubagentCall || (isAntigravity && (callName === 'manage_subagents' || callName === 'send_message'))) {
       agy.sync(false);
@@ -1388,6 +982,8 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     }
   };
   client.on('notification', (message: RpcMessage) => {
+    if (message.method === '_auth/status_update') account = String((message.params?.authStatus as { kind?: unknown } | undefined)?.kind ?? '') || null;
+    if (message.method === '$/cancel_request') return asked.get(String(message.params?.requestId))?.close();
     if (!sessionId) {
       if (earlyNotifications.length < 256) earlyNotifications.push(message);
       return;
@@ -1397,10 +993,33 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
 
   // A request for permission goes to the user with the choices the agent sends, under the agent's own names; Poly
   // approves nothing by itself. Stop answers it `cancelled`, as the protocol requires (`prompt-turn.mdx:648`).
-  const permit = async (id: number | string, params: Record<string, unknown>, subTarget: { id: string; name: string } | null = null) => {
+  const permit = (id: number | string, params: Record<string, unknown>, subTarget: { id: string; name: string } | null = null) => {
     const options = (Array.isArray(params.options) ? params.options : []).filter(isOption);
     const asked = (params.toolCall ?? {}) as Record<string, unknown>;
     const call = { ...(typeof asked.toolCallId === 'string' ? calls.get(asked.toolCallId) : undefined), ...asked };
+    return whileAsked(id, subTarget, async () => approval(permissionAsk(id, params, call, options, subTarget)), answer => {
+      client.send({ id, result: { outcome: outcomeOf(answer, options, cancelled()) } });
+    });
+  };
+  // A form an agent puts to the person: its own questions as questions, an MCP server's as a form. Skip and Stop cancel
+  // it: Antigravity tells its model they were skipped, and OpenCode ends the turn.
+  const askForm = (id: number | string, params: Record<string, unknown>, subTarget: { id: string; name: string } | null = null) => {
+    const form = formQuestions(params as ElicitationParams) ?? elicitationQuestions(params as ElicitationParams);
+    if (!form) {
+      event({ type: 'relay.notice', text: cannotShow(params as ElicitationParams, config.name) });
+      client.send({ id, result: elicitationCancelled() });
+      return Promise.resolve();
+    }
+    return whileAsked(id, subTarget, () => callbacks.question({ id: String(id), questions: form.questions, sub: subTarget }), answers => {
+      client.send({ id, result: form.respond(cancelled() ? null : answers) });
+    });
+  };
+  // What the agent waits for the person on, by its request's id: it may take that back (the protocol's `$/cancel_request`,
+  // as OpenCode does where a Stop ended the sub-agent that asked), and the card goes; so does that of one stopped alone, unsaid.
+  const asked = new Map<string, { sub: string | null; close: () => void }>();
+  const stoppedSub = (id: string) => oc.subs.get(id)?.state === 'stopped';
+  const closeStopped = () => { for (const ask of asked.values()) if (ask.sub && stoppedSub(ask.sub)) ask.close(); };
+  const whileAsked = async <T>(id: number | string, subTarget: { id: string; name: string } | null, ask: () => Promise<T>, answered: (answer: T) => void) => {
     // `agy acp` rejects mid-turn steering while a permission or question request is pending (-32603); suspend `steerable`
     // while waiting on the parent session so Enter queues cleanly, and restore it as soon as the request is answered.
     if (!subTarget) {
@@ -1411,15 +1030,20 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       const prev = waitingSubIds.get(subTarget.id) ?? 0;
       waitingSubIds.set(subTarget.id, prev + 1);
       clearAutonomousSettle();
+      updateSteerable();
       if (prev === 0) {
         if (isAntigravity) agy.sync(false);
         else if (isOpenCodeLike) oc.publishTasks();
       }
     }
     try {
-      const answer = await approval(permissionAsk(id, params, call, options, subTarget));
-      client.send({ id, result: { outcome: outcomeOf(answer, options, cancelled()) } });
+      const withdrawn = new Promise<null>(resolve => { asked.set(String(id), { sub: subTarget?.id ?? null, close: () => resolve(null) }); });
+      const answer = await Promise.race([ask().then(value => ({ value })), withdrawn]);
+      if (answer) return answered(answer.value);
+      event({ type: 'relay.request-closed', id: String(id), ...(subTarget ? { sub: subTarget.id } : {}) });
+      client.send({ id, error: { code: -32800, message: 'Request cancelled' } });
     } finally {
+      asked.delete(String(id));
       if (!subTarget) {
         pendingPermissions = Math.max(0, pendingPermissions - 1);
         updateSteerable();
@@ -1428,6 +1052,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         const next = Math.max(0, (waitingSubIds.get(subTarget.id) ?? 1) - 1);
         if (next === 0) {
           waitingSubIds.delete(subTarget.id);
+          updateSteerable();
           if (isAntigravity) agy.sync(false);
           else if (isOpenCodeLike) oc.publishTasks();
           scheduleAutonomousSettle();
@@ -1460,30 +1085,35 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   client.on('request', (message: RpcMessage) => {
     const id = message.id as number | string;
     const reqSession = typeof message.params?.sessionId === 'string' ? message.params.sessionId : null;
-    if (message.method === 'session/request_permission') {
+    const isForm = Boolean(CHAT_CAPABILITIES[config.provider]) && message.method === 'elicitation/create';
+    if (message.method === 'session/request_permission' || isForm) {
+      const ask = isForm ? askForm : permit;
+      const none = isForm ? elicitationCancelled() : { outcome: { outcome: 'cancelled' } };
+      const asker = isOpenCodeLike ? oc.askedBy(message.params!) : null;
+      if (asker) {
+        // One stopped before its request came waits for no one.
+        if (stoppedSub(asker.id)) { client.send({ id, result: none }); return; }
+        ask(id, message.params!, asker).catch(error => die(error as Error));
+        return;
+      }
       if (reqSession === sessionId) {
         if (betweenTurns && !inTurn && !autonomous) startAutonomous();
         if (!inTurn && !autonomous) {
-          client.send({ id, result: { outcome: { outcome: 'cancelled' } } });
+          client.send({ id, result: none });
           return;
         }
-        permit(id, message.params!).catch(error => die(error as Error));
+        ask(id, message.params!).catch(error => die(error as Error));
         return;
       }
       if (reqSession && isAntigravity && (agy.loadedSubs.has(reqSession) || agy.subs.has(reqSession))) {
         const sub = agy.subs.get(reqSession);
         const name = sub?.role || sub?.typeName || reqSession.slice(0, 8);
-        permit(id, message.params!, { id: reqSession, name }).catch(error => die(error as Error));
-        return;
-      }
-      if (reqSession && isOpenCodeLike && oc.subs.has(reqSession)) {
-        const sub = oc.subs.get(reqSession)!;
-        permit(id, message.params!, { id: reqSession, name: sub.title }).catch(error => die(error as Error));
+        ask(id, message.params!, { id: reqSession, name }).catch(error => die(error as Error));
         return;
       }
       // A permission asked by a session Poly does not track as this chat's child is never answered for the user: it is
       // cancelled in the protocol's own shape, never answered as an unknown method.
-      client.send({ id, result: { outcome: { outcome: 'cancelled' } } });
+      client.send({ id, result: none });
       return;
     }
     if (message.method === 'cursor/ask_question' && (!reqSession || reqSession === sessionId)) {
@@ -1541,13 +1171,14 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     const facts = factsOf(init);
     logout ||= facts.logout;
     canClose = facts.session.close;
+    steers = facts.steering;
+    openCode2 = config.provider === 'opencode' && steers;
     // The project's other folders, as the protocol's `additionalDirectories` on the session's start or its load, sent
     // only where the agent advertises `sessionCapabilities.additionalDirectories`, as a client must
     // (`docs/rfds/additional-directories.mdx:13-25`, `:112`, `:418`; stabilized, `docs/updates.mdx:190-194`); else the agent has the
     // chat's folder alone, and the engine says so.
     const caps = sessionCaps(init);
-    const roots = config.folders?.length && caps.additionalDirectories
-      ? { additionalDirectories: [...config.folders] } : {};
+    if (config.folders?.length && caps.additionalDirectories) roots = { additionalDirectories: [...config.folders] };
     // Whether a later process can open this session again: said with each report of the session (below), so that the
     // engine never asks one that cannot to resume it, and starts a new session instead (`log-derive.ts` `sessionFor`).
     const canLoad = init.agentCapabilities?.loadSession === true;
@@ -1561,13 +1192,21 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // (`sessionCapabilities.fork`; OpenCode, Kilo, Hermes, Kimi, Antigravity), the whole session as it stands, as Claude
     // Code's `forkSession` and Codex's `thread/fork` fork theirs for one (`src/services/chat-branch-service.ts`). What it
     // reports before its answer names the fork, which is not known yet: read as a load's replay is (`replaying`).
-    const forking = config.side === true && Boolean(config.sessionId);
+    // Antigravity goes back to before a withdrawn turn the same way: a fork at the kept turn's last message (`back`), the
+    // session it leaves untouched. A fork it refuses goes on in a new session with the note (`notOpened`).
+    const back = isAntigravity ? config.rewind?.keep : null;
+    const forking = Boolean(config.sessionId) && (config.side === true || Boolean(back));
     if (forking) {
-      if (!caps.fork) throw new Error(`${config.name ?? 'This agent'} cannot fork its session for this side chat: it does not offer session/fork.`);
+      if (!caps.fork) {
+        throw new Error(`${config.name ?? 'This agent'} cannot resume its earlier session ${back ? 'at a message' : 'in this side chat'}: it does not offer session/fork.`);
+      }
       try {
-        opened = await client.request<Opened | null>('session/fork', { sessionId: config.sessionId, cwd: config.workspace, mcpServers, ...roots }, STARTUP_MS);
+        opened = await client.request<Opened | null>('session/fork', {
+          sessionId: config.sessionId, cwd: config.workspace, mcpServers, ...roots,
+          ...forkPoint(back),
+        }, STARTUP_MS);
       } catch (error) {
-        throw withSignIn(await starting(error), init.authMethods);
+        throw notOpened(await starting(error), config.name ?? 'This agent', init.authMethods, true);
       }
       if (typeof opened?.sessionId !== 'string' || !opened.sessionId) throw new Error('The agent forked no session: it sent no session id.');
       sessionId = opened.sessionId;
@@ -1581,7 +1220,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       try {
         opened = await client.request<Opened | null>(canLoad ? 'session/load' : 'session/resume', { sessionId, cwd: config.workspace, mcpServers, ...roots }, STARTUP_MS);
       } catch (error) {
-        throw withSignIn(await starting(error), init.authMethods);
+        throw notOpened(await starting(error), config.name ?? 'This agent', init.authMethods, false);
       } finally {
         replaying = false;
       }
@@ -1626,6 +1265,8 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     replaying = forking;
     try {
       for (const pending of earlyNotifications.splice(0)) handleNotification(pending);
+      // OpenCode's fork replays nothing (2.5.1): what it holds is learnt before anything is told of as new.
+      if (forking && openCode2) await client.request('session/load', { sessionId, cwd: config.workspace, mcpServers, ...roots }, STARTUP_MS);
     } finally {
       replaying = false;
     }
@@ -1636,23 +1277,29 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // Initial CLI defaults reported by the fresh session, so returning to "Default model", "Default" effort, or
     // "CLI settings" restores them in place without restarting or sticking on an earlier pick.
     const initialValues = new Map(current().map(selector => [selector.id, ownValues.get(selector.id) ?? selector.current]));
+    const explicitApplied = new Set<string>();
+    // A session opened again runs with what the chat last chose, which is not its default: each setting the chat chose goes back to
+    // what the agent's sessions open with (`WorkerConfig.left`). An effort is its model's own, so it goes back only with the model.
+    for (const selector of config.left ? current() : []) {
+      const { id, category } = selector;
+      const opens = config.left!.opens[id];
+      if (opens === undefined || (category === 'thought_level' && config.model)) continue;
+      if (!config.left!.chose.some(input => picked(selector, input as TurnInput) !== undefined)) continue;
+      initialValues.set(id, opens);
+      explicitApplied.add(id);
+    }
     const thoughtAtOpen = current().find(selector => selector.category === 'thought_level');
     let modelDefaultThought = thoughtAtOpen ? initialValues.get(thoughtAtOpen.id) ?? null : null;
-    const explicitApplied = new Set<string>();
     const takesImages = init.agentCapabilities?.promptCapabilities?.image === true;
-    const buildPrompt = async (text: string, images: string[]): Promise<Record<string, unknown>[]> => [
-      ...(text || !images.length ? [{ type: 'text', text }] : []),
-      ...await Promise.all(images.map(imageBlock)),
-    ];
     // The protocol has no way for an agent to report its MCP servers to a client, Poly's own among them (`mcpServers`).
     callbacks.controls({
       stopTask: isAntigravity
         ? id => agy.stopTask(session, id)
-        : isOpenCodeLike ? oc.stopTask : noBackgroundWork,
+        : isOpenCodeLike ? id => oc.stopTask(id).then(closeStopped) : noBackgroundWork,
       stopAll: isAntigravity
         ? agy.stopAll
-        : isOpenCodeLike ? oc.stopAll : noBackgroundWork,
-      taskOutput: noBackgroundWork,
+        : isOpenCodeLike ? options => oc.stopAll(options).then(closeStopped) : noBackgroundWork,
+      taskOutput: isAntigravity ? id => agy.taskOutput(session, id) : isOpenCodeLike ? oc.taskOutput : noBackgroundWork,
       subagent: isAntigravity ? (id => (id.startsWith('cli:') ? agy.readCliSubagent(id) : readAntigravitySubagent(id, config.workspace)))
         : isOpenCodeLike ? oc.readSubagent
           : noBackgroundWork,
@@ -1663,6 +1310,11 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
           canLoadSession: init.agentCapabilities?.loadSession === true,
           buildPrompt,
         }),
+      } : openCode2 ? {
+        messageSubagent: async (id: string, text: string, images: string[] = []) => {
+          if (images.length && !takesImages) throw new Error('This agent does not take images, so nothing was sent.');
+          await oc.messageSubagent(id, text, images);
+        },
       } : {}),
       // A permission choice made while the agent works reaches its session at once, as its own mode (`modeFor`), by
       // `session/set_config_option`, which the protocol lets a client send while the agent works
@@ -1695,17 +1347,17 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // turn runs (`idleBehavior: promptRequired`; OpenCode refuses then by itself) so that the message waits for the next
     // turn instead of starting one detached from Poly's.
     if (!isAntigravity && facts.steering) {
-      const runSteer = async (text: string, id: string, joined = false, images: string[] = []): Promise<void> => {
-        if ((!inTurn && !autonomous) || cancelled()) throw new Error('This turn has finished.');
+      const runSteer = async (sentIn: number, text: string, id: string, joined: boolean, images: string[], note?: string): Promise<void> => {
+        if (sentIn !== round || (!inTurn && !autonomous) || cancelled()) throw new Error('This turn has finished.');
         if (images.length && !takesImages) throw new Error('This agent does not take images, so nothing was sent.');
         steerInFlight += 1;
         clearAutonomousSettle();
         try {
           const answer = await client.request<{ outcome?: unknown } | null>('_session/steering', {
-            sessionId: session, prompt: await buildPrompt(text, images), _meta: { steering: { idleBehavior: 'promptRequired' } },
+            sessionId: session, prompt: await buildPrompt(text, images, note), _meta: { steering: { idleBehavior: 'promptRequired' } },
           }, 30_000);
           if (answer?.outcome !== 'injected') {
-            throw new Error(`${config.name ?? 'The agent'} did not take the message into its turn (${String(answer?.outcome ?? 'no answer')}).`);
+            throw Object.assign(new Error(`${config.name ?? 'The agent'} cannot take a message until its turn ends.`), { idle: answer?.outcome === 'promptRequired' });
           }
         } catch (error) {
           steerInFlight -= 1;
@@ -1717,17 +1369,29 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         if (!joined) callbacks.taken([id]);
         scheduleAutonomousSettle();
       };
-      steerHandler = (text, id, joined = false, images = []) => {
-        const attempt = steerSerial.then(() => runSteer(text, id, joined, images));
-        steerSerial = attempt.then(() => {}, () => {});
-        return attempt;
+      steerHandler = async (text, id, joined = false, images = [], note) => {
+        for (const sentIn = round, late = Date.now() + 500; ;) {
+          const attempt = steerSerial.then(() => runSteer(sentIn, text, id, joined, images, note));
+          steerSerial = attempt.then(() => {}, () => {});
+          try {
+            return await attempt;
+          } catch (error) {
+            // Nothing runs: the run has yet to begin, and then takes it; or it is over, and its turn ends first, with all it
+            // said, the message starting the next (`src/engine.ts`, `deliverOnce`): the answer that says so may be on its way. Else the
+            // main agent waits for its own work.
+            if (!(error as { idle?: boolean }).idle || !(following || (inTurn && (settling || !answered || Date.now() < late)))) throw error;
+          }
+          await pause(100);
+        }
       };
     }
+    // The messages Antigravity took into the running turn, so that one a hook refused is told by its words (`refusedByHook`).
+    const steered: { id: string; text: string }[] = [];
     if (isAntigravity) {
-      const runSteer = async (text: string, id: string, joined = false, images: string[] = []): Promise<void> => {
+      const runSteer = async (text: string, id: string, joined = false, images: string[] = [], note?: string): Promise<void> => {
         if (!inTurn || !activePrompt || cancelled()) throw new Error('This turn has finished.');
         if (images.length && !takesImages) throw new Error('This agent does not take images, so nothing was sent.');
-        const blocks = await buildPrompt(text, images);
+        const blocks = await buildPrompt(text, images, note);
         const prev = activePrompt;
         if (!inTurn || !prev || cancelled()) throw new Error('This turn has finished.');
         let finishHandover!: () => void;
@@ -1747,14 +1411,17 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
           ]);
           if (outcome.kind === 'rejected') throw outcome.error;
           activePrompt = next;
-          if (!joined) callbacks.taken([id]);
+          if (!joined) {
+            steered.push({ id, text });
+            callbacks.taken([id]);
+          }
         } finally {
           handover = null;
           finishHandover();
         }
       };
-      steerHandler = (text, id, joined = false, images = []) => {
-        const attempt = steerSerial.then(() => runSteer(text, id, joined, images));
+      steerHandler = (text, id, joined = false, images = [], note) => {
+        const attempt = steerSerial.then(() => runSteer(text, id, joined, images, note));
         steerSerial = attempt.then(() => {}, () => {});
         return attempt;
       };
@@ -1806,7 +1473,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         const { value, explicit } = desired(selector);
         if (value === undefined) return false;
         if (!selector.options.some(option => option.value === value)) {
-          if (explicit) unoffered(selector, value);
+          unoffered(selector, value);
           return false;
         }
         told.delete(selector.id);
@@ -1821,10 +1488,12 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         if (!now) continue;
         const modelChanged = await applyOne(now);
         if (modelChanged) {
-          // Changing models resets `thought_level` to the new model's own default; capture it before applying the effort.
+          // Changing models resets `thought_level` to the new model's own default; capture it before applying the effort. Back on the
+          // model the session opened with, that is the effort it opened with (Qwen keeps the last one picked).
           const thought = current().find(selector => selector.category === 'thought_level');
-          modelDefaultThought = thought?.current ?? null;
-          if (thought) explicitApplied.delete(thought.id);
+          const first = current().find(selector => selector.id === id)?.current === initialValues.get(id) && thought ? initialValues.get(thought.id) : undefined;
+          modelDefaultThought = first ?? thought?.current ?? null;
+          if (thought && first === undefined) explicitApplied.delete(thought.id);
         }
       }
       for (const id of current().filter(selector => selector.category !== 'model').map(selector => selector.id)) {
@@ -1839,13 +1508,36 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         if (value && !after.some(selector => selector.id === id)) missing(id, value);
       }
     };
+    // OpenCode's server failed as it was given the message, which is then in no session (2.5.1). So it answers where a plugin of
+    // the person's refused the message, and where it failed by itself, saying neither. The message is told to no other agent
+    // (`log-derive.ts`, `untold`): one a plugin refused must reach none, and one kept back otherwise is said to be, and can be
+    // sent again. Its reporting of the work open has ended with it.
+    const untaken = (): Error => {
+      lose();
+      event({ type: 'conversation.hook', hook: { id: randomUUID(), event: 'UserPromptSubmit', name: '', status: 'blocked', output: '', message: 'prompt' } });
+      return new Error('OpenCode did not take this message and gave no reason. If one of your plugins refused it, change it; if not, send it again. No other agent is told of it.');
+    };
     // One turn: the user's picks, then the prompt. It ends as the agent's answer to the prompt says
     // (`prompt-turn.mdx:612-630`); an agent's refusal ends this turn alone, with its words and, for a missing sign-in
     // (`error.mdx:34`), the ways to sign in it lists.
     const turn = async (input: TurnInput): Promise<Error | null> => {
+      if (following || behind) callbacks.stopped(halt);
+      try {
+        await reopened;
+        if (cancelled()) return new Error('Run interrupted.');
+        if (behind) {
+          answered = false;
+          await followRun();
+        }
+      } catch (error) {
+        return error as Error;
+      }
+      steered.length = 0;
       streamedText = '';
       resetSegment = false;
       answered = false;
+      compacted = false;
+      compactionFailed = null;
       let accumulatedUsage: Record<string, unknown> | null = null;
       const addUsage = (usage: Record<string, unknown> | undefined) => {
         if (!usage || typeof usage !== 'object') return;
@@ -1867,16 +1559,34 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         if (model || effort) metadata({ ...(model ? { effectiveModel: model } : {}), ...(effort ? { effectiveEffort: effort } : {}) });
         // Coincide sends no prompt to an agent that does not take images (`provider_acp.rs:633-637`).
         if (input.images.length && !takesImages) return new Error('This agent does not take images, so nothing was sent.');
-        const prompt = await buildPrompt(input.prompt, input.images);
+        const prompt = await buildPrompt(input.prompt, input.images, input.note);
         // From this check to the prompt nothing waits, so a Stop either came before it or reaches the handler.
         if (cancelled()) return new Error('Run interrupted.');
+        // The session, reported as the turn's message goes to it: a turn that ended before then has none, and the next is
+        // given what it was to be (`log-derive.ts`, `sessionFor`). And whether a later process could open it. A prompt refused for
+        // sign-in before the agent read it (Junie, Devin) is in no session either, so an agent that may is given a moment first.
+        const sent = () => {
+          clearTimeout(unread);
+          if (!taken) return;
+          taken = null;
+          event({ type: 'acp', session_id: session, ...(canLoad || canResume ? {} : { unresumable: true as const }) });
+        };
+        const unread = setTimeout(sent, TAKEN_MS);
+        taken = sent;
+        if (!waits) sent();
+        // Kimi, Pi and Mistral Vibe give the same code where the model refused the key, the message in their session by then.
+        const unreadRefusal = (error: unknown) => waits && !answered && (error as { code?: unknown }).code === -32000 && !/\b401\b|api.?key/i.test(String((error as Error).message));
+        let again = false;
         // Stop is the protocol's cancel, sent when Stop arrives (`prompt-turn.mdx:632-665`); the agent answers
         // the prompt `cancelled`.
         callbacks.stopped(() => {
+          sent();
           updateSteerable();
           client.send({ method: 'session/cancel', params: { sessionId: session } });
         });
         inTurn = true;
+        round += 1;
+        settling = false;
         activePrompt = launchPrompt(prompt);
         updateSteerable();
         try {
@@ -1889,26 +1599,83 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
             } catch (error) {
               if (handover) await handover;
               if (activePrompt !== currentPrompt) continue;
-              throw error;
+              if (!unreadRefusal(error)) {
+                sent();
+                throw openCode2 && !answered && (error as { data?: { errorName?: unknown } }).data?.errorName === 'ClientError' ? untaken() : error;
+              }
+              clearTimeout(unread);
+              // Refused while it still read its account: sent once more when it says it has.
+              for (const end = Date.now() + ACCOUNT_MS; account === 'none' && !again && !cancelled() && Date.now() < end;) await new Promise(resolve => { setTimeout(resolve, 25); });
+              if (cancelled()) return new Error('Run interrupted.');
+              if (again || !account || account === 'none') throw error;
+              again = true;
+              activePrompt = launchPrompt(prompt);
+              continue;
             }
             addUsage(result?.usage);
             if (handover) await handover;
             if (activePrompt !== currentPrompt) continue;
             finalResult = result;
+            settling = true;
+            sent();
             break;
           }
-          const reason = String(finalResult?.stopReason);
-          if (isAntigravity && reason === 'end_turn' && AGY_TURN_FAILURE_NOTICE.test(streamedText)) {
-            return new Error(streamedText.trim());
+          if (waits && !cancelled()) {
+            // The prompt is answered: a Stop from here has nothing to cancel at the agent, but where it went on by itself.
+            const answeredAt = updates;
+            callbacks.stopped(() => {
+              updateSteerable();
+              if (updates !== answeredAt) client.send({ method: 'session/cancel', params: { sessionId: session } });
+            });
+            for (let seen = -1; seen !== updates && !cancelled();) { seen = updates; await new Promise(resolve => { setTimeout(resolve, LATE_MS); }); }
           }
+          // The protocol answers a cancelled prompt `cancelled`; MiMo answers it `end_turn` (0.1.18).
+          const stopReason = waits && cancelled() && finalResult?.stopReason === 'end_turn' ? 'cancelled' : String(finalResult?.stopReason);
+          const notice = stopReason === 'end_turn' ? closingNotice() : null;
+          if (notice) return notice;
+          // The refusal is recorded as every agent's is, and the message told to no model by a note (`log-derive.ts`, `untold`).
+          const refusal = !isAntigravity ? hookRefusal(finalResult, notices)
+            : stopReason === 'end_turn' && notices.length ? refusedByHook(session, streamedMessage) : null;
+          if (refusal !== null) {
+            for (const item of notices) (item as { content?: unknown }).content = { type: 'text', text: '' };
+            // Antigravity's names the words it refused, which may be a message sent into the turn; any other's is the turn's own.
+            const words = refusal.message;
+            const message = words === undefined ? 'prompt' : [{ id: 'prompt', text: input.prompt }, ...steered].findLast(item => item.text.trim() && words.includes(item.text.trim()))?.id;
+            event({ type: 'conversation.hook', hook: {
+              ...(isAntigravity ? { id: `${session}:${streamedMessage}`, name: 'PreInvocation' } : { id: randomUUID(), name: 'UserPromptSubmit' }), event: 'UserPromptSubmit', status: 'blocked', output: refusal.said, message,
+            } });
+          }
+          if (stopReason === 'end_turn' && refusal === null && config.provider === 'github-copilot-cli' && notices.length) {
+            return new Error(notices.splice(0).map(item => String((item as { content?: { text?: unknown } }).content?.text ?? '').replace(COPILOT_ERROR, '')).join('\n'));
+          }
+          // A refused message ends its turn as done, whatever the agent calls it (Grok: `cancelled`).
+          const reason = refusal !== null ? 'end_turn' : stopReason;
+          release();
           if (isAntigravity) agy.sync(true);
+          if (openCode2 && reason === 'end_turn' && !answered && !compacted && input.prompt.trimStart().startsWith('/') && !cancelled()) {
+            const stopped = new Promise<unknown>(resolve => { callbacks.stopped(() => { updateSteerable(); resolve(halt()); }); });
+            const followed = followRun();
+            reopened = followed.catch(() => {});
+            await Promise.race([followed, stopped]).catch(error => { if (!cancelled()) throw error; });
+            if (cancelled()) {
+              await stopped;
+              return new Error('Run interrupted.');
+            }
+          }
+          // A message sent as the turn ends is the turn's where the agent took it.
+          if (steers && !cancelled()) await steerSerial;
           const usage = accumulatedUsage ?? finalResult?.usage;
           event({ type: 'acp', session_id: session, result: reason, ...(usage ? { usage } : {}) });
+          // A `/compact` its provider refused ends as any other (OpenCode 2.5.1), its failure said in the compaction's own update.
+          if (reason === 'end_turn' && !answered && compactionFailed) return new Error(compactionFailed);
           // A command may end in silence (OpenCode's `/compact` sends a context reading alone: `packages/opencode/src/acp/service.ts`).
-          if (reason === 'end_turn' && !answered && !input.prompt.trimStart().startsWith('/') && !cancelled()) return unanswered();
+          if (reason === 'end_turn' && !answered && refusal === null && (!input.prompt.trimStart().startsWith('/') || (openCode2 && !compacted)) && !cancelled()) return unanswered();
           if (reason === 'end_turn') return null;
           return new Error(reason === 'cancelled' ? 'Run interrupted.' : `The agent ended this turn: ${reason}.`);
         } finally {
+          clearTimeout(unread);
+          taken = null;
+          release();
           inTurn = false;
           activePrompt = null;
           updateSteerable();
@@ -1921,13 +1688,13 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
 
     let sessionReadyAt: string | null = new Date().toISOString();
     for (let next: TurnInput | null = config; next !== null;) {
-      // Each turn reports the session it runs on, which is open from here on, and whether a later process could open it.
-      event({ type: 'acp', session_id: session, ...(canLoad || canResume ? {} : { unresumable: true as const }) });
       metadata({ transport: 'acp', ...(sessionReadyAt ? { sessionReadyAt } : {}) });
       sessionReadyAt = null;
       const failure: Error | null = await Promise.race([turn(next), dead]).catch(error => { throw quiet(error); });
       oc.settleForeground(Boolean(failure) || cancelled());
       agy.settleForeground(Boolean(failure) || cancelled());
+      // What a stopped turn still sends is no turn of the agent's own (Junie's "Task was interrupted", 80 ms after).
+      if (waits && cancelled()) autonomousCancelledUntil = Date.now() + AUTONOMOUS_CANCEL_QUIET_MS;
       calls.clear();
       openTools.clear();
       const waitingNext = turnEnded(failure);
@@ -1943,7 +1710,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         clearAutonomousSettle();
         updateSteerable();
         callbacks.stopped(null);
-        if (needsCancel) client.send({ method: 'session/cancel', params: { sessionId: session } });
+        if (needsCancel) halt();
         oc.settleForeground(true);
         agy.settleForeground(true);
         calls.clear();
@@ -1953,6 +1720,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
   } finally {
     clearAutonomousSettle();
     agy.stopPoll();
+    oc.stopPoll();
     callbacks.steerable(null);
     callbacks.controls(null);
     if (sessionOpened && sessionId && canClose && !client.closed) {

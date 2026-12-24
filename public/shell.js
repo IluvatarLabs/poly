@@ -28,7 +28,8 @@ mountUsage(right.host);
 shell.tabs.chatBody.append(document.getElementById('conversation'), document.getElementById('composer'));
 // Chat tab context menu (and bar ⋯ when Chat is active): combines the chat menu with New side chat and Open in.
 shell.tabs.setChatMenu(async (anchor, chatId, extra, tail = []) => {
-  const own = await openInItem({ chatId });
+  // Its editors are listed by the engine: where that takes long, the menu opens without them.
+  const own = await Promise.race([openInItem({ chatId }), new Promise(resolve => { setTimeout(resolve, 500, null); })]);
   chatMenu(anchor, chatId, [...sideItem(chatId), ...(own ? [own] : []), ...extra], tail);
 });
 shell.tabs.setChatRename((chatId, title) => setChatTitle(chatId, title));

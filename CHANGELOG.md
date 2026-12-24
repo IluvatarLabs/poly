@@ -3,7 +3,80 @@
 All notable changes to Poly are documented in this file.
 Poly follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.24] - 2026-12-24
+
+**Chats**
+- **Never ask in Bypass permissions**, in Settings under Claude Code, approves the deletions Claude Code still asks about in that mode. It covers every machine.
+- A command your own ask rule or hook covers still asks, even when it also deletes something.
+- Right-click any message, yours or the agent's, for **Rewind to here**. **Rewind chat…** is in the chat's menu.
+- **Restore code and conversation** can be picked at every message, where it was often grayed out.
+- Rewind puts back the files the chat's agents and sub-agents edited, in any Git folder of the project.
+- Other files changed since then, by a command, by you or in another chat, are listed with a tick box, those changed during the chat's turns first. They stay unless you tick them.
+- In a folder without Git, and for files Git ignores, only Claude's own edits go back.
+- Rewind works after Claude enters a worktree, and in a forked chat for messages from before the fork.
+- Rewinding a long chat in a large repository takes seconds.
+
+**Stuck chats**
+- An approval card stays on screen when you reopen a chat whose host is slow to answer.
+- A reply typed while a host is silent is sent once, as soon as it answers.
+- One silent host no longer holds up your other chats.
+- **Poly is not responding** clears by itself once Poly is back.
+
+**Running work**
+- Cancelling, editing or rewinding a message no longer stops the commands and sub-agents Claude already had running, unless you go back past a compaction.
+- Changing account, permission mode or effort no longer stops running work.
+- Claude Code allows a change to Bypass permissions only where it was started with them. While Claude has work running, a message sent after that change says so, and the work goes on. Send it again once that work ends.
+- In a Claude chat, a stricter permission mode picked just after you send a message applies to that message.
+- A failed account check is no longer taken for a new account.
+
+**Force restart**
+- **Force restart…** in a chat's menu gets a stuck chat working again, on this Mac or an SSH host. It replaces **Restart session** and **Force quit agent**.
+- If Poly itself stops answering, the same button restarts it, after saying what will stop.
+- When only the connection to an SSH host has failed, it reconnects and nothing there stops.
+- One frozen SSH host no longer leaves the sidebar empty.
+
+**Busy or slow disks**
+- Chats keep going: approvals show, and replies send.
+- Connecting to a slow SSH host works the first time.
+- **Continue in Poly** no longer makes a second chat of the same session.
+
+**Every agent**
+- Signing in again or changing account no longer starts a new session: the chat goes on where it was.
+- A message your own hook blocked is never passed to another agent. The chat shows it was blocked.
+- A message sent just as a turn ends starts the next turn.
+- **Default** goes back to the agent's own model or effort, also after a restart.
+- SSH hosts start agents with your shell's full environment.
+
+**Claude**
+- **Default** shows the model and effort Claude really uses.
+- A hook that fails says so where it happened.
+- `/compact` is no longer repeated as a request to the next agent.
+
+**Codex**
+- Speed, reasoning summary and plan effort follow Codex's own defaults.
+- Editing a message and then stopping keeps the thread.
+- Going back past a stopped turn removes what came after it.
+
+**OpenCode and Kilo**
+- Questions show as cards.
+- Sub-agents and background commands are listed and can be stopped.
+- Replies to your own commands, and work the agent starts itself, always appear in full.
+- Stop works during any run and keeps the last words.
+- A chat no longer stays "working" while a dev server is open.
+
+**Antigravity**
+- Usage limits, refused sign-ins and other errors show as errors, not as finished turns.
+- Edits, going back and forks keep its session.
+- Questions show as cards.
+- Background commands are listed, each with its own output.
+
+**Other agents**
+- Side chats and forks work in Kimi, Mistral Vibe, Junie, Autohand and siGit.
+- **Plan**, **Read only** and **Full access** use each agent's own modes where it has them.
+- Command output shows in CodeBuddy and Pi.
+- Copilot's failures show as failures.
+- Waiting to retry shows in Qwen, OMP, Mistral Vibe, Grok and CodeBuddy.
+- **Open in terminal** works for Kimi and OMP.
 
 ## [0.3.23] - 2026-12-23
 

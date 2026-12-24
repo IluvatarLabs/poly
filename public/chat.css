@@ -720,7 +720,8 @@
   & .follow-up-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   & .follow-up-row.failed .follow-up-text { color: var(--danger); }
   & .follow-up-error { margin: 0; padding: 0 8px 2px; font-size: var(--text-sm); line-height: 18px; color: var(--danger); overflow-wrap: anywhere; }
-  & .follow-up-paused .follow-up-text { color: var(--fg-muted); }
+  & .follow-up-paused .follow-up-text, & .follow-up-going { color: var(--fg-muted); }
+  & .follow-up-going { flex: none; padding-right: 8px; }
   & .follow-up-resume {
     display: inline-flex; align-items: center; gap: var(--space-1); flex: none; height: var(--control); padding: 0 var(--space-2);
     border: 0; border-radius: var(--radius-button); background: none; color: var(--fg); font-size: var(--text-sm); font-weight: var(--weight-medium);
@@ -833,6 +834,8 @@
 /* Rewind preview (affected files and actions) and timeline inside the page dialog. */
 .rewind-files { display: flex; flex-direction: column; gap: 2px; max-height: 280px; overflow-y: auto; margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); }
 .rewind-file { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.rewind-pick { align-items: center; min-height: 24px; }
+.rewind-pick input { flex: none; margin: 0 0 0 2px; }
 .rewind-path { display: flex; flex: 1; min-width: 0; font-family: var(--mono); color: var(--fg); white-space: nowrap; }
 .rewind-dir { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; color: var(--fg-muted); }
 .rewind-name { flex: none; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
@@ -840,7 +843,7 @@
 .rewind-remove { color: var(--danger); }
 .rewind-dialog { width: min(560px, calc(100vw - 32px)); }
 .rewind-timeline { display: flex; flex-direction: column; max-height: 60vh; overflow-y: auto; margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); }
-.rewind-point { display: flex; align-items: center; gap: 12px; min-height: 36px; padding: 0 4px 0 8px; border-radius: var(--radius-lg); }
+.rewind-point { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 36px; padding: 0 8px; border: 0; border-radius: var(--radius-lg); background: none; color: var(--fg-muted); font: inherit; text-align: left; }
 .rewind-point:hover { background: var(--hover); }
 .rewind-time { flex: none; width: 120px; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
 .rewind-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }

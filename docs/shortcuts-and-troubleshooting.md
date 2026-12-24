@@ -152,9 +152,9 @@ Poly reads your login shell environment once at launch (`$SHELL -l -i -c`). If a
 2. If you just installed a CLI in a terminal, click **Check again** or restart Poly so it picks up the updated `PATH`.
 3. **DeepSeek Harness** (`dsh`) requires **Node.js 24.9 or later** on your `PATH`.
 
-### A running turn will not stop
+### A chat is stuck
 
-Press `⌘.` or click **Stop** to interrupt a turn. If the agent does not finish stopping within 10 seconds, Poly offers **Force quit agent** to terminate the stuck agent process cleanly.
+Press `⌘.` or click **Stop** to interrupt a turn. If that does not help, choose **Force restart…** in the chat's `⋯` menu: it ends the agent and whatever it is running, and your next message continues the same conversation. If Poly itself has stopped answering, on this Mac or on an SSH host, the same button restarts it there, after telling you that every agent and terminal on that machine will stop. If only the connection to the host had failed, Poly connects again and nothing there stops.
 
 ### Startup error reading login shell or Node.js (source builds)
 

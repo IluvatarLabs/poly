@@ -9,6 +9,8 @@ import {
   AGENTS, type Agent, type AgentState, type BriefKind, type BriefPin, type ChatSummary, type FollowUp, type FollowUpFrom, type LogRecord,
   type OwnSettings, type PlanStep, type Selection, type SessionMode,
 } from '../contract.ts';
+import { isCompact } from '../brief.ts';
+import { BLOCKED } from '../final-conversation/hooks.ts';
 import { claudeProvider, claudeProviderKey, claudeTurnProvider, isEffort } from '../final-machines/permissions.ts';
 import { codexModel, listFetched, makerListFile } from '../final-machines/provider-catalogue.ts';
 import { givenClaudeMode, isApproval, settled } from '../permission-modes.ts';
@@ -179,14 +181,8 @@ export function inPlace(from: Selection, to: Selection): boolean {
     const [was, next] = [mode(from), mode(to)];
     return (was === 'full') === (next === 'full');
   }
-  if (to.agent !== 'claude') return true;
-  if (to.effort === null && from.effort !== null) return false;
-  const mode = (selection: Selection) => (selection.access === 'read' || selection.plan === true ? 'plan' : selection.approval);
-  const [was, next] = [mode(from), mode(to)];
-  if (was === next) return true;
-  if (next === 'cli') return false;
-  if (next === 'full') return false;
-  return was !== 'cli' || next === 'plan';
+  // Claude Code takes Bypass permissions, which CLI settings may name too, only in a session started with them (`keeps`).
+  return to.agent !== 'claude' || givenMode(from) === givenMode(to) || ![null, 'bypassPermissions'].includes(givenMode(to));
 }
 
 export interface TurnInfo {
@@ -197,9 +193,23 @@ export interface TurnInfo {
   /** The point the turn's session was taken back to as it started (`Derived.rewind`): an edited message's turn, or the first after a rewind. */
   rewound?: { keep: string; drop: string };
   added?: boolean;
+  /** Its message was refused by the person's own hook (`UserPromptSubmit`), so its CLI gave it to no model: no note tells it to one either (`untold`). */
+  refused?: true;
+  /** Its message was refused, and the note sent with it, yet the agent worked on one sent after: its session lacks what the note told. */
+  unnoted?: true;
+  /** Given no note, after two running were refused (`sessionFor`): what came before it is not offered to its session again. */
+  noteHeld?: true;
+  /** An ACP agent's turn cut before its message, and any note with it, went to the agent (`acp.ts` `turn`): its session lacks both. */
+  unsent?: true;
+  /** An ACP agent's "/compact": it goes to the agent alone, and what the session lacks waits for the next message (`engine.ts` `begin`). */
+  compacts?: true;
 }
 
 export interface Derived {
+  /** The ids of the messages the person's own hook refused (`untold`): one sent into a running turn, or a turn's own. */
+  refusedNotes: Set<string>;
+  /** How many turns running an agent's hook refused a message that a note went with (`sessionFor`). */
+  noteRefusals: Partial<Record<Agent, number>>;
   selection: Selection | null;
   agents: Record<Agent, AgentState>;
   options: Record<Agent, Record<string, string> | undefined>;
@@ -232,8 +242,20 @@ export function withdrawnOf(records: LogRecord[], also: string | null = null): S
   return turns;
 }
 
+/**
+ * A run of the person's hook that kept one of the chat's messages from its agent (`hook.message`: which). Before 0.3.24 Claude's,
+ * of a turn's own message, was logged as Claude Code's line about it, as if a reply.
+ */
+export const refuses = (record: LogRecord): boolean => record.type === 'message' && (record.hook
+  ? record.hook.event.toLowerCase() === 'userpromptsubmit' && ['blocked', 'stopped'].includes(record.hook.status) && record.hook.message !== null
+  : record.role === 'assistant' && record.agent === 'claude' && record.text.startsWith(BLOCKED));
+
+/** What no agent is told of: the turns the person withdrew, those whose message their own hook refused, and (by id) a message sent into a turn that it refused. */
+export const untold = (d: Pick<Derived, 'withdrawn' | 'turns' | 'refusedNotes'>): Set<string> => new Set([...d.withdrawn, ...d.refusedNotes, ...d.turns.flatMap(info => (info.refused ? [info.rec.turn] : []))]);
+
 export const hidden = (record: LogRecord, withdrawn: Set<string>): boolean =>
-  withdrawn.size > 0 && record.type !== 'rewind' && record.type !== 'restore' && 'turn' in record && typeof record.turn === 'string' && withdrawn.has(record.turn);
+  withdrawn.size > 0 && record.type !== 'rewind' && record.type !== 'restore' && (('turn' in record && typeof record.turn === 'string' && withdrawn.has(record.turn))
+    || (record.type === 'message' && withdrawn.has(record.id)));
 
 /** A side chat's parent's pin: one of the parent's records given with the side chat's (`earlier`, `engine.ts` `sideBefore`), or
  *  one the side chat wrote of a parent's record (`parent`). Its `recordSeq` is the parent log's number. */
@@ -277,6 +299,38 @@ export function pinsOf(records: LogRecord[], withdrawn: Set<string>): BriefPin[]
 function visibleRecord(records: LogRecord[], withdrawn: Set<string>) {
   const dropped = withdrawnPins(records, withdrawn);
   return (r: LogRecord) => !hidden(r, withdrawn) && !((r.type === 'brief-pin' || r.type === 'brief-unpin') && dropped.has(r.id));
+}
+
+/**
+ * Each folder that has been the chat's own or was renamed, and the one its changes are in now: a hand-off between the
+ * project and its worktree takes them along, as a new name does; a move, which names its project, leaves them.
+ */
+export function checkouts(records: LogRecord[]): Map<string, string> {
+  const now = new Map<string, string>();
+  let project = '';
+  let own = '';
+  for (const record of records) {
+    if (record.type === 'meta' && record.renamed) {
+      const { from, to } = record.renamed;
+      for (const [folder, at] of now.set(to, to).set(from, now.get(from) ?? from)) if (at === from) now.set(folder, to);
+      if (project === from) project = to;
+      if (own === from) own = to;
+    }
+    if (record.type !== 'chat' && record.type !== 'checkout') continue;
+    project = record.project ?? project;
+    const next = record.worktree?.path ?? project;
+    if (!record.project) for (const [folder, at] of now) if (at === own) now.set(folder, next);
+    now.set(next, next);
+    own = next;
+  }
+  return now;
+}
+
+/** Where a file is now: in the place of the innermost of the folders it is in (`checkouts`). */
+export function carried(file: string, now: Map<string, string>): string {
+  const inside = [...now.keys()].filter(folder => file === folder || file.startsWith(`${folder}${path.sep}`));
+  const folder = inside.reduce((one, two) => (two.length > one.length ? two : one), '');
+  return folder ? `${now.get(folder)}${file.slice(folder.length)}` : file;
 }
 
 export function shown(records: LogRecord[], withdrawn: Set<string>): LogRecord[] {
@@ -356,13 +410,26 @@ export const followUpsOf = (value: unknown): FollowUp[] => (Array.isArray(value)
 export function derive(records: LogRecord[], withdraw: string | null = null): Derived {
   const d: Derived = {
     selection: null, agents: {}, options: {}, lastTurn: {}, held: {}, own: {}, plan: null, turns: [], used: new Set(),
-    withdrawn: withdrawnOf(records, withdraw), rewind: {}, notes: '', pins: [], edits: {}, restore: null, unresumable: new Set(),
+    withdrawn: withdrawnOf(records, withdraw), refusedNotes: new Set(), noteRefusals: {}, rewind: {}, notes: '', pins: [], edits: {}, restore: null, unresumable: new Set(),
   };
   const decided = new Map<Agent, string>();
   for (const agent of AGENTS) stateOf(d, agent);
   const byId = new Map<string, TurnInfo>();
   const pendingClear = new Map<Agent, string>();
   const goneTurns = new Map<string, { rec: Of<'turn'>; anchor: string | null; refused?: boolean }>();
+  // The turns whose CLI opened the session (`session`), a Codex thread already taken back to a kept point by then
+  // (`codex.ts`, `thread.started`); those with a run of the person's hook that refused a message, and with work of the agent's.
+  const opened = new Set<string>();
+  const stopped = new Set<string>();
+  const worked = new Set<string>();
+  // The turns whose own message was refused, and with it any note.
+  const barred = new Set<string>();
+  // Each turn's own message, by its record's id.
+  const openers = new Map<string, string>();
+  // The messages sent into a turn since the agent's last work in it: a refusal that does not say which it is of
+  // (`hook.message`: an older log's, or one whose CLI's words matched none) is taken to be of each, and of the turn's own
+  // where no work came before it.
+  const sentIn = new Map<string, string[]>();
   const choose = (record: Of<'selection'> | Of<'turn'>) => {
     const { agent, model, effort, access, approval, options, speed, plan } = record;
     d.selection = settled({ agent, model, effort, access, approval, ...(options ? { options } : {}), ...(speed ? { speed } : {}), ...(plan === true ? { plan } : {}) });
@@ -377,28 +444,37 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
   const withdrawTurn = (id: string, by?: string) => {
     const was = goneTurns.get(id);
     if (!was) return;
-    if (by) {
-      if (decided.get(was.rec.agent) === by) return;
-      decided.set(was.rec.agent, by);
-    }
-    if (was.rec.session !== 'resume' || was.refused) return;
     const agent = was.rec.agent;
-    const kept = d.lastTurn[agent];
-    const keep = kept ? byId.get(kept.turn)?.end?.anchor ?? null : null;
+    const resumed = was.rec.session === 'resume';
+    // A turn its CLI refused, or one cut before its new session or Codex's thread opened, is in no session, which stays as
+    // that turn found it: a later turn withdrawn with it (`by`) decides.
+    if (was.refused || (!was.anchor && !opened.has(id) && (agent === 'codex' || !resumed))) return;
+    if (by) {
+      if (decided.get(agent) === by) return;
+      decided.set(agent, by);
+    }
+    if (!resumed) return;
+    // The kept point is the end of the session's last turn whose message its CLI took: one a hook refused left none. Nor did
+    // one Claude never answered: Claude goes back past it, and the next turn is given it as missed (`decide`).
+    const keep = d.turns.findLast(info => info.rec.agent === agent && (info.rec.session === 'new' || (!info.refused && (agent !== 'claude' || Boolean(info.end?.anchor)))))?.end?.anchor ?? null;
     // Claude goes back by the kept turn's point alone (`resumeSessionAt`), as Claude Code's own rewind restores the
     // conversation to before the message picked and resumes from there (`--resume-session-at <message id>`, CLI 2.1.340):
     // a turn stopped before its CLI reported a reply has no point of its own, and needs none. Codex reverts the withdrawn
-    // turn by its own id (`thread/revert`, `drop`), so without it the session goes.
-    if (keep && (was.anchor || agent === 'claude')) d.rewind[agent] = { keep, drop: was.anchor ?? '' };
+    // turn by its own id (`thread/revert`, `drop`), so without it the session goes. Antigravity forks its session at the kept
+    // turn's last message (`session/fork`), whatever was withdrawn.
+    if (keep && (was.anchor || agent === 'claude' || agent === 'antigravity')) d.rewind[agent] = { keep, drop: was.anchor ?? '' };
     else {
       delete d.rewind[agent];
       leave(agent);
     }
   };
   for (const record of records) {
+    if (record.type === 'session') opened.add(record.turn);
     if (hidden(record, d.withdrawn)) {
       if (record.type === 'turn') {
         goneTurns.set(record.turn, { rec: record, anchor: null });
+        // Its agent's session may have left the rewound turns for good, whatever became of this one: no Redo from here on.
+        d.restore = null;
         d.used.add(record.agent);
         if (record.cause !== 'agent' && record.cause !== 'import') choose(record);
       } else if (record.type === 'turn-end') {
@@ -418,7 +494,7 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
         d.used.add(agent);
         if (record.type === 'selection' || (record.cause !== 'agent' && record.cause !== 'import')) choose(record);
         if (record.type === 'selection') break;
-        const info: TurnInfo = { rec: record, end: null, text: null };
+        const info: TurnInfo = { rec: record, end: null, text: null, ...(record.brief === 'none' && (d.noteRefusals[agent] ?? 0) > 1 ? { noteHeld: true } : {}) };
         if (d.rewind[agent]) {
           if (record.session === 'resume') info.rewound = d.rewind[agent];
           delete d.rewind[agent];
@@ -450,6 +526,8 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
           leave(record.agent);
         }
         stateOf(d, record.agent).session = record.id;
+        // Antigravity's fork at a kept message has opened: a session as any other, without the withdrawn turn.
+        if (record.agent === 'antigravity') delete byId.get(record.turn)?.rewound;
         if (record.own) d.own[record.agent] = record.own;
         if (record.unresumable) d.unresumable.add(record.id);
         break;
@@ -459,10 +537,40 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
         if (info && !record.steer && info.text === null) {
           info.text = record.text;
           info.images = record.images;
-        } else if (info) info.added = true;
+          openers.set(record.turn!, record.id);
+          if (isCompact(record) && !isNative(info.rec.agent)) info.compacts = true;
+        } else if (info) {
+          info.added = true;
+          sentIn.set(record.turn!, [...sentIn.get(record.turn!) ?? [], record.id]);
+        }
+        if (record.turn && record.role === 'assistant' && !refuses(record)) {
+          worked.add(record.turn);
+          sentIn.delete(record.turn);
+        }
+        if (record.turn && refuses(record)) {
+          const message = record.hook ? record.hook.message : 'prompt';
+          // An older log's line quotes the message.
+          if (!record.hook) d.refusedNotes.add(record.id);
+          const opener = openers.get(record.turn);
+          if (message === undefined || message === 'prompt') stopped.add(record.turn);
+          if (message !== undefined && message !== 'prompt') d.refusedNotes.add(message!);
+          else if (message === 'prompt' || !worked.has(record.turn)) {
+            barred.add(record.turn);
+            // A Continue where the session was gone (`engine.ts`, `sessionGone`) gave the message that found it so, in its note.
+            const before = byId.get(record.turn)?.rec.cause === 'continue' ? d.turns.at(-2) : undefined;
+            const own = opener ?? (before?.end?.error?.category === 'session-gone' ? openers.get(before.rec.turn) : undefined);
+            if (own) d.refusedNotes.add(own);
+          }
+          if (message === undefined) {
+            for (const id of sentIn.get(record.turn) ?? []) d.refusedNotes.add(id);
+            sentIn.delete(record.turn);
+          }
+        }
         break;
       }
       case 'step':
+        worked.add(record.turn);
+        sentIn.delete(record.turn);
         if (record.kind === 'plan' && !record.sub) {
           const steps = (record.input as { steps?: PlanStep[] } | null)?.steps ?? [];
           d.plan = steps.some(step => step.status !== 'done') ? steps : null;
@@ -472,6 +580,7 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
         const info = byId.get(record.turn);
         if (!info) break;
         info.end = record;
+        if (!isNative(info.rec.agent) && record.status !== 'completed' && !opened.has(record.turn)) info.unsent = true;
         if (pendingClear.get(info.rec.agent) === record.turn) {
           pendingClear.delete(info.rec.agent);
           break;
@@ -497,10 +606,26 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
         // goes on from that branch's last entry, as it does after any cut turn, so the session is kept as it stands; with no
         // reply, the turn may never have reached the session, whose own resume would then go on from the withdrawn turn, so
         // the next turn goes back to the same point and is given this one as missed (`decide`). Either way the session
-        // stays. Codex's, whose thread was reverted as the turn began (`thread/revert`), is not kept.
+        // stays. Codex's thread stays too: reverted before the turn's session was reported (`opened`), it goes on from there;
+        // with none reported, it may hold the withdrawn turn still, which the next turn reverts. Antigravity's, whose fork
+        // never opened (`session` above), is as it was: the next turn forks it at the same point.
         if (info.rewound && record.status !== 'completed' && !(record.status === 'failed' && record.error?.category === 'session-gone')) {
-          if (info.rec.agent !== 'claude') leave(info.rec.agent);
+          if (info.rec.agent === 'codex') { if (!opened.has(record.turn) && !record.anchor) d.rewind.codex = info.rewound; }
+          else if (info.rec.agent === 'antigravity') d.rewind.antigravity = info.rewound;
+          else if (info.rec.agent !== 'claude') leave(info.rec.agent);
           else if (!record.anchor) d.rewind.claude = info.rewound;
+        }
+        // The note went with the turn's own message, and was refused with it: the next turn is given it again.
+        const noted = info.rec.brief !== 'none';
+        if (noted && barred.has(record.turn)) {
+          d.noteRefusals[info.rec.agent] = (d.noteRefusals[info.rec.agent] ?? 0) + 1;
+          if (worked.has(record.turn)) info.unnoted = true;
+        } else if (record.status === 'completed' && !stopped.has(record.turn)) delete d.noteRefusals[info.rec.agent];
+        // A CLI refuses a message before anything of the turn, so one with the agent's work in it had a later one refused.
+        // A new thread whose note was refused holds nothing of the chat.
+        if (stopped.has(record.turn) && !worked.has(record.turn)) {
+          info.refused = true;
+          if (info.rec.session === 'new' && noted) leave(info.rec.agent);
         }
         break;
       }
@@ -535,7 +660,7 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
     }
   }
   if (withdraw !== null) withdrawTurn(withdraw);
-  d.pins = pinsOf(records, d.withdrawn);
+  d.pins = pinsOf(records, untold(d));
   return d;
 }
 
@@ -545,7 +670,7 @@ export function derive(records: LogRecord[], withdraw: string | null = null): De
  * its session lacked ("Missed": a review or a turn the agent began itself delivers nothing missed).
  */
 export const settledTurn = (info: TurnInfo): boolean =>
-  info.end?.status === 'completed' && !info.added && ['send', 'continue', 'limit', 'import'].includes(info.rec.cause);
+  info.end?.status === 'completed' && !info.added && !info.refused && !info.unnoted && ['send', 'continue', 'limit', 'import'].includes(info.rec.cause);
 
 /**
  * What of the chat's processes and sessions the log does not say (`engine.ts` `reach`): `borrowed`, sessions the chat holds
@@ -555,19 +680,29 @@ export const settledTurn = (info: TurnInfo): boolean =>
  * turn that names that session (`forkTurns`), and is given what of that conversation the fork lacks, as its chat's own
  * next turn on that session would be (`decide`).
  */
-export interface Reach { borrowed?: ReadonlySet<string>; live?: ReadonlySet<Agent>; fork?: boolean; accountChanged?: boolean }
+export interface Reach { borrowed?: ReadonlySet<string>; live?: ReadonlySet<Agent>; fork?: boolean }
 
 /** A side chat's import turn, which names its chat's session for its first turn to fork (`chat-branch-service.ts`). */
 const sideImport = (info: TurnInfo): boolean => info.rec.cause === 'import' && (info.rec as { earlier?: number }).earlier === undefined;
 
-/** The turns a session goes on from: for a fork (`Reach.fork`), its chat's and its own, without the import turn. */
-const forkTurns = (d: Pick<Derived, 'turns'>, fork: boolean | undefined): TurnInfo[] => (fork ? d.turns.filter(info => !sideImport(info)) : d.turns);
+/** The turns a session goes on from, less those its CLI refused and those that only compacted it: for a fork (`Reach.fork`), its chat's and its own, without the import turn. */
+const forkTurns = (d: Pick<Derived, 'turns'>, fork: boolean | undefined): TurnInfo[] => d.turns.filter(info => !info.refused && !info.compacts && !(fork && sideImport(info)));
 
-/** Which session the agent's next turn uses, and what it is given. */
-export function sessionFor(d: Derived, selection: Selection, reach: Reach = {}): { session: SessionMode; why: string; brief: BriefKind; sessionId: string | null } {
+type Found = { session: SessionMode; why: string; brief: BriefKind; sessionId: string | null; noteHeld?: true };
+/**
+ * Which session the agent's next turn uses, and what it is given. Where the person's hook refused two messages running that
+ * a note went with, it is likely the note's own words it refuses: the next goes without, which the chat says (`noteHeld`,
+ * `engine.ts` `begin`), or no message would ever pass. A note the person edited since goes.
+ */
+export function sessionFor(d: Derived, selection: Selection, reach: Reach = {}): Found {
+  const found = sessionOf(d, selection, reach);
+  return found.brief !== 'none' && (d.noteRefusals[selection.agent] ?? 0) > 1 && d.edits[selection.agent] === undefined ? { ...found, brief: 'none', noteHeld: true } : found;
+}
+
+function sessionOf(d: Derived, selection: Selection, reach: Reach): Found {
   const state = stateOf(d, selection.agent);
   if (isTranscript(state.session)) return { session: 'resume', why: 'same-agent', brief: 'none', sessionId: state.session };
-  if (!state.session || reach.borrowed?.has(state.session)) return { session: 'new', why: 'no-session', brief: d.turns.length ? 'full' : 'none', sessionId: null };
+  if (!state.session || reach.borrowed?.has(state.session)) return { session: 'new', why: 'no-session', brief: forkTurns(d, false).length ? 'full' : 'none', sessionId: null };
   // An ACP session its agent cannot open again (`unresumable`): only its own live process goes on in it, on the agent's
   // own next turn that the process takes as it is (`Reach.live`); otherwise (a return, a process that has ended or that
   // the turn would end) a new session, given the whole note, never a resume that its agent would refuse.
@@ -579,7 +714,9 @@ export function sessionFor(d: Derived, selection: Selection, reach: Reach = {}):
   // Codex resumes a thread begun on a provider defined for one process only where that provider is defined (Codex
   // 0.167.0 `app-server/src/config_manager.rs:584-594`).
   if (providerChanged(d.lastTurn[selection.agent], selection)) return { session: 'new', why: 'provider', brief: 'full', sessionId: null };
-  if (reach.accountChanged) return { session: 'new', why: 'account', brief: 'full', sessionId: null };
+  // A change of account ends the agent's process (`engine.ts`, `keeps`) and never its session, which every CLI resumes on any
+  // account: where the resume is refused (a session kept with the other account; OpenAI refusing a Codex thread's reasoning,
+  // `invalid_encrypted_content`), the turn goes on in a new session with the note (`engine.ts`, `sessionGone`).
   // A Codex thread whose own settings are not known, where this turn gives them back ("Back to the CLI's own"): a new
   // session, whose start names them; on its own agent's turn and on a return alike.
   if (selection.agent === 'codex' && !d.own.codex && Object.values(toGiveBack(
@@ -588,8 +725,9 @@ export function sessionFor(d: Derived, selection: Selection, reach: Reach = {}):
     return { session: 'new', why: 'own-settings', brief: 'full', sessionId: null };
   }
   const last = forkTurns(d, reach.fork).at(-1);
-  if (last?.rec.agent === selection.agent) {
-    return { session: 'resume', why: 'same-agent', brief: isNative(selection.agent) && !settledTurn(last) ? 'delta' : 'none', sessionId: state.session };
+  // With every turn so far refused by the person's hook, the session holds nothing and lacks nothing.
+  if (last ? last.rec.agent === selection.agent : d.turns.length > 0 && !reach.fork) {
+    return { session: 'resume', why: 'same-agent', brief: last && (isNative(selection.agent) ? !settledTurn(last) : last.unsent || last.unnoted) ? 'delta' : 'none', sessionId: state.session };
   }
   // A return after another agent: the agent's own session, resumed, warm or cold and whatever its model or effort, told
   // what it missed (`decide`): a switch never starts a new chat's session where the agent's own can go on.
@@ -597,10 +735,12 @@ export function sessionFor(d: Derived, selection: Selection, reach: Reach = {}):
 }
 
 export const carriedRecord = (record: LogRecord): boolean =>
-  (record.type === 'message' && !record.displayOnly && (!record.autoReview || record.autoReview.approved === true))
+  (record.type === 'message' && !record.displayOnly && !isCompact(record) && (!record.autoReview || record.autoReview.approved === true))
   || (record.type === 'step' && record.kind !== 'plan' && record.kind !== 'reasoning' && !record.sub) || record.type === 'answer';
 
-export function lackedBy(records: LogRecord[], record: OwnRecord, fork = false): Set<number> {
+/** `turns`: the chat's, for those whose note never reached the session (`TurnInfo.unnoted`) and those it was held back from (`noteHeld`). */
+export function lackedBy(records: LogRecord[], record: OwnRecord, fork = false, turns: readonly TurnInfo[] = []): Set<number> {
+  const infos = new Map(turns.map(info => [info.rec.turn, info]));
   const own = record.messages;
   const shells = new Set(own.filter(item => item.shell).map(item => item.text));
   const ranHeld = new Set<string>();
@@ -653,7 +793,8 @@ export function lackedBy(records: LogRecord[], record: OwnRecord, fork = false):
     if (!input && !reply) continue;
     held.add(turn.turn);
     if (opener) openers.add(opener.seq);
-    if (note || turn.clearContext) before = turn.seq;
+    const info = infos.get(turn.turn);
+    if ((note && !info?.unnoted) || info?.noteHeld || turn.clearContext) before = turn.seq;
   }
   if (!Number.isNaN(compacted)) for (const item of records) if (Date.parse(item.at) <= compacted) before = Math.max(before, item.seq + 1);
   const lacked = new Set<number>();
@@ -695,13 +836,13 @@ export function keptRecord(record: LogRecord): LogRecord {
  * `unread`: `lacked` is what the log says the session may lack (`unheldSince`): `failed`, its own record could not be read;
  * `acp`, an ACP agent's, whose record Poly never reads.
  */
-export type Choice = { session: SessionMode; why: string; brief: BriefKind; sessionId: string | null; lacked?: Set<number>; unread?: 'failed' | 'acp' };
+export type Choice = Found & { lacked?: Set<number>; unread?: 'failed' | 'acp' };
 
 /**
  * What a resumed session may lack by the chat's log alone, where its own record shows nothing (`decide`): the records of
  * every turn since the agent's last turn whose CLI said the session holds the chat to its end (`settledTurn`), or since
  * the turn that began the session, whichever agent ran them. An ACP agent's session, whose record Poly never reads, is
- * taken to hold every turn it ran (its own next turn is given no note), so for it the turns since its last.
+ * taken to hold every turn it was sent (its own next turn is given no note), so for it the turns since the last of those.
  */
 export function unheldSince(d: Pick<Derived, 'turns'>, records: LogRecord[], agent: Agent, fork = false): Set<number> {
   const native = isNative(agent);
@@ -709,9 +850,9 @@ export function unheldSince(d: Pick<Derived, 'turns'>, records: LogRecord[], age
   const turns = forkTurns(d, fork);
   for (let index = turns.length - 1; index >= 0; index--) {
     const info = turns[index];
-    if (info.rec.agent === agent && (!native || settledTurn(info))) break;
+    if (info.rec.agent === agent && (native ? settledTurn(info) : !info.unsent && !info.unnoted)) break;
     since.add(info.rec.turn);
-    if (info.rec.agent === agent && info.rec.session === 'new') break;
+    if (info.rec.agent === agent && (info.noteHeld || (info.rec.session === 'new' && !info.unnoted))) break;
   }
   return new Set(records.filter(record => {
     const turn = (record as { turn?: unknown }).turn;
@@ -732,7 +873,7 @@ export function decide(d: Derived, records: LogRecord[], selection: Selection, o
   const point = d.rewind[selection.agent]?.keep;
   const kept = point ? d.turns.findLast(info => info.rec.agent === selection.agent && info.end?.anchor === point)?.end?.seq : undefined;
   const upTo = kept === undefined ? records : records.filter(record => record.seq <= kept);
-  const lacked = unread ? unheldSince(d, records, selection.agent, reach.fork) : lackedBy(upTo, own as OwnRecord, reach.fork);
+  const lacked = unread ? unheldSince(d, records, selection.agent, reach.fork) : lackedBy(upTo, own as OwnRecord, reach.fork, d.turns);
   if (kept !== undefined) {
     for (const record of records) if (record.seq > kept && carriedRecord(record) && (reach.fork || (record as { earlier?: number }).earlier === undefined)) lacked.add(record.seq);
   }

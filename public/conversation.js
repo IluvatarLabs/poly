@@ -1140,9 +1140,9 @@ function createText(view, base = '', place = null) {
     const clean = String(raw || '').trim();
     const target = parseTarget(clean);
     const fail = error => view.fail(error);
-    // A link in a message has the message's Fork from here after its own items.
-    const fork = view.forkItem?.(event.target);
-    const show = (at, items) => poly.ui.menu(at, fork ? [...items, '-', fork] : items);
+    // A link in a message has the message's Rewind to here and Fork from here after its own items.
+    const back = view.backItems?.(event) || [];
+    const show = (at, items) => poly.ui.menu(at, back.length ? [...items, '-', ...back] : items);
     if (target?.kind === 'thread') {
       event.preventDefault();
       show(event, [
@@ -1723,7 +1723,7 @@ export function phaseIn(live, agentName) {
   const hook = hookWords(live);
   const last = live.lastEventAt || live.startedAt;
   if (!hook && Date.now() - Date.parse(last) > 30000) return { text: `Waiting for ${agentName}`, since: last, wait: true };
-  const text = live.phase === 'starting' ? `Starting ${agentName}` : PHASE_WORDS[live.phase] || 'Working';
+  const text = live.phase === 'starting' ? `Starting ${agentName}` : live.retry ? 'Retrying' : PHASE_WORDS[live.phase] || 'Working';
   return { text: hook ? `${text} · ${hook}` : text, since: live.startedAt, wait: false };
 }
 // Hook runs at work (`LiveTurn.hooks`) as Codex's status row says them (`tui/src/history_cell/hook_cell.rs`
@@ -1738,12 +1738,20 @@ function hookWords(live) {
   return messages.size === 1 && message ? message : shown.length > 1 ? 'Running hooks' : 'Running hook';
 }
 // A hook run kept as its own record (`src/turn.ts` `keepConversationHook`: a Codex run that blocked, failed or stopped, or
-// said something) is drawn where it ran, among the turn's steps (`hookLine`); one that blocked the person's message is
-// said under that message instead ("Hook blocked this message", `drawTurn`), as the Codex app says it. Only a Codex run
-// is drawn: Claude's runs are counted only, as are the per-run records an earlier development build wrote for them.
+// said something) is drawn where it ran, among the turn's steps (`hookLine`); one that blocked the turn's own message is
+// said under that message instead ("Hook blocked this message", `drawTurn`), as the Codex app says it. Of
+// Claude's, only one that refused or stopped a message or errored is drawn, but for PreToolUse's, whose tool step says it; the rest are counted.
 const hookSaid = hook => String(hook.output || '').replace(/^(warning|feedback|error|stop): /gm, '').trim();
-const hookShown = record => Boolean(record.hook) && record.agent === 'codex' && (!/^(completed|success)$/.test(record.hook.status) || Boolean(hookSaid(record.hook)))
-  && !(record.hook.status === 'blocked' && String(record.hook.event).toLowerCase() === 'userpromptsubmit');
+const refusal = hook => hook.status === 'blocked' && String(hook.event).toLowerCase() === 'userpromptsubmit';
+// Which message it blocked is the record's own (`hook.message`); an older record has none, and blocked the turn's own where
+// nothing of the turn came before it.
+const blockedOwn = (hook, turn) => refusal(hook) && (hook.message !== undefined ? hook.message === 'prompt'
+  : !turn.items.some(item => item.type === 'step' || (item.type === 'message' && item.role !== 'notice')));
+const hookShown = (record, turn) => Boolean(record.hook) && (record.agent === 'codex' ? !/^(completed|success)$/.test(record.hook.status) || Boolean(hookSaid(record.hook))
+  : refusal(record.hook) || record.hook.status === 'stopped' || (record.hook.status === 'error' && record.hook.event !== 'PreToolUse'))
+  && !blockedOwn(record.hook, turn);
+// One that refused a message sent into the turn, by that message's id: drawn under it, in sight (`placeRefusals`).
+const ofMessage = item => typeof item.hook.message === 'string' && item.hook.message !== 'prompt';
 const hookItem = record => ({ ...record, type: 'hook' });
 
 // ---- Tool steps: colour tones, icons, and expandable output boxes --------------------------------------------------
@@ -2140,6 +2148,12 @@ function placeDuring(turn) {
   for (const item of turn.items) if (moves(item)) after.set(item.during, [...(after.get(item.during) || []), item]);
   if (after.size) turn.items = turn.items.flatMap(item => (moves(item) ? [] : [item, ...((item.type === 'message' && after.get(item.id)) || [])]));
 }
+// A hook's refusal of a message sent into the turn comes right after that message, whichever was logged first.
+function placeRefusals(turn) {
+  const of = item => turn.items.find(other => other.type === 'message' && other.id === item.hook.message);
+  const moved = turn.items.filter(item => item.type === 'hook' && ofMessage(item) && of(item));
+  if (moved.length) turn.items = turn.items.flatMap(item => (moved.includes(item) ? [] : [item, ...moved.filter(hook => of(hook) === item)]));
+}
 // Shared turn renderer used by both the main chat (`mount`) and agent-session tabs (side chats, History sessions, and
 // sub-agents in `final-conversation/side.js`). `view` provides `{ poly, chat, ...textHelpers }`; `deps` supplies
 // `steps`, `composer` (or a model-name-only stub for sessions), `brief`, `cards`, `render`, `openSummary`, and
@@ -2188,8 +2202,6 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   // ---- Group log records into turns ---------------------------------------------------------------------------------
   // Persist user-toggled fold/step/plan/diagnostics disclosure state by id for the lifetime of the page across chat switches.
   const opened = new Map();
-  // Turns whose Force quit the person asked for, by id, until the turn ends (`forceQuit`).
-  const quitting = new Set();
   const expandedPrompts = new Set();
   let nodes = new Map();
   let blocks = new Map();
@@ -2230,7 +2242,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       if (record.type === 'turn') {
         // Suppress the loose automatic-switch notice written before a limit-switch turn; the switch divider displays it.
         if (record.cause === 'limit' && order.at(-1)?.loose?.role === 'notice') order.pop();
-        const turn = Object.assign(turnOf(record.turn, record.agent), { agent: record.agent, model: record.model, effort: record.effort, cause: record.cause, review: record.review || null, clearContext: Boolean(record.clearContext), at: record.at, why: record.why, ranOn: record.ranOn });
+        const turn = Object.assign(turnOf(record.turn, record.agent), { agent: record.agent, model: record.model, effort: record.effort, cause: record.cause, review: record.review || null, clearContext: Boolean(record.clearContext), at: record.at, why: record.why, brief: record.brief, ranOn: record.ranOn });
         // Imported turns render the session's prior messages directly.
         if (record.cause === 'import' && turn.prompt) { turn.items.unshift(turn.prompt); turn.prompt = null; }
         // A Continue triggered by API-key failover (`src/engine.ts` `keyRefused`) renders cleanly beneath its failover
@@ -2261,7 +2273,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
         }
         const turn = turnOf(record.turn, record.agent);
         if (record.generated) { (turn.generated ||= []).push(record); continue; }
-        if (record.hook || record.hooks) { (turn.hooks ||= []).push(record); if (hookShown(record)) turn.items.push(hookItem(record)); continue; }
+        if (record.hook || record.hooks) { (turn.hooks ||= []).push(record); if (hookShown(record, turn)) turn.items.push(hookItem(record)); continue; }
         if (record.role === 'user' && !record.steer && !turn.prompt && !turn.items.length && turn.cause !== 'import') turn.prompt = record;
         else turn.items.push(record);
         if (record.role === 'error') turn.reported = true;
@@ -2290,7 +2302,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     // ends) comes right after that reply, drawn whole, as T3 Code places a steer after the reply in flight
     // (`provider-acp` `appendText`, `Orchestrator.ts` `nextTurnItemOrdinal`); the engine's note tells it so too
     // (`brief.ts` `drawnOrder`). A reply never written leaves it where it was sent; one being written, `drawTurn`.
-    for (const turn of turns.values()) placeDuring(turn);
+    for (const turn of turns.values()) { placeDuring(turn); placeRefusals(turn); }
     // Render a switch divider whenever the agent or provider changes between turns (`log-derive.ts` `sessionFor`).
     let previous = null;
     for (const entry of order) {
@@ -3214,7 +3226,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     }
     if (!turn.switched && turn.modelChanged) parts.push(make('div', 'note', `Model changed from ${composer.picker.modelName(turn.agent, turn.modelChanged.from)} to ${composer.picker.modelName(turn.agent, turn.modelChanged.to)}.`));
     const hooks = hookRuns(turn.hooks || []);
-    for (const hook of hooks.filter(hook => hook.status === 'blocked' && hook.event.toLowerCase() === 'userpromptsubmit')) parts.push(make('div', 'note note-error', `Hook blocked this message${hookSaid(hook) ? `: ${hookSaid(hook)}` : ''}`));
+    for (const hook of hooks.filter(hook => refusal(hook) && hook.name && !turn.items.some(item => item.type === 'hook' && item.hook === hook))) parts.push(make('div', 'note note-error', `Hook blocked this message${turn.brief && turn.brief !== 'none' ? ', sent with the note of the earlier conversation' : ''}${hookSaid(hook) ? `: ${hookSaid(hook)}` : ''}`));
     // Codex native reviews (`review/start`) have no user prompt: open with a muted notice "Code review started: {hint}".
     if (turn.cause === 'review' && turn.review) {
       const hint = turn.review.type === 'baseBranch' ? `changes against '${turn.review.branch}'` : 'current changes';
@@ -3236,7 +3248,9 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       parts.push(headCache.node);
     }
     if (gone) {
-      const said = `${view.agentName(turn.agent)} could not resume its session, so this turn went on in a new session, given the conversation so far`;
+      // A refused "/compact" is not gone on with: the next message is what begins the new session.
+      const next = /^\/(?:compact|compress(?:-fast)?)(?:\s|$)/.test(turn.prompt?.text.trim()) ? 'the next message starts' : 'this turn went on in';
+      const said = `${view.agentName(turn.agent)} could not resume its session, so ${next} a new session, given the conversation so far`;
       const note = make('div', 'note', turn.goneSent ? said : `${said}.`);
       if (turn.goneSent) note.append(make('span', 'switch-pins', ` · ${turn.goneSent} pinned sent`));
       parts.push(note);
@@ -3256,14 +3270,6 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     const fork = async () => {
       try { const made = await poly.post(view.chatPath(chat.id, 'fork-conflict'), {}); await poly.openChat(made.id); }
       catch (error) { view.fail(error); }
-    };
-    // Force quit agent: where Stop has not ended the turn `STUCK_MS` later (`LiveTurn.stopping.stuck`), its process ended at
-    // the person's word (`forceQuit`), as T3 Code offers Force stop to an agent "not responding to Stop".
-    const forceQuit = async () => {
-      quitting.add(live.id);
-      render();
-      try { await poly.post(view.chatPath(chat.id, 'force-quit'), { turn: live.id }); }
-      catch (error) { quitting.delete(live.id); render(); view.fail(error); }
     };
     // The failure can be thousands of records after the request. Retry the original
     // operation, never infer Continue from the absence of a prompt on this page.
@@ -3361,7 +3367,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
         else if (!(item.type === 'message' && item.role === 'notice') && item.type !== 'hook') latest = item;
       }
       const outside = item => seen.has(item) || (item.type === 'step' && (item.input?.user === true || (item.kind === 'agent' && !running))) || (item.agentEnd && !running)
-        || (item.type === 'hook' && !running && !reply && item.hook.status === 'stopped')
+        || (item.type === 'hook' && (ofMessage(item) || (!running && !reply && item.hook.status === 'stopped')))
         || (item.type === 'message' && (item.role === 'user' || (item.role === 'error' && !completed && !running) || Boolean(item.plan) || Boolean(item.to) || (!running && !reply && item.role === 'notice')));
       const at = reply ? items.indexOf(reply) : items.length;
       const before = items.filter((item, index) => outside(item) && index < at);
@@ -3424,16 +3430,13 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       if (running) parts.push(...liveTail(live), ...drawItems(trailing, null, null, []));
       if (completed && turn.files.size) parts.push(filesNode(turn, isLast));
     }
+    // Stop has not ended the turn `STUCK_MS` later: Force restart, as T3 Code offers Force stop to an agent "not responding to Stop".
     if (running && live.stopping?.stuck) {
-      const name = view.agentName(live.agent);
-      const asked = quitting.has(live.id);
-      parts.push(noteNode({ role: 'error', text: `${name} isn't responding to Stop.` }, [{
-        label: asked ? 'Force quitting…' : 'Force quit agent', disabled: asked, run: forceQuit,
-        title: `Ends ${name}'s process, and the commands and sub-agents it has running`,
-      }]));
+      parts.push(noteNode({ role: 'error', text: `${view.agentName(live.agent)} isn't responding to Stop.` }, [
+        { label: 'Force restart…', run: () => poly.commands.run('chat.restart-session', chat.id) }]));
     }
     if (!completed) {
-      if (conflict) parts.push(noteNode({ role: 'error', text: 'This conversation is open in another client (the Codex app, the Codex CLI or an editor), and Codex lets one write to it at a time. Quit that client, then send your message again.' }, session ? [] : [...(idle && !limit ? [{ label: 'Retry', run: retry }] : []), ...(turn.agent === 'codex' ? [{ label: 'Fork chat', run: fork }] : [])]));
+      if (conflict) parts.push(noteNode({ role: 'error', text: turn.agent === 'codex' ? 'This conversation is open in another client (the Codex app, the Codex CLI or an editor), and Codex lets one write to it at a time. Quit that client, then send your message again.' : turn.end.error.message }, session ? [] : [...(idle && !limit ? [{ label: 'Retry', run: retry }] : []), ...(turn.agent === 'codex' ? [{ label: 'Fork chat', run: fork }] : [])]));
       else if (archivedThread) parts.push(noteNode({ role: 'error', text: 'This conversation is archived in Codex.' }, !session && isLast && idle ? [{ label: 'Unarchive and resume', run: unarchive }] : []));
       // A failure the agent reported no message for still shows its error, as one line (a session gone is said under the head).
       else if (failed && !turn.reported && !gone && !turn.carried) parts.push(noteNode({ role: 'error', text: turn.end.error.message }, !session && isLast && idle && !limit ? [...signInActions, { label: 'Retry', run: retry }] : [], diagnosed));
@@ -4029,10 +4032,13 @@ export function mount(poly) {
     chat: () => (poly.state.chat && poly.state.chat.id === poly.state.chatId ? poly.state.chat : null),
     // The chat on screen is drawn from what the page kept of it and not read since (`core.js` `openChat`, `unconfirmed`):
     // its requests, offers and running turn are as it left the screen, perhaps answered, taken or ended elsewhere since.
-    // Nothing acts on them till its read lands (`core.js` `heldForRead`); meanwhile no card is drawn (`cards.update` is
-    // given no chat, as before a chat is read), Stop's button is off, and a typed message waits for the read as it waits
-    // for an unread chat's selection.
+    // What is asked of them goes once its read lands (`core.js` `heldForRead`), a typed message at once (`composer.js`).
     unconfirmed: () => Boolean(poly.state.chatId) && poly.state.unconfirmed === poly.state.chatId,
+    // The chat whose cards stand under the conversation: an unconfirmed one's only while its live summary says one waits.
+    asking(chat) {
+      const id = chat && view.unconfirmed() ? shell.chatSummary(chat.id)?.waitingRequestId ?? null : undefined;
+      return id === undefined || [...(chat.turn?.requests || []), ...(chat.pending || [])].some(request => request.id === id) ? chat : null;
+    },
     chatPath: (id, action = '') => `/api/chats/${enc(id)}${action ? `/${action}` : ''}`,
     folder: () => view.chat()?.cwd || poly.state.project?.path || '',
     // File, Git, and `/api/open` operations target the chat's folder (or project folder before the chat is created).
@@ -4180,20 +4186,20 @@ export function mount(poly) {
   const composer = createComposer(view);
   view.composer = composer;
   // Right-click in a turn. Words selected under the pointer, of one message or across several: Copy, a reply's Add to chat
-  // and Ask in side chat, and Fork from here. Else a message's own menu (`messageItems`), or Fork from here alone on the
-  // rest of its turn.
+  // and Ask in side chat, then Rewind to here and Fork from here (`backItems`). Else a message's own menu
+  // (`messageItems`), or those two alone on the rest of its turn.
   log.addEventListener('contextmenu', event => {
     if (event.defaultPrevented) return;
     const target = event.target instanceof Element ? event.target : null;
     if (!target || target.closest('img, input, textarea')) return;
     const message = target.closest('.message-user, .message-reply');
-    const fork = forkItem(target);
+    const back = backItems(event);
     const text = shell.rightClickSelection(event, log);
     const items = text.trim() ? [copySelection(text),
       ...(message?.classList.contains('message-reply') ? ['-', { label: 'Add to chat', run: () => composer.insert(text, true) },
         { label: 'Ask in side chat', run: () => side().then(module => module.askInSideConversation(view, text)).catch(view.fail) }] : []),
-      ...(fork ? ['-', fork] : [])]
-      : message ? messageItems(message, { x: event.clientX, y: event.clientY }) : fork ? [fork] : [];
+      ...(back.length ? ['-', ...back] : [])]
+      : message ? messageItems(message, back) : back;
     if (!items.length) return;
     event.preventDefault();
     poly.ui.menu(event, items);
@@ -4209,30 +4215,50 @@ export function mount(poly) {
     if (at.turn && chat.turn?.id === turn) return { label: 'Fork from here', reason: 'Wait for this reply to finish' };
     return { label: 'Fork from here', run: () => import('./projects.js').then(module => module.forkChat(chat.id, at)).catch(view.fail) };
   }
-  view.forkItem = forkItem;
+  // Rewind to here, beside every Fork from here: on the message that began a turn, back to before it; on the rest of a
+  // turn, to the turn's end, what was sent after it leaving. A chat goes back only to where a turn begins
+  // (`checkpoints`), so a place partway through one (a note, what comes before a later message of the same turn, or an
+  // import, one turn whole) says why it cannot, as does one where it cannot be done now.
+  function rewindItem(target, at) {
+    const chat = view.chat();
+    const section = target instanceof Element && log.contains(target) ? target.closest('section.turn') : null;
+    const turn = section?.dataset.turn;
+    if (!chat || !turn || chat.archived) return null;
+    const label = 'Rewind to here';
+    const place = target.closest('.message-user, .message-reply, [data-seq]');
+    const after = !place?.matches('.prompt-pin > .message-user');
+    if (chat.status === 'running') return { label, reason: 'Wait for this reply to finish' };
+    if (after && place && (place.matches('.message-user')
+      || [...section.querySelectorAll('.message-user, .message-reply')].some(node => place.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING))) {
+      return { label, reason: turn === chat.importedTurn ? 'Can’t go back into imported messages' : 'The agent was still working here' };
+    }
+    if (after && chat.last?.turn === turn) return { label, reason: 'Nothing comes after this' };
+    return { label, run: () => rewinding().then(module => module.openRewind(view, at, turn, { after })).catch(view.fail) };
+  }
+  // Both, for a right-click (`event`): Rewind's own choices open where it was made.
+  const backItems = event => [rewindItem(event.target, { x: event.clientX, y: event.clientY }), forkItem(event.target)].filter(Boolean);
+  view.backItems = backItems;
   // A prompt: Copy message, Edit message (the last), Rewind to here, Fork from here, then Compare on this prompt (that
-  // prompt in the box, compared from the reply before it). A reply: Copy message, Fork from here, then Compare from here.
-  // Fork is on every message; the rest where its hover button is, and the Compare items where a reply offers Compare
-  // (`compare-from-btn`).
-  function messageItems(message, at) {
+  // prompt in the box, compared from the reply before it). A reply: Copy message, Rewind to here, Fork from here, then
+  // Compare from here. Rewind and Fork are on every message; the rest where its hover button is, and the Compare items
+  // where a reply offers Compare (`compare-from-btn`).
+  function messageItems(message, back) {
     const chat = view.chat();
     const section = message.closest('section.turn');
     const turn = section?.dataset.turn || null;
     const actions = message.querySelector(':scope > .message-actions');
-    const forked = forkItem(message);
-    if (!chat || !turn || !actions) return forked ? [forked] : [];
+    if (!chat || !turn || !actions) return back;
     const items = [];
     const copy = actions.querySelector(':scope > .copy-btn[aria-label="Copy message"]');
     if (copy) items.push({ label: 'Copy message', run: () => copy.click() });
     if (message.classList.contains('message-reply')) {
-      if (forked) items.push(forked);
+      items.push(...back);
       const compareFrom = actions.querySelector(':scope > .compare-from-btn:not([hidden])');
       if (compareFrom) items.push('-', { label: 'Compare from here', run: () => compareFrom.click() });
       return items;
     }
     if (editButton.parentNode === actions) items.push({ label: 'Edit message', run: () => composer.edit() });
-    if (actions.querySelector(':scope > .rewind-btn')) items.push({ label: 'Rewind to here', run: () => rewinding().then(module => module.openRewind(view, at, turn)).catch(view.fail) });
-    if (forked) items.push(forked);
+    items.push(...back);
     const head = message.parentElement?.classList.contains('prompt-pin') && message.parentElement.parentElement === section;
     if (head && poly.state.project && !chat.archived && !shell.chatSummary(chat.id)?.sideParent) {
       items.push('-', { label: 'Compare on this prompt', run: () => compareOnPrompt(chat.id, turn, message.id.replace(/^message-/, '')).catch(view.fail) });
@@ -4823,7 +4849,7 @@ export function mount(poly) {
     for (const record of list) {
       if (record.type === 'message') {
         if (record.generated) { (turn.generated ||= []).push(record); continue; }
-        if (record.hook || record.hooks) { (turn.hooks ||= []).push(record); if (hookShown(record)) turn.items.push(hookItem(record)); continue; }
+        if (record.hook || record.hooks) { (turn.hooks ||= []).push(record); if (hookShown(record, turn)) turn.items.push(hookItem(record)); continue; }
         turn.items.push(record);
         if (record.role === 'error') turn.reported = true;
       } else if (record.type === 'step') {
@@ -4930,7 +4956,7 @@ export function mount(poly) {
         else {
           try { drawTurn(liveEntry, chat, live, true); } catch (error) { liveNode.replaceWith(failedTurn(liveEntry, error)); }
         }
-        cards.update(view.unconfirmed() ? null : chat);
+        cards.update(view.asking(chat));
         composer.update();
         background.update();
         brief.update();
@@ -5047,8 +5073,7 @@ export function mount(poly) {
       // Position the Edit button on the last editable user message (`Engine.editLast`) when idle with no send in flight.
       placeEdit(chat, records);
     }
-    // A chat drawn from what was kept of it shows no cards till its read comes (`view.unconfirmed`).
-    cards.update(view.unconfirmed() ? null : chat);
+    cards.update(view.asking(chat));
     // In Trace View the waiting messages and the send in flight stand under its cards.
     setChildren(tail, showingTrace ? [...kids, cards.node] : [cards.node]);
     // Withdrawn turns do not count as started conversation content.

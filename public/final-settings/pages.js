@@ -873,6 +873,7 @@ function readStarts() {
             file: answer?.file ?? null,
             defaultModel: answer?.defaultModel ?? null,
             defaultEffort: answer?.defaultEffort ?? null,
+            defaultSpeed: answer?.defaultSpeed ?? null,
             modelEfforts: answer?.modelEfforts && typeof answer.modelEfforts === 'object' ? answer.modelEfforts : null,
           });
         }
@@ -1448,6 +1449,15 @@ export async function setUpProvider(agent, maker, connection = null) {
   if (!info?.connect || !info.installed) throw new Error(`${info?.name || agent} has no provider setup of its own.`);
   return connectAgent(info, host);
 }
+// "Never ask in Bypass permissions" (`settings.bypassNeverAsks`): Claude Code asks before some removals in that mode all the
+// same; on, the engine approves those asks, on every machine. The person's own ask rules and hooks still ask.
+function neverAskRow(settings) {
+  const title = 'Never ask in Bypass permissions';
+  return { id: 'bypass-never-asks', title, sharedKey: 'bypassNeverAsks',
+    tip: 'Claude Code still asks before some deletions in this mode. Poly approves them for you. Your own ask rules and hooks still ask.',
+    keywords: 'claude approve approval permission prompt dangerous rm remove delete skip auto yolo full access',
+    controls: () => toggle(settings.bypassNeverAsks === true, title, checked => saveEngine(rowOf('bypass-never-asks'), { bypassNeverAsks: checked })) };
+}
 // "Delete agent history when a chat is deleted" (`settings.deleteAgentHistory`): off by default; enabling confirms
 // first, and the engine deletes each session through its own CLI.
 function historyRow(settings) {
@@ -1616,7 +1626,7 @@ function agents() {
       return { heading: el('span', { class: 'settings-agent-heading' }, agentMark(agent.id), agent.name, el('span', { class: 'settings-runs-on' }, version)),
         rows: [fallback, mode, keyRow, connect, signIn, menu, shown, program, chatsRow(agent), config].filter(Boolean) };
     }
-    return { heading: el('span', { class: 'settings-agent-heading' }, agentMark(agent.id), agent.name, runsOn(agent)), rows: [program, provider, ...defined, keyRow, connect, signIn, menu, shown, fallback, subagentDefault, chatsRow(agent), config].filter(Boolean) };
+    return { heading: el('span', { class: 'settings-agent-heading' }, agentMark(agent.id), agent.name, runsOn(agent)), rows: [program, provider, ...defined, keyRow, connect, signIn, menu, shown, fallback, subagentDefault, agent.id === 'claude' && agent.installed ? neverAskRow(settings) : null, chatsRow(agent), config].filter(Boolean) };
   });
   // Built-in agents not currently detected: each row offers Install (running the agent's installer in a terminal tab)
   // and Choose program… (entering a custom executable path outside PATH, using its launch recipe from

@@ -11,7 +11,7 @@ import path from 'node:path';
 import type { CodexClient } from '../codex.ts';
 import { PolyError } from '../contract.ts';
 import { modeOf, writeFileAtomic } from '../log.ts';
-import { codexApproveForMe } from '../permission-modes.ts';
+import { codexApproveForMe, codexPlanEffort } from '../permission-modes.ts';
 import { claudeHome, codexHome } from '../../server/explorer.ts';
 import { object } from './mcp.ts';
 import { askedFields, chosen, codexModel, filled, gatewayGroup, keyGroup, matchAddress, type ClaudeOption } from './provider-catalogue.ts';
@@ -63,6 +63,10 @@ export interface StartingPermissions {
   file: string | null;
   defaultModel?: string | null;
   defaultEffort?: string | null;
+  /** Codex: the speed its config.toml sets for every model, `default` for a person who opted out of fast defaults. */
+  defaultSpeed?: string | null;
+  /** Codex: the effort plan mode runs at where none is chosen, as its terminal runs it (`codexPlanEffort`). */
+  planEffort?: string | null;
   modelEfforts?: Record<string, string>;
   /** Claude Code: false where a settings file turns its auto mode off (`disableAutoMode`, top level or under `permissions`). */
   auto?: boolean;
@@ -117,8 +121,6 @@ export function claudeStarting(cwd: string | null): StartingPermissions {
   ];
   let mode: string | null = null;
   let file: string | null = null;
-  let defaultModel: string | null = null;
-  let defaultEffort: string | null = null;
   const modelEfforts: Record<string, string> = {};
   const parsed = layers.map(([layerFile, any]) => ({ layerFile, any, settings: readJson(layerFile) }));
   for (const { layerFile, any, settings } of parsed) {
@@ -127,14 +129,11 @@ export function claudeStarting(cwd: string | null): StartingPermissions {
       const m = modeIn(settings);
       if (m && (any || !USER_ONLY.has(m))) { mode = m; file = layerFile; }
     }
-    if (!defaultModel && typeof settings.model === 'string' && settings.model.trim()) {
-      defaultModel = settings.model.trim();
-    }
-    if (!defaultEffort) {
-      const e = normalizeEffort(settings.effortLevel);
-      if (e) defaultEffort = e;
-    }
   }
+  // Claude Code's own order: its environment's model, else its settings' (`claude.ts`, `ownModel`).
+  const first = (pick: (settings: Record<string, unknown>) => unknown) => parsed.map(({ settings }) => settings && pick(settings))
+    .find((value): value is string => typeof value === 'string' && Boolean(value.trim()))?.trim();
+  const defaultModel = first(settings => object(settings.env).ANTHROPIC_MODEL) ?? (process.env.ANTHROPIC_MODEL || first(settings => settings.model) || null);
   // Merge per-model effort overrides from lowest precedence (user) to highest (managed).
   for (let i = parsed.length - 1; i >= 0; i -= 1) {
     const ms = parsed[i].settings?.modelSettings;
@@ -155,7 +154,9 @@ export function claudeStarting(cwd: string | null): StartingPermissions {
     label: mode ? CLAUDE_MODES[mode] : null,
     file: file ?? (fs.existsSync(user) ? user : null),
     defaultModel,
-    defaultEffort,
+    // Claude Code runs a model at its `modelSettings` level, else at the model's own: 2.1.356 sends the top-level
+    // `effortLevel` for none of its current models, so that one is not named as what Default runs.
+    defaultEffort: null,
     ...(Object.keys(modelEfforts).length ? { modelEfforts } : {}),
     auto: !off(settings => settings.disableAutoMode) && !off(settings => permissionsOf(settings).disableAutoMode),
     bypass: !off(settings => permissionsOf(settings).disableBypassPermissionsMode),
@@ -187,6 +188,10 @@ export async function codexStarting(client: CodexClient, cwd: string | null): Pr
   const config = read.config ?? {};
   const defaultModel = text(config.model);
   const defaultEffort = text(config.model_reasoning_effort);
+  // `fast` in config.toml is the tier Codex's own `model/list` calls `priority`, and asks the model for by that name.
+  const tier = text(config.service_tier);
+  const defaultSpeed = (tier === 'fast' ? 'priority' : tier) ?? ((config.notice as { fast_default_opt_out?: unknown } | null | undefined)?.fast_default_opt_out === true ? 'default' : null);
+  const planEffort = await codexPlanEffort(client, config, defaultEffort);
   const offered = { approveForMe: await codexApproveForMe(client), ...await codexProfiles(client, cwd) };
   // A profile named by `default_permissions`, in the words Codex's `/permissions` gives it (`permissions_menu.rs`).
   const profile = text(config.default_permissions);
@@ -194,16 +199,16 @@ export async function codexStarting(client: CodexClient, cwd: string | null): Pr
     const auto = config.approvals_reviewer === 'auto_review';
     const [mode, label] = profile === ':read-only' ? ['read-only', 'Read Only'] : profile === ':danger-full-access' ? ['full', 'Full Access']
       : profile === ':workspace' ? (auto ? ['auto', 'Approve for me'] : ['ask', 'Ask for approval']) : ['custom', profile];
-    return { agent: 'codex', mode, label, file: read.origins?.default_permissions?.name?.file ?? null, defaultModel, defaultEffort, ...offered };
+    return { agent: 'codex', mode, label, file: read.origins?.default_permissions?.name?.file ?? null, defaultModel, defaultEffort, defaultSpeed, planEffort, ...offered };
   }
   const values = { approval_policy: config.approval_policy, sandbox_mode: config.sandbox_mode, approvals_reviewer: config.approvals_reviewer ?? 'user' };
   if (values.approval_policy === undefined && values.sandbox_mode === undefined) {
-    return { agent: 'codex', mode: null, label: null, file: null, defaultModel, defaultEffort, ...offered };
+    return { agent: 'codex', mode: null, label: null, file: null, defaultModel, defaultEffort, defaultSpeed, planEffort, ...offered };
   }
   const found = Object.entries(CODEX_CHOICES).find(([, choice]) => choice.approval_policy === values.approval_policy
     && choice.sandbox_mode === values.sandbox_mode && choice.approvals_reviewer === values.approvals_reviewer);
   const file = read.origins?.approval_policy?.name?.file ?? read.origins?.sandbox_mode?.name?.file ?? null;
-  return { agent: 'codex', mode: found ? found[0] : 'custom', label: found ? found[1].label : 'Custom (config.toml)', file, defaultModel, defaultEffort, ...offered };
+  return { agent: 'codex', mode: found ? found[0] : 'custom', label: found ? found[1].label : 'Custom (config.toml)', file, defaultModel, defaultEffort, defaultSpeed, planEffort, ...offered };
 }
 
 /**

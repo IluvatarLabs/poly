@@ -278,7 +278,9 @@ const namesOf = view => ({
   pending: () => null, busy: () => false, selection: () => ({}),
 });
 
-const sessionPage = (view, id, query = '') => view.poly.get(`${view.chatPath(id)}?window=1&limit=200${query}`);
+// Its machine by name, as `core.js` `readChat` names it.
+const there = view => (view.connection() ? `&connection=${view.enc(view.connection())}` : '');
+const sessionPage = (view, id, query = '') => view.poly.get(`${view.chatPath(id)}?window=1&limit=200${there(view)}${query}`);
 
 // The live window follows the main chat's tail. After a long absence, skip straight to the newest page unless a
 // pending send needs its delivery record. The engine applies a side chat's first selection floor even after that
@@ -1526,20 +1528,18 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
     conversation.node.hidden = Boolean(parent) && !said;
     conversation.set(state.records, state);
   }
-  // One live read at a time. Hidden tabs keep status from summaries and catch up once on becoming visible.
-  let reading = false, more = false, stale = false, summaryCount = 0;
-  async function refresh() {
+  // Kept level with the engine (`core.js` `level`); a hidden tab has its status from summaries and is read once shown.
+  let summaryCount = 0;
+  const reader = shell.level(async () => {
     if (!id || ended) return;
-    if (reading) { more = true; return; }
-    reading = true;
     const snap = summaryCount;
     try {
       const result = await sessionTail(view, id, state, isRealSide, composer.awaitingDelivery());
       if (ended || result.chat?.id !== id) return;
+      if (result.catchingUp) reader.owe();
       chat = result.chat;
       onChat?.(chat);
       Object.assign(state, result);
-      more ||= result.catchingUp;
       asked ||= result.more || state.records.some(r => r.type === 'turn' && r.cause !== 'import');
       // If a newer `summary` already updated hidden-tab status while this read was in flight, do not clobber it.
       const freshStatus = summaryCount === snap || poly.tabs.isShown(tab);
@@ -1561,23 +1561,16 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       poly.tabs.update(tab, { busy: liveRunning, unread, agent: currentAgent, ...(shownTitle ? { title: shownTitle } : {}) });
     } catch (error) {
       // Its main chat deleted or archived took it (`closeSidesOf`): the tab goes with it.
-      if (error.code === 'not-found') { pane.close(); return; }
-      composer.say(error.message);
-    } finally {
-      reading = false;
-      if (more) {
-        more = false;
-        if (poly.tabs.isShown(tab)) refresh();
-        else stale = true;
-      }
+      if (error.code !== 'not-found') throw error;
+      pane.close();
     }
-  }
+  }, { machine: () => view.connection() || null, shown: () => !pane.held && poly.tabs.isShown(tab) });
+  const refresh = () => reader.read().catch(() => {});
   function onVisibility() {
     if (ended) return;
     drawSessionHead();
     if (!poly.tabs.isShown(tab)) return;
     if (unread) { unread = false; poly.tabs.update(tab, { unread }); }
-    if (stale && !pane.held) { stale = false; refresh(); }
   }
   const seen = poly.on('tabs', onVisibility);
   const offLayout = poly.on('layout', onVisibility);
@@ -1597,16 +1590,12 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       if (next.title) title = next.title;
       if (next.agent) currentAgent = next.agent;
       poly.tabs.update(tab, { busy, unread, agent: currentAgent, ...(next.title ? { title: next.title } : {}) });
-      stale = true;
-      return;
     }
-    refresh();
+    reader.owe();
   });
   // Its reply as it is written: the engine's `chat` event of any chat (`core.js`, `chat-changed`), while its turn runs.
   const offLive = poly.on('chat-changed', data => {
-    if (data?.chat !== id || ended || pane.held) return;
-    if (!poly.tabs.isShown(tab)) { stale = true; return; }
-    if (running()) refresh();
+    if (data?.chat === id && !ended && !pane.held && (running() || !poly.tabs.isShown(tab))) reader.owe();
   });
   // Deleted from its menu (here, Agents or History; `projects.js` `deleteOne`): its tab goes with it.
   const offDeleted = poly.on('chat-deleted', data => { if (data?.id === id && !ended) pane.close(); });
@@ -1619,7 +1608,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   function teardown() {
     if (gone) return;
     gone = true;
-    ended = true; unsubscribe(); seen(); offLayout(); pins?.close?.(); conversation.dispose(); composer.destroy(); panes.delete(tab);
+    ended = true; reader.drop(); unsubscribe(); seen(); offLayout(); pins?.close?.(); conversation.dispose(); composer.destroy(); panes.delete(tab);
     if (parent) forgetTab(poly, parent, id);
   }
   const pane = {
@@ -1692,7 +1681,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   // a tab restored behind another waits until it is shown.
   if (poly.tabs.isShown(tab)) refresh();
   else {
-    stale = true;
+    reader.owe();
     if (liveRunning) poly.tabs.update(tab, { busy: true });
   }
   return pane;
@@ -1758,8 +1747,6 @@ export function mountSubagent(context, host) {
   let changedAt = Date.now();
   let changeKey = '';
   let failure = null;
-  let reading = false;
-  let again = false;
   // Whether its CLI keeps its task as its first message (`drawHead`).
   let hasTask = true;
   // The chat's own drawing reads this conversation, not the chat on screen.
@@ -1909,9 +1896,9 @@ export function mountSubagent(context, host) {
     const back = button('session-parent', parentTitle, () => poly.openChat?.(chatId));
     back.title = `${AGENT_NAMES[agent] || view.agentName(agent)} sub-agent of ${parentTitle}: open the chat`;
     of.append('Sub-agent of ', back);
-    // The box where its CLI takes a message: Claude Code always, Codex/Antigravity while the sub-agent's thread takes one.
+    // The box where its CLI takes a message: Claude Code always, any other while its sub-agent takes one (`canMessage`).
     const isCli = String(now?.id || activeId || '').startsWith('cli:');
-    const takes = !isCli && (agent === 'claude' || ((agent === 'codex' || agent === 'antigravity') && now.canMessage === true));
+    const takes = !isCli && (agent === 'claude' || now.canMessage === true);
     const tools = make('span', 'session-tools');
     if (live() && now.stoppable) tools.append(button('btn btn-small', stopped.has(now.id) ? 'Stopping…' : 'Stop', () => stopTask(current())));
     if (hasRealSessionId(agent, now) && ((agent === 'opencode' || agent === 'kilo') || (agent === 'codex' && !takes)) && !live() && (now.cwd || view.chat()?.cwd)) {
@@ -1967,11 +1954,8 @@ export function mountSubagent(context, host) {
     arm(false);
     try { await poly.post(view.chatPath(own.id, 'stop'), {}); await readOwn(); } catch (error) { composer?.say(error.message); }
   }
-  let readingOwn = false, ownAgain = false, ownStale = false;
-  async function readOwn() {
+  const ownReader = shell.level(async () => {
     if (!own || closed) return;
-    if (readingOwn) { ownAgain = true; return; }
-    readingOwn = true;
     const { id } = own;
     const snap = ownSummaryCount;
     try {
@@ -1982,27 +1966,20 @@ export function mountSubagent(context, host) {
     } catch (error) {
       // Brought into a chat of Poly's from History (`continueSession`): its entry is that chat's now.
       if (closed || own?.id !== id) return;
-      if (error.code === 'not-found') { own = null; ownLiveRunning = false; state.chatId = chatId; } else composer?.say(error.message);
+      if (error.code !== 'not-found') throw error;
+      own = null;
+      ownLiveRunning = false;
+      state.chatId = chatId;
     } finally {
-      readingOwn = false;
       if (!closed) {
         if (!ownRunning() && armed) arm(false);
         draw(sub);
         drawHead();
         if (own?.chat) cards.update(own.chat);
       }
-      if (ownAgain) {
-        ownAgain = false;
-        if (poly.tabs.isShown(tabId)) readOwn();
-        else ownStale = true;
-      }
     }
-  }
-  const flushOwn = () => {
-    if (closed || !own || !ownStale || !poly.tabs.isShown(tabId)) return;
-    ownStale = false;
-    readOwn();
-  };
+  }, { machine: () => view.connection() || null, shown: () => poly.tabs.isShown(tabId) });
+  const readOwn = () => ownReader.read().catch(() => {});
   const offs = [
     poly.on('summary', summary => {
       if (!own || summary?.id !== own.id) return;
@@ -2011,18 +1988,12 @@ export function mountSubagent(context, host) {
         ownLiveRunning = summary.status === 'running';
         if (poly.tabs.has(tabId)) poly.tabs.update(tabId, { busy: live() || ownLiveRunning });
         if (!ownLiveRunning && armed) arm(false);
-        ownStale = true;
-        return;
       }
-      readOwn();
+      ownReader.owe();
     }),
     poly.on('chat-changed', data => {
-      if (!own || data?.chat !== own.id) return;
-      if (!poly.tabs.isShown(tabId)) { ownStale = true; return; }
-      if (ownRunning()) readOwn();
+      if (own && data?.chat === own.id && (ownRunning() || !poly.tabs.isShown(tabId))) ownReader.owe();
     }),
-    poly.on('tabs', flushOwn),
-    poly.on('layout', flushOwn),
   ];
   // Its conversation, drawn once read; the running turn's clock from when it began, and its phase from what it last did
   // (a new step, or the latest tool and tokens the chat's list gives it).
@@ -2055,14 +2026,11 @@ export function mountSubagent(context, host) {
     Object.assign(state, { records: said && !own.more ? [...prefix, ...session] : session, chat });
     conversation.set(session, said ? own : null, prefix);
   }
-  const read = async () => {
+  const reader = shell.level(async () => {
     if (poly.state.chatId !== chatId) return;
-    if (reading) { again = true; return; }
-    reading = true;
-    again = false;
     drawHead();
     try {
-      const answer = await poly.get(`${view.chatPath(chatId, 'subagents')}/${enc(activeId)}`);
+      const answer = await poly.get(`${view.chatPath(chatId, 'subagents')}/${enc(activeId)}?${there(view)}`);
       failure?.remove();
       failure = null;
       const records = Array.isArray(answer?.records) ? answer.records : [];
@@ -2094,14 +2062,14 @@ export function mountSubagent(context, host) {
       if (shown === null) conversation.setEmpty(failure);
       else conversation.node.querySelector('.chat-tail')?.append(failure);
       if (shown === null) conversation.render();
+      throw error;
     } finally {
-      reading = false;
       drawHead();
-      if (again) read();
       follow();
     }
-  };
+  }, { machine: () => view.connection() || null, failed: () => true });
+  const read = () => reader.read().catch(() => {});
   tabs.set(tabId, { chatId, read, live, drawHead });
   read();
-  return () => { closed = true; for (const off of offs) off(); tabs.delete(tabId); opened.delete(tabId); conversation.dispose(); composer?.destroy(); };
+  return () => { closed = true; reader.drop(); ownReader.drop(); for (const off of offs) off(); tabs.delete(tabId); opened.delete(tabId); conversation.dispose(); composer?.destroy(); };
 }

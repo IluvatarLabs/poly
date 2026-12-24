@@ -55,7 +55,7 @@ import { sshControlSocketSupport } from './platform/index.ts';
 import { CHAIN_LIMIT } from './services/mailbox-service.ts';
 import {
   PolyError, type Connection, type ConnectionLinger, type ConnectionState, type ConnectionStatus, type EngineEvent, 
-  type RelayReply, type RemoteMailboxRequest, type Remotes, type SettingsPatch,
+  type RelayReply, type RemoteMailboxRequest, type Remotes, type SettingsPatch, type Reached,
 } from './contract.ts';
 
 // Files carried to and from a machine by the system's `scp`.
@@ -148,6 +148,8 @@ const CONTROL_TIME = 3_000;
 const FIRST_RETRY = 500;
 const LAST_RETRY = 120_000;
 const HELD = 60_000;
+/** Force restart (`restart`): how long until the machine must be Connected again. */
+const RESTART_TIME = 60_000;
 /** How long after a link drops what is asked of the machine waits for it: as long as the page shows it as it was (`public/core.js`, `AWAY_AFTER`). */
 const LINK_WAIT = 60_000;
 const SIGN_IN_RETRIES = [120_000, 300_000, 600_000];
@@ -283,6 +285,10 @@ interface Machine {
   next: number;
   /** The chats whose turn runs there, as its engine last said. */
   running: Set<string>;
+  /** Force restart: the next bridge ends the holder there if it gives no answer on its own socket (`restart`). */
+  restart: boolean;
+  /** The bridge there is up, and the holder has given it no answer (`remote-bridge.ts`, `silent`). */
+  silent: boolean;
   /** An `ssh` was started for it in this run, so a control master may stand in `/tmp/poly-ssh-<uid>/`. */
   mastered: boolean;
   /** Its home folder, as the last check read it; the copies to and from it now running. */
@@ -399,7 +405,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   function machine(conn: Connection): Machine {
     return {
       conn: { ...conn }, state: 'off', line: null, details: null, held: false, attempts: 0, signInAttempts: 0, readyAt: 0, droppedAt: -Infinity, timer: null, turn: 0,
-      busy: false, step: null, engine: null, heartbeat: null, pongTimer: null, pending: new Map(), streams: new Map(), next: 0, running: new Set(), mastered: false,
+      busy: false, step: null, engine: null, heartbeat: null, pongTimer: null, pending: new Map(), streams: new Map(), next: 0, running: new Set(), restart: false, silent: false, mastered: false,
       home: null, transfers: new Set(), bootId: null, lastEventId: 0, linger: null, upgradePending: false, updateAt: 0,
       settingsSync: Promise.resolve(), settingsApplied: null,
     };
@@ -782,10 +788,11 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       const name = m.conn.name;
       const child = spawn(
         ssh,
-        [...connectionArgs(m.conn), ...SSH_OPTIONS, '--', m.conn.host, login(`exec ${node} ${script} --remote ${quote(m.conn.id)} --version ${quote(engineVer)}`)],
+        [...connectionArgs(m.conn), ...SSH_OPTIONS, '--', m.conn.host, login(`exec ${node} ${script} --remote ${quote(m.conn.id)} --version ${quote(engineVer)}${m.restart ? ' --restart' : ''}`)],
         { stdio: ['pipe', 'pipe', 'pipe'] },
       );
       m.engine = child;
+      m.silent = false;
       m.settingsApplied = null;
       m.mastered = true;
       let ready = false;
@@ -815,6 +822,8 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
           }
           if (message.event === 'ready') {
             ready = true;
+            m.restart = false;
+            m.silent = false;
             let info: Record<string, unknown> = {};
             try { info = JSON.parse(String(message.data ?? '{}')) as Record<string, unknown>; } catch { info = {}; }
             const nextBootId = typeof info.bootId === 'string' && info.bootId ? info.bootId : null;
@@ -836,6 +845,11 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
               emit({ type: 'index' });
             }
             resolve();
+            return;
+          }
+          if (message.event === 'silent') {
+            m.silent = true;
+            changed(m);
             return;
           }
           if (message.event === 'refused') {
@@ -894,10 +908,14 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     });
   }
 
-  /** Drops the link and makes it again at once. */
+  /** Drops the link, or a connect under way, and makes it again at once. */
   function relink(m: Machine): void {
     const link = m.engine;
     m.engine = null;
+    m.turn++;
+    m.busy = false;
+    m.step?.kill('SIGTERM');
+    m.step = null;
     stopHeartbeat(m);
     clearPongTimer(m);
     refusePending(m);
@@ -1321,6 +1339,41 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       m.attempts = 0;
       m.signInAttempts = 0;
       void attempt(m, m.held ? 'reconnecting' : 'connecting');
+    },
+
+    reach(id) {
+      const m = machines.get(id);
+      if (!m) return Promise.reject(new PolyError('not-found', 'No such connection.'));
+      if (!m.conn.on) return Promise.reject(notConnected(m));
+      return new Promise(resolve => {
+        const done = (answer: Reached) => { clearTimeout(timer); listeners.delete(look); resolve(answer); };
+        const away = () => done({ poly: 'away', why: m.details ? lastLine(m.details) : m.line });
+        // Read once the step that told it is over: a connect that failed holds no link and is not under way.
+        const look = () => { setImmediate(() => {
+          if (m.state === 'connected') done({ poly: 'answers' });
+          else if (m.silent) done({ poly: 'silent' });
+          else if (!m.busy && !m.engine) away();
+        }); };
+        const timer = setTimeout(away, RESTART_TIME);
+        relink(m);
+        listeners.add(look);
+      });
+    },
+
+    restart(id) {
+      const m = machines.get(id);
+      if (!m) return Promise.reject(new PolyError('not-found', 'No such connection.'));
+      if (!m.conn.on) return Promise.reject(notConnected(m));
+      return new Promise((resolve, reject) => {
+        const done = (settle: () => void) => { clearTimeout(timer); listeners.delete(look); m.restart = false; settle(); };
+        const failed = () => done(() => reject(new PolyError('unavailable', `${m.conn.name} is not connected${m.details ? `: ${lastLine(m.details)}` : '.'}`)));
+        const was = m.bootId;
+        const look = () => { if (m.state === 'connected') done(() => resolve({ restarted: m.bootId !== was })); else if (!['connecting', 'reconnecting', 'installing', 'cannot-connect'].includes(m.state)) failed(); };
+        const timer = setTimeout(failed, RESTART_TIME);
+        m.restart = true;
+        relink(m);
+        listeners.add(look);
+      });
     },
 
     async settings(given) {

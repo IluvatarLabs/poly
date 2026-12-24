@@ -6,7 +6,8 @@
 // requests from the adapter's own, and exits when told to close or when its agent's process ends.
 import { randomUUID } from 'node:crypto';
 import { classifyError } from './providers.ts';
-import { onAcpFacts, runAcp } from './acp.ts';
+import { runAcp } from './acp.ts';
+import { onAcpFacts } from './acp-client.ts';
 import { acpContext } from './context-state.ts';
 import { runClaude } from './claude.ts';
 import { runCodex } from './codex.ts';
@@ -30,7 +31,7 @@ let finished = false;
  * end nor its Stop answers it; the engine does.
  */
 const waiting = new Map<string, { settle: (value: unknown) => void; sub: boolean }>();
-let steer: ((text: string, id: string, joined?: boolean, images?: string[]) => Promise<void>) | null = null;
+let steer: ((text: string, id: string, joined?: boolean, images?: string[], note?: string) => Promise<void>) | null = null;
 /**
  * Notes whose `steer-result` has not been sent yet, and the ids the agent took meanwhile: a Codex `userMessage` item can
  * come before `turn/steer` answers, and the engine reads `taken` only for a note it was told it holds.
@@ -39,6 +40,9 @@ const unanswered = new Set<string>();
 let heldTaken: string[] = [];
 /** What the engine can ask the live adapter for; null while it can take none. */
 let controls: AdapterControls | null = null;
+/** Settles once the adapter first takes what the engine asks, or has ended without. */
+let opened!: () => void;
+const opening = new Promise<void>(resolve => { opened = resolve; });
 /** What the adapter does the moment Stop arrives for the running turn, so that none wakes on a timer to ask. */
 let onStop: (() => void) | null = null;
 /**
@@ -86,9 +90,10 @@ function coalescableChunk(event: ProviderEvent): BufferedChunk | null {
     const item = event.item as Record<string, unknown> | undefined;
     const kind = item?.sessionUpdate;
     const content = item?.content as { type?: unknown; text?: unknown } | undefined;
+    // Two messages' words are never put together (`messageId`).
     if ((kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') && content?.type === 'text' && typeof content.text === 'string') {
       return {
-        key: `acp:${event.session_id ?? ''}:${kind}`,
+        key: `acp:${event.session_id ?? ''}:${kind}:${item?.messageId ?? ''}`,
         text: content.text,
         make: text => ({ ...event, item: { ...item, content: { ...content, text } } as unknown as EventItem }),
       };
@@ -152,11 +157,11 @@ const release = () => {
 const answerOf = (value: unknown): ApprovalAnswer =>
   value && typeof value === 'object' && typeof (value as ApprovalAnswer).allow === 'boolean' ? value as ApprovalAnswer : { allow: false };
 // Gives the running turn a note from the user, at once, under the engine's id for it, or, `joined`, a turn's own prompt
-// under an id of the worker's, with its images as its CLI takes them; resolves with why it could not, or null.
-const note = async (text: string, id: string, joined = false, images: string[] = []): Promise<string | null> => {
+// under an id of the worker's, with its images as its CLI takes them and its note apart (`WorkerConfig.note`); resolves with why it could not, or null.
+const note = async (text: string, id: string, joined = false, images: string[] = [], apart?: string): Promise<string | null> => {
   try {
     if (!steer || cancelled) return 'This run cannot take more input now.';
-    await steer(text, id, joined, images);
+    await steer(text, id, joined, images, apart);
     return null;
   } catch (failure) {
     return (failure as Error).message;
@@ -218,6 +223,9 @@ const control = (handlers: AdapterControls, message: Extract<ParentMessage, { ty
       const asked = JSON.parse(message.value ?? '{}') as { session?: unknown; dryRun?: unknown };
       return handlers.rewindFiles(String(asked.session ?? ''), message.arg ?? '', asked.dryRun === true);
     }
+    case 'rewind':
+      if (!handlers.rewind) throw new Error('This agent takes its conversation back only as it starts.');
+      return handlers.rewind(message.arg ?? '', JSON.parse(message.value ?? '[]') as { prompt: string | null; answered: boolean }[]);
     case 'rename':
       if (!handlers.renameSession) throw new Error('Only Claude Code names its session this way.');
       return handlers.renameSession(message.arg ?? '', message.value ?? '');
@@ -333,8 +341,10 @@ async function runProcess(config: WorkerConfig): Promise<void> {
     // What the agent reports of its session is passed on whenever it comes, between turns too (`ChildMessage`),
     // including its MCP servers and whether it accepted the project's other folders.
     tasks: list => send({ type: 'tasks', list }),
-    controls: handlers => { controls = handlers; },
+    controls: handlers => { controls = handlers; opened(); },
     mode: mode => send({ type: 'mode', mode }),
+    holds: (choice, mode, taken) => send({ type: 'holds', choice, mode, taken }),
+    refused: () => send({ type: 'refused' }),
     selectors: (list, opened) => send({ type: 'selectors', list, ...(opened ? { opened: true as const } : {}) }),
     usage: reading => send({ type: 'usage', reading }),
     title: text => send({ type: 'title', text }),
@@ -365,6 +375,7 @@ async function runProcess(config: WorkerConfig): Promise<void> {
   } finally {
     finished = true;
     controls = null;
+    opened();
     onStop = null;
     process.disconnect?.();
   }
@@ -395,6 +406,8 @@ process.on('message', async (message: ParentMessage) => {
       // Between turns too: background work and sub-agents outlive a turn, and an ACP agent's selector can be set at any
       // time. Each answer carries the CLI's own words when it refuses (`AdapterControls`).
       try {
+        // A permission choice made while Claude Code is still starting is given to it as it opens, before its first request.
+        if (message.op === 'set-mode' && provider === 'claude') await opening;
         if (!controls) throw new Error('This agent\'s process cannot take that request now.');
         const value = await control(controls, message);
         send({ type: 'control-result', id: message.id, ok: true, ...(value === undefined ? {} : { value }) });
@@ -422,7 +435,7 @@ process.on('message', async (message: ParentMessage) => {
         if (!acpTakeover) self = false;
         // Its message's record is the turn's, written already: the id is the worker's own, no `taken` the engine holds
         // names it, and the adapter never withdraws it (`joined`).
-        const error = await note(String(message.turn.prompt), randomUUID(), true, message.turn.images ?? []);
+        const error = await note(String(message.turn.prompt), randomUUID(), true, message.turn.images ?? [], message.turn.note);
         if (!error) {
           self = false;
           if (acpTakeover && !active) send({ type: 'turn-end', self: false, failure: null });
