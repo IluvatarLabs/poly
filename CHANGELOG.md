@@ -3,6 +3,15 @@
 All notable changes to Poly are documented in this file.
 Poly follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.25] - 2026-12-24
+
+**Claude**
+- Messages Claude writes to you while it works no longer end up under its thinking, or go missing in History and a sub-agent's tab.
+- Pictures and files Claude sends you with its own tool show in the chat, where only the tool's line did.
+
+**Chats**
+- A picture outside the project's folder shows in a reply, where only a link did.
+
 ## [0.3.24] - 2026-12-24
 
 **Chats**

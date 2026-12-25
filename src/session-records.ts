@@ -52,13 +52,25 @@ export async function claudeTranscript(id: string, folderPath: string): Promise<
   return mine ? { file: mine.file, dir: folderPath } : { file: found[0]?.file ?? null, dir: null };
 }
 
+/**
+ * A Claude message's blocks with what it told the person between two tool calls as text: Claude Code gives some of those
+ * words, shortened, in a `thinking` block (seen on 2.1.357). A live message names these blocks (`narration_block_indexes`,
+ * which `sdk.d.ts` does not declare); a saved one does not, but the block's signature holds the word. Thinking stays as it is.
+ */
+export function withNarration<Block extends { type: string; text?: string; thinking?: string }>(content: Block[], named?: unknown): Block[] {
+  const narrates = (block: Block, at: number) => (Array.isArray(named) ? named.includes(at)
+    : Buffer.from(String((block as { signature?: unknown }).signature ?? '').slice(0, 64), 'base64').includes('narration'));
+  return content.map((block, at) => (block?.type === 'thinking' && block.thinking?.trim() && narrates(block, at)
+    ? { ...block, type: 'text', text: block.thinking.trim() } : block));
+}
+
 // The text a Claude transcript message carries: a string, or its text blocks. Tool calls and their results are not
 // messages of the conversation.
 export function claudeText(message: unknown): string {
   const content = (message as { content?: unknown } | null)?.content;
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
-  return content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text as string).join('\n');
+  return withNarration(content).filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text as string).join('\n');
 }
 
 /**

@@ -16,7 +16,7 @@ import { cannotShow, claudeAnswers, claudeQuestions, elicitationQuestions, type 
 import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
 import { cutOutput, resultText } from './turn.ts';
 import { claudeMode } from './permission-modes.ts';
-import { claudeRecords, claudeTranscript } from './session-records.ts';
+import { claudeRecords, claudeTranscript, withNarration } from './session-records.ts';
 import { POLY_VERSION } from './version.ts';
 import type { AgentCommand, ClaudeBlock, ClaudeMessage, ProviderEvent, Question, RemoteState, TaskInfo, TurnInput, WorkerCallbacks, WorkerConfig } from './worker-types.ts';
 
@@ -408,6 +408,8 @@ interface SdkMessage extends Partial<Omit<SdkTask, 'task_id'>> {
   subtype?: string;
   session_id?: string;
   message?: ClaudeMessage;
+  /** Which of the message's blocks are words to the person, given as thinking (`withNarration`). */
+  narration_block_indexes?: number[];
   parent_tool_use_id?: string | null;
   agent_id?: string;
   /** Set here: the sub-agent the message belongs to (`ProviderEvent.sub`). */
@@ -1824,7 +1826,9 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
         }
         settled = (raw.type === 'result' && named) || (lifecycle === held.uuid && frame.state === 'completed');
       }
-      event(withoutTodos(sub ? { ...message, sub } : message, todos, event) as unknown as ProviderEvent);
+      const told = message.type === 'assistant' && Array.isArray(message.message?.content)
+        ? { ...message, message: { ...message.message, content: withNarration(message.message.content, message.narration_block_indexes) } } : message;
+      event(withoutTodos(sub ? { ...told, sub } : told, todos, event) as unknown as ProviderEvent);
       if (listed) tasks([...running.values()].map(taskInfo));
       follow(message);
       if (settled && held === activeHold()) held?.ready();

@@ -1251,6 +1251,11 @@ export class Turn {
         this.reasoned(open?.id ?? randomUUID(), 'thinking', block.thinking ?? '', undefined, open?.since);
       }
       const text = blocks.filter(block => block.type === 'text').map(block => block.text ?? '').join('\n');
+      // Words to the person that streamed as thinking (`session-records.ts`, `withNarration`): the step they opened goes.
+      if (own && this.thinking && blocks.some(block => block.type === 'text' && block.thinking)) {
+        this.reasoned(this.thinking.id, 'thinking', '');
+        this.thinking = null;
+      }
       if (event.error) {
         // Preserve Claude Code's structured error kind (`SDKAssistantMessageError`).
         // A provider's HTTP 402, which Claude Code gives the kind `unknown` (DeepSeek's "Insufficient Balance", Anthropic's

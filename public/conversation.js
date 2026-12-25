@@ -1215,7 +1215,7 @@ function createText(view, base = '', place = null) {
       node.addEventListener('click', event => { event.preventDefault(); openReference(clean); });
     } else if (!empty) clickable(node, () => (folder ? openFolderReference(clean) : openReference(clean)));
     if (!empty) node.addEventListener('contextmenu', event => linkMenu(event, clean, { folder }));
-    appendInline(node, label, true);
+    if (typeof label === 'string') appendInline(node, label, true); else node.append(label);
     parent.append(node);
   }
   // Scan plain-text prose for `poly://threads/<id>` links, explicit OS absolute paths, `~/...` paths, and quoted paths
@@ -1310,8 +1310,8 @@ function createText(view, base = '', place = null) {
     }
     if (last < text.length) parent.append(text.slice(last));
   }
-  // Resolve Markdown images safely under our CSP (`img-src 'self' data: blob:`): `data:` images render directly; project files
-  // load through the engine's raw-file route (`files.js`); remote URLs and broken images fall back to clickable links
+  // Resolve Markdown images safely under our CSP (`img-src 'self' data: blob:`): `data:` images render directly; files, in the
+  // project or not, load through the engine's raw-file route (`files.js`); remote URLs and broken images fall back to clickable links
   // using their alt text. While a reply is streaming, keep images as links to avoid repeated uncached (`no-store`) fetches.
   let writing = false;
   function imageAddress(source) {
@@ -1324,6 +1324,7 @@ function createText(view, base = '', place = null) {
     const where = locate(target.path);
     if (where.kind === 'exact') return poly.url(`/api/files/raw?path=${enc(where.relative)}&${view.scope()}`);
     if (where.kind === 'other') return poly.url(`/api/files/raw?path=${enc(where.relative)}&folder=${enc(where.folder)}&${view.scope()}`);
+    if (where.kind === 'outside') return poly.url(`/api/files/raw?path=${enc(where.path)}&${view.scope()}`);
     return null;
   }
   function appendImage(parent, alt, destination, insideLink) {
@@ -2722,6 +2723,27 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   let runBoxes = new Map();
   let liveLines = new Map();
   const stepLineOf = item => cached(item, () => steps.stepLine(item, opened));
+  // Files Claude sent the person (its `SendUserFile` tool), drawn as a reply of its own: its caption, the pictures, a link
+  // for any other file. One that failed, or that a saved session gives no answer for, stays a step.
+  const sentFiles = item => item.type === 'step' && item.agent === 'claude' && item.title === 'SendUserFile' && item.status === 'ok' && Boolean(item.output) && Array.isArray(item.input?.files);
+  function sentFilesNode({ id, at, agent, input }) {
+    const caption = typeof input.caption === 'string' ? input.caption : '';
+    const files = input.files.map(String);
+    const row = messageNode({ id, at, agent, role: 'assistant', text: [caption, ...files].filter(Boolean).join('\n') });
+    const body = row.querySelector('.message-text');
+    body.replaceChildren();
+    if (caption) view.markdown(body, caption);
+    for (const file of files) {
+      const line = make('p');
+      // Its name goes in as it is, where a picture's own words are read as Markdown.
+      const name = file.split('/').pop();
+      view.appendImage(line, document.createTextNode(name), `<${file.replace(/[%<>#?]/g, encodeURIComponent)}>`);
+      const image = line.querySelector('img');
+      if (image) { image.alt = name; image.title = file; }
+      body.append(line);
+    }
+    return row;
+  }
   // `actionAt` marks the error line carrying actions/diagnostics; `liveNodes` appends active in-progress steps (`liveStepLines`).
   function drawItems(items, liveNodes, actionAt, actions, diagnostics = null) {
     const out = [];
@@ -2747,6 +2769,13 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
         continue;
       }
       denial = item.type === 'answer' && isDenial(item) ? item : null;
+      if (sentFiles(item)) {
+        // A sub-agent's tab showed it as a step until its answer came.
+        if (!nodes.get(item.seq)?.matches('.message')) nodes.delete(item.seq);
+        flush();
+        out.push(cached(item, () => sentFilesNode(item)));
+        continue;
+      }
       if (item.type === 'hook') { add(cached(item, () => hookLine(item)), item.id); continue; }
       if (item.type === 'step' && item.kind === 'plan') { add(cached(item, () => steps.tasksLine(item, opened)), item.id); continue; }
       if (item.type === 'step' && item.kind !== 'agent') { add(stepLineOf(item), item.id); continue; }
@@ -3366,7 +3395,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
         if (item.type === 'message' && item.role === 'user') { if (latest?.type === 'message' && latest.role === 'assistant' && !latest.plan && !latest.to) seen.add(latest); }
         else if (!(item.type === 'message' && item.role === 'notice') && item.type !== 'hook') latest = item;
       }
-      const outside = item => seen.has(item) || (item.type === 'step' && (item.input?.user === true || (item.kind === 'agent' && !running))) || (item.agentEnd && !running)
+      const outside = item => seen.has(item) || sentFiles(item) || (item.type === 'step' && (item.input?.user === true || (item.kind === 'agent' && !running))) || (item.agentEnd && !running)
         || (item.type === 'hook' && (ofMessage(item) || (!running && !reply && item.hook.status === 'stopped')))
         || (item.type === 'message' && (item.role === 'user' || (item.role === 'error' && !completed && !running) || Boolean(item.plan) || Boolean(item.to) || (!running && !reply && item.role === 'notice')));
       const at = reply ? items.indexOf(reply) : items.length;
