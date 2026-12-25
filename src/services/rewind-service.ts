@@ -39,6 +39,8 @@ interface Change {
   end: number;
   /** The Claude session whose own edit tools made it, which its checkpoints hold; null for any other, and where the file's folder has moved since. */
   session: string | null;
+  /** The turn whose checkpoint holds `session`'s copy, when `session` is non-null. */
+  turn?: string;
   made: boolean;
   /** A rewind's: where the turn it took the file back to began, which undid what had changed it from there on. */
   back?: number;
@@ -73,8 +75,38 @@ interface CodePlan {
 }
 /** A file kept for Redo: as `RewoundFile`, before the rewind's end says what it left. */
 type Kept = Omit<RewoundFile, 'after'> & { backup: number };
+/** What a code preview showed, so execution refuses if files or actions drifted since. */
+interface Previewed {
+  turn: string;
+  files: Map<string, Action>;
+  others: Map<string, { key: string; action: Action }>;
+}
 /** Not there: nor where a folder on its way is a file now. */
 const gone = (error: unknown) => ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '');
+/** Canonical folder path for lock keys and checkout matching. */
+const canon = (folder: string): string => {
+  try { return fs.realpathSync(folder); } catch { return path.resolve(folder); }
+};
+/** Whether a promise (such as another chat's `listing`) has not yet settled. */
+async function pending(promise?: Promise<void>): Promise<boolean> {
+  if (!promise) return false;
+  return Promise.race([promise.then(() => false, () => false), Promise.resolve().then(() => true)]);
+}
+/** Whether `inner` lies in the same Git working tree as `outer` (not inside a nested repo or worktree). */
+function sameRepo(inner: string, outer: string): boolean {
+  if (inner === outer) return true;
+  if (!inner.startsWith(`${outer}${path.sep}`)) return false;
+  for (let dir = inner; dir.length > outer.length; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, '.git'))) return false;
+  }
+  return true;
+}
+/** Whether `file` exists with that exact case in its real parent directory (works for both files and symlinks). */
+async function realEntry(file: string): Promise<boolean> {
+  const dir = path.dirname(file);
+  const [canonDir, names] = await Promise.all([fsp.realpath(dir).catch(() => null), fsp.readdir(dir).catch(() => null)]);
+  return canonDir === dir && Boolean(names?.includes(path.basename(file)));
+}
 /** A file's bytes as a SHA-256, read a piece at a time, so that a large file is never held whole. */
 async function hashOf(file: string): Promise<string> {
   const hash = createHash('sha256');
@@ -110,42 +142,61 @@ const UNFINISHED = 'UNFINISHED';
 export class RewindService {
   private readonly host: RewindHost;
   private readonly conversationWrites = new Set<string>();
+  private readonly previews = new Map<string, Previewed>();
 
   constructor(host: RewindHost) {
     this.host = host;
   }
 
   isPatchWriting(cwd: string): boolean {
-    return this.conversationWrites.has(cwd);
+    return this.conversationWrites.has(canon(cwd));
   }
 
-  private checkoutRunning(cwd: string): boolean {
-    return [...this.host.entries.values()].some(item => item.run && this.host.cwd(item) === cwd);
+  private async checkoutRunning(folders: Iterable<string>): Promise<boolean> {
+    const targets = new Set([...folders].map(canon));
+    for (const item of this.host.entries.values()) {
+      if (!targets.has(canon(this.host.cwd(item)))) continue;
+      if (item.run || await pending(item.listing)) return true;
+    }
+    return false;
+  }
+
+  private lockFolders(folders: Iterable<string>, locked: Set<string>, message: string): void {
+    const fresh = [...new Set(folders)].filter(folder => !locked.has(folder));
+    for (const folder of fresh) {
+      if (this.conversationWrites.has(folder)) throw new PolyError('unavailable', message);
+    }
+    for (const folder of fresh) {
+      this.conversationWrites.add(folder);
+      locked.add(folder);
+    }
   }
 
   async applyConversationPatch(chatId: string, turn: string, undo: boolean): Promise<{ skipped: string[] }> {
     if (typeof turn !== 'string' || typeof undo !== 'boolean') throw invalid('Choose a turn and Undo or Reapply.');
-    const entry = this.host.entry(chatId);
-    const cwd = this.host.cwd(entry);
-    if (this.conversationWrites.has(cwd) || this.checkoutRunning(cwd)) {
-      throw new PolyError('unavailable', 'Wait for work in this checkout to finish before changing a turn patch.');
-    }
-    const record = this.host.load(entry).findLast(item => item.type === 'meta' && item.turnPatch?.turn === turn);
-    const patch = record?.type === 'meta' ? record.turnPatch : null;
-    if (!patch || patch.undone === undo) throw invalid('This patch is not available for that action.');
-    if (patch.cwd !== cwd) throw invalid('This patch belongs to the checkout where the turn ran.');
-    const { inside, skipped } = splitTurnPatch(patch.patch);
-    if (!inside.trim()) throw new PolyError('unavailable', `Git cannot ${undo ? 'revert' : 'reapply'} ${skipped.join(', ')}: ${skipped.length === 1 ? 'it is' : 'they are'} outside this folder.`);
-    this.conversationWrites.add(cwd);
-    try {
-      await this.host.writeIn(chatId, async () => {
+    return await this.host.writeIn(chatId, async () => {
+      const entry = this.host.entry(chatId);
+      const cwd = this.host.cwd(entry);
+      const cwdKey = canon(cwd);
+      const locked = new Set<string>();
+      this.lockFolders([cwdKey], locked, 'Wait for work in this checkout to finish before changing a turn patch.');
+      try {
+        if (await this.checkoutRunning([cwdKey])) {
+          throw new PolyError('unavailable', 'Wait for work in this checkout to finish before changing a turn patch.');
+        }
+        const record = this.host.load(entry).findLast(item => item.type === 'meta' && item.turnPatch?.turn === turn);
+        const patch = record?.type === 'meta' ? record.turnPatch : null;
+        if (!patch || patch.undone === undo) throw invalid('This patch is not available for that action.');
+        if (canon(patch.cwd) !== cwdKey) throw invalid('This patch belongs to the checkout where the turn ran.');
+        const { inside, skipped } = splitTurnPatch(patch.patch);
+        if (!inside.trim()) throw new PolyError('unavailable', `Git cannot ${undo ? 'revert' : 'reapply'} ${skipped.join(', ')}: ${skipped.length === 1 ? 'it is' : 'they are'} outside this folder.`);
         await gitTurnPatch(cwd, inside, undo);
         this.host.append(entry, { type: 'meta', turnPatch: { ...patch, undone: undo } });
-      });
-    } finally {
-      this.conversationWrites.delete(cwd);
-    }
-    return { skipped };
+        return { skipped };
+      } finally {
+        for (const folder of locked) this.conversationWrites.delete(folder);
+      }
+    });
   }
 
   async checkpoints(chatId: string): Promise<Checkpoint[]> {
@@ -164,28 +215,51 @@ export class RewindService {
 
   /** Claude's turns whose code Claude Code's own checkpoints restore, each with the session it ran in, and the turns that ran in the chat's present folder. */
   private claudeNative(records: LogRecord[]): { native: (rec: Of<'turn'>) => boolean; sessionOf: Map<string, string>; here: Set<string> } {
-    // The session a Claude turn gave its prompt in: the first its own run reported, before its end (a fork's or an
-    // import's session is written after the turn it hangs on ended, and holds none of its checkpoints).
+    // The session a Claude turn gave its prompt in: the first its own run reported before its end (a fork's or an
+    // import's session is written after the turn it hangs on ended, and holds none of its checkpoints), or, where a
+    // resumed turn stopped/failed before writing its own `session` record, the active Claude session it resumed.
     const sessionOf = new Map<string, string>();
+    const ownSession = new Set<string>();
     const ended = new Set<string>();
-    const shell = new Set<string>();
+    const turns = new Map<string, Of<'turn'>>();
     // A session's checkpoints name its files from the folder it ran in; a turn from before the chat's last change of
     // folder (`checkout`, which ends its Claude session, or the worktree Claude moved it into, `followed`) goes back by Git,
     // whose paths are whole.
     let here = new Set<string>();
     let followed: string | null = null;
+    let active: string | null = null;
     for (const record of records) {
-      if (record.type === 'checkout') here = new Set();
-      else if (record.type === 'meta' && record.followed !== undefined && (record.followed?.folder ?? null) !== followed) {
+      if (record.type === 'checkout') {
+        here = new Set();
+        active = null;
+      } else if (record.type === 'sessions-deleted') {
+        active = null;
+      } else if (record.type === 'meta' && record.followed !== undefined && (record.followed?.folder ?? null) !== followed) {
         here = new Set();
         followed = record.followed?.folder ?? null;
+      } else if (record.type === 'turn') {
+        here.add(record.turn);
+        turns.set(record.turn, record);
+        if (record.agent === 'claude') {
+          if (record.session === 'new') active = null;
+          else if (record.session === 'resume' && record.cause !== 'import' && active) sessionOf.set(record.turn, active);
+        }
+      } else if (record.type === 'turn-end') {
+        ended.add(record.turn);
+        const rec = turns.get(record.turn);
+        if (rec?.agent === 'claude' && record.status === 'failed' && record.error?.category === 'session-gone') {
+          if (!ownSession.has(record.turn)) sessionOf.delete(record.turn);
+          active = null;
+        }
+      } else if (record.type === 'session' && record.agent === 'claude' && !isTranscript(record.id)) {
+        active = record.id;
+        if (!ended.has(record.turn) && !ownSession.has(record.turn)) {
+          ownSession.add(record.turn);
+          sessionOf.set(record.turn, record.id);
+        }
       }
-      else if (record.type === 'turn') here.add(record.turn);
-      else if (record.type === 'turn-end') ended.add(record.turn);
-      else if (record.type === 'session' && record.agent === 'claude' && !isTranscript(record.id) && !ended.has(record.turn) && !sessionOf.has(record.turn)) sessionOf.set(record.turn, record.id);
-      else if (record.type === 'message' && record.role === 'user' && record.shell && record.turn) shell.add(record.turn);
     }
-    const native = (rec: Of<'turn'>) => rec.agent === 'claude' && here.has(rec.turn) && (shell.has(rec.turn) || Boolean(rec.checkpoint && sessionOf.has(rec.turn)));
+    const native = (rec: Of<'turn'>) => rec.agent === 'claude' && here.has(rec.turn) && Boolean(rec.checkpoint && sessionOf.has(rec.turn));
     return { native, sessionOf, here };
   }
 
@@ -203,26 +277,36 @@ export class RewindService {
     const began = new Set<number>();
     const changes: Change[] = [];
     // What the chat's own folder held goes with it at a hand-off; any other folder a turn ran in stays where it is.
+    // Pre-populate all snapshot folders before iterating so `now` is never mutated mid-pass.
     const now = checkouts(records);
+    for (const record of records) {
+      if (record.type === 'turn-trees') {
+        for (const { folder } of record.trees) if (!now.has(folder)) now.set(folder, folder);
+      } else if (record.type === 'meta' && record.turnFiles?.trees) {
+        for (const { folder } of record.turnFiles.trees) if (!now.has(folder)) now.set(folder, folder);
+      }
+    }
     const add = ({ path: file, to, kind }: FileChange, folder: string, change: Omit<Change, 'file' | 'made'>) => {
       for (const one of to ? [file, to] : [file]) {
         const was = path.resolve(folder, one), at = carried(was, now);
-        changes.push({ ...change, file: at, session: at === was ? change.session : null, made: kind === 'add' || one === to });
+        changes.push({ ...change, file: at, session: at === was ? change.session : null, turn: at === was ? change.turn : undefined, made: kind === 'add' || one === to });
       }
     };
     const read = ({ folder, ...held }: Snapshot) => {
-      if (!now.has(folder)) now.set(folder, folder);
-      trees.push({ ...held, folder: now.get(folder)! });
+      trees.push({ ...held, folder: now.get(folder) ?? folder });
     };
     // A rewind Redo put back changed nothing.
     const undone = new Set(records.flatMap(record => (record.type === 'rewind-undo' ? [record.rewind] : [])));
     const inGit = new Map<string, number>();
     const inSteps = new Map<string, Set<string>>();
-    let latest: string | null = null;
+    let latest: { session: string; turn: string } | null = null;
     for (const [index, record] of records.entries()) {
       if (record.type === 'turn') {
         turns.set(record.turn, record);
-        if (record.agent === 'claude' && record.cause !== 'agent') latest = (record.checkpoint && sessionOf.get(record.turn)) || null;
+        if (record.agent === 'claude' && record.cause !== 'agent') {
+          const sid = record.checkpoint ? sessionOf.get(record.turn) : undefined;
+          latest = sid ? { session: sid, turn: record.turn } : null;
+        }
       } else if (record.type === 'turn-trees') {
         if (record.trees.length) ran.set(record.turn, record.trees[0].folder);
         const seq = turns.get(record.turn)?.seq ?? record.seq;
@@ -238,11 +322,13 @@ export class RewindService {
         for (const { path: file, before } of record.files ?? []) add({ path: file, kind: before === 'none' ? 'add' : 'update' }, cwd, { seq: record.seq, end: record.seq, session: null, back: turns.get(record.turn)?.seq });
       } else if (record.type === 'step' && record.turn && record.files?.length && (record.status === 'ok' || record.kind === 'agent')) {
         const rec = turns.get(record.turn);
-        // A step names its files from the folder its turn ran in: not known for an older turn from before the chat moved.
-        const folder = ran.get(record.turn) ?? (here.has(record.turn) ? cwd : undefined);
-        if (!rec || !folder) continue;
+        if (!rec) continue;
+        // A step names its files from the folder its turn ran in: not known for an older turn from before the chat moved,
+        // or a forked turn whose followed worktree snapshot was dropped (`began.has(rec.seq)` with empty `trees`).
+        const folder = ran.get(record.turn) ?? (!began.has(rec.seq) && here.has(record.turn) ? cwd : undefined);
+        if (!folder) continue;
         const sub = Boolean(record.sub) || record.kind === 'agent';
-        const session = !sub && rec.agent === 'claude' ? latest : null;
+        const ownSession = !sub && rec.agent === 'claude' ? latest : null;
         const seen = inSteps.get(rec.turn) ?? new Set<string>();
         inSteps.set(rec.turn, seen);
         for (const file of record.files) {
@@ -250,7 +336,7 @@ export class RewindService {
           // A sub-agent's change came after the last record before its time; from its turn's start on where that is not known.
           let past = index;
           while (sub && records[past].seq > rec.seq && !(file.at && records[past].at <= file.at)) past -= 1;
-          add(file, folder, { seq: session ? record.seq : sub ? records[past].seq + 0.5 : rec.seq, end: record.seq, session });
+          add(file, folder, { seq: ownSession ? record.seq : sub ? records[past].seq + 0.5 : rec.seq, end: record.seq, session: ownSession?.session ?? null, ...(ownSession ? { turn: ownSession.turn } : {}) });
         }
       }
     }
@@ -268,6 +354,7 @@ export class RewindService {
   /** The code part of a rewind to before the first of `later`, with the `others` picked (`also`), read before anything changes (`CodePlan`). */
   private async codePlan(entry: ChatEntry, records: LogRecord[], later: Derived['turns'], also: Set<string> = new Set()): Promise<CodePlan> {
     const cwd = this.host.cwd(entry);
+    const cwdReal = canon(cwd);
     const { changes, trees, treesAt, during, native, sessionOf } = this.changesOf(records, cwd);
     const since = later[0].rec.seq;
     const meanwhile = new Set(during.filter(one => one.seq >= since).map(one => one.file));
@@ -283,16 +370,19 @@ export class RewindService {
       if (change.end < since) continue;
       const { back } = change;
       const seen = all.get(key) ?? [];
-      all.set(key, back !== undefined && back >= since ? seen.filter(one => one.end < back) : [...seen, { ...change, seq: Math.max(change.seq, since) }]);
+      all.set(key, back !== undefined && back >= since ? seen.filter(one => one.seq < back) : [...seen, { ...change, seq: Math.max(change.seq, since) }]);
     }
     const first = new Map([...all].flatMap(([key, list]) => (list.length ? [[key, list.reduce((one, two) => (two.seq < one.seq ? two : one))] as const] : [])));
     const made = new Set([...all].filter(([, list]) => list.some(change => change.made)).map(([key]) => key));
     const plan: CodePlan = { claude: [], outside: new Set(), refused: [], git: [], changes: new Map(), lost: new Set(), own: [], others: new Map(), unseen: true };
-    // Each Claude session since then, with its first checkpoint.
+    // Each Claude session since then, with its first checkpoint (including withdrawn Claude turns that still have edits in `all`).
+    const activeTurns = new Set(later.map(({ rec }) => rec.turn));
+    for (const list of all.values()) for (const change of list) if (change.turn && change.session) activeTurns.add(change.turn);
     const sessions = new Map<string, Of<'turn'>>();
-    for (const { rec } of later) {
-      const session = native(rec) && rec.checkpoint ? sessionOf.get(rec.turn) : undefined;
-      if (session && !sessions.has(session)) sessions.set(session, rec);
+    for (const record of records) {
+      if (record.type !== 'turn' || record.seq < since || !activeTurns.has(record.turn)) continue;
+      const session = native(record) && record.checkpoint ? sessionOf.get(record.turn) : undefined;
+      if (session && !sessions.has(session)) sessions.set(session, record);
     }
     // The session whose checkpoint a file goes back by; '' for Git.
     const by = new Map<string, string>();
@@ -300,12 +390,22 @@ export class RewindService {
     // By Git: the earliest snapshot first, as an older log's are not all from then, and an inner folder before the one it is in.
     for (const [folder, snapshot] of [...treesAt(since)].sort(([one, { seq }], [two, { seq: other }]) => seq - other || two.length - one.length)) {
       if (!snapshot.tree || !isDirectory(folder)) continue;
-      const root = `${await fsp.realpath(folder)}${path.sep}`;
+      const folderReal = await fsp.realpath(folder);
+      const root = `${folderReal}${path.sep}`;
       const then = await this.held(folder, snapshot.tree, snapshot.out);
-      const diff = then && await this.treeDiff(folder, snapshot.tree);
+      const nowTree = then ? (await turnTrees([folder]))[0][1]?.tree ?? null : null;
+      const diff = then && nowTree ? await this.diffTrees(folder, nowTree, snapshot.tree) : null;
       // Git has pruned the tree, or cannot read the folder now: nothing holds its files.
-      if (!then || !diff) continue;
-      if (`${cwd}${path.sep}`.startsWith(`${folder}${path.sep}`)) plan.unseen = false;
+      if (!then || !nowTree || !diff) continue;
+      if (sameRepo(cwdReal, folderReal) && (cwdReal === folderReal || !then.leftOut(`${cwdReal.slice(root.length)}/`))) plan.unseen = false;
+      const diffs = new Map<string, Map<string, Action>>([[snapshot.tree, diff]]);
+      const diffOf = async (target: string) => {
+        const cached = diffs.get(target);
+        if (cached) return cached;
+        const computed = await this.diffTrees(folder, nowTree, target);
+        diffs.set(target, computed);
+        return computed;
+      };
       const back = new Map<string, Map<string, Action>>();
       const take = (key: string, name: string, action: Action, tree = snapshot.tree!) => {
         by.set(key, '');
@@ -329,11 +429,17 @@ export class RewindService {
         : { name, tree: trees.findLast(one => one.folder === folder && one.tree && one.seq > snapshot.seq && one.seq <= change.seq)?.tree })));
       for (const [index, { key, change, name }] of edited.entries()) {
         const there = await exists(key), tree = found[index];
-        if (tree && there) {
-          // Claude Code's copy is from right before its own edit.
-          if (change.session && sessions.has(change.session)) continue;
-          first.delete(key);
-          take(key, name, 'restore', tree);
+        if (tree) {
+          plan.others.delete(key);
+          if (there) {
+            // Claude Code's copy is from right before its own edit.
+            if (change.session && sessions.has(change.session)) continue;
+            first.delete(key);
+            if ((await diffOf(tree)).has(name)) take(key, name, 'restore', tree);
+          } else {
+            first.delete(key);
+            take(key, name, 'recreate', tree);
+          }
           continue;
         }
         // Not there then: there now, with nothing to say that the chat made it; or gone, and as then, unless Git ignored it
@@ -358,19 +464,50 @@ export class RewindService {
       if (from && (own.get(`${session}\0${key}`)! < from.seq ? change.seq >= from.seq : change.session === session)) by.set(key, session!);
       else if (!plan.others.has(key) && !absent.has(key) && (stat ? !stat.isDirectory() : !change.made && isDirectory(path.dirname(key)))) plan.lost.add(change.file);
     }
+    const wanted = new Map<string, Set<string>>();
+    for (const [key, owner] of by) {
+      if (!owner) continue;
+      const set = wanted.get(owner) ?? new Set<string>();
+      set.add(key);
+      wanted.set(owner, set);
+    }
+    const restoredByClaude = new Set<string>();
     for (const [session, { checkpoint }] of sessions) {
+      const owned = wanted.get(session);
+      if (!owned?.size) continue;
       const dry = await this.host.claudeFiles(entry, session, checkpoint!, true);
-      if (!dry.canRewind) { plan.refused.push(dry.error?.trim() || 'it gave no reason'); continue; }
+      if (!dry.canRewind) {
+        plan.refused.push(dry.error?.trim() || 'it gave no reason');
+        for (const key of owned) {
+          const change = first.get(key);
+          if (change) plan.lost.add(change.file);
+        }
+        continue;
+      }
       const files: string[] = [];
       for (const file of (dry.filesChanged ?? []).map(one => path.resolve(cwd, one))) {
         const key = await real(file);
         files.push(key);
-        if (by.get(key) === session) {
+        if (by.get(key) === session && !restoredByClaude.has(key)) {
+          restoredByClaude.add(key);
+          plan.others.delete(key);
           plan.own.push(file);
           plan.changes.set(key, { path: file, action: !(await exists(key)) ? 'recreate' : first.get(key)!.made ? 'remove' : 'restore' });
-        } else if (!by.has(key)) plan.outside.add(key);
+        }
       }
-      plan.claude.push({ session, checkpoint: checkpoint!, files });
+      for (const key of owned) {
+        if (!restoredByClaude.has(key)) {
+          const change = first.get(key);
+          if (change) plan.lost.add(change.file);
+        }
+      }
+      if (files.length) plan.claude.push({ session, checkpoint: checkpoint!, files });
+    }
+    // Any file a Claude session will touch that neither Claude restored as its owner nor Git will restore must be put back.
+    for (const part of plan.claude) {
+      for (const key of part.files) {
+        if (!restoredByClaude.has(key) && by.get(key) !== '') plan.outside.add(key);
+      }
     }
     return plan;
   }
@@ -410,16 +547,19 @@ export class RewindService {
     return asked.map((one, index) => (/^[0-9a-f]+ blob \d+$/.test(answers[index]) ? one!.tree! : null));
   }
 
+  private async diffTrees(folder: string, now: string, target: string): Promise<Map<string, Action>> {
+    const named = await gitIn(folder, { timeout: 60_000, maxBuffer: 64 * 1024 * 1024 })(['diff', '--relative', '--no-renames', '--ignore-submodules=all', '--no-ext-diff', '--no-textconv', '--no-color', '--name-status', '-z', now, target, '--']);
+    if (named.status !== 0) throw refusal(named);
+    return new Map(Array.from(named.stdout.toString('utf8').matchAll(/([A-Z])\0([^\0]+)\0/g), ([, code, name]) => [name, code === 'D' ? 'remove' : code === 'A' ? 'recreate' : 'restore']));
+  }
+
   /**
    * What a rewind to `target` does to each of a folder's files that differ from it (relative to it); null where Git cannot
    * read the folder now. Never a repository or worktree within it.
    */
   private async treeDiff(folder: string, target: string): Promise<Map<string, Action> | null> {
     const now = (await turnTrees([folder]))[0][1]?.tree;
-    if (!now) return null;
-    const named = await gitIn(folder, { timeout: 60_000, maxBuffer: 64 * 1024 * 1024 })(['diff', '--relative', '--no-renames', '--ignore-submodules=all', '--no-ext-diff', '--no-textconv', '--no-color', '--name-status', '-z', now, target, '--']);
-    if (named.status !== 0) throw refusal(named);
-    return new Map(Array.from(named.stdout.toString('utf8').matchAll(/([A-Z])\0([^\0]+)\0/g), ([, code, name]) => [name, code === 'D' ? 'remove' : code === 'A' ? 'recreate' : 'restore']));
+    return now ? this.diffTrees(folder, now, target) : null;
   }
 
   /**
@@ -430,17 +570,21 @@ export class RewindService {
   private async byGit({ folder, root, tree, files }: CodePlan['git'][number], dir: string): Promise<string[]> {
     const diff = await this.treeDiff(folder, tree);
     const due = [...files].filter(([name, action]) => action === 'remove' || !diff || diff.has(name));
+    if (!due.length) return [];
+    const restore = due.filter(([, action]) => action !== 'remove').map(([name]) => name);
     const scratch = path.join(dir, 'git');
-    const from = await checkOut(folder, tree, due.filter(([, action]) => action !== 'remove').map(([name]) => name), scratch);
-    const left = await this.putBack(await Promise.all(due.map(async ([name, action]) => {
-      const file = { path: root + name, backup: name };
-      if (action === 'remove') return { ...file, before: 'none' as const };
-      const [then, now] = [await fsp.lstat(path.join(from, name)), await fsp.lstat(root + name).catch(() => null)];
-      if (then.isSymbolicLink()) return { ...file, before: 'link' as const, target: await fsp.readlink(path.join(from, name)) };
-      return { ...file, before: 'file' as const, ...(now?.isFile() ? { mode: (then.mode & 0o111 ? now.mode | ((now.mode & 0o444) >> 2) : now.mode & ~0o111) & 0o7777 } : {}) };
-    })), from, [root]);
-    await fsp.rm(scratch, { recursive: true, force: true });
-    return left;
+    try {
+      const from = restore.length ? await checkOut(folder, tree, restore, scratch) : '';
+      return await this.putBack(await Promise.all(due.map(async ([name, action]) => {
+        const file = { path: root + name, backup: name };
+        if (action === 'remove') return { ...file, before: 'none' as const };
+        const [then, now] = [await fsp.lstat(path.join(from, name)), await fsp.lstat(root + name).catch(() => null)];
+        if (then.isSymbolicLink()) return { ...file, before: 'link' as const, target: await fsp.readlink(path.join(from, name)) };
+        return { ...file, before: 'file' as const, ...(now?.isFile() ? { mode: (then.mode & 0o111 ? now.mode | ((now.mode & 0o444) >> 2) : now.mode & ~0o111) & 0o7777 } : {}) };
+      })), from, [root]);
+    } finally {
+      if (restore.length) await fsp.rm(scratch, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   /**
@@ -460,33 +604,77 @@ export class RewindService {
     return count + later.filter(info => !spoken.has(info.rec.turn) && typeof info.rec.words === 'string').length;
   }
 
-  async rewind(chatId: string, input: { turn: string; code: boolean; conversation: boolean; preview?: boolean; also?: string[] }): Promise<RewindPreview | RewindAnswer> {
+  async rewind(chatId: string, input: { turn: string; code: boolean; conversation: boolean; preview?: boolean; also?: string[]; expected?: string[] }): Promise<RewindPreview | RewindAnswer> {
     if (!input || typeof input.turn !== 'string' || typeof input.code !== 'boolean' || typeof input.conversation !== 'boolean') throw invalid('Name the turn, and whether its code and its conversation go back.');
     if (input.also !== undefined && !(Array.isArray(input.also) && input.also.every(file => typeof file === 'string'))) throw invalid('Name the other files to put back.');
+    if (input.expected !== undefined && !(Array.isArray(input.expected) && input.expected.every(file => typeof file === 'string'))) throw invalid('Name the previewed files.');
     if (!input.code && !input.conversation) throw invalid('Choose the code, the conversation, or both.');
-    const entry = this.host.unarchivedEntry(chatId);
-    await entry.listing;
-    const records = this.host.load(entry);
-    const d = derive(records);
-    const at = d.turns.findIndex(info => info.rec.turn === input.turn && info.rec.cause !== 'import');
-    if (at < 0) throw new PolyError('not-found', 'That message is no longer in the conversation.');
-    const later = d.turns.slice(at);
-    // Not while a turn runs: its files are still changing.
-    if (entry.run && (input.code || input.preview !== true)) throw new PolyError('running', 'Stop the turn before you rewind.');
-    const cwd = this.host.cwd(entry);
     if (input.preview === true) {
+      const entry = this.host.unarchivedEntry(chatId);
+      await entry.listing;
+      const records = this.host.load(entry);
+      const d = derive(records);
+      const at = d.turns.findIndex(info => info.rec.turn === input.turn && info.rec.cause !== 'import');
+      if (at < 0) throw new PolyError('not-found', 'That message is no longer in the conversation.');
+      const later = d.turns.slice(at);
+      // Not while a turn runs: its files are still changing.
+      if (entry.run && input.code) throw new PolyError('running', 'Stop the turn before you rewind.');
       const plan = input.code ? await this.codePlan(entry, records, later) : null;
+      if (plan) {
+        this.previews.set(chatId, {
+          turn: input.turn,
+          files: new Map([...plan.changes].map(([key, { action }]) => [key, action])),
+          others: new Map([...plan.others].map(([key, { path: file, action }]) => [file, { key, action }])),
+        });
+      } else this.previews.delete(chatId);
       return { files: [...plan?.changes.values() ?? []], messages: input.conversation ? this.messagesIn(records, later) : 0, ...(plan?.refused.length ? { refused: plan.refused } : {}), ...(plan?.lost.size ? { lost: [...plan.lost] } : {}), ...(plan?.others.size ? { others: [...plan.others.values()] } : {}), ...(plan?.unseen ? { unseen: true as const } : {}), ...(plan && this.host.working(chatId) ? { working: true as const } : {}), ...(plan?.own.length ? { own: plan.own } : {}) };
     }
-    if (this.conversationWrites.has(cwd)) throw new PolyError('unavailable', 'Files are being restored in this checkout. Try again when that is done.');
-    if (input.code && this.checkoutRunning(cwd)) {
-      throw new PolyError('running', 'Wait for work in this checkout to finish before rewinding code.');
-    }
-    this.conversationWrites.add(cwd);
-    try {
-      return await this.host.writeIn(chatId, async () => {
+    return await this.host.writeIn(chatId, async () => {
+      const entry = this.host.unarchivedEntry(chatId);
+      await entry.listing;
+      const records = this.host.load(entry);
+      const d = derive(records);
+      const at = d.turns.findIndex(info => info.rec.turn === input.turn && info.rec.cause !== 'import');
+      if (at < 0) throw new PolyError('not-found', 'That message is no longer in the conversation.');
+      const later = d.turns.slice(at);
+      // Not while a turn runs: its files are still changing.
+      if (entry.run) throw new PolyError('running', 'Stop the turn before you rewind.');
+      const cwd = this.host.cwd(entry);
+      const cwdKey = canon(cwd);
+      const locked = new Set<string>();
+      this.lockFolders([cwdKey], locked, 'Files are being restored in this checkout. Try again when that is done.');
+      try {
+        if (input.code && await this.checkoutRunning([cwdKey])) {
+          throw new PolyError('running', 'Wait for work in this checkout to finish before rewinding code.');
+        }
         const id = randomUUID();
-        const files = input.code ? await this.restoreCode(entry, await this.codePlan(entry, records, later, new Set(input.also)), id) : [];
+        let files: RewoundFile[] = [];
+        if (input.code) {
+          const plan = await this.codePlan(entry, records, later, new Set(input.also));
+          const extra = [...new Set(plan.git.map(part => canon(part.folder)))].filter(folder => !locked.has(folder));
+          this.lockFolders(extra, locked, 'Files are being restored in this checkout. Try again when that is done.');
+          if (extra.length && await this.checkoutRunning(extra)) {
+            throw new PolyError('running', 'Wait for work in this checkout to finish before rewinding code.');
+          }
+          if (input.expected !== undefined) {
+            const allowed = new Set(await Promise.all([...input.expected, ...(input.also ?? [])].map(file => real(file))));
+            for (const key of plan.changes.keys()) {
+              if (!allowed.has(key)) throw new PolyError('unavailable', 'Files changed since the preview. Preview again before rewinding.');
+            }
+          }
+          const cached = this.previews.get(chatId);
+          if (cached && cached.turn === input.turn) {
+            const expected = new Map(cached.files);
+            for (const file of input.also ?? []) {
+              const picked = cached.others.get(file);
+              if (picked) expected.set(picked.key, picked.action);
+            }
+            if (plan.changes.size !== expected.size || [...plan.changes].some(([key, { action }]) => expected.get(key) !== action)) {
+              throw new PolyError('unavailable', 'Files changed since the preview. Preview again before rewinding.');
+            }
+          }
+          files = await this.restoreCode(entry, plan, id);
+        }
         if (input.conversation) for (const info of later) this.host.append(entry, { type: 'rewind', turn: info.rec.turn, by: id });
         this.host.append(entry, { type: 'restore', rewind: id, turn: input.turn, code: input.code, conversation: input.conversation, trees: [], ...(files.length ? { files } : {}) });
         if (input.code) {
@@ -499,10 +687,10 @@ export class RewindService {
         this.host.touched(entry);
         const message = promptOf(records, d.turns[at].rec);
         return { rewind: id, text: message?.text ?? null, images: message?.images ?? [], imageNames: message?.imageNames ?? [] };
-      });
-    } finally {
-      this.conversationWrites.delete(cwd);
-    }
+      } finally {
+        for (const folder of locked) this.conversationWrites.delete(folder);
+      }
+    });
   }
 
   /**
@@ -514,10 +702,10 @@ export class RewindService {
    * rewind changed with what it left.
    */
   private async restoreCode(entry: ChatEntry, plan: CodePlan, id: string): Promise<RewoundFile[]> {
-    const come = [...plan.changes.values()].filter(({ action }) => action !== 'remove');
-    for (const { path: other, action } of plan.others.values()) {
-      const file = action === 'remove' && come.find(one => one.path.startsWith(`${other}${path.sep}`) || other.startsWith(`${one.path}${path.sep}`));
-      if (file) throw new PolyError('unavailable', `${other} is where ${file.path} goes. Tick it too. Nothing was changed.`);
+    const come = [...plan.changes].filter(([, { action }]) => action !== 'remove');
+    for (const [otherKey, { path: other, action }] of plan.others) {
+      const match = action === 'remove' && come.find(([key]) => key.startsWith(`${otherKey}${path.sep}`) || otherKey.startsWith(`${key}${path.sep}`));
+      if (match) throw new PolyError('unavailable', `${other} is where ${match[1].path} goes. Tick it too. Nothing was changed.`);
     }
     const cwd = this.host.cwd(entry);
     const dir = this.keptDir(entry.id, id);
@@ -560,7 +748,14 @@ export class RewindService {
       // A file Claude Code restored with no copy kept is not put back either.
       const failed = new Set(await this.putBack(kept, dir, roots));
       const left = [...unkept];
-      for (const file of kept) if (failed.has(file.path) && await fingerprint(file.path) !== await keptPrint(file, dir)) left.push(file.path);
+      for (const file of kept) {
+        if (!failed.has(file.path)) continue;
+        const [nowPrint, wasPrint] = await Promise.all([
+          fingerprint(file.path).catch(() => Symbol()),
+          Promise.resolve(keptPrint(file, dir)).catch(() => Symbol()),
+        ]);
+        if (nowPrint !== wasPrint) left.push(file.path);
+      }
       if (left.length) {
         await this.unfinished(dir, true);
         throw new PolyError('unavailable', `${words} Poly could not put back ${named(left)}; each file it kept as it was before the rewind is in ${dir} (files.json names them).`);
@@ -580,9 +775,14 @@ export class RewindService {
   }
 
   /** The chat's folders by their real paths, each ending in `/`. */
-  private rootsOf(entry: ChatEntry): Promise<string[]> {
-    const folders = new Set([this.host.cwd(entry), ...this.host.load(entry).flatMap(record => (record.type === 'turn-trees' ? record.trees.map(one => one.folder) : []))]);
-    return Promise.all([...folders].filter(isDirectory).map(async folder => `${await fsp.realpath(folder)}${path.sep}`));
+  private async rootsOf(entry: ChatEntry): Promise<string[]> {
+    const records = this.host.load(entry);
+    const folders = new Set([
+      this.host.cwd(entry),
+      ...records.flatMap(record => (record.type === 'turn-trees' ? record.trees.map(one => one.folder)
+        : record.type === 'meta' && record.turnFiles?.trees ? record.turnFiles.trees.map(one => one.folder) : [])),
+    ]);
+    return [...new Set(await Promise.all([...folders].filter(isDirectory).map(async folder => `${await fsp.realpath(folder)}${path.sep}`)))];
   }
 
   /**
@@ -597,7 +797,7 @@ export class RewindService {
       let stat: fs.Stats | null = null;
       try { stat = await fsp.lstat(file); } catch (error) { if (!gone(error)) throw error; }
       // On a disk that takes `a` for `A`, one of two such names is not there.
-      const twin = stat?.isFile() && files.some(other => other !== file && other.toLowerCase() === file.toLowerCase()) && await fsp.realpath(file) !== file;
+      const twin = (stat?.isFile() || stat?.isSymbolicLink()) && files.some(other => other !== file && other.toLowerCase() === file.toLowerCase()) && !(await realEntry(file));
       if (!stat || twin || stat.isDirectory()) kept.push({ path: file, before: 'none', backup });
       else if (stat.isSymbolicLink()) kept.push({ path: file, before: 'link', target: await fsp.readlink(file), backup });
       else if (!stat.isFile()) throw new PolyError('unavailable', `${file} is not a file, so the rewind would change something Redo cannot put back. Nothing was changed.`);
@@ -630,13 +830,13 @@ export class RewindService {
       let next: string | null = null;
       try {
         await fsp.mkdir(path.dirname(file.path), { recursive: true });
+        // Written beside it, then moved over it atomically (both symlinks and regular files).
+        next = path.join(path.dirname(file.path), `.${path.basename(file.path)}.poly-${process.pid}-${randomUUID().slice(0, 8)}`);
         if (file.before === 'link') {
-          await fsp.rm(file.path, { force: true });
-          await fsp.symlink(file.target ?? '', file.path);
+          await fsp.symlink(file.target ?? '', next);
+          await fsp.rename(next, file.path);
           continue;
         }
-        // Written beside it, then moved over it.
-        next = path.join(path.dirname(file.path), `.${path.basename(file.path)}.poly-${process.pid}`);
         await fsp.copyFile(path.join(dir, String(file.backup)), next, fs.constants.COPYFILE_FICLONE);
         if (file.mode !== undefined) await fsp.chmod(next, file.mode);
         await fsp.rename(next, file.path);
@@ -657,6 +857,7 @@ export class RewindService {
 
   /** The files kept for the chat's rewinds go, all but `but`'s; never a folder marked `UNFINISHED`. */
   forget(chatId: string, but: string | null = null): void {
+    this.previews.delete(chatId);
     const root = path.join(this.host.root, 'rewinds', chatId);
     if (!fs.existsSync(root)) return;
     // Named now, removed as the disk takes it: a rewind kept meanwhile is not among them.
@@ -669,20 +870,28 @@ export class RewindService {
   }
 
   async undoRewind(chatId: string, rewind: string): Promise<void> {
-    const entry = this.host.unarchivedEntry(chatId);
-    if (entry.run) throw new PolyError('running', 'Stop the turn before you undo the rewind.');
-    const restore = derive(this.host.load(entry)).restore;
-    if (!restore || restore.rewind !== rewind) throw new PolyError('unavailable', 'This rewind can no longer be undone: a message was sent after it.');
-    const cwd = this.host.cwd(entry);
-    if (this.conversationWrites.has(cwd)) throw new PolyError('unavailable', 'Files are being restored in this checkout. Try again when that is done.');
-    if (this.checkoutRunning(cwd)) {
-      throw new PolyError('running', 'Wait for work in this checkout to finish before undoing a rewind.');
-    }
-    this.conversationWrites.add(cwd);
-    try {
-      await this.host.writeIn(chatId, async () => {
+    await this.host.writeIn(chatId, async () => {
+      const entry = this.host.unarchivedEntry(chatId);
+      await entry.listing;
+      if (entry.run) throw new PolyError('running', 'Stop the turn before you undo the rewind.');
+      const restore = derive(this.host.load(entry)).restore;
+      if (!restore || restore.rewind !== rewind) throw new PolyError('unavailable', 'This rewind can no longer be undone: a message was sent after it.');
+      const cwd = this.host.cwd(entry);
+      const roots = await this.rootsOf(entry);
+      const targets = new Set<string>([canon(cwd), ...restore.trees.map(one => canon(one.folder))]);
+      for (const file of restore.files ?? []) {
+        for (const root of roots) {
+          if (file.path.startsWith(root)) targets.add(root.slice(0, -1));
+        }
+      }
+      const locked = new Set<string>();
+      this.lockFolders(targets, locked, 'Files are being restored in this checkout. Try again when that is done.');
+      const dir = this.keptDir(chatId, rewind);
+      try {
+        if (await this.checkoutRunning(targets)) {
+          throw new PolyError('running', 'Wait for work in this checkout to finish before undoing a rewind.');
+        }
         if (restore.files) {
-          const dir = this.keptDir(chatId, rewind);
           const files = restore.files.map((file, index): Kept & { after: string | null } => ({ ...file, backup: file.backup ?? index }));
           // Each file as it was before the rewind: a Redo that stopped part-way has put some back already.
           let before: (string | null)[];
@@ -696,7 +905,7 @@ export class RewindService {
           const changed = files.filter((file, index) => now[index] !== file.after && now[index] !== before[index]).map(file => file.path);
           if (changed.length) throw new PolyError('unavailable', `${named(changed)} changed since the rewind, so Redo would lose ${changed.length === 1 ? 'that change' : 'those changes'}. Nothing was put back.`);
           await this.unfinished(dir);
-          const left = await this.putBack(files, dir, await this.rootsOf(entry));
+          const left = await this.putBack(files, dir, roots);
           if (left.length) {
             throw new PolyError('unavailable', `Poly could not put back ${named(left)}; the rest are back. Redo again once that is fixed: each file as it was is kept in ${dir}.`);
           }
@@ -704,16 +913,21 @@ export class RewindService {
         // An older Poly's rewind: each folder back to its whole tree from just before it.
         for (const { folder, tree } of restore.trees) {
           if (!isDirectory(folder)) continue;
-          const left = await this.byGit({ folder, root: `${folder}${path.sep}`, tree, files: await this.treeDiff(folder, tree) ?? new Map() }, this.keptDir(chatId, rewind));
+          const diff = await this.treeDiff(folder, tree);
+          if (!diff) throw new PolyError('unavailable', `Git could not read ${folder} to undo this rewind.`);
+          const root = `${await fsp.realpath(folder)}${path.sep}`;
+          const left = await this.byGit({ folder, root, tree, files: diff }, dir);
           if (left.length) throw new PolyError('unavailable', `Poly could not write ${named(left)}.`);
         }
         this.host.append(entry, { type: 'rewind-undo', rewind });
-        if (restore.files) await fsp.rm(path.join(this.keptDir(chatId, rewind), UNFINISHED), { force: true });
+        if (restore.files) await fsp.rm(path.join(dir, UNFINISHED), { force: true });
+        this.previews.delete(chatId);
         this.host.touched(entry);
-      });
-    } finally {
-      this.conversationWrites.delete(cwd);
-    }
+      } finally {
+        for (const folder of locked) this.conversationWrites.delete(folder);
+        if (!restore.files) await fsp.rm(dir, { recursive: true, force: true }).catch(() => {});
+      }
+    });
     // Done whole: its kept files go, a mark of an earlier part-way Redo with them.
     await fsp.rm(this.keptDir(chatId, rewind), { recursive: true, force: true });
     // Left where it holds others; `forget` may be taking it away too.

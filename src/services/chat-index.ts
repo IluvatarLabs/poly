@@ -310,7 +310,7 @@ export class ChatIndex {
     this.ends.push(end);
     this.lastAt = record.at;
     if ((record.type === 'step' || (record.type === 'message' && record.role === 'assistant')) && record.turn) this.worked.add(record.turn);
-    if (record.type === 'rewind' || record.type === 'rewind-undo' || (record.type === 'meta' && record.turnPatch)) this.patchSeq = record.seq;
+    if (record.type === 'rewind' || record.type === 'restore' || record.type === 'rewind-undo' || (record.type === 'meta' && record.turnPatch)) this.patchSeq = record.seq;
     if (record.type === 'turn' && record.cause !== 'import') this.changes = { turn: record.turn, seqs: [record.seq] };
     if (this.changes && ((record.type === 'step' && record.kind === 'file-change' && record.turn === this.changes.turn)
       || (record.type === 'meta' && record.turnFiles?.turn === this.changes.turn))) this.changes.seqs.push(record.seq);

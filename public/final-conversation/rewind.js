@@ -81,7 +81,8 @@ async function confirm(view, chatId, point, choice) {
     // Every message sent from this one on, notes sent while the agent worked among them (`messagesIn`), and every reply.
     const messages = Number(preview?.messages) || 0;
     const leave = messages > 1 ? `, the ${messages === 2 ? 'message' : plural(messages - 1, 'message')} sent after it, and every reply leave` : ' and every reply after it leave';
-    body.push(make('p', 'dialog-body', sent(point) ? `${point.text ? `“${point.text}”` : 'This message'}${leave} the conversation. It goes back in the message box.`
+    body.push(make('p', 'dialog-body', sent(point)
+      ? `${point.text ? `“${point.text}”` : 'This message'}${leave} the conversation.${point.message ? ' It goes back in the message box.' : ''}`
       : `Everything after this leaves the conversation${messages ? `, ${plural(messages, 'message')} of yours included` : ''}.`));
   }
   if (choice.code) {
@@ -112,7 +113,11 @@ async function confirm(view, chatId, point, choice) {
         submit.disabled = idle;
         if (idle) node.querySelector('input').focus();
       },
-      onSubmit: () => poly.post(view.chatPath(chatId, 'rewind'), { ...ask, also: picks.filter(({ box }) => box.checked).map(({ file }) => file.path) }),
+      onSubmit: () => poly.post(view.chatPath(chatId, 'rewind'), {
+        ...ask,
+        also: picks.filter(({ box }) => box.checked).map(({ file }) => file.path),
+        ...(choice.code ? { expected: files.map(file => file.path) } : {}),
+      }),
     }),
   });
   if (!done) return;
@@ -130,9 +135,12 @@ export async function openRewind(view, anchor, turnId, { after = false, before =
   try {
     const points = await checkpoints(view, chatId);
     if (after) {
-      const { rows } = await view.turnRecords(chatId, turnId, 'prompts');
-      const began = rows.find(row => row.type === 'turn')?.at;
-      point = began && points.find(item => item.turn !== turnId && item.at > began);
+      const at = points.findIndex(item => item.turn === turnId);
+      if (at >= 0) point = points[at + 1];
+      else {
+        const { rows } = await view.turnRecords(chatId, turnId, 'prompts');
+        if (rows.some(row => row.type === 'turn' && row.cause === 'import')) point = points[0];
+      }
     } else point = points.find(item => item.turn === turnId);
   } catch (error) { view.fail(error); return; }
   if (!point) { view.fail(after ? 'Nothing comes after this.' : 'This message can’t be rewound.'); return; }

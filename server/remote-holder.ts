@@ -203,10 +203,17 @@ async function main(): Promise<void> {
     }
   }
 
-  function isWorkActive(): boolean {
+  function liveChatTerminals(): number {
+    const liveHostShells = engine.terminals.list('').filter(shell => shell.exited === null).length;
+    return Math.max(0, engine.terminals.liveCount() - liveHostShells);
+  }
+
+  function isWorkActive(includeHostShells = true): boolean {
     if (activeIdempotentPosts > 0) return true;
     const r = engine.running();
-    return r.chats > 0 || r.background > 0 || r.terminals > 0 || engine.terminals.liveCount() > 0;
+    if (r.chats > 0 || r.background > 0) return true;
+    if (includeHostShells) return r.terminals > 0 || engine.terminals.liveCount() > 0;
+    return liveChatTerminals() > 0;
   }
 
   function clearIdleTimer(): void {
@@ -408,7 +415,13 @@ async function main(): Promise<void> {
     const entry: InflightEntry = { cancelled: false, body: null };
     if (id !== null) bridge.inflight.set(id, entry);
     try {
-      const reply = await answerRequest(engine, request);
+      let reply = await answerRequest(engine, request);
+      if (method === 'GET' && pathname === '/api/running' && reply.status === 200 && typeof reply.body === 'string') {
+        try {
+          const counts = JSON.parse(reply.body) as Record<string, unknown>;
+          reply = { ...reply, body: JSON.stringify({ ...counts, liveTerminals: liveChatTerminals() }) };
+        } catch { /* keep original reply */ }
+      }
       if (activeBridge !== bridge || bridge.socket.destroyed) {
         entry.cancelled = true;
         if (reply.body && typeof (reply.body as { destroy?: () => void }).destroy === 'function') {
@@ -526,8 +539,10 @@ async function main(): Promise<void> {
         }
 
         // Handle engine version mismatch between newly installed bridge and running holder.
+        // Ephemeral Settings host shells (`chat: ''`) end on bridge detach anyway, so only chat terminals and active
+        // work hold back replacement.
         if (bridgeVersion && engineVersion && bridgeVersion !== engineVersion) {
-          if (!isWorkActive()) {
+          if (!isWorkActive(false)) {
             socket.end(`${JSON.stringify({ bridgeAction: 'replace' })}\n`);
             void shutdown('replace');
             return;

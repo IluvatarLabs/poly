@@ -292,8 +292,9 @@ export async function runAiCleanup(
     const given = new Promise<Answer>(resolve => {
       readline.createInterface({ input: run.child.stdout! }).on('line', line => {
         if (!line.startsWith('{') || !line.includes('"type":"result"')) return;
-        const message = JSON.parse(line) as Answer;
-        if (message.type === 'result') resolve(message);
+        let message: Answer;
+        try { message = JSON.parse(line) as Answer; } catch { return; }
+        if (message?.type === 'result') resolve(message);
       });
     });
     const ended = spawnWithStdin('claude', [], {

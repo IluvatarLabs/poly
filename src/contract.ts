@@ -386,7 +386,7 @@ export interface Engine {
   subagentResumeCommand(chatId: string, subId: string): Promise<{ command: string; cwd: string }>;
   /** Lists available rewind checkpoints for the chat. */
   checkpoints(chatId: string): Promise<Checkpoint[]>;
-  rewind(chatId: string, input: { turn: string; code: boolean; conversation: boolean; preview?: boolean; also?: string[] }): Promise<RewindPreview | RewindAnswer>;
+  rewind(chatId: string, input: { turn: string; code: boolean; conversation: boolean; preview?: boolean; also?: string[]; expected?: string[] }): Promise<RewindPreview | RewindAnswer>;
   undoRewind(chatId: string, rewind: string): Promise<void>;
   /** Toggles automatic Continue when the usage limit window resets. */
   continueAtReset(chatId: string, on: boolean): ChatState;

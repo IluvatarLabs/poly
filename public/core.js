@@ -618,7 +618,7 @@ function placeToasts() {
 }
 window.addEventListener('resize', () => placeToasts());
 on('layout', () => placeToasts());
-function toast(text, { action = null, run = null, error = false, actions = null, sticky = false } = {}) {
+function toast(text, { action = null, run = null, error = false, actions = null, sticky = false, gone = null } = {}) {
   const host = toastPlace();
   if (!host) return () => {};
   const buttons = [...(action && run ? [{ label: action, run }] : []), ...(Array.isArray(actions) ? actions : [])].filter(item => item?.label && item.run).slice(0, 2);
@@ -627,13 +627,17 @@ function toast(text, { action = null, run = null, error = false, actions = null,
   host.append(slot);
   const life = failure ? ERROR_TOAST_LIFE : buttons.length ? ACTION_TOAST_LIFE : TOAST_LIFE;
   const entry = { slot, sticky: sticky === true, left: life, timer: 0, started: 0, dismiss: null };
+  let closed = false;
   entry.dismiss = notice(slot, text, { actions: buttons, error: failure, gone: () => {
+    if (closed) return;
+    closed = true;
     clearTimeout(entry.timer);
     slot.remove();
     const at = toasts.indexOf(entry);
     if (at >= 0) toasts.splice(at, 1);
     syncToastLayer();
     placeToasts();
+    gone?.();
   } });
   toasts.push(entry);
   while (toasts.length > TOAST_MOST) (toasts.find(item => !item.sticky) || toasts[0]).dismiss();
@@ -1490,6 +1494,7 @@ async function openChat(id, { reveal = false, focus = false } = {}) {
     const saved = layouts[id];
     if (saved && leavesOf(saved.root).every(leaf => leaf.tabs.every(entry => entry.closed))) reopenChat(id);
   }
+  const sameChat = id === state.chatId;
   const version = ++route;
   const summary = chatSummary(id);
   // The chat leaving the screen is kept, and the one coming is drawn from what was kept of it, if anything (`keptChats`).
@@ -1504,7 +1509,7 @@ async function openChat(id, { reveal = false, focus = false } = {}) {
   removed = null;
   // The chat's read goes out first, before the requests the parts of the page make as the screen moves (Git, branches,
   // terminals, ports), so on another machine's link it is not queued behind them.
-  arriving = { id, reveal, told: Boolean(summary || drawKept) };
+  arriving = { id, reveal, told: Boolean(summary || drawKept || (sameChat && !(arriving?.id === id && !arriving.told))) };
   const reading = chatLevel(id).read();
   // Refresh project folder status only if our cached list is older than the engine's latest `index` event, avoiding a
   // redundant full-list fetch on startup.
@@ -1920,7 +1925,7 @@ function takeKept(id, summary = chatSummary(id)) {
 const levels = new Set();
 const unread = new Set();
 let unreadNotice = null;
-function readAgain() { unreadNotice = null; for (const each of [...unread]) each.read().catch(() => {}); }
+function readAgain() { unreadNotice?.(); unreadNotice = null; for (const each of [...unread]) each.read().catch(() => {}); }
 function keeper(read, { machine = () => null, shown = () => true, failed = () => false } = {}) {
   let running = null;
   let next = null;
@@ -1929,7 +1934,7 @@ function keeper(read, { machine = () => null, shown = () => true, failed = () =>
   let tries = 0;
   let again = false;
   let hidden = false;
-  const later = wait => { clearTimeout(timer); timer = setTimeout(() => { own.read().catch(() => {}); }, wait); };
+  const later = wait => { clearTimeout(timer); timer = setTimeout(() => { timer = 0; own.read().catch(() => {}); }, wait); };
   const answered = () => {
     tries = 0;
     unread.delete(own);
@@ -1944,7 +1949,15 @@ function keeper(read, { machine = () => null, shown = () => true, failed = () =>
       return;
     }
     unread.add(own);
-    if (tries && !told && state.connected) unreadNotice ||= toast(error.message, { action: 'Retry', run: readAgain });
+    if (tries && !told && state.connected && !unreadNotice) {
+      let dismiss = null;
+      dismiss = toast(error.message, {
+        action: 'Retry',
+        run: readAgain,
+        gone: () => { if (unreadNotice === dismiss) unreadNotice = null; },
+      });
+      unreadNotice = dismiss;
+    }
     later(Math.min(30_000, 1000 * 2 ** tries));
     tries += 1;
   };
@@ -1954,20 +1967,22 @@ function keeper(read, { machine = () => null, shown = () => true, failed = () =>
     read() {
       if (running) return next ||= running.catch(() => {}).then(() => { next = null; return own.read(); });
       clearTimeout(timer);
+      timer = 0;
       owed = false;
       hidden = false;
       running = read().then(value => { answered(); return value; }, error => { missed(error); throw error; })
         .finally(() => { running = null; if (again) { again = false; own.owe(); } });
       return running;
     },
-    owe() {
+    owe(recover = false) {
       if (running) again = true;
       else if (!shown()) hidden = true;
-      else if (!owed) { owed = true; later(120); }
+      else if (tries && timer && !recover) return;
+      else if (!owed || recover) { owed = true; later(120); }
     },
     // What shows it may have come on screen, having changed out of sight.
     look() { if (hidden && shown()) own.read().catch(() => {}); },
-    drop() { clearTimeout(timer); levels.delete(own); answered(); },
+    drop() { clearTimeout(timer); timer = 0; levels.delete(own); answered(); },
   };
   return own;
 }
@@ -1978,7 +1993,7 @@ function level(read, options) {
   levels.add(own);
   return own;
 }
-const oweAll = (of = () => true) => { for (const each of levels) if (of(each)) each.owe(); };
+const oweAll = (of = () => true) => { for (const each of levels) if (of(each)) each.owe(true); };
 for (const type of ['layout', 'tabs']) on(type, () => { for (const each of levels) each.look(); });
 
 // The chats on screen, each by its keeper: the one in focus (`state`) and those in tabs beside it (`scopes`), wherever the
@@ -1999,7 +2014,13 @@ function chatLevel(id) {
   if (!chatLevels.has(id)) {
     for (const [left, each] of chatLevels) if (!shownAt(left) && !each.busy()) { each.drop(); chatLevels.delete(left); }
     chatLevels.set(id, level(() => readChat(id), {
-      machine: () => projectById(chatSummary(id)?.project || shownAt(id)?.own.chat?.project || shownAt(id)?.own.project?.id)?.connection || null,
+      machine: () => {
+        const at = shownAt(id);
+        const projectId = chatSummary(id)?.project
+          || at?.own.chat?.project
+          || (at?.own === state && arriving?.id === id && !arriving.told ? null : at?.own.project?.id);
+        return projectById(projectId)?.connection || null;
+      },
       // One drawn from what was kept of it is read at once, as what is asked of it waits for the read (`heldForRead`).
       shown: () => { const at = shownAt(id); return Boolean(at) && (!at.scope || !at.own.chat || at.own.unconfirmed === id || scopeNeedsLive(at.scope)); },
       failed: (error, refused) => chatUnread(id, error, refused),

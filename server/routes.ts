@@ -2285,7 +2285,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       case 'brief-pins': return json(201, poly.pinBrief(id, pick(body, ['recordSeq', 'quote', 'role', 'parent']) as unknown as Parameters<Engine['pinBrief']>[1]));
       case 'brief-unpin': poly.unpinBrief(id, body.id as string); return json(200, {});
       case 'notes': return json(200, poly.chatNotes(id, body.text as string));
-      case 'rewind': return json(200, await poly.rewind(id, pick(body, ['turn', 'code', 'conversation', 'preview', 'also']) as Parameters<Engine['rewind']>[1]));
+      case 'rewind': return json(200, await poly.rewind(id, pick(body, ['turn', 'code', 'conversation', 'preview', 'also', 'expected']) as Parameters<Engine['rewind']>[1]));
       case 'rewind-undo': await poly.undoRewind(id, body.rewind as string); return json(200, {});
       default: return json(200, poly.continueAtReset(id, body.on as boolean));
     }

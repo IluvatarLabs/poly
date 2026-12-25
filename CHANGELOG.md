@@ -3,6 +3,27 @@
 All notable changes to Poly are documented in this file.
 Poly follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.26] - 2026-12-25
+
+**Rewind**
+- Rewinding a chat with multiple Claude sessions no longer alters files that were not shown in the preview, and skips Claude's restore when Git covers every file.
+- Files you created between turns and an agent later edited or deleted are restored cleanly instead of being dropped or listed twice.
+- Forking a chat after Claude enters a worktree no longer rewinds files in the original chat's worktree.
+- Rewinding works in repositories with missing Git filters, refreshes the Changes pane after a code-only rewind, and keeps Redo available after undoing a deleted chat.
+- Concurrent rewinds in the same checkout are blocked, and Rewind refuses to proceed if files changed while the preview dialog was open.
+
+**Claude & Chats**
+- Leaving Bypass permissions no longer auto-approves safety checks while the new mode is taking effect.
+- Picking Manual (or pressing ⇧Tab from Auto) after a "for this session" approval now returns Claude to Manual immediately.
+- Inline images and sent files now show in History tabs and standalone reopened side chats, while CLI session stores are blocked from raw image reads.
+- Opening an archived local chat while viewing a remote SSH project no longer fails with a 404.
+
+**Remote, Restart & Dictation**
+- SSH hosts with an open idle chat terminal no longer drop and reconnect every 10 minutes while waiting for an update.
+- Force Restart no longer hangs if a background process keeps output pipes open, or races on a second click.
+- Malformed output from Claude dictation cleanup can no longer crash Poly.
+- Error notices and reconnect retries recover cleanly, and cleared plugin caches no longer reappear from disk.
+
 ## [0.3.25] - 2026-12-24
 
 **Claude**

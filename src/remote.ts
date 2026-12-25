@@ -935,12 +935,16 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     const quiet = () => m.state === 'connected' && m.engine === link && !m.running.size && !m.pending.size && !m.streams.size;
     if (!m.upgradePending || performance.now() < m.updateAt || !quiet()) return;
     const { status: code, body } = await send(m, { method: 'GET', path: '/api/running' }, HEARTBEAT);
-    if (code !== 200 || Object.values(JSON.parse(String(body)) as Record<string, number>).some(Boolean)) return;
-    // A shell Settings opened there (an install, a sign-in) ends with the link (`server/remote-holder.ts`, `detachBridge`),
-    // and the count above misses a piped installer: the update waits until that shell is closed, or has written nothing for
-    // a while (its window went with a reload of the page).
+    if (code !== 200) return;
+    let counts: Record<string, number>;
+    try { counts = JSON.parse(String(body)) as Record<string, number>; } catch { return; }
+    if (Object.values(counts).some(Boolean)) return;
+    // Live chat terminals pin the holder (checked here as well for older holders without `liveTerminals` in
+    // `/api/running`), and a Settings host shell (an install, a sign-in) ends with the link (`server/remote-holder.ts`,
+    // `detachBridge`), whose piped installer `/api/running` misses: wait until chat shells exit and Settings shells are
+    // closed or have written nothing for a while (their window went with a reload of the page).
     for (const [id, chat] of terminalChats) {
-      if (chat || terminals.get(id) !== m.conn.id) continue;
+      if (terminals.get(id) !== m.conn.id) continue;
       const shell = await send(m, { method: 'GET', path: `/api/terminals/${encodeURIComponent(id)}` }, HEARTBEAT);
       if (shell.status === 404) {
         terminals.delete(id);
@@ -948,7 +952,14 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         hostShells.delete(id);
         continue;
       }
-      const { seq } = JSON.parse(String(shell.body)) as { seq: number };
+      if (shell.status !== 200) return;
+      let parsed: { info?: { exited?: number | null }; seq?: number };
+      try { parsed = JSON.parse(String(shell.body)) as { info?: { exited?: number | null }; seq?: number }; } catch { return; }
+      if (chat) {
+        if (parsed.info?.exited === null) return;
+        continue;
+      }
+      const seq = typeof parsed.seq === 'number' ? parsed.seq : -1;
       const last = hostShells.get(id);
       if (last?.seq !== seq) hostShells.set(id, { seq, at: performance.now() });
       if (last?.seq !== seq || performance.now() - last.at < UPDATE_AGAIN) return;

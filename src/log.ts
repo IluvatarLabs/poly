@@ -212,14 +212,24 @@ async function write(tail: Tail): Promise<void> {
   while (tail.waiting || tail.from) {
     try {
       if (tail.from) {
-        await onLog(() => fs.promises.rename(tail.from!, tail.file));
-        tail.from = tail.failed = null;
-        tellWaiters(tail);
+        const from = tail.from;
+        await onLog(async () => { if (tail.from === from) await fs.promises.rename(from, tail.file); });
+        if (tail.from === from) {
+          tail.from = tail.failed = null;
+          tellWaiters(tail);
+        }
       } else if (tail.whole) {
+        const whole = tail.whole;
         const all = [...pieces(tail)];
-        await replaceFile(tail.file, all, tail.whole);
-        tail.whole = null;
-        took(tail, all.reduce((sum, piece) => sum + piece.length, 0));
+        if (all.length) {
+          await replaceFile(tail.file, all, whole, undefined, () => tail.whole !== whole);
+          if (tail.whole === whole) {
+            tail.whole = null;
+            took(tail, all.reduce((sum, piece) => sum + piece.length, 0));
+          }
+        } else {
+          tail.whole = null;
+        }
       } else {
         await onLog(async () => {
           const [piece] = pieces(tail);
@@ -294,7 +304,7 @@ export async function closeLog(file: string): Promise<void> {
   if (!error || !tail) return;
   console.error(`Poly lets go of ${tail.waiting} bytes of the chat log ${file} the disk did not take: ${error.message}`);
   held -= tail.waiting;
-  Object.assign(tail, { lines: [], waiting: 0, unsynced: false, failed: null });
+  Object.assign(tail, { lines: [], waiting: 0, unsynced: false, failed: null, from: null, whole: null });
   // A try of them under way ends before the file is moved.
   await onLog(async () => {});
 }
@@ -705,14 +715,27 @@ export function saved(file: string): Promise<Error | null> {
 const temporaryOf = (file: string): string => `${file}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
 
 /** `writeFileAtomic` without holding the engine: 0600, by way of `temporary`. */
-export async function replaceFile(file: string, data: string | Iterable<Uint8Array>, temporary = temporaryOf(file), idle?: () => boolean): Promise<void> {
+export async function replaceFile(
+  file: string,
+  data: string | Iterable<Uint8Array>,
+  temporary = temporaryOf(file),
+  idle?: () => boolean,
+  stale?: () => boolean,
+): Promise<void> {
+  if (stale?.()) return;
   try {
-    const handle = await onDisk(() => fs.promises.open(temporary, 'wx', 0o600), idle);
+    const handle = await onDisk(() => (stale?.() ? Promise.resolve(null) : fs.promises.open(temporary, 'wx', 0o600)), idle);
+    if (!handle) return;
     try {
-      await onDisk(() => handle.writeFile(data as string), idle);
-      await onDisk(() => handle.sync(), idle);
+      await onDisk(() => (stale?.() ? Promise.resolve() : handle.writeFile(data as string)), idle);
+      if (!stale?.()) await onDisk(() => (stale?.() ? Promise.resolve() : handle.sync()), idle);
     } finally { await handle.close(); }
-    await onDisk(() => fs.promises.rename(temporary, file), idle);
+    const renamed = await onDisk(async () => {
+      if (stale?.()) return false;
+      await fs.promises.rename(temporary, file);
+      return true;
+    }, idle);
+    if (!renamed) await onDisk(() => fs.promises.rm(temporary, { force: true })).catch(() => {});
   } catch (error) {
     await onDisk(() => fs.promises.rm(temporary, { force: true })).catch(() => {});
     throw error;

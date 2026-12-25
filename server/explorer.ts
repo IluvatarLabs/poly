@@ -928,9 +928,21 @@ export async function readText(folder: ExplorerFolder, relative: string, options
   return { path: relative, bytes, encoding, mtime: info.mtimeMs, size: bytes.length, hash: hashOf(bytes) };
 }
 
-/** An image's or a PDF's bytes, which the page shows as themselves. */
+/** An image's or a PDF's bytes, which the page shows as themselves. Refuses CLI session stores (including via symlinks). */
 export async function readRaw(folder: ExplorerFolder, relative: string, options: OpenOptions = {}): Promise<{ type: string; data: Buffer }> {
-  const { bytes } = await readRegular(folder, relative, confirmAbove(options), veryLarge, options);
+  if (!relative) fail('Choose a file.');
+  const target = resolveInside(folder, relative, { confine: options.confine });
+  if (inSessionStore(target)) fail(storeWords(relative), 403);
+  let real: string;
+  try {
+    real = fs.realpathSync(target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') fail(`There is no ${relative}.`, 404);
+    throw error;
+  }
+  if (inSessionStore(real)) fail(storeWords(relative), 403);
+  const { bytes } = await readRegularTarget(real, confirmAbove(options), veryLarge);
   const type = imageMime(bytes) ?? (bytes.subarray(0, 5).toString('latin1') === '%PDF-' ? 'application/pdf' : null);
   if (!type) fail('Only PNG, JPEG, GIF and WebP images and PDFs show here.', 415);
   return { type, data: bytes };

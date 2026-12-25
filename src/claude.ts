@@ -711,11 +711,16 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     if (!picked && !turnedDown && given === permissionMode(before)) return;
     let next = given;
     const looser = !given && was && !['default', 'plan', 'dontAsk'].includes(was);
+    let reset = false;
     settling = true;
     current = { ...before, mode: choice.mode, approvalPolicy: choice.approvalPolicy, plan: choice.plan };
     turnedDown = false;
     try {
-      if (looser) await stream!.setPermissionMode('default');
+      if (looser) {
+        await stream!.setPermissionMode('default');
+        named = 'default';
+        reset = true;
+      }
       next ??= (await starts(before.model)).mode ?? null;
       if (!next) throw new Error('This Claude Code does not say which permission mode its own settings give: update Claude Code, or pick a mode.');
       named = (await stream!.setPermissionMode(next))?.mode ?? next;
@@ -723,7 +728,9 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     } catch (error) {
       current = before;
       turnedDown = true;
-      if (looser) await stream!.setPermissionMode(was);
+      if (reset && was) {
+        try { named = (await stream!.setPermissionMode(was))?.mode ?? was; } catch { /* stays default */ }
+      }
       if (next !== 'bypassPermissions' || config.approvalPolicy === 'full') throw error;
       throw new Error(`${(error as Error).message}. What it has running goes on: send this again when that has finished, or stop it first.`);
     } finally {

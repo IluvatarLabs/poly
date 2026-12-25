@@ -945,7 +945,7 @@ const IMAGE_FILE = /\.(?:png|jpe?g|gif|webp|bmp|ico|avif)$/i;
 // Resolve a path relative to `base` (e.g. a Markdown file's folder), collapsing internal `.` and `..` segments while
 // leaving leading `..` escapes intact so `locate` rejects out-of-root paths.
 function joinPath(base, path) {
-  if (!base || !path || path.startsWith('/')) return path;
+  if (!base || !path || path.startsWith('/') || path === '~' || path.startsWith('~/')) return path;
   const parts = [];
   for (const part of `${base}/${path}`.split('/')) {
     if (part === '..' && parts.length && !['..', ''].includes(parts.at(-1))) parts.pop();
@@ -958,6 +958,7 @@ function joinPath(base, path) {
 // Markdown previews.
 function createText(view, base = '', place = null) {
   const { poly } = view;
+  const baseOf = () => (typeof base === 'function' ? base() : base);
   // Files' `openFile`/`openFolder`, or the view's own where it opens in a folder of its own (`pageView`, a History session's tab).
   const openFile = (path, options) => (view.openFile ? view.openFile(path, options) : poly.workbench?.openFile(path, options));
   const openFolder = (path, options) => (view.openFolder ? view.openFolder(path, options) : poly.workbench?.openFolder?.(path, options));
@@ -1000,9 +1001,10 @@ function createText(view, base = '', place = null) {
   // Resolve a path inside the chat's folder or another project folder (stripping a redundant leading folder name when
   // present), or explain why it cannot be opened.
   function locate(filePath) {
-    const raw = joinPath(base, String(filePath || '').trim());
-    // Standalone Markdown preview has no chat: resolve against the file's folder and delegate validation to `openFile`.
-    if (base) return raw && !raw.endsWith('/') ? { kind: 'file', path: raw } : { kind: 'directory' };
+    const currentBase = baseOf();
+    const raw = joinPath(currentBase, String(filePath || '').trim());
+    // Standalone Markdown preview and non-chat session tabs resolve against their own folder and delegate validation to `openFile`.
+    if (currentBase) return raw && !raw.endsWith('/') ? { kind: 'file', path: raw } : { kind: 'directory' };
     const project = poly.state.project;
     if (!project) return { kind: 'no-project' };
     if (!raw) return { kind: 'directory' };
@@ -1050,7 +1052,7 @@ function createText(view, base = '', place = null) {
   function folderPathOf(raw) {
     const parsed = parseTarget(String(raw || '').trim());
     if (!parsed || parsed.kind !== 'file') return null;
-    const value = joinPath(base, String(parsed.path || '').trim());
+    const value = joinPath(baseOf(), String(parsed.path || '').trim());
     if (!value) return null;
     if (value === '~' || value === '~/') return '~';
     if (value.startsWith('~/')) return trimSlashes(value) || '~';
@@ -1325,6 +1327,17 @@ function createText(view, base = '', place = null) {
     if (where.kind === 'exact') return poly.url(`/api/files/raw?path=${enc(where.relative)}&${view.scope()}`);
     if (where.kind === 'other') return poly.url(`/api/files/raw?path=${enc(where.relative)}&folder=${enc(where.folder)}&${view.scope()}`);
     if (where.kind === 'outside') return poly.url(`/api/files/raw?path=${enc(where.path)}&${view.scope()}`);
+    if (where.kind === 'file') {
+      if (typeof view.scope !== 'function') return null;
+      const scope = view.scope();
+      const root = trimSlashes(view.folder?.() || '');
+      const inside = scope && root && where.path.startsWith(`${root}/`) ? where.path.slice(root.length + 1) : null;
+      const path = inside && !inside.split('/').some(part => !part || part === '.' || part === '..') ? inside : where.path;
+      const params = [`path=${enc(path)}`];
+      if (scope) params.push(scope);
+      else if (view.connection?.()) params.push(`connection=${enc(view.connection())}`);
+      return poly.url(`/api/files/raw?${params.join('&')}`);
+    }
     return null;
   }
   function appendImage(parent, alt, destination, insideLink) {
@@ -1337,15 +1350,16 @@ function createText(view, base = '', place = null) {
       else appendLink(parent, alt || source, source);
       return;
     }
+    const isData = /^data:/i.test(source);
     const image = make('img', 'md-image');
     image.alt = alt;
-    image.title = source.startsWith('data:') ? alt : source;
+    image.title = isData ? alt : source;
     image.addEventListener('error', () => {
       const link = make('span');
       appendLink(link, alt || source, source);
       image.replaceWith(...link.childNodes);
     }, { once: true });
-    if (!source.startsWith('data:')) {
+    if (!isData) {
       clickable(image, () => openReference(source));
       image.addEventListener('contextmenu', event => linkMenu(event, source));
     }
@@ -1686,7 +1700,7 @@ export function pageView(session) {
     folderMenu: (path, options = {}) => poly.workbench?.folderMenu?.(path, { ...options, folder: view.folder(), connection: view.connection(), ...(session.id ? { chatId: session.id } : {}) }),
   };
   view.copyButton = copyButtonOf(view.svg, () => {});
-  return Object.assign(view, createText(view, session.folder || '/'));
+  return Object.assign(view, createText(view, () => view.folder() || '/'));
 }
 
 // Shimmer highlight for active running steps/phases: a clipped duplicate layer translated via `transform` (compositor-
@@ -2736,7 +2750,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     for (const file of files) {
       const line = make('p');
       // Its name goes in as it is, where a picture's own words are read as Markdown.
-      const name = file.split('/').pop();
+      const name = file.split('/').pop() || file;
       view.appendImage(line, document.createTextNode(name), `<${file.replace(/[%<>#?]/g, encodeURIComponent)}>`);
       const image = line.querySelector('img');
       if (image) { image.alt = name; image.title = file; }
@@ -4555,7 +4569,8 @@ export function mount(poly) {
   let rewoundKept = null;
   function rewoundNode(rewound, records) {
     if (rewoundKept?.rewind === rewound.rewind) return rewoundKept.node;
-    const message = records.findLast(record => record.type === 'message' && record.role === 'user' && record.turn === rewound.turn);
+    const message = records.findLast(record => record.type === 'message' && record.role === 'user' && record.turn === rewound.turn && !record.steer)
+      || records.findLast(record => record.type === 'message' && record.role === 'user' && record.turn === rewound.turn);
     const what = rewound.code && rewound.conversation ? 'Code and conversation' : rewound.conversation ? 'Conversation' : 'Code';
     const first = String(message?.text || '').split('\n')[0].trim();
     const node = make('div', 'note rewound-note');

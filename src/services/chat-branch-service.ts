@@ -77,10 +77,12 @@ export function copyForkRecords(
   afterSeq: number,
   append: (entry: ChatEntry, body: RecordBody) => void,
   now: Map<string, string>,
+  drop: ReadonlySet<string> = new Set(),
 ): void {
   const seqMap = new Map<number, number>();
   const turns = new Set<string>();
   const copiedPins = new Set<string>();
+  const inDrop = (file: string) => [...drop].some(folder => file === folder || file.startsWith(`${folder}${path.sep}`));
   const appendOne = (oldSeq: number, body: RecordBody) => {
     const nextSeq = entry.lastSeq + 1;
     append(entry, body);
@@ -90,7 +92,11 @@ export function copyForkRecords(
     if (SKIP_FORK_RECORD_TYPES.has(record.type)) continue;
     const { seq: oldSeq, at: _at, ...body } = record;
     if (body.type === 'turn') turns.add(body.turn);
-    if (body.type === 'turn-trees') body.trees = body.trees.map(one => ({ ...one, folder: now.get(one.folder) ?? one.folder }));
+    if (body.type === 'turn-trees') {
+      body.trees = drop.has(body.trees[0]?.folder ?? '')
+        ? []
+        : body.trees.filter(one => !drop.has(one.folder)).map(one => ({ ...one, folder: now.get(one.folder) ?? one.folder }));
+    }
     if (body.type === 'brief-pin') {
       const mapped = body.parent ? undefined : seqMap.get(body.recordSeq);
       if (!mapped) continue;
@@ -110,8 +116,12 @@ export function copyForkRecords(
     // What a copied turn changed, logged once it had ended.
     if (record.type === 'meta' && record.turnFiles && turns.has(record.turnFiles.turn)) {
       const { files, trees, ...rest } = record.turnFiles;
-      append(entry, { type: 'meta', turnFiles: { ...rest, files: files.map(file => ({ ...file, path: carried(file.path, now), ...(file.to ? { to: carried(file.to, now) } : {}) })),
-        ...(trees ? { trees: trees.map(tree => ({ ...tree, folder: now.get(tree.folder) ?? tree.folder })) } : {}) } });
+      const keptFiles = drop.size ? files.filter(file => !inDrop(file.path) && !(file.to && inDrop(file.to))) : files;
+      const keptTrees = trees ? trees.filter(tree => !drop.has(tree.folder)).map(tree => ({ ...tree, folder: now.get(tree.folder) ?? tree.folder })) : undefined;
+      if (keptFiles.length || keptTrees?.length) {
+        append(entry, { type: 'meta', turnFiles: { ...rest, files: keptFiles.map(file => ({ ...file, path: carried(file.path, now), ...(file.to ? { to: carried(file.to, now) } : {}) })),
+          ...(keptTrees ? { trees: keptTrees } : {}) } });
+      }
     }
     if (record.seq <= afterSeq) continue;
     if (record.type === 'brief-pin') {
@@ -443,13 +453,32 @@ export class ChatBranchService {
 
   private copyRecordsToFork(source: ChatEntry, entry: ChatEntry, records: LogRecord[], all: LogRecord[], afterSeq: number): void {
     // The folders the source's turns ran in, each by the fork's own in its place: a rewind of the fork never reaches the
-    // folder the source works in where the fork has a worktree of its own.
+    // folder the source works in where the fork has a worktree of its own, nor any followed worktree the fork does not inherit.
     const now = checkouts(all);
     const own = (chat: ChatEntry) => chat.worktree?.path ?? chat.project;
-    for (const record of all) if (record.type === 'turn-trees') for (const { folder } of record.trees) if (!now.has(folder)) now.set(folder, folder);
-    if (own(entry) !== own(source)) now.set(this.host.cwd(source), own(source));
-    for (const [folder, at] of now) if (at === own(source)) now.set(folder, own(entry));
-    copyForkRecords(entry, records, all, afterSeq, (target, body) => this.host.append(target, body), now);
+    const sourceOwn = own(source);
+    const entryOwn = own(entry);
+    const sourceCwd = this.host.cwd(source);
+    const followed = new Set<string>();
+    for (const record of all) {
+      if (record.type === 'turn-trees') for (const { folder } of record.trees) if (!now.has(folder)) now.set(folder, folder);
+      if (record.type === 'meta' && record.followed?.folder) followed.add(record.followed.folder);
+    }
+    if (source.meta.followed?.folder) followed.add(source.meta.followed.folder);
+    const drop = new Set<string>();
+    if (entryOwn !== sourceOwn) {
+      // A worktree fork branched from `sourceCwd` (even if that was a followed worktree): remap `sourceCwd` to `entryOwn`,
+      // and drop any other historical followed worktree so the fork never rewinds it.
+      now.set(sourceCwd, sourceOwn);
+      for (const folder of followed) if (folder !== sourceCwd && folder !== sourceOwn) drop.add(folder);
+    } else {
+      // A non-worktree fork stays in `sourceOwn` and does not inherit `followed`: drop every followed worktree so the fork
+      // neither rewinds the source's live worktree nor applies its branch snapshots to `sourceOwn`.
+      if (sourceCwd !== entryOwn) drop.add(sourceCwd);
+      for (const folder of followed) if (folder !== entryOwn) drop.add(folder);
+    }
+    for (const [folder, at] of now) if (at === sourceOwn) now.set(folder, entryOwn);
+    copyForkRecords(entry, records, all, afterSeq, (target, body) => this.host.append(target, body), now, drop);
   }
 
   /**

@@ -320,10 +320,26 @@ export async function checkOut(folderPath: string, tree: string, names: string[]
   const run = gitIn(folderPath);
   const prefix = await placeIn(run);
   await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
-  const env = { GIT_DIR: text(await run(['rev-parse', '--path-format=absolute', '--git-dir'])).trim(), GIT_WORK_TREE: dir, GIT_INDEX_FILE: path.join(dir, randomUUID()) };
-  const git = (args: string[], input?: string) => must(ownGit(dir, [...SAFE, '-c', 'core.splitIndex=false', ...args], 300_000, { env, input }));
+  if (!names.length) return path.join(dir, prefix);
+  const gitDir = await run(['rev-parse', '--path-format=absolute', '--git-dir']);
+  if (gitDir.status !== 0) throw refusal(gitDir);
+  const env = { GIT_DIR: text(gitDir).trim(), GIT_WORK_TREE: dir, GIT_INDEX_FILE: path.join(dir, randomUUID()) };
+  const runOut = (args: string[], input?: string) => ownGit(dir, [...SAFE, '-c', 'core.splitIndex=false', ...args], 300_000, { env, input });
+  let off: string[] = [];
+  const git = async (args: string[], input?: string) => {
+    let result = await runOut([...off, ...args], input);
+    // A filter that cannot run here (its program gone) is left out, as `treeOf` does, rather than failing the checkout.
+    if (result.status !== 0 && !off.length) {
+      const { overrides } = await filterOverrides(check => runOut(check));
+      if (overrides?.length) {
+        off = overrides;
+        result = await runOut([...off, ...args], input);
+      }
+    }
+    if (result.status !== 0) throw refusal(result);
+  };
   await git(['read-tree', tree]);
-  await git(['checkout-index', '-z', '--stdin'], names.map(name => `${prefix}${name}\0`).join(''));
+  await git(['checkout-index', '-f', '-z', '--stdin'], names.map(name => `${prefix}${name}\0`).join(''));
   return path.join(dir, prefix);
 }
 

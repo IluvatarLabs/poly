@@ -1873,6 +1873,7 @@ class PolyEngine implements Engine {
     this.lastDeleted = last;
     await removeTree(path.join(this.trashDir, `${id}.jsonl`));
     await removeTree(path.join(this.trashDir, 'attachments', id));
+    this.rewindService.forget(id);
   }
 
   async resumeCommand(chatId: string): Promise<{ command: string }> {
@@ -2485,7 +2486,6 @@ class PolyEngine implements Engine {
       }
     }
     clearTimeout(entry.liveTimer);
-    this.rewindService.forget(chatId);
     this.mailbox.forget(chatId);
     this.lastSummaries.delete(chatId);
     this.remoteWaiting.delete(chatId);
@@ -3480,12 +3480,16 @@ class PolyEngine implements Engine {
     const selection = this.resolve(entry, input);
     if (entry.run && selection.agent !== entry.run.agent) throw new PolyError('running', 'Stop the turn before choosing another agent.');
     const current = derive(this.facts(entry)).selection;
-    // The user picked a permission choice (an access, an approval or plan mode that differs from the chat's own) while the
-    // session reports another mode it was put in on approval: the next turn starts a new process on the same session, with
-    // the choice; Claude's live session is given it at once, below. The page sends all three with every save, so their
-    // presence alone is no pick.
-    const picked = (input.access !== undefined && input.access !== current?.access) || (input.approval !== undefined && input.approval !== current?.approval)
+    // The user picked a permission choice (an access, an approval or plan mode that differs from the chat's own, or re-picked
+    // the chat's saved permission choice with no other field changed while the live session is in another mode from an approval
+    // for the session): the next turn starts a new process on the same session, with the choice; Claude's live session is given
+    // it at once, below. The page sends all three with every save, so their presence alone is no pick when another field changed.
+    const permDiff = (input.access !== undefined && input.access !== current?.access)
+      || (input.approval !== undefined && input.approval !== current?.approval)
       || (input.plan !== undefined && (input.plan === true) !== (current?.plan === true));
+    const hasPerm = input.access !== undefined || input.approval !== undefined || input.plan !== undefined;
+    const picked = permDiff
+      || (hasPerm && current !== null && sameSelection(current, selection) && Boolean(this.shownMode(entry, selection.agent, current)));
     // A live process taking no turn takes the choice with its next one (`inPlace`, else a new process): what its session
     // last reported is no longer shown as in force (`shownMode`), as Claude Code shows the mode just chosen.
     if (picked) {
@@ -3514,7 +3518,9 @@ class PolyEngine implements Engine {
     const mode = (item: Selection) => [item.access, item.approval, item.plan === true];
     if (proc && !proc.closing && proc.agent === selection.agent && (proc.agent === 'claude' ? picked : JSON.stringify(mode(proc.selection)) !== JSON.stringify(mode(selection)))) {
       const before = proc.selection;
-      proc.selection = { ...proc.selection, access: selection.access, approval: selection.approval, plan: selection.plan };
+      const beforeMode = proc.mode;
+      const updated = { ...proc.selection, access: selection.access, approval: selection.approval, plan: selection.plan };
+      proc.selection = updated;
       if (proc.agent === 'claude') proc.mode = null;
       const taken = await this.control(chatId, 'set-mode', {
         value: JSON.stringify({ mode: selection.access, approvalPolicy: selection.approval, plan: selection.plan === true }),
@@ -3525,6 +3531,9 @@ class PolyEngine implements Engine {
       if (proc.agent !== 'claude') {
         if (taken) proc.mode = null;
         else proc.selection = before;
+      } else if (!taken && proc.selection === updated && proc.mode === null) {
+        proc.selection = before;
+        proc.mode = beforeMode;
       }
       this.touched(entry);
     }
@@ -3923,7 +3932,7 @@ class PolyEngine implements Engine {
   // ---- Rewind & SITREP (delegated to RewindService & SettingsService) -----------------------------------------------
 
   checkpoints(chatId: string): Promise<Checkpoint[]> { return this.rewindService.checkpoints(chatId); }
-  rewind(chatId: string, input: { turn: string; code: boolean; conversation: boolean; preview?: boolean; also?: string[] }): Promise<RewindPreview | RewindAnswer> {
+  rewind(chatId: string, input: { turn: string; code: boolean; conversation: boolean; preview?: boolean; also?: string[]; expected?: string[] }): Promise<RewindPreview | RewindAnswer> {
     return this.rewindService.rewind(chatId, input);
   }
   undoRewind(chatId: string, rewind: string): Promise<void> { return this.rewindService.undoRewind(chatId, rewind); }
@@ -4487,7 +4496,7 @@ class PolyEngine implements Engine {
   ): string {
     const cwd = this.cwd(entry);
     // Nothing starts in a worktree being removed, including an automatic switch's turn.
-    if (this.rewindService.isPatchWriting(cwd)) throw new PolyError('unavailable', 'A turn patch is being applied in this checkout.');
+    if (this.rewindService.isPatchWriting(cwd)) throw new PolyError('unavailable', 'Files are being restored in this checkout. Try again when that is done.');
     this.worktreeService.checkCheckout(entry.id, cwd, false);
     if (!isDirectory(cwd)) throw new PolyError('unavailable', `The chat's folder is missing: ${cwd}`);
     const info = isNative(selection.agent) ? null : this.infos.find(item => item.id === selection.agent);
@@ -5398,10 +5407,20 @@ class PolyEngine implements Engine {
             decline();
             return;
           }
-          // The one ask Poly answers: Claude Code's own check in Bypass permissions, where the person chose never to be asked.
-          if (message.type === 'approval' && message.request.ownCheck === true && this.settingsService.bypassNeverAsks()) {
-            this.tell(proc, { type: 'approval-result', id, answer: { allow: true } });
-            return;
+          // The one ask Poly answers: Claude Code's own check in Bypass permissions, where the person chose never to be asked,
+          // and the chat and live process are still in Bypass permissions (never after leaving Bypass during an IPC or probe race).
+          if (message.type === 'approval' && message.request.ownCheck === true) {
+            const procGiven = givenMode(proc.selection);
+            const chosen = derive(this.facts(entry)).selection;
+            const chatGiven = chosen && chosen.agent === 'claude' ? givenMode(chosen) : procGiven;
+            const stillBypass = proc.agent === 'claude'
+              && (procGiven === 'bypassPermissions' ? (proc.mode === null || proc.mode === 'bypassPermissions') : procGiven === null && proc.mode === 'bypassPermissions')
+              && (chatGiven === 'bypassPermissions' || chatGiven === null);
+            if (!stillBypass) delete message.request.ownCheck;
+            else if (this.settingsService.bypassNeverAsks()) {
+              this.tell(proc, { type: 'approval-result', id, answer: { allow: true } });
+              return;
+            }
           }
           if (message.type === 'question') {
             // The questions as the GUI reads them.

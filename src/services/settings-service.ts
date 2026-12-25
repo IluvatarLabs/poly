@@ -424,8 +424,9 @@ export class SettingsService {
   /** The connections as `change` makes them, once saved. */
   saveConnections(change: (connections: Connection[]) => Connection[]): Promise<void> {
     return this.saving(async () => {
-      await this.write({ ...this.currentValue, connections: change(this.currentValue.connections) });
-      this.currentValue = { ...this.currentValue, connections: change(this.currentValue.connections) };
+      const connections = change(this.currentValue.connections);
+      await this.write({ ...this.currentValue, connections });
+      this.currentValue = { ...this.currentValue, connections };
     });
   }
 
@@ -712,14 +713,16 @@ export class SettingsService {
   /** Removes the plugin lists kept on disk that `gone` names, and any past its time. */
   private async prunePluginDiskCache(gone: (name: string) => boolean = () => false): Promise<void> {
     const dir = path.join(this.root, 'cache');
-    let names: string[];
-    try { names = fs.readdirSync(dir); } catch { return; }
-    for (const name of names) {
-      if (!name.startsWith('plugins-')) continue;
-      const file = path.join(dir, name);
-      const at = fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs ?? 0;
-      if (gone(name) || Date.now() - at >= ReaderPool.DISK_STALE_MS) await onDisk(() => fs.promises.rm(file, { force: true }));
-    }
+    await onDisk(async () => {
+      let names: string[];
+      try { names = await fs.promises.readdir(dir); } catch { return; }
+      for (const name of names) {
+        if (!name.startsWith('plugins-') || name.endsWith('.tmp')) continue;
+        const file = path.join(dir, name);
+        const at = await fs.promises.stat(file).then(info => info.mtimeMs, () => 0);
+        if (gone(name) || Date.now() - at >= ReaderPool.DISK_STALE_MS) await fs.promises.rm(file, { force: true });
+      }
+    });
   }
   /** One agent's kept plugin lists, else every agent's, but `except`. */
   private clearPluginDiskCache(agent?: string, except?: string): Promise<void> {
@@ -855,13 +858,13 @@ export class SettingsService {
     } finally {
       setPrograms(this.currentValue.programs);
     }
-    await this.write(next);
     // Written where Claude Code keeps it, as its `/chrome` "Enabled by default" writes it, the rest of the file kept,
-    // under Claude Code's lock (`setSettings`).
+    // under Claude Code's lock (`setSettings`). Done before `settings.json` so a failure never leaves disk ahead of memory.
     if (claudeChrome !== undefined && claudeChrome !== this.claudeChrome()) {
       if (!locked) throw new PolyError('unavailable', 'Claude Code is saving its settings. Try again in a moment.');
       await setClaudeGlobal('claudeInChromeDefaultEnabled', claudeChrome);
     }
+    await this.write(next);
     const before = this.currentValue;
     setPrograms(next.programs);
     // A connection added meanwhile is there, and saved next (`keepConnections`).
@@ -928,7 +931,7 @@ export class SettingsService {
       if (table && providerKey({ provider: 'codex', modelProvider: table.id }) !== table.before) codexSaved(table.id);
       await after?.();
       host.reader.invalidateReadCache('integrations:');
-      this.clearPluginDiskCache();
+      await this.clearPluginDiskCache();
       invalidateCodexModels();
     }
     return result;

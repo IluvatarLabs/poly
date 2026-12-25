@@ -1575,8 +1575,8 @@ export function review(poly, kit) {
     const scope = kit.scope();
     if (scope && poly.state.chat && poly.state.chat.id === poly.state.chatId) chatFolders.set(poly.state.chatId, home.scope().folder);
     const loaded = poly.state.chat && poly.state.chat.id === poly.state.chatId ? poly.state.chat.id : null;
-    // File rewind or redo (`rewind`, `rewind-undo` records) modifies working-tree files like Undo: refresh Git.
-    const patch = loaded ? poly.state.chat.patchSeq ?? poly.state.records?.findLast(record => record.turnPatch || record.type === 'rewind' || record.type === 'rewind-undo')?.seq ?? 0 : 0;
+    // File rewind or redo (`rewind`, `restore`, `rewind-undo` records) modifies working-tree files like Undo: refresh Git.
+    const patch = loaded ? poly.state.chat.patchSeq ?? poly.state.records?.findLast(record => record.turnPatch || record.type === 'rewind' || record.type === 'restore' || record.type === 'rewind-undo')?.seq ?? 0 : 0;
     const undone = Boolean(loaded) && patched.chat === loaded && patch > patched.seq;
     patched = { chat: loaded, seq: patch };
     if (undone) changed();

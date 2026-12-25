@@ -75,6 +75,8 @@ export class ReaderPool {
   private readonly readerPending = new Map<number, { child: ChildProcess; resolve: (value: unknown) => void; reject: (error: Error) => void }>();
   private readonly readCache = new Map<string, { at: number; value: unknown }>();
   private readonly readInflight = new Map<string, Promise<unknown>>();
+  private cacheEpoch = 0;
+  private readonly diskWriteEpoch = new Map<string, number>();
   private closed = false;
 
   private ensureReader(role: Role): ChildProcess {
@@ -169,6 +171,7 @@ export class ReaderPool {
   }
 
   invalidateReadCache(prefix = ''): void {
+    this.cacheEpoch += 1;
     for (const key of [...this.readCache.keys()]) if (key.startsWith(prefix)) this.readCache.delete(key);
     for (const key of [...this.readInflight.keys()]) if (key.startsWith(prefix)) this.readInflight.delete(key);
   }
@@ -218,9 +221,14 @@ export class ReaderPool {
     if (this.closed || (disk && !disk.valid(value))) return;
     this.readCache.set(key, { at: performance.now(), value });
     if (!disk) return;
+    const epoch = this.cacheEpoch;
+    const seq = (this.diskWriteEpoch.get(disk.file) ?? 0) + 1;
+    this.diskWriteEpoch.set(disk.file, seq);
+    const stale = () => this.closed || this.cacheEpoch !== epoch || this.diskWriteEpoch.get(disk.file) !== seq;
     const text = JSON.stringify({ version: DISK_CACHE_VERSION, at: Date.now(), value });
     const idle = () => true;
-    onDisk(() => fs.promises.mkdir(path.dirname(disk.file), { recursive: true }), idle).then(() => replaceFile(disk.file, text, undefined, idle))
+    onDisk(async () => { if (!stale()) await fs.promises.mkdir(path.dirname(disk.file), { recursive: true }); }, idle)
+      .then(() => (stale() ? undefined : replaceFile(disk.file, text, undefined, idle, stale)))
       .catch(error => console.error(`Poly could not keep ${disk.file}:`, (error as Error).message));
   }
 
@@ -275,6 +283,8 @@ export class ReaderPool {
   /** Ends every reading child; settles as each has gone. */
   close(): Promise<void>[] {
     this.closed = true;
+    this.cacheEpoch += 1;
+    this.diskWriteEpoch.clear();
     for (const slot of Object.values(this.roles)) {
       if (slot.idle) { clearTimeout(slot.idle); slot.idle = null; }
       slot.child = null;

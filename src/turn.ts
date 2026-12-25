@@ -646,8 +646,8 @@ export class Turn {
    * `thread/revert` drops from, so that withdrawing this turn takes both from the thread; `anchor` is then the last.
    */
   private first: string | null = null;
-  /** Claude's currently streaming thinking block: its step id and start timestamp. */
-  private thinking: { id: string; since: number } | null = null;
+  /** Claude's currently streaming thinking blocks: each block's stream index, step id, and start timestamp. */
+  private readonly thinking: { index: number | null; id: string; since: number }[] = [];
   /** An ACP agent's thought being written (`agent_thought_chunk`): its step id, start and whole text so far. */
   private thought: { id: string; since: number; text: string } | null = null;
   /** Completed Codex review text and parsed findings, held until the matching assistant reply claims them. */
@@ -1215,16 +1215,21 @@ export class Turn {
       return;
     }
     // Claude streaming thinking blocks: open a reasoning step once thinking text begins and complete it when the assistant
-    // message arrives. Sub-agent thinking stays inside its own step.
+    // message arrives. Track each block so multiple thinking blocks in one message never strand earlier open step ids.
     const own = main && !event.agent_id;
+    const streamIndex = typeof (event.event as { index?: unknown } | undefined)?.index === 'number'
+      ? (event.event as { index: number }).index : null;
     if (event.type === 'stream_event' && own && event.event?.type === 'content_block_start' && event.event.content_block?.type === 'thinking') {
-      this.thinking = { id: randomUUID(), since: Date.now() };
+      this.thinking.push({ index: streamIndex, id: randomUUID(), since: Date.now() });
     }
-    if (event.type === 'stream_event' && own && event.event?.type === 'content_block_delta' && event.event.delta?.type === 'thinking_delta' && this.thinking) {
-      const { id, since } = this.thinking;
-      const text = event.event.delta.thinking ?? '';
-      if (text && !this.open.has(id)) this.start({ id, kind: 'reasoning', title: 'thinking', input: null, files: [], since });
-      this.delta(id, text);
+    if (event.type === 'stream_event' && own && event.event?.type === 'content_block_delta' && event.event.delta?.type === 'thinking_delta' && this.thinking.length) {
+      const slot = (streamIndex !== null ? this.thinking.findLast(item => item.index === streamIndex) : undefined) ?? this.thinking.at(-1);
+      if (slot) {
+        const { id, since } = slot;
+        const text = event.event.delta.thinking ?? '';
+        if (text && !this.open.has(id)) this.start({ id, kind: 'reasoning', title: 'thinking', input: null, files: [], since });
+        this.delta(id, text);
+      }
     }
     if (event.type === 'assistant' && !main) {
       const sub = this.claudeSub(event);
@@ -1244,18 +1249,25 @@ export class Turn {
     if (event.type === 'assistant' && main) {
       // Record the last main-thread assistant message uuid as the turn anchor.
       if (own && typeof event.uuid === 'string' && event.uuid) this.anchor = event.uuid;
-      // Complete each streamed thinking block carried by this assistant message.
-      for (const block of own ? blocks.filter(item => item.type === 'thinking') : []) {
-        const open = this.thinking;
-        this.thinking = null;
-        this.reasoned(open?.id ?? randomUUID(), 'thinking', block.thinking ?? '', undefined, open?.since);
+      // Complete each streamed thinking block (or clear steps promoted to narration by `withNarration`) carried by this assistant message.
+      if (own) {
+        const takeThinking = (at: number) => {
+          const found = this.thinking.findIndex(item => item.index === at);
+          return found >= 0 ? this.thinking.splice(found, 1)[0] : this.thinking.shift();
+        };
+        for (let at = 0; at < blocks.length; at += 1) {
+          const block = blocks[at];
+          if (block.type === 'thinking') {
+            const open = takeThinking(at);
+            this.reasoned(open?.id ?? randomUUID(), 'thinking', block.thinking ?? '', undefined, open?.since);
+          } else if (block.type === 'text' && block.thinking) {
+            // Words to the person that streamed as thinking (`session-records.ts`, `withNarration`): the step they opened goes.
+            const open = takeThinking(at);
+            if (open) this.reasoned(open.id, 'thinking', '');
+          }
+        }
       }
       const text = blocks.filter(block => block.type === 'text').map(block => block.text ?? '').join('\n');
-      // Words to the person that streamed as thinking (`session-records.ts`, `withNarration`): the step they opened goes.
-      if (own && this.thinking && blocks.some(block => block.type === 'text' && block.thinking)) {
-        this.reasoned(this.thinking.id, 'thinking', '');
-        this.thinking = null;
-      }
       if (event.error) {
         // Preserve Claude Code's structured error kind (`SDKAssistantMessageError`).
         // A provider's HTTP 402, which Claude Code gives the kind `unknown` (DeepSeek's "Insufficient Balance", Anthropic's

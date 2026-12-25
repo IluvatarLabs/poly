@@ -88,6 +88,10 @@ final class Engine {
     @ObservationIgnored private var process: Process?
     /// The engine's stdin.
     @ObservationIgnored private var input: FileHandle?
+    /// The engine's stdout and stderr read handles, kept so `restart` and `finish` can drop them if a detached child
+    /// inherits the pipe.
+    @ObservationIgnored private var output: FileHandle?
+    @ObservationIgnored private var errors: FileHandle?
     /// Writes go out in order and off the main thread: a pipe that is full waits for the engine to read.
     @ObservationIgnored private let writer = DispatchQueue(label: "dev.poly.engine.stdin")
     @ObservationIgnored private var feed: AsyncStream<Input>.Continuation?
@@ -246,13 +250,20 @@ final class Engine {
         }
         self.process = process
         self.input = input.fileHandleForWriting
+        self.output = output.fileHandleForReading
+        self.errors = errors.fileHandleForReading
         self.feed = feed
         stopping = false
         partial = Data()
         lastWords = Data()
         openPipes = 2
         exit = nil
-        Task { for await item in inputs { receive(item) } }
+        Task {
+            for await item in inputs {
+                guard self.process === process else { break }
+                receive(item)
+            }
+        }
         // Started: the checkout's snapshots that no app holds go, and the disk they pin with them.
         if engineFolder != EngineLaunch.folder {
             let kept = engineFolder.lastPathComponent
@@ -369,7 +380,7 @@ final class Engine {
     /// what still runs of all that was under it 2 s later is killed, so that no agent of this engine writes in a session
     /// the next one resumes. Returns once the new one is ready, or has failed.
     func restart() async {
-        guard let process, !stopping else { return }
+        guard let process, !stopping, !restarting else { return }
         restarting = true
         defer { restarting = false }
         state = .starting
@@ -380,9 +391,19 @@ final class Engine {
             try? await Task.sleep(for: .milliseconds(50))
         }
         for one in under { kill(one, SIGKILL) }
-        while self.process != nil { try? await Task.sleep(for: .milliseconds(20)) }
+        let drainLimit = SuspendingClock.now + .seconds(2)
+        while self.process != nil, SuspendingClock.now < drainLimit {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        if self.process != nil {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            output?.readabilityHandler = nil
+            errors?.readabilityHandler = nil
+            openPipes = 0
+            finish(exit ?? "It was stopped for restart.")
+        }
         await start()
-        while state == .starting { try? await Task.sleep(for: .milliseconds(20)) }
+        while state == .starting, !stopping { try? await Task.sleep(for: .milliseconds(20)) }
     }
 
     /// Every process under `pid`.
@@ -479,6 +500,12 @@ final class Engine {
         launchStart = nil
         process = nil
         input = nil
+        output?.readabilityHandler = nil
+        try? output?.close()
+        output = nil
+        errors?.readabilityHandler = nil
+        try? errors?.close()
+        errors = nil
         closeLog()
         feed?.finish()
         feed = nil
