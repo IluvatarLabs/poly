@@ -160,7 +160,7 @@ export async function claudeRecords(messages: SessionMessage[], folderPath: stri
  * steps, as a live turn reads them (`codexStep`). `own`: each step with its item's own id, as `claudeRecords`.
  */
 export async function codexRecords(items: TimedItem[], folderPath: string, { own = false }: { own?: boolean } = {}): Promise<SessionRecord[]> {
-  const { cutOutput, fileChanges } = await import('./turn.ts');
+  const { cutOutput, fileChanges, resultText } = await import('./turn.ts');
   const relative = relativeIn(folderPath);
   const statusOf = (item: CodexItem): Extract<SessionRecord, { type: 'step' }>['status'] =>
     item.status === 'declined' ? 'declined' : item.status === 'failed' || item.error || item.success === false || (typeof item.exitCode === 'number' && item.exitCode !== 0) ? 'failed' : 'ok';
@@ -179,7 +179,7 @@ export async function codexRecords(items: TimedItem[], folderPath: string, { own
     if (item.type === 'fileChange') return [step(item, 'file-change', 'file_change', null, null, fileChanges(item.changes).map(change => ({ ...change, path: relative(change.path), ...(change.to ? { to: relative(change.to) } : {}) })))];
     if (item.type === 'mcpToolCall' || item.type === 'dynamicToolCall') {
       const result = item.type === 'mcpToolCall' ? item.result : item.contentItems;
-      return [step(item, 'tool', item.tool || item.type, item.arguments ?? null, result === undefined || result === null ? null : typeof result === 'string' ? result : JSON.stringify(result))];
+      return [step(item, 'tool', item.tool || item.type, item.arguments ?? null, result === undefined || result === null ? null : resultText(result))];
     }
     if (item.type === 'webSearch') return [step(item, 'search', 'web_search', { query: String(item.query ?? '') }, null)];
     if (item.type === 'imageView') return [step(item, 'image', 'image_view', { path: String(item.path ?? '') }, null)];

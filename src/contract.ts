@@ -105,7 +105,7 @@ export type Approval = 'cli' | 'manual' | 'edits' | 'auto' | 'full' | `profile:$
 export interface Engine {
   observeConversationUsage(agent: Agent, reading: PlanUsage | null, account?: UsageAccount | null): void;
   /** `trace`: with Trace View's per-turn facts (`ConversationNavigation.agent` on), asked only while it is on. */
-  conversationNavigation(chatId: string, window?: boolean, all?: boolean, trace?: boolean): ConversationNavigation[];
+  conversationNavigation(chatId: string, window?: boolean, all?: boolean, trace?: boolean): Promise<ConversationNavigation[]>;
   /** `skipped`: files outside the checkout that the turn changed, which Git cannot apply and are left as they are. */
   applyConversationPatch(chatId: string, turn: string, undo: boolean): Promise<{ skipped: string[] }>;
   forkConflictedConversation(chatId: string): Promise<ChatSummary>;
@@ -363,17 +363,17 @@ export interface CliSession {
 /** Chat notes, sessions, rewind, usage, SITREP, Remote Control, and worktree methods. */
 export interface Engine {
   /** The user's own notes on the chat. */
-  chatNotes(chatId: string, text?: string): { text: string };
+  chatNotes(chatId: string, text?: string): Promise<{ text: string }>;
   /** The pins the chat's next note carries (`ChatState.briefPins`). */
-  briefPins(chatId: string): BriefPin[];
+  briefPins(chatId: string): Promise<BriefPin[]>;
   /** Pins a selected excerpt (by `recordSeq` and `quote`) for the next agent switch; `parent`: of a side chat's parent's record. */
-  pinBrief(chatId: string, input: { recordSeq: number; quote: string; role?: 'user' | 'assistant' | 'step'; parent?: boolean }): BriefPin;
+  pinBrief(chatId: string, input: { recordSeq: number; quote: string; role?: 'user' | 'assistant' | 'step'; parent?: boolean }): Promise<BriefPin>;
   /** Removes a previously pinned switch-brief excerpt by id. */
-  unpinBrief(chatId: string, id: string): void;
+  unpinBrief(chatId: string, id: string): Promise<void>;
   /** Sets or clears the user's edited next handoff note to `agent`; null drops the edit. Returns the updated preview. */
   editBrief(chatId: string, agent: Agent, text: string | null): Promise<BriefPreview>;
   /** The CLI sessions the chat holds and held. */
-  chatSessions(chatId: string): ChatSession[];
+  chatSessions(chatId: string): Promise<ChatSession[]>;
   /** Deletes a CLI session through its own CLI; refuses if a chat currently holds it. */
   deleteSession(session: { agent: HistoryAgent; id: string; folder: string }): Promise<void>;
   /** Archives or unarchives a Codex thread through Codex's own `thread/archive` and `thread/unarchive`. */
@@ -381,7 +381,7 @@ export interface Engine {
   /** Reveals the session's log file in Finder, using the path from History's last listing. */
   revealSessionLog(session: { agent: HistoryAgent; id: string; folder: string }): Promise<void>;
   /** Restores a recently deleted chat while its CLI session deletion is still pending. */
-  restoreDeletedChat(chatId?: string): ChatSummary;
+  restoreDeletedChat(chatId?: string): Promise<ChatSummary>;
   /** Returns the CLI's command to resume a sub-agent's session in a terminal. */
   subagentResumeCommand(chatId: string, subId: string): Promise<{ command: string; cwd: string }>;
   /** Lists available rewind checkpoints for the chat. */
@@ -389,7 +389,7 @@ export interface Engine {
   rewind(chatId: string, input: { turn: string; code: boolean; conversation: boolean; preview?: boolean; also?: string[]; expected?: string[] }): Promise<RewindPreview | RewindAnswer>;
   undoRewind(chatId: string, rewind: string): Promise<void>;
   /** Toggles automatic Continue when the usage limit window resets. */
-  continueAtReset(chatId: string, on: boolean): ChatState;
+  continueAtReset(chatId: string, on: boolean): Promise<ChatState>;
   /** SITREP's connection state, and a chat's sessions in it. */
   sitrep(): Promise<SitrepStatus>;
   chatSitrep(chatId: string): Promise<ChatSitrep>;
@@ -896,7 +896,7 @@ export interface Engine {
   createStandaloneChat(): ChatSummary;
   /** `draft`: the reference to the saved copy, for the new chat's message box; nothing is sent. */
   continueChat(chatId: string, input: BranchChatInput): Promise<ChatSummary & { draft: string; reference: string; agent: Agent }>;
-  branchPoints(chatId: string): BranchPoint[];
+  branchPoints(chatId: string): Promise<BranchPoint[]>;
   forkChat(chatId: string, input: BranchChatInput): Promise<ForkedChat>;
   projectEnvironments(id: string, key?: string): Promise<ReturnType<typeof import('./final-projects/environments.ts').listEnvironments>>;
   /** Makes a new project's folder (and missing parents); with `gitInit`, `git init` in it. Answers a warning, or null. */
@@ -2322,16 +2322,16 @@ export interface Engine {
 
   /** The location needed by Files and Git, without opening the chat or reading its transcript. */
   chatFolder(chatId: string): Pick<ChatState, 'id' | 'project' | 'cwd' | 'worktree'>;
-  chat(chatId: string, window?: boolean): ChatState;
+  chat(chatId: string, window?: boolean): Promise<ChatState>;
   /**
    * Records in `seq` order, at most `limit` (default 200): with no bound the newest; with `after` the oldest that
    * follow it; with `before` the newest that precede it. `more` says whether records remain in that direction.
    * `window` budgets a page by serialized bytes as well, admitting a single oversized line. `messageId` or `turnId`
    * ends a window at that record. `prompts` or `briefs` pages forward over that turn's matching records only.
    */
-  records(chatId: string, range?: RecordRange): RecordPage;
+  records(chatId: string, range?: RecordRange): Promise<RecordPage>;
   /** A step's whole output, by its record's `seq` (`outputLength`). */
-  stepOutput(chatId: string, seq: number): { output: string | null };
+  stepOutput(chatId: string, seq: number): Promise<{ output: string | null }>;
 
   /**
    * Starts a turn. While a turn runs, a message with text is given to the running agent instead (`steered`), and waits in
@@ -2451,7 +2451,7 @@ export interface Engine {
   /** Queues a follow-up at the end (or `before`); where no turn runs and the queue is not paused, its turn starts now. */
   addFollowUp(chatId: string, input: FollowUpInput): Promise<FollowUp>;
   /** Replaces a follow-up's text and images; a failed one is queued again. */
-  updateFollowUp(chatId: string, id: string, input: FollowUpInput): FollowUp;
+  updateFollowUp(chatId: string, id: string, input: FollowUpInput): Promise<FollowUp>;
   /** Removes a follow-up from the queue. */
   deleteFollowUp(chatId: string, id: string): void;
   /** Steers into the running turn (where its agent accepts messages) or retries immediately; answers as `send`. */
@@ -2499,7 +2499,7 @@ export interface Engine {
   /** Reachable chats on this engine alone, without querying remote machines (`GET /api/mailbox/chats`). */
   localMailboxChats(): MailboxChatInfo[];
   /** Messages of a reachable chat on this engine alone (`GET /api/mailbox/messages`). */
-  localMailboxMessages(chatId: string): { title: string; messages: MailboxMessageInfo[] };
+  localMailboxMessages(chatId: string): Promise<{ title: string; messages: MailboxMessageInfo[] }>;
   /** Queues an incoming chat-to-chat message on this engine, enforcing queue bounds, access gating, and hop tracking (`POST /api/mailbox/deliver`). */
   mailboxDeliverIncoming(sender: MailboxSenderMeta, targetId: string, text: string, hop: number): Promise<MailboxDeliverResult>;
   /** Connects a `--remote` engine's reverse mailbox RPC channel back to the primary Mac engine (`server/stdio.ts`). */

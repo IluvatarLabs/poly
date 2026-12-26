@@ -3,6 +3,18 @@
 All notable changes to Poly are documented in this file.
 Poly follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.28] - 2026-12-26
+
+**Performance & Large Chats**
+- Tool results that return images (such as Claude reading screenshots) now store a compact summary in Poly's chat log instead of raw base64 payloads, preventing chat logs from growing to hundreds of megabytes.
+- Opening or indexing large chats now runs asynchronously in small chunks without blocking the engine, so terminals, typing, Git, and other chats stay responsive even on 300+ MB existing chat logs.
+- Opening a terminal or running Git operations in a chat no longer triggers a full chat-log scan.
+
+**Chats & Tabs**
+- Main and side chats stay pinned to the latest message when opening or closing a side-chat split, resizing panes, switching tabs, or reconnecting over SSH, while keeping your scroll position anchored when reading earlier messages.
+- Archiving or deleting the open chat now shows a subtle theme-matched loading state while an uncached neighbor chat loads instead of flashing blank, while keeping the neighbor's draft intact and Undo instant.
+- Closing a tab now returns to the most recently used tab in that pane instead of always jumping to the tab on the right.
+
 ## [0.3.27] - 2026-12-25
 
 **History**

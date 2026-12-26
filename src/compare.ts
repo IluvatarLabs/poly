@@ -33,7 +33,7 @@ export interface CompareHost {
   cwd: (entry: ChatEntry) => string;
   title: (entry: ChatEntry) => string;
   summary: (entry: ChatEntry) => ChatSummary;
-  load: (entry: ChatEntry) => LogRecord[];
+  load: (entry: ChatEntry) => Promise<LogRecord[]>;
   setMeta: (entry: ChatEntry, patch: Partial<Meta>) => void;
   touched: (entry: ChatEntry) => void;
   index: () => void;
@@ -46,7 +46,7 @@ export interface CompareHost {
   imageFile: (chatId: string, file: string) => string;
   /** Keeps an image for a chat: another chat's kept one, one by its path, or its bytes. */
   keepImage: (chatId: string, image: CompareImageInput) => Promise<string>;
-  branchPoints: (chatId: string) => BranchPoint[];
+  branchPoints: (chatId: string) => Promise<BranchPoint[]>;
   branchDestination: (source: ChatEntry, worktree: boolean) => Promise<ChatEntry>;
   writeIn: <T>(chatId: string | null, write: () => Promise<T> | T) => Promise<T>;
   createChat: (projectId: string, options?: CreateChatOptions) => Promise<ChatSummary>;
@@ -254,12 +254,12 @@ export class CompareService {
     const beforeTurn = typeof input.before === 'string' ? input.before.trim() : '';
     if ((wantedTurn || beforeTurn) && !sourceEntry) throw invalid('Choose a chat to fork from.');
     if (sourceEntry) {
-      const points = this.host.branchPoints(sourceEntry.id);
+      const points = await this.host.branchPoints(sourceEntry.id);
       if (wantedTurn) {
         forkPoint = points.find(p => p.turn === wantedTurn) ?? null;
         if (!forkPoint) throw invalid('Choose a completed reply to fork from.');
       } else if (beforeTurn) {
-        const turns = derive(this.host.load(sourceEntry)).turns;
+        const turns = derive(await this.host.load(sourceEntry)).turns;
         const at = turns.findIndex(info => info.rec.turn === beforeTurn);
         if (at < 0) throw invalid('Choose a message of this chat.');
         const earlier = new Set(turns.slice(0, at).map(info => info.rec.turn));
@@ -432,7 +432,7 @@ export class CompareService {
 
     const peers: ComparePeerStatus[] = await Promise.all(entries.map(async entry => {
       const summary = this.host.summary(entry);
-      const d = derive(this.host.load(entry));
+      const d = derive(await this.host.load(entry));
       const cwd = this.host.cwd(entry);
       const git = await readFolderGit(cwd);
       const isolatedWorktree = mode === 'worktree'

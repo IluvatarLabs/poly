@@ -18,7 +18,7 @@ export interface RewindHost {
   entry: (chatId: string) => ChatEntry;
   unarchivedEntry: (chatId: string) => ChatEntry;
   cwd: (entry: ChatEntry) => string;
-  load: (entry: ChatEntry) => LogRecord[];
+  load: (entry: ChatEntry) => Promise<LogRecord[]>;
   append: (entry: ChatEntry, body: RecordBody) => void;
   touched: (entry: ChatEntry) => void;
   writeIn: <T>(chatId: string | null, write: () => Promise<T> | T) => Promise<T>;
@@ -184,7 +184,7 @@ export class RewindService {
         if (await this.checkoutRunning([cwdKey])) {
           throw new PolyError('unavailable', 'Wait for work in this checkout to finish before changing a turn patch.');
         }
-        const record = this.host.load(entry).findLast(item => item.type === 'meta' && item.turnPatch?.turn === turn);
+        const record = (await this.host.load(entry)).findLast(item => item.type === 'meta' && item.turnPatch?.turn === turn);
         const patch = record?.type === 'meta' ? record.turnPatch : null;
         if (!patch || patch.undone === undo) throw invalid('This patch is not available for that action.');
         if (canon(patch.cwd) !== cwdKey) throw invalid('This patch belongs to the checkout where the turn ran.');
@@ -202,7 +202,7 @@ export class RewindService {
   async checkpoints(chatId: string): Promise<Checkpoint[]> {
     const entry = this.host.entry(chatId);
     await entry.listing;
-    const records = this.host.load(entry);
+    const records = await this.host.load(entry);
     const { files } = this.changesOf(records, this.host.cwd(entry));
     return derive(records).turns.filter(info => info.rec.cause !== 'import').map(info => {
       const message = promptOf(records, info.rec);
@@ -612,7 +612,7 @@ export class RewindService {
     if (input.preview === true) {
       const entry = this.host.unarchivedEntry(chatId);
       await entry.listing;
-      const records = this.host.load(entry);
+      const records = await this.host.load(entry);
       const d = derive(records);
       const at = d.turns.findIndex(info => info.rec.turn === input.turn && info.rec.cause !== 'import');
       if (at < 0) throw new PolyError('not-found', 'That message is no longer in the conversation.');
@@ -632,7 +632,7 @@ export class RewindService {
     return await this.host.writeIn(chatId, async () => {
       const entry = this.host.unarchivedEntry(chatId);
       await entry.listing;
-      const records = this.host.load(entry);
+      const records = await this.host.load(entry);
       const d = derive(records);
       const at = d.turns.findIndex(info => info.rec.turn === input.turn && info.rec.cause !== 'import');
       if (at < 0) throw new PolyError('not-found', 'That message is no longer in the conversation.');
@@ -776,7 +776,7 @@ export class RewindService {
 
   /** The chat's folders by their real paths, each ending in `/`. */
   private async rootsOf(entry: ChatEntry): Promise<string[]> {
-    const records = this.host.load(entry);
+    const records = await this.host.load(entry);
     const folders = new Set([
       this.host.cwd(entry),
       ...records.flatMap(record => (record.type === 'turn-trees' ? record.trees.map(one => one.folder)
@@ -874,7 +874,7 @@ export class RewindService {
       const entry = this.host.unarchivedEntry(chatId);
       await entry.listing;
       if (entry.run) throw new PolyError('running', 'Stop the turn before you undo the rewind.');
-      const restore = derive(this.host.load(entry)).restore;
+      const restore = derive(await this.host.load(entry)).restore;
       if (!restore || restore.rewind !== rewind) throw new PolyError('unavailable', 'This rewind can no longer be undone: a message was sent after it.');
       const cwd = this.host.cwd(entry);
       const roots = await this.rootsOf(entry);

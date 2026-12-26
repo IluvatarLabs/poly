@@ -2844,7 +2844,16 @@ function frontOf(leaf) {
   }
   return live[0].id;
 }
-function neighbour(leaf, at) { return leaf.tabs.slice(at + 1).find(isLive) || leaf.tabs.slice(0, at).reverse().find(isLive) || null; }
+function neighbour(leaf, at) {
+  let best = null;
+  let bestAt = 0;
+  for (let i = 0; i < leaf.tabs.length; i += 1) {
+    if (i === at || !isLive(leaf.tabs[i])) continue;
+    const seen = tabRecords.get(leaf.tabs[i].id)?.frontedAt || 0;
+    if (seen > bestAt) { best = leaf.tabs[i]; bestAt = seen; }
+  }
+  return best || leaf.tabs.slice(at + 1).find(isLive) || leaf.tabs.slice(0, at).reverse().find(isLive) || null;
+}
 // Panes ordered by most recent focus; the chat's pane stays first until the user focuses another.
 function touch(layout, leaf, preferred = null) {
   layout.recent = [leaf.id, ...layout.recent.filter(id => id !== leaf.id)];

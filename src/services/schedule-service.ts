@@ -21,8 +21,8 @@ export interface ScheduleServiceHost {
   createChat: (projectId: string, options: { worktree: boolean }) => Promise<ChatSummary>;
   updateChat: (chatId: string, patch: { title: string }) => void;
   deliver: (chatId: string, input: SendInput, options: { wait: true }) => Promise<SendAnswer>;
-  facts: (entry: ChatEntry) => LogRecord[];
-  chatIndex: (entry: ChatEntry) => ChatIndex;
+  facts: (entry: ChatEntry) => Promise<LogRecord[]>;
+  chatIndex: (entry: ChatEntry) => Promise<ChatIndex>;
   setMeta: (entry: ChatEntry, patch: Partial<Meta>) => void;
   notice: (entry: ChatEntry, text: string) => void;
   markSummaryPending: (entry: ChatEntry) => void;
@@ -53,15 +53,15 @@ export class ScheduleService {
           text: this.scheduledText(task), requestId: run.id, agent: task.agent, model: task.model, effort: task.effort,
           ...(task.options ? { options: { ...task.options } } : {}), ...(task.approval ? { approval: task.approval } : {}),
         }, { wait: true });
-        const end = host.facts(host.entry(chat.id)).findLast(record => record.type === 'turn-end' && record.turn === sent.turn);
+        const end = (await host.facts(host.entry(chat.id))).findLast(record => record.type === 'turn-end' && record.turn === sent.turn);
         if (end?.type === 'turn-end') {
-          this.inner.finish(run.id, end.status, end.error?.message ?? null, sent.turn, this.scheduleReply(host.entry(chat.id), sent.turn));
+          this.inner.finish(run.id, end.status, end.error?.message ?? null, sent.turn, await this.scheduleReply(host.entry(chat.id), sent.turn));
         }
         return { chatId: chat.id, turn: sent.turn };
       },
-      recover: run => {
+      recover: async run => {
         const entry = run.chatId ? host.entries.get(run.chatId) : undefined;
-        const records = entry ? host.facts(entry) : [];
+        const records = entry ? await host.facts(entry) : [];
         const sent = records.find((record): record is Of<'turn'> => record.type === 'turn' && record.requestId === run.id);
         let turn = run.turn ?? sent?.turn ?? null;
         // Stable continuation ids recover the link even if the app stopped before saving its dispatch receipt.
@@ -71,7 +71,7 @@ export class ScheduleService {
         return {
           turn, status: end?.type === 'turn-end' ? end.status : 'interrupted', endedAt: end?.at ?? new Date().toISOString(),
           // An Important updates run's decision, read from its answer; one cut short triggers a notification.
-          ...(run.notifications === 'important' ? (ended && entry && turn ? scheduledResult(this.scheduleReply(entry, turn)) : { important: true, notificationMessage: null }) : {}),
+          ...(run.notifications === 'important' ? (ended && entry && turn ? scheduledResult(await this.scheduleReply(entry, turn)) : { important: true, notificationMessage: null }) : {}),
           error: end?.type === 'turn-end' ? end.error?.message ?? null : 'Poly stopped before this scheduled dispatch was confirmed.',
         };
       },
@@ -115,10 +115,10 @@ export class ScheduleService {
     this.host.setMeta(entry, { heldSchedules: left });
   }
 
-  onTurnEnd(entry: ChatEntry, turn: string, outcome: ReturnType<Turn['end']> | null): void {
+  async onTurnEnd(entry: ChatEntry, turn: string, outcome: ReturnType<Turn['end']> | null): Promise<void> {
     if (!outcome) return;
-    const record = this.host.facts(entry).find(item => item.type === 'turn' && item.turn === turn);
-    const reply = this.scheduleReply(entry, turn);
+    const record = (await this.host.facts(entry)).find(item => item.type === 'turn' && item.turn === turn);
+    const reply = await this.scheduleReply(entry, turn);
     if (record?.type === 'turn' && record.requestId) this.inner.finish(record.requestId, outcome.status, outcome.error?.message ?? null, turn, reply);
     this.inner.completeTurn(entry.id, turn, outcome.status, outcome.error?.message ?? null, reply);
   }
@@ -138,8 +138,8 @@ export class ScheduleService {
   }
 
   /** A scheduled run's answer, its last reply in its turn, for the decision an Important updates run ends with. */
-  scheduleReply(entry: ChatEntry, turn: string): string | null {
-    const index = this.host.chatIndex(entry);
+  async scheduleReply(entry: ChatEntry, turn: string): Promise<string | null> {
+    const index = await this.host.chatIndex(entry);
     const reply = index.facts.findLast(record => record.type === 'message' && record.role === 'assistant' && record.turn === turn);
     return reply ? (index.one(reply.seq) as Of<'message'>).text : null;
   }

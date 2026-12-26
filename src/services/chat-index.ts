@@ -2,7 +2,7 @@
 // transcript. Like Orca's transcript reader, a window stops at a complete record, even if that record alone is large.
 import { isCompact } from '../brief.ts';
 import type { Agent, ConversationNavigation, FileChange, LogRecord, RecordPage, RecordRange } from '../contract.ts';
-import { logStamp, numberedLine, readLogAt, scanLog, scanLogFrom } from '../log.ts';
+import { logStamp, numberedLine, readLogAt, scanLogAsync, scanLogFrom } from '../log.ts';
 import { invalid, isNative, ofSession, type ChatEntry, type Of } from './engine-types.ts';
 import { keptRecord, pinsOf, refuses, withdrawnOf } from './log-derive.ts';
 
@@ -242,20 +242,42 @@ export class ChatIndex {
   private readonly traces = new Map<string, TurnTrace>();
   private readonly sources: (TurnTrace | undefined)[] = [];
   private traced: boolean;
+  private tracing: Promise<void> | null = null;
   private changes?: { turn: string; seqs: number[] };
   private patchSeq = 0;
   readonly facts: Fact[] = [];
 
-  /** `trace`: keep Trace View's facts from the start, for a chat whose Trace View was asked for already. */
-  constructor(entry: ChatEntry, trace = false) {
-    this.file = entry.file;
+  private constructor(file: string, trace: boolean) {
+    this.file = file;
     this.traced = trace;
-    this.bytes = scanLog(this.file, 'all', (line, end) => {
-      this.add(entry, numberedLine(this.file, line, this.ends.length + 1), end - line.length - 1, end);
-      return true;
-    });
-    if (entry.lastSeq !== this.ends.length) throw new Error(`The chat log ${this.file} changed length while it was open.`);
-    this.stamp();
+    this.bytes = 0;
+  }
+
+  /**
+   * Builds a chat index asynchronously without blocking the event loop (`scanLogAsync`). If records append while
+   * scanning, catches up incrementally via `extend()` (or retries cleanly if the file was replaced/expanded mid-scan).
+   */
+  static async build(entry: ChatEntry, trace = false): Promise<ChatIndex> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const index = new ChatIndex(entry.file, trace);
+      const { bytes, dev, ino } = await scanLogAsync(entry.file, (line, end) => {
+        index.add(entry, numberedLine(entry.file, line, index.ends.length + 1), end - line.length - 1, end);
+        return true;
+      });
+      index.bytes = bytes;
+      index.dev = dev;
+      index.ino = ino;
+      if (index.ends.length < entry.lastSeq) {
+        if (index.extend(entry)) return index;
+        continue;
+      }
+      if (entry.lastSeq !== index.ends.length) {
+        throw new Error(`The chat log ${entry.file} changed length while it was open.`);
+      }
+      index.stamp();
+      return index;
+    }
+    throw new Error(`The chat log ${entry.file} changed length while it was open.`);
   }
 
   private stamp(): void {
@@ -352,17 +374,35 @@ export class ChatIndex {
     }
   }
 
-  /** The first request with Trace View on: Trace View's facts of every record so far, read once from the log; from then
-   * on each append adds its own (`add`). */
-  private traceAll(entry: ChatEntry): void {
+  /** The first request with Trace View on: Trace View's facts of every record so far, read asynchronously once from the
+   * log without blocking the event loop; from then on each append adds its own (`add`). */
+  async ensureTraced(entry: ChatEntry): Promise<void> {
     if (this.traced) return;
-    this.read(get => {
-      for (let seq = 1; seq <= this.ends.length; seq++) {
-        const record = get(seq);
+    if (this.tracing) return this.tracing;
+    const run = (async () => {
+      const target = this.ends.length;
+      let seq = 0;
+      await scanLogAsync(this.file, line => {
+        if (seq >= target) return false;
+        seq += 1;
+        const record = numberedLine(this.file, line, seq);
         if ('turn' in record && record.turn) this.traceRecord(entry, this.traces.get(record.turn)!, record);
+        return true;
+      });
+      if (this.ends.length > seq) {
+        this.read(get => {
+          for (let at = seq + 1; at <= this.ends.length; at++) {
+            const record = get(at);
+            if ('turn' in record && record.turn) this.traceRecord(entry, this.traces.get(record.turn)!, record);
+          }
+        });
       }
+      this.traced = true;
+    })().finally(() => {
+      if (this.tracing === run) this.tracing = null;
     });
-    this.traced = true;
+    this.tracing = run;
+    return run;
   }
 
   /** Only after the append succeeded. A gzip's first append expands to precisely the indexed bytes. */
@@ -477,7 +517,7 @@ export class ChatIndex {
 
   /** The old API returns whole prompt text, read only for the user rows it includes. The rolling rail needs
    * just its card previews, including each imported prompt where requested by an agent session. */
-  navigation(entry: ChatEntry, window: boolean, all: boolean, trace = false): ConversationNavigation[] {
+  async navigation(entry: ChatEntry, window: boolean, all: boolean, trace = false): Promise<ConversationNavigation[]> {
     const withdrawn = window ? withdrawnOf(this.facts) : new Set(this.facts.filter(r => r.type === 'rewind').map(r => r.turn));
     const first = window ? this.first(entry, true) : 1;
     const rows: ConversationNavigation[] = [];
@@ -485,7 +525,7 @@ export class ChatIndex {
     // Trace View's facts, only while it is on (`trace`): the rail's own read stays as it was before Trace View. Side
     // chats request every imported prompt; their per-prompt cards need no turn-wide trace data.
     const traced = trace && !all;
-    if (traced) this.traceAll(entry);
+    if (traced) await this.ensureTraced(entry);
     const switches = new Map<string, Agent>();
     // Trace View's rows of turns with no typed message whose `turn-end` has come (`turnOnly`).
     const ended = new Set<string>();

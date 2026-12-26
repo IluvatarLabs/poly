@@ -230,7 +230,6 @@ export interface ChatEntry {
   /** Set while `keyRefused` begins its Continue, which carries on the chain of the turn before it (`track`). */
   carry?: boolean;
   ownRead?: { key: string; read: OwnRecord };
-  records: LogRecord[] | null;
   run: Run | null;
   steers: Map<string, { turn: string; text: string; message: string }>;
   commands: Map<Agent, AgentCommand[]>;

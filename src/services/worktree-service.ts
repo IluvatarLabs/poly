@@ -41,7 +41,7 @@ export interface WorktreeHost {
   cwd: (entry: ChatEntry) => string;
   title: (entry: ChatEntry) => string;
   holds: (entry: ChatEntry) => boolean;
-  load: (entry: ChatEntry) => LogRecord[];
+  load: (entry: ChatEntry) => Promise<LogRecord[]>;
   summary: (entry: ChatEntry) => ChatSummary;
   append: (entry: ChatEntry, body: RecordBody) => void;
   metaRecord: (entry: ChatEntry, tags?: boolean, queue?: boolean) => Extract<RecordBody, { type: 'meta' }>;
@@ -297,11 +297,11 @@ export class WorktreeService {
     return [...this.host.entries.values()].filter(entry => contains(this.host.cwd(entry)) || contains(entry.worktree?.path ?? entry.project));
   }
 
-  private reviewWorktreeCandidates(): { id: string; top: string; born: number }[] {
+  private async reviewWorktreeCandidates(): Promise<{ id: string; top: string; born: number }[]> {
     const found = new Map(this.counted().map(item => [item.top, item]));
     for (const entry of this.host.entries.values()) {
       if (entry.worktree) continue;
-      const worktree = this.host.load(entry).reduce<Worktree | null>((last, record) =>
+      const worktree = (await this.host.load(entry)).reduce<Worktree | null>((last, record) =>
         ((record.type === 'chat' || record.type === 'checkout') && record.worktree ? record.worktree : last), null);
       const top = worktree && this.topOf({ id: entry.id, worktree });
       if (top && isDirectory(top) && isLinkedWorktree(top)) found.set(top, { id: worktree!.owner || entry.id, top, born: 0 });
@@ -312,7 +312,7 @@ export class WorktreeService {
   async reviewWorktrees(): ReturnType<Engine['reviewWorktrees']> {
     const rows: ManagedReviewWorktree[] = [];
     const analyzable: { row: ManagedReviewWorktree; top: string; locked: boolean }[] = [];
-    for (const item of this.reviewWorktreeCandidates()) {
+    for (const item of await this.reviewWorktreeCandidates()) {
       const chats = this.reviewLinked(item.top).map(entry => this.host.summary(entry));
       try {
         const { repository, branch, locked } = await reviewWorktreeInfo(item.top);
@@ -357,7 +357,7 @@ export class WorktreeService {
   }
 
   async createReviewWorktreeChat(id: string): Promise<ChatSummary> {
-    const item = this.reviewWorktreeCandidates().find(candidate => candidate.id === id);
+    const item = (await this.reviewWorktreeCandidates()).find(candidate => candidate.id === id);
     if (!item) throw invalid('This managed worktree is no longer available. Refresh the list.');
     if (!isDirectory(item.top) || !isLinkedWorktree(item.top)) throw new PolyError('unavailable', 'This worktree is no longer available. Refresh the list.');
     if (this.removing.has(id) || this.restoring.has(id) || this.isCheckoutGuarded(item.top)) throw new PolyError('unavailable', CLEANUP);
@@ -373,7 +373,7 @@ export class WorktreeService {
 
   async deleteReviewWorktree(id: string, options?: { safeOnly?: boolean }): Promise<void> {
     const safeOnly = options?.safeOnly === true;
-    const item = this.reviewWorktreeCandidates().find(candidate => candidate.id === id);
+    const item = (await this.reviewWorktreeCandidates()).find(candidate => candidate.id === id);
     if (!item) throw invalid('This managed worktree is no longer available. Refresh the list.');
     const checkout = this.reviewContains(item.top);
     const linked = this.reviewLinked(item.top);
@@ -463,7 +463,7 @@ export class WorktreeService {
       await earlier.catch(() => {});
     }
     const entry = this.host.entries.get(id) ?? null;
-    const worktree = entry && (entry.worktree ?? this.host.load(entry).reduce<Worktree | null>((last, record) =>
+    const worktree = entry && (entry.worktree ?? (await this.host.load(entry)).reduce<Worktree | null>((last, record) =>
       ((record.type === 'chat' || record.type === 'checkout') && record.worktree ? record.worktree : last), null));
     const top = given ?? (worktree ? this.topOf({ id, worktree }) : null);
     if (top) for (const guard of new Set(this.removing.values())) if (guard.checkout?.(top)) await guard;
@@ -723,7 +723,7 @@ export class WorktreeService {
     const isSide = Boolean(entry.meta.sideParent && !ofSession(entry));
     const destOwner = this.host.projects.owning.get(real) ?? this.host.projects.holderFor(expanded, real);
     const curOwner = entry.meta.projectId !== undefined ? null : this.host.projects.owning.get(entry.project);
-    const own = this.ownWorktreeAt(entry, real);
+    const own = await this.ownWorktreeAt(entry, real);
     // The person's move decides the chat's folder: it no longer follows its session's own, nor a side chat its main
     // chat's (`engine.ts` `follow`, `following`), which the session's next report, from where it now works, settles again.
     if (entry.meta.followed !== null) this.host.setMeta(entry, { followed: null });
@@ -751,10 +751,10 @@ export class WorktreeService {
    * The chat's own worktree whose folder is `real` (its `chat` or a `checkout` record set it, and no other chat owns it),
    * with the project folder the chat worked from while in it; null where it had none there.
    */
-  private ownWorktreeAt(entry: ChatEntry, real: string): { worktree: Worktree; project: string } | null {
+  private async ownWorktreeAt(entry: ChatEntry, real: string): Promise<{ worktree: Worktree; project: string } | null> {
     let project: string | null = null;
     let found: { worktree: Worktree; project: string } | null = null;
-    for (const record of this.host.load(entry)) {
+    for (const record of await this.host.load(entry)) {
       if (record.type === 'chat') project = record.project;
       else if (record.type !== 'checkout') continue;
       else if (record.moved && record.project) project = record.project;
@@ -827,7 +827,7 @@ export class WorktreeService {
     this.checkCheckout(entry.id);
     if (this.reviewRestoring(entry)) throw new PolyError('unavailable', CLEANUP);
     const had = input.to === 'worktree'
-      ? this.host.load(entry).reduce<Worktree | null>((last, record) => ((record.type === 'chat' || record.type === 'checkout') && record.worktree ? record.worktree : last), null)
+      ? (await this.host.load(entry)).reduce<Worktree | null>((last, record) => ((record.type === 'chat' || record.type === 'checkout') && record.worktree ? record.worktree : last), null)
       : null;
     const checkoutRoot = async (folder: string): Promise<string> => {
       const result = await gitIn(folder)(['rev-parse', '--show-toplevel']);

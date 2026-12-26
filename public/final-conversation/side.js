@@ -354,9 +354,11 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   let putting = false;
   let saving = 0;
   const fromEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-  const stick = stickToEnd(scroller);
+  const stick = stickToEnd(scroller, null, () => putting);
+  const atEnd = (gap = fromEnd()) => !stick.released() && !hasLater() && gap < 110;
+  let width = 0;
   function placeNow(keepMessage = false) {
-    if (!keepMessage && !stick.released() && !hasLater() && fromEnd() < 110) return 'end';
+    if (!keepMessage && atEnd()) return 'end';
     const held = transcriptAnchor(log, scroller);
     return held ? { ...placeIn(held.node, scroller.getBoundingClientRect().top), id: held.id, seq: Number(held.node.dataset.seq) || undefined } : 'end';
   }
@@ -368,8 +370,8 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     return node ? anchorScrollOffset(scroller, node, place) : place?.top ? 0 : endOffset();
   };
   let holding = false;
-  const sight = holdSight(scroller, column, () => { previousTop = scroller.scrollTop; });
-  const settler = createScrollSettler(scroller, { onScroll: sight.read, onState: run => { putting = Boolean(run); } });
+  const sight = holdSight(scroller, column, () => { previousTop = scroller.scrollTop; }, () => !putting && scroller.clientWidth === width);
+  const settler = createScrollSettler(scroller, { onScroll: sight.read, onEnd: sight.read, onState: run => { putting = Boolean(run); } });
   const settle = () => settler.settle(target);
   function putBack() { holding = true; settle(); }
   const navigated = () => { if (seeking) cancelRead(); holding = false; settler.cancel(); };
@@ -404,23 +406,20 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   // Shown at another width than it was last (the window resized, a panel or the sidebar shown or hidden, a pane beside it
   // resized, added or closed, Maximize and Restore), its text wraps again: it is put back where the reader was, by the
   // place read at the last scroll before the change, as after a move (`conversation.js`, the same).
-  let width = 0;
   new ResizeObserver(() => {
     const height = scroller.clientHeight;
     const rewrapped = Boolean(shown && height && width && scroller.clientWidth && scroller.clientWidth !== width);
     if (scroller.clientWidth) width = scroller.clientWidth;
     if (height && !shown) { if (log.childElementCount) putBack(); fill(); }
-    else if (height && place === 'end' && !stick.released()) scroller.scrollTop = scroller.scrollHeight;
     else if (rewrapped && !settler.current()) putBack();
+    else if (height && shown && height < shown && atEnd(fromEnd() + height - shown)) scroller.scrollTop = scroller.scrollHeight;
     shown = log.childElementCount ? height : 0;
   }).observe(scroller);
   // The whole width, where the rail's room took as much as the pane gained and the box above is unchanged (made after the
   // observer above, so called after it: `conversation.js`, the same).
   new ResizeObserver(() => { if (scroller.clientWidth) width = scroller.clientWidth; }).observe(scroller, { box: 'border-box' });
   new ResizeObserver(() => {
-    if (!shown || settler.current()) return;
-    if (place === 'end' && !stick.released()) scroller.scrollTop = scroller.scrollHeight;
-    else if (holding) settle();
+    if (shown && holding && !settler.current()) settle();
   }).observe(log);
   // Its tab moved to another pane (core.js `putScrollsBack`, once it is laid out there): given back at its top, and the
   // text another height in a pane of another width, it is put back where the reader was, as when it shows again: at its
@@ -482,7 +481,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
       if (ticket === generation) { seeking = false; loading.hidden = true; }
     }
   }
-  const turns = createTurns(view, { steps, composer: namesOf(view), cards, render: () => render(), session: true });
+  const turns = createTurns(view, { steps, composer: namesOf(view), cards, render: opts => render(opts), session: true });
   // Keep every prompt on the rail, including prompts inside an import. A native sub-agent's records have no Poly
   // navigation index, so retain the existing preview from its transcript.
   const rail = createRail(view, {
@@ -517,7 +516,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   });
   section.append(rail.node);
   let railKey = '';
-  function render() {
+  function render(opts = null) {
     const range = visible();
     records = prefix.length && !range.more ? prefix.concat(range.records) : range.records;
     const chat = range.importedTurn ? { ...view.chat(), importedTurn: range.importedTurn } : view.chat();
@@ -540,6 +539,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     if (end.settled) pending.settled?.();
     else if (current && pending.sending && !end.listed) kids.push(turns.sendingNode(pending.sending));
     if (!kids.length && empty && !range.more && current) kids.push(empty);
+    const nearEnd = !opts?.keepAnchor && place === 'end' && atEnd();
     setChildren(log, kids);
     turns.prune(new Set(entries.map(entry => entry.id)), new Set(records.map(record => record.seq)));
     log.querySelector('.last-reply')?.classList.remove('last-reply');
@@ -547,7 +547,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     if (live && !turns.ticking()) turns.tick();
     // The first drawing in sight puts the reader back where they were; after it, a reader at the end follows new text.
     if (scroller.clientHeight && !shown && kids.length) { shown = scroller.clientHeight; putBack(); }
-    else if (place === 'end' && !stick.released()) scroller.scrollTop = scroller.scrollHeight;
+    else if (nearEnd) scroller.scrollTop = scroller.scrollHeight;
     // Refresh previews on new messages and completed turns, never just because a history page moved.
     const key = latest.indexed && latest.more ? `${latest.id}:${chat?.status}:${latest.records.findLast(row => row.type === 'message' || row.type === 'turn-end')?.seq}`
       : `${log.querySelectorAll('.message-user[id]').length}:${records.at(-1)?.seq ?? 0}`;

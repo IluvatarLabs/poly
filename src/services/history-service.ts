@@ -44,7 +44,7 @@ export interface HistoryHost {
   discardChat: (id: string) => Promise<void>;
   retire: (proc: Proc) => void;
   holdingWords: (entry: ChatEntry, agent?: Agent) => string | null;
-  load: (entry: ChatEntry) => LogRecord[];
+  load: (entry: ChatEntry) => Promise<LogRecord[]>;
   program: (agent: Agent) => string | null;
   agentLaunch: (agent: Agent) => { known: boolean; bin: string | null; args: string[] };
   /** An ACP agent's `AgentInfo` as Settings has it (its `resume` line, its `session` methods), else null. */
@@ -308,7 +308,10 @@ export class HistoryService {
     const acp = CORE_HISTORY.has(agent) ? null : this.host.agentInfo(agent)?.session?.delete ? this.acpFor(agent) : null;
     if (!CORE_HISTORY.has(agent) && !acp) throw invalid(`${this.host.name(agent)} offers no way to delete its sessions. Delete them from ${this.host.name(agent)} directly.`);
     const live = new Set([...this.host.procs].filter(proc => proc.agent === agent && !proc.exiting).map(proc => proc.chat));
-    const holders = [...this.host.entries.values()].filter(entry => (entry.run?.agent === agent || live.has(entry.id)) && stateOf(derive(this.host.load(entry)), agent).session === id);
+    const holders: ChatEntry[] = [];
+    for (const entry of this.host.entries.values()) {
+      if ((entry.run?.agent === agent || live.has(entry.id)) && stateOf(derive(await this.host.load(entry)), agent).session === id) holders.push(entry);
+    }
     const runningEntry = holders.find(entry => entry.run?.agent === agent);
     if (runningEntry) throw new PolyError('running', `This session is running a turn in "${this.host.title(runningEntry)}". Stop it before deleting the session.`);
     const idle = [...this.host.procs].filter(proc => proc.agent === agent && !proc.run && holders.some(entry => entry.id === proc.chat));

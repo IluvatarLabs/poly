@@ -237,7 +237,7 @@ export interface SettingsHost {
   checkCheckout: (chatId: string, folder?: string, restoring?: boolean) => void;
   writeIn: <T>(chatId: string | null, write: () => Promise<T> | T) => Promise<T>;
   touched: (entry: ChatEntry) => void;
-  chatSessions: (chatId: string) => ChatSession[];
+  chatSessions: (chatId: string) => Promise<ChatSession[]>;
   onAwake: () => void;
   onIndex: () => void;
   onWorktreeSettingsChanged: () => void;
@@ -1143,7 +1143,7 @@ export class SettingsService {
   }
 
   async chatSitrep(chatId: string): Promise<ChatSitrep> {
-    const sessions = this.host!.chatSessions(chatId);
+    const sessions = await this.host!.chatSessions(chatId);
     const { status, gated, state } = await this.sitrepState();
     const base = status.url;
     const found: ChatSitrep['sessions'] = [];

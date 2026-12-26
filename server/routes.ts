@@ -44,7 +44,7 @@ export interface Asked { range?: string; atOnce?: true }
 export interface RequestContext { remoteClient?: { deviceId: string }; backup?: true }
 type Folder = { id: string; name: string; path: string };
 /** The folder a request works in, plus lazy access to the project's other folders when needed. */
-interface Place { where: Folder; others(): Folder[] }
+interface Place { where: Folder; others(): Promise<Folder[]> }
 
 const PUBLIC = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const TYPES: Record<string, string> = {
@@ -184,19 +184,19 @@ function place(poly: Engine, chatId: string | null, projectId: string | null, as
     // A chat's folder may differ from the project's primary folder, so check it directly; a project checks its primary.
     // A chat's own folder gone, as a worktree removed: the Codex app's words for it (`worktreeRestoreBanner.missing.body`).
     if (!(chat ? isDirectory(own) : project.available)) throw new PolyError('unavailable', chat ? 'This chat’s working directory no longer exists.' : `The folder ${own} is missing.`);
-    const others = () => {
-      const first = chat?.worktree ? poly.records(chat.id, { after: 0, limit: 1 }).records[0] : null;
+    const others = async () => {
+      const first = chat?.worktree ? (await poly.records(chat.id, { after: 0, limit: 1 })).records[0] : null;
       const begun = first?.type === 'chat' ? first.project : own;
       return project.folders.filter(item => item.available && item.path !== own && item.path !== begun).map(named);
     };
-    return { where: { id: project.id, name: project.name, path: own }, others: asked === null ? others : () => [] };
+    return { where: { id: project.id, name: project.name, path: own }, others: asked === null ? others : async () => [] };
   }
   const folder = project.folders.find(item => item.path === asked);
   const theirs = !folder && cli ? cliFolders().find(item => item.path === asked) : undefined;
-  if (theirs) return { where: theirs, others: () => [] };
+  if (theirs) return { where: theirs, others: async () => [] };
   if (!folder) throw invalid(`${asked} is not a folder of this project.`);
   if (!folder.available) throw new PolyError('unavailable', `The folder ${asked} is missing.`);
-  return { where: named(folder), others: () => [] };
+  return { where: named(folder), others: async () => [] };
 }
 // Files, Git and `/api/open` name it by `?chatId=`, else by `?projectId=`, and one of its folders by `&folder=`; Files'
 // requests and `/api/open`, which Files' menus send, also one of the CLIs' own folders (never for remote clients).
@@ -239,7 +239,7 @@ function fileRequestFolder(poly: Engine, url: URL, context?: RequestContext): Pl
   if (isExternal) {
     const expanded = path.resolve(homeExpanded(rawPath) as string);
     const base = url.pathname === '/api/files' ? expanded : path.dirname(expanded);
-    return { where: { id: base, name: path.basename(base) || '/', path: base }, others: () => [] };
+    return { where: { id: base, name: path.basename(base) || '/', path: base }, others: async () => [] };
   }
   return folderOf(poly, url);
 }
@@ -278,7 +278,7 @@ function fileWriteFolder(poly: Engine, url: URL, body: Body, context?: RequestCo
   if (isExternal) {
     const expanded = path.resolve(homeExpanded(rawPath) as string);
     const base = where === '/api/files/import' ? expanded : path.dirname(expanded);
-    return { where: { id: base, name: path.basename(base) || '/', path: base }, others: () => [] };
+    return { where: { id: base, name: path.basename(base) || '/', path: base }, others: async () => [] };
   }
   return folderOf(poly, url);
 }
@@ -346,7 +346,7 @@ async function fileExists(poly: Engine, url: URL, context?: RequestContext): Pro
 function idleIn(poly: Engine, url: URL, context?: RequestContext): void {
   if (url.searchParams.has('folder')) return poly.reviewIdle(folderOf(poly, url, context).where);
   const chatId = url.searchParams.get('chatId');
-  const chat = chatId ? poly.chat(chatId) : null;
+  const chat = chatId ? poly.chatFolder(chatId) : null;
   const running = chat?.worktree
     ? poly.working(chat.id)
     : poly.chats(chat ? chat.project : url.searchParams.get('projectId') ?? '').some(item => !item.worktree && poly.working(item.id));
@@ -829,7 +829,7 @@ async function withRemotes<T extends { repositories: { available: boolean; error
 }
 
 // Files and Git, read in the request's folder (`folderOf`); `others`, the project's other folders, where a read lists them.
-const READS: Record<string, (where: Folder, query: URLSearchParams, others: () => Folder[], context?: RequestContext) => unknown> = {
+const READS: Record<string, (where: Folder, query: URLSearchParams, others: () => Promise<Folder[]>, context?: RequestContext) => unknown> = {
   '/api/files': (where, query, _others, context) => {
     const rawSort = query.get('sort') || 'name';
     const sort: ListSort = rawSort === 'mtime' || rawSort === 'size' || rawSort === 'kind' ? rawSort : 'name';
@@ -853,7 +853,7 @@ const READS: Record<string, (where: Folder, query: URLSearchParams, others: () =
       fuzzy: query.get('fuzzy') !== '0',
       ...(context?.remoteClient ? { confine: true } : {}),
     } as const;
-    return { ...await searchFiles(where, words, options), others: await Promise.all(others().map(async folder => {
+    return { ...await searchFiles(where, words, options), others: await Promise.all((await others()).map(async folder => {
       try { return { folder: folder.path, name: folder.name, ...await searchFiles(folder, words, options) }; }
       catch (error) { return { folder: folder.path, name: folder.name, entries: [], truncated: false, error: (error as Error).message }; }
     })) };
@@ -875,7 +875,7 @@ const READS: Record<string, (where: Folder, query: URLSearchParams, others: () =
     const found = await findInFiles(where, words, options);
     return {
       ...found,
-      others: await Promise.all(others().map(async folder => {
+      others: await Promise.all((await others()).map(async folder => {
         const named = { folder: folder.path, name: folder.name };
         try {
           return { ...named, ...await findInFiles(folder, words, options) };
@@ -893,7 +893,7 @@ const READS: Record<string, (where: Folder, query: URLSearchParams, others: () =
     // Optional `&base=` branch chosen by the user; otherwise `workspaceGit` detects the default base.
     const base = query.get('base') || '';
     const options: { view: GitView; base?: string } = { view, ...(base ? { base } : {}) };
-    const folders = [where, ...others()];
+    const folders = [where, ...await others()];
     return withRemotes(await workspaceGit(folders, options), folders);
   },
   // `&base=<ref>` diffs against the branch base (`gitDiffBase`); otherwise diffs working tree or staged changes.
@@ -1383,7 +1383,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
     if (blocked) return blocked;
     const chatId = query.get('chat') || '';
     if (!chatId) throw invalid('Name the chat by its id.');
-    return json(200, poly.localMailboxMessages(chatId));
+    return json(200, await poly.localMailboxMessages(chatId));
   }
   // `ChatSummary[]`: chats for the History view.
   if (where === '/api/history/chats') return json(200, machine ? await theirChats(poly, machine) : poly.historyChats());
@@ -1634,9 +1634,9 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
   if (engineChat) {
     const id = segment(engineChat[1]);
     if (engineChat[2] === 'checkpoints') return json(200, await poly.checkpoints(id));
-    if (engineChat[2] === 'sessions') return json(200, poly.chatSessions(id));
-    if (engineChat[2] === 'notes') return json(200, poly.chatNotes(id));
-    if (engineChat[2] === 'brief-pins') return json(200, poly.briefPins(id));
+    if (engineChat[2] === 'sessions') return json(200, await poly.chatSessions(id));
+    if (engineChat[2] === 'notes') return json(200, await poly.chatNotes(id));
+    if (engineChat[2] === 'brief-pins') return json(200, await poly.briefPins(id));
     if (engineChat[2] === 'sitrep') return json(200, await poly.chatSitrep(id));
     return requireLocalAdmin(context) ?? json(200, await poly.subagentResumeCommand(id, segment(engineChat[3])));
   }
@@ -1644,7 +1644,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
   if (chat) {
     const id = segment(chat[1]);
     // `?seq=`: returns a step's full persisted output when expanded (`outputLength`).
-    if (chat[2] === '/output') return json(200, poly.stepOutput(id, Number(query.get('seq'))));
+    if (chat[2] === '/output') return json(200, await poly.stepOutput(id, Number(query.get('seq'))));
     if (chat[2] === '/brief') return json(200, await poly.previewBrief(id, (query.get('agent') || undefined) as Agent | undefined));
     // `CommandsAnswer` for a chat; `?agent=` selects the composer's current agent, defaulting to the chat's agent.
     if (chat[2] === '/commands') return json(200, await poly.commands(id, (query.get('agent') || undefined) as Agent | undefined));
@@ -1662,9 +1662,9 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
       if (query.get('changes') === 'last') range.changes = 'last';
       for (const name of ['messageId', 'turnId', 'briefs', 'prompts'] as const) if (query.has(name)) range[name] = query.get(name)!;
     }
-    let page: ReturnType<Engine['records']>;
+    let page: Awaited<ReturnType<Engine['records']>>;
     try {
-      page = poly.records(id, range);
+      page = await poly.records(id, range);
     } catch (error) {
       if (error instanceof PolyError && error.code === 'not-found') {
         const remotes = connected(poly);
@@ -1677,7 +1677,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
       }
       throw error;
     }
-    return json(200, { chat: poly.chat(id, range.window), ...page });
+    return json(200, { chat: await poly.chat(id, range.window), ...page });
   }
   const terminal = /^\/api\/terminals\/([^/]+)$/.exec(where);
   if (terminal) {
@@ -1693,7 +1693,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
     return remote ? carried(poly, remote, url, undefined, {}, context) : json(200, await poly.compareStatus(group));
   }
   const navigation = /^\/api\/chats\/([^/]+)\/navigation$/.exec(where);
-  if (navigation) return json(200, poly.conversationNavigation(segment(navigation[1]), query.get('window') === '1', query.get('all') === '1', query.get('trace') === '1'));
+  if (navigation) return json(200, await poly.conversationNavigation(segment(navigation[1]), query.get('window') === '1', query.get('all') === '1', query.get('trace') === '1'));
   async function conversationUsage(agent: Agent, options: Parameters<typeof providerUsage>[1]) {
     const answer = await providerUsage(agent, options);
     if (answer.reading || answer.account) poly.observeConversationUsage(agent, answer.reading ?? null, answer.account);
@@ -2016,7 +2016,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     const machine = machineFor(poly, url);
     if (machine) return carried(poly, machine, url, body, {}, context);
     const id = segment(branch[1]);
-    if (branch[2] === 'branch-points') return json(200, poly.branchPoints(id));
+    if (branch[2] === 'branch-points') return json(200, await poly.branchPoints(id));
     if (branch[2] === 'continue-chat') return json(201, await poly.continueChat(id, { worktree: body.worktree === true }));
     if ([body.turn, body.message].some(value => value !== undefined && typeof value !== 'string')) throw invalid('Choose a message.');
     return json(201, await poly.forkChat(id, { turn: body.turn as string | undefined, message: body.message as string | undefined, worktree: body.worktree === true, ...(body.agent !== undefined ? { agent: body.agent as Agent } : {}) }));
@@ -2282,12 +2282,12 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     const id = segment(engineChat[1]);
     switch (engineChat[2]) {
       case 'brief': return json(200, await poly.editBrief(id, body.agent as Agent, (body.text ?? null) as string | null));
-      case 'brief-pins': return json(201, poly.pinBrief(id, pick(body, ['recordSeq', 'quote', 'role', 'parent']) as unknown as Parameters<Engine['pinBrief']>[1]));
-      case 'brief-unpin': poly.unpinBrief(id, body.id as string); return json(200, {});
-      case 'notes': return json(200, poly.chatNotes(id, body.text as string));
+      case 'brief-pins': return json(201, await poly.pinBrief(id, pick(body, ['recordSeq', 'quote', 'role', 'parent']) as unknown as Parameters<Engine['pinBrief']>[1]));
+      case 'brief-unpin': await poly.unpinBrief(id, body.id as string); return json(200, {});
+      case 'notes': return json(200, await poly.chatNotes(id, body.text as string));
       case 'rewind': return json(200, await poly.rewind(id, pick(body, ['turn', 'code', 'conversation', 'preview', 'also', 'expected']) as Parameters<Engine['rewind']>[1]));
       case 'rewind-undo': await poly.undoRewind(id, body.rewind as string); return json(200, {});
-      default: return json(200, poly.continueAtReset(id, body.on as boolean));
+      default: return json(200, await poly.continueAtReset(id, body.on as boolean));
     }
   }
   const conflict = /^\/api\/chats\/([^/]+)\/fork-conflict$/.exec(where);
@@ -2480,7 +2480,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     }
     if (!followUp[3]) return json(201, await poly.addFollowUp(id, input));
     const one = segment(followUp[3]);
-    if (followUp[4] === 'update') return json(200, poly.updateFollowUp(id, one, input));
+    if (followUp[4] === 'update') return json(200, await poly.updateFollowUp(id, one, input));
     if (followUp[4] === 'send') return json(202, await poly.sendFollowUp(id, one));
     if (followUp[4] === 'send-now') return json(202, await poly.sendFollowUpNow(id, one));
     poly.deleteFollowUp(id, one);
@@ -2515,7 +2515,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     case 'update': return json(200, await poly.updateChat(id, pick(body, ['title', 'pinned', 'archived', 'tags', 'stop']) as Parameters<Engine['updateChat']>[1]));
     // Restores a recently deleted chat (Undo) or a missing worktree; `folder` moves a chat to a chosen folder.
     case 'restore':
-      try { return json(200, poly.restoreDeletedChat(id)); } catch (error) {
+      try { return json(200, await poly.restoreDeletedChat(id)); } catch (error) {
         if (!(error instanceof PolyError) || error.code !== 'not-found') throw error;
       }
       return json(200, await poly.restoreWorktree(id));
@@ -2545,7 +2545,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       if (requested !== undefined && typeof requested !== 'string') throw invalid('Name the folder by its path.');
       let cwd: string;
       if (typeof requested === 'string' && requested.trim()) {
-        const chat = poly.chat(id);
+        const chat = poly.chatFolder(id);
         const expanded = homeExpanded(requested.trim()) as string;
         cwd = sessionFolder(path.isAbsolute(expanded) ? path.resolve(expanded) : path.resolve(chat.cwd, expanded));
       } else {

@@ -10,8 +10,8 @@ export interface FollowUpHost {
   entries: Map<string, ChatEntry>;
   entry: (chatId: string) => ChatEntry;
   holds: (entry: ChatEntry) => boolean;
-  load: (entry: ChatEntry) => LogRecord[];
-  resolve: (entry: ChatEntry, input: Partial<Selection>) => Selection;
+  load: (entry: ChatEntry) => Promise<LogRecord[]>;
+  resolve: (entry: ChatEntry, input: Partial<Selection>) => Promise<Selection>;
   setMeta: (entry: ChatEntry, patch: Partial<Meta>) => void;
   imageFile: (entry: ChatEntry, file: unknown) => string;
   deliver: (
@@ -48,7 +48,7 @@ export class FollowUpService {
     if (restore !== undefined) {
       if (typeof restore !== 'string' || !restore) throw invalid('Name the deleted queued message.');
       if (entry.meta.followUps.some(each => each.id === restore)) throw invalid('That message is still queued.');
-      const saved = this.host.load(entry).findLast(record => record.type === 'meta' && record.followUps?.some(each => each.id === restore));
+      const saved = (await this.host.load(entry)).findLast(record => record.type === 'meta' && record.followUps?.some(each => each.id === restore));
       // As the log keeps it, the words of another chat's message once (`storedFollowUp`), read back whole.
       const previous = saved?.type === 'meta' ? followUpsOf(saved.followUps) : undefined;
       const at = previous?.findIndex(each => each.id === restore) ?? -1;
@@ -61,7 +61,7 @@ export class FollowUpService {
     }
     const sender = from ?? restoredFrom;
     const item: FollowUp = {
-      id: randomUUID(), ...this.followUpContent(entry, input, null, restoredShell), ...(sender ? { from: sender } : {}),
+      id: randomUUID(), ...await this.followUpContent(entry, input, null, restoredShell), ...(sender ? { from: sender } : {}),
       ...(held || restoredHeld ? { held: true as const } : {}), state: 'queued',
     };
     const queue = [...entry.meta.followUps];
@@ -80,11 +80,11 @@ export class FollowUpService {
     return copyFollowUp(now);
   }
 
-  updateFollowUp(chatId: string, id: string, input: FollowUpInput): FollowUp {
+  async updateFollowUp(chatId: string, id: string, input: FollowUpInput): Promise<FollowUp> {
     const entry = this.host.entry(chatId);
     const base = this.followUp(entry, id);
     if (base.from) throw invalid('Another chat’s message is sent or deleted, not edited.');
-    const item: FollowUp = { id, ...this.followUpContent(entry, input, base), state: 'queued' };
+    const item: FollowUp = { id, ...await this.followUpContent(entry, input, base), state: 'queued' };
     this.host.setMeta(entry, { followUps: entry.meta.followUps.map(each => (each.id === id ? item : each)) });
     void this.drain(entry);
     return copyFollowUp(item);
@@ -134,7 +134,7 @@ export class FollowUpService {
     return item;
   }
 
-  private followUpContent(entry: ChatEntry, input: FollowUpInput, base: FollowUp | null, keptShell?: boolean): Pick<FollowUp, 'text' | 'images' | 'imageNames' | 'shell'> {
+  private async followUpContent(entry: ChatEntry, input: FollowUpInput, base: FollowUp | null, keptShell?: boolean): Promise<Pick<FollowUp, 'text' | 'images' | 'imageNames' | 'shell'>> {
     if (!input || typeof input !== 'object') throw invalid('Send an object.');
     const text = input.text !== undefined ? input.text : base?.text ?? '';
     if (typeof text !== 'string') throw invalid('A message is text.');
@@ -147,7 +147,7 @@ export class FollowUpService {
       throw invalid('Give each image\'s name, in the images\' order.');
     }
     if (!text.trim() && !images.length) throw invalid('Write a message, or add an image.');
-    const isShell = keptShell !== undefined ? keptShell : shellOf(entry.run?.agent ?? this.host.resolve(entry, {}).agent, text) !== null;
+    const isShell = keptShell !== undefined ? keptShell : shellOf(entry.run?.agent ?? (await this.host.resolve(entry, {})).agent, text) !== null;
     if (isShell && !(text.startsWith('!') ? text.slice(1) : text).trim()) throw invalid('Write a command after the !.');
     return {
       text,
@@ -208,7 +208,7 @@ export class FollowUpService {
       if (steering || code === 'not-steerable' || (!now && code === 'running')) throw error;
       const held = this.host.entries.get(chatId);
       if (held?.meta.followUps.some(each => each.id === id)) {
-        if (derive(this.host.load(held)).turns.some(info => info.rec.requestId === requestId)) taken(false);
+        if (derive(await this.host.load(held)).turns.some(info => info.rec.requestId === requestId)) taken(false);
         else this.host.setMeta(held, { followUps: held.meta.followUps.map((each): FollowUp => (each.id === id ? { ...each, state: 'failed', error: (error as Error).message } : each)) });
       }
       throw error;

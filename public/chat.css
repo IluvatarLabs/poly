@@ -96,6 +96,18 @@
   &.rail-room ~ .composer-place .composer { padding-left: 44px; padding-right: 44px; }
   & .chat-column { max-width: var(--chat-width, 768px); margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
   & .chat-log { display: flex; flex-direction: column; gap: 16px; }
+  /* Theme-matched placeholder shown inside `.chat-column` while an uncached chat with history loads (`conversation.js`). */
+  & .chat-skeleton { display: flex; flex-direction: column; gap: 28px; padding-top: 16px; pointer-events: none; -webkit-user-select: none; user-select: none; }
+  & .chat-skeleton-turn { display: flex; flex-direction: column; gap: 16px; }
+  & .chat-skeleton-bubble { align-self: flex-end; width: min(260px, 54%); height: 38px; border-radius: var(--radius-2xl); background: var(--bubble-bg); animation: chat-skeleton-pulse 1.6s ease-in-out infinite; }
+  & .chat-skeleton-bubble-short { width: min(184px, 38%); }
+  & .chat-skeleton-reply { display: flex; flex-direction: column; gap: 10px; }
+  & .chat-skeleton-line { height: 12px; border-radius: var(--radius-sm); background: color-mix(in srgb, var(--fg) 8%, transparent); animation: chat-skeleton-pulse 1.6s ease-in-out infinite; }
+  & .chat-skeleton-line.w-88 { width: 88%; }
+  & .chat-skeleton-line.w-82 { width: 82%; }
+  & .chat-skeleton-line.w-72 { width: 72%; }
+  & .chat-skeleton-line.w-60 { width: 60%; }
+  & .chat-skeleton-line.w-48 { width: 48%; }
   /* Loading spinner. */
   & .chat-loading { width: 16px; height: 16px; margin: 0 auto; border: 1.5px solid var(--border-strong); border-top-color: var(--link); border-radius: 9999px; animation: chat-spin 2s linear infinite; }
   /* While an earlier page is read: held at the top of the view in a box of no height, over the text, so the text in sight
@@ -891,6 +903,7 @@
 @keyframes chat-shine-words { from { transform: translateX(75%); } to { transform: translateX(-300%); } }
 @keyframes unsettled { to { visibility: hidden; } }
 @keyframes chat-arrive { from { opacity: 0; } }
+@keyframes chat-skeleton-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
 @keyframes chat-blink { 50% { opacity: 0; } }
 @keyframes chat-rise { from { opacity: 0; translate: 0 4px; } to { opacity: 1; translate: 0 0; } }
 @media (prefers-reduced-motion: reduce) {

@@ -67,8 +67,8 @@ export interface SubagentServiceHost {
   cwd: (entry: ChatEntry) => string;
   attachments: (entry: ChatEntry) => string;
   imageFile: (entry: ChatEntry, file: unknown) => string;
-  facts: (entry: ChatEntry) => LogRecord[];
-  chatIndex: (entry: ChatEntry) => ChatIndex;
+  facts: (entry: ChatEntry) => Promise<LogRecord[]>;
+  chatIndex: (entry: ChatEntry) => Promise<ChatIndex>;
   tasks: (entry: ChatEntry) => BackgroundTask[];
   infos: () => AgentInfo[];
   program: (agent: Agent) => string | null;
@@ -236,7 +236,7 @@ export class SubagentService {
     if (subId.startsWith('cli:')) throw invalid('This cross-harness sub-agent takes no follow-up messages.');
     await this.host.clearKilledForUserTurn();
     const entry = this.host.entry(chatId);
-    const { agent, name, session } = this.subagentOf(entry, subId);
+    const { agent, name, session } = await this.subagentOf(entry, subId);
     if (agent === 'claude') throw invalid('A Claude Code sub-agent is messaged in its own session.');
     if (agent !== 'codex' && agent !== 'antigravity' && agent !== 'opencode') throw invalid(`${this.host.name(agent)} takes no message for its sub-agents.`);
     const paths = files.map(file => this.host.imageFile(entry, file));
@@ -251,7 +251,7 @@ export class SubagentService {
       try {
         await this.host.writeIn(chatId, async () => {
           let existing = this.offlineSubs.get(key);
-          const sameSession = session !== null && stateOf(derive(this.host.facts(entry)), 'antigravity').session === session;
+          const sameSession = session !== null && stateOf(derive(await this.host.facts(entry)), 'antigravity').session === session;
           const live = !existing && sameSession && [...this.host.procs].some(proc => proc.chat === chatId && proc.agent === 'antigravity' && !proc.exiting && !proc.closing && proc.child.connected);
           if (live) {
             await this.host.control(chatId, 'message-subagent', { arg: subId, value: words, ...(paths.length ? { images: paths } : {}) }, 'antigravity');
@@ -277,7 +277,7 @@ export class SubagentService {
           const info = this.host.infos().find(item => item.id === 'antigravity');
           const bin = this.host.program('antigravity') || info?.command;
           if (!bin) throw new PolyError('not-installed', 'Antigravity\'s command was not found on the login shell\'s PATH.');
-          const selection = derive(this.host.facts(entry)).selection;
+          const selection = derive(await this.host.facts(entry)).selection;
           const asked = new Set<string>();
           const subWorkspace = session ? antigravitySubagentInfo(session, subId)?.workspace : null;
           const subCwd = subWorkspace && isDirectory(subWorkspace) ? subWorkspace : this.host.cwd(entry);
@@ -321,7 +321,7 @@ export class SubagentService {
     if (subId.startsWith('cli:')) {
       throw new PolyError('unavailable', 'This cross-harness sub-agent has no interactive session to resume.');
     }
-    const { agent } = this.subagentOf(entry, subId);
+    const { agent } = await this.subagentOf(entry, subId);
     if (agent !== 'codex' && agent !== 'antigravity' && agent !== 'opencode' && agent !== 'kilo') {
       throw new PolyError('unavailable', `A ${this.host.name(agent)} sub-agent has no session of its own to resume.`);
     }
@@ -336,7 +336,7 @@ export class SubagentService {
   async subagent(chatId: string, subId: string): Promise<{ records: SubagentRecord[]; session: string | null }> {
     if (typeof subId !== 'string' || !subId) throw invalid('Name the sub-agent to read.');
     const entry = this.host.entry(chatId);
-    const { agent, session, owner } = this.subagentOf(entry, subId);
+    const { agent, session, owner } = await this.subagentOf(entry, subId);
     const own = this.subagentSessionOf(chatId, subId)?.id ?? null;
     if (subId.startsWith('cli:')) {
       const liveOwner = [...this.host.procs].find(proc => proc.chat === entry.id && !proc.exiting && proc.child.connected
@@ -347,7 +347,7 @@ export class SubagentService {
           if (Array.isArray(value) && value.length) return { records: value as SubagentRecord[], session: own };
         } catch { /* Fall through to recorded step. */ }
       }
-      const index = this.host.chatIndex(entry);
+      const index = await this.host.chatIndex(entry);
       const fact = index.facts.findLast(record => record.type === 'step' && record.kind === 'agent' && record.id === subId);
       const step = fact ? keptRecord(index.one(fact.seq)) as Of<'step'> : undefined;
       const fallback: SubagentRecord[] = [];
@@ -357,7 +357,7 @@ export class SubagentService {
       return { records: fallback, session: own };
     }
     const live = [...this.host.procs].some(proc => proc.chat === entry.id && proc.agent === agent && !proc.exiting && proc.child.connected);
-    if (live && session !== null && stateOf(derive(this.host.facts(entry)), agent).session === session) {
+    if (live && session !== null && stateOf(derive(await this.host.facts(entry)), agent).session === session) {
       const value = await this.host.control(chatId, 'subagent', { arg: subId }, agent);
       return { records: Array.isArray(value) ? value as SubagentRecord[] : [], session: own };
     }
@@ -368,7 +368,7 @@ export class SubagentService {
     if (agent === 'codex') return { records: await readCodexSubagent(subId, this.host.cwd(entry)), session: own };
     if (agent === 'antigravity') return { records: await readAntigravitySubagent(subId, this.host.cwd(entry)), session: own };
     if (agent === 'opencode' || agent === 'kilo') {
-      const index = this.host.chatIndex(entry);
+      const index = await this.host.chatIndex(entry);
       const fact = index.facts.findLast(record => record.type === 'step' && record.kind === 'agent' && record.id === subId);
       const step = fact ? keptRecord(index.one(fact.seq)) as Of<'step'> : undefined;
       const fallback: SubagentRecord[] = [];
@@ -394,8 +394,8 @@ export class SubagentService {
   }
 
   /** The sub-agent's agent, name and turn, from the chat's log, and that agent's session as it was when that turn ran. */
-  subagentOf(entry: ChatEntry, subId: string): { agent: Agent; turn: string; name: string; session: string | null; owner?: Agent } {
-    const records = this.host.facts(entry);
+  async subagentOf(entry: ChatEntry, subId: string): Promise<{ agent: Agent; turn: string; name: string; session: string | null; owner?: Agent }> {
+    const records = await this.host.facts(entry);
     const open = entry.subs.get(subId);
     const step = open ? undefined : records.findLast((record): record is Of<'step'> => record.type === 'step' && record.kind === 'agent' && record.id === subId);
     const agent = open?.agent ?? step?.agent;
@@ -450,7 +450,7 @@ export class SubagentService {
     if (typeof subId !== 'string' || !subId) throw invalid('Name the sub-agent.');
     if (subId.startsWith('cli:')) throw invalid('This cross-harness sub-agent has no interactive session.');
     const parent = this.host.entry(chatId);
-    const { agent, name, session } = this.subagentOf(parent, subId);
+    const { agent, name, session } = await this.subagentOf(parent, subId);
     if (agent !== 'claude') throw invalid(`${this.host.name(agent)} takes a message for its sub-agent in the sub-agent itself.`);
     if (session === null) throw new PolyError('not-found', 'Claude\'s session for this sub-agent is not in the chat\'s record.');
     const found = this.subagentSessionOf(chatId, subId);
@@ -472,25 +472,26 @@ export class SubagentService {
   }
 
   /** Brings a finished Claude Code sub-agent's transcript into its standalone session before its first turn. */
-  bringSubagent(entry: ChatEntry): Promise<void> {
+  async bringSubagent(entry: ChatEntry): Promise<void> {
     const sub = entry.meta.subagent!;
-    if (this.host.facts(entry).some(record => record.type === 'session')) return Promise.resolve();
+    if ((await this.host.facts(entry)).some(record => record.type === 'session')) return;
     const parent = this.host.entries.get(sub.chat);
-    if (parent?.subs.has(sub.id)) return Promise.reject(new PolyError('running', 'The sub-agent is still working. Your message goes when it has finished.'));
+    if (parent?.subs.has(sub.id)) throw new PolyError('running', 'The sub-agent is still working. Your message goes when it has finished.');
     const under = this.bringing.get(entry.id) ?? (async () => {
       if (!parent) throw new PolyError('not-found', 'The chat this sub-agent belongs to was deleted.');
-      const { agent, turn: started, session } = this.subagentOf(parent, sub.id);
+      const { agent, turn: started, session } = await this.subagentOf(parent, sub.id);
       if (session === null) throw new PolyError('not-found', 'Claude\'s session for this sub-agent is not in the chat\'s record.');
       const file = this.transcriptFile(entry);
       const folder = this.host.cwd(parent);
       const facts = await this.host.readerPool.readWithin(this.host.readTimeoutMs, 'subagentTranscript', session, sub.id, folder, file);
       const records = await readClaudeSubagent(session, sub.id, folder);
-      if (!this.host.holds(entry) || this.host.facts(entry).some(record => record.type === 'session')) return;
+      if (!this.host.holds(entry) || (await this.host.facts(entry)).some(record => record.type === 'session')) return;
       if (facts.type && entry.meta.subagent && entry.meta.subagent.type !== facts.type) {
         this.host.setMeta(entry, { subagent: { ...entry.meta.subagent, type: facts.type } });
       }
-      const now = derive(this.host.facts(parent)).selection;
-      const by = now?.agent === agent ? now : this.host.facts(parent).find((record): record is Of<'turn'> => record.type === 'turn' && record.turn === started);
+      const parentFacts = await this.host.facts(parent);
+      const now = derive(parentFacts).selection;
+      const by = now?.agent === agent ? now : parentFacts.find((record): record is Of<'turn'> => record.type === 'turn' && record.turn === started);
       const selection: Selection = {
         agent, model: facts.model, effort: facts.effort, access: by?.access ?? 'edit', approval: by?.approval ?? 'cli',
         ...(by?.plan ? { plan: true } : {}), ...(by?.speed ? { speed: by.speed } : {}),

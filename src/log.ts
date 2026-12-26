@@ -4,12 +4,18 @@
 import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { constants as zlibConstants, gunzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { constants as zlibConstants, gunzip, gunzipSync } from 'node:zlib';
 import type { LogRecord } from './contract.ts';
 
+const gunzipAsync = promisify(gunzip);
 const { O_RDONLY, O_WRONLY, O_CREAT, O_NOATIME } = fs.constants;
 /** How much of a log one read takes when it is read from an end (`scanLog`). */
 const CHUNK = 64 * 1024;
+/** Chunk size for async full-log scans (`scanLogAsync`) and event-loop yield budget. */
+const ASYNC_CHUNK = 256 * 1024;
+const YIELD_MS = 4;
+const yieldLoop = () => new Promise<void>(resolve => { setImmediate(resolve); });
 const gzipped = (bytes: Buffer) => bytes[0] === 0x1f && bytes[1] === 0x8b;
 export function decodeLog(bytes: Buffer): Buffer {
   if (!gzipped(bytes)) return bytes;
@@ -17,6 +23,14 @@ export function decodeLog(bytes: Buffer): Buffer {
   if (!plain.length || plain.at(-1) === 10) return plain;
   // Never join the next append to a complete, unterminated record. A malformed gzip tail must fail
   // before `tailOf` can replace the original file.
+  JSON.parse(plain.toString('utf8', plain.lastIndexOf(10) + 1));
+  return Buffer.concat([plain, Buffer.from('\n')]);
+}
+
+export async function decodeLogAsync(bytes: Buffer): Promise<Buffer> {
+  if (!gzipped(bytes)) return bytes;
+  const plain = await gunzipAsync(bytes);
+  if (!plain.length || plain.at(-1) === 10) return plain;
   JSON.parse(plain.toString('utf8', plain.lastIndexOf(10) + 1));
   return Buffer.concat([plain, Buffer.from('\n')]);
 }
@@ -119,6 +133,9 @@ interface Tail {
   whole: string | null;
   /** Where the file still is, on its way here (`moveLog`). */
   from: string | null;
+  /** Device and inode when this tail began (0/0 for a file not yet created), to recognize our own replacement in `scanLogFrom`. */
+  fromDev: number;
+  fromIno: number;
   handle: fs.promises.FileHandle | null;
   writing: boolean;
   unsynced: boolean;
@@ -128,6 +145,8 @@ interface Tail {
   waiters: { size: number; done: (error: Error | null) => void }[];
 }
 const tails = new Map<string, Tail>();
+/** Inode transitions made by Poly's own `write(tail)` (legacy gzip expansion or initial file creation) so `scanLogFrom` keeps warm indexes valid. */
+const replaced = new Map<string, { fromDev: number; fromIno: number; toDev: number; toIno: number }>();
 let made = 0;
 /** What waits of all logs, and when the OS last took any of it, or it began to wait. */
 let held = 0;
@@ -137,11 +156,13 @@ function tailOf(file: string, from = file): Tail {
   const key = path.resolve(file);
   const kept = tails.get(key);
   if (kept) return kept;
-  const size = fs.statSync(from, { throwIfNoEntry: false })?.size ?? 0;
+  const stat = fs.statSync(from, { throwIfNoEntry: false });
+  const size = stat?.size ?? 0;
   // A legacy compressed log is made plain before its first append; new logs are always stored uncompressed.
   const plain = size >= 2 ? look(from, view => (view.compressed ? view.read(0, view.size) : null)) : null;
   const tail: Tail = {
     file, id: ++made, taken: plain ? 0 : size, lines: [], waiting: 0, whole: plain ? temporaryOf(file) : null, from: from === file ? null : from,
+    fromDev: stat?.dev ?? 0, fromIno: stat?.ino ?? 0,
     handle: null, writing: false, unsynced: false, syncing: null, failed: null, waiters: [],
   };
   tails.set(key, tail);
@@ -152,7 +173,9 @@ function tailOf(file: string, from = file): Tail {
 /** Moves a log to `file`, where it is read and written on at once: a deleted chat's, brought back. */
 export function moveLog(from: string, file: string): void {
   // The tail of its writes before it was deleted, still to be synced, is of the file as it was.
-  tails.delete(path.resolve(file));
+  const key = path.resolve(file);
+  tails.delete(key);
+  replaced.delete(key);
   const tail = tailOf(file, from);
   if (!tail.writing) void write(tail);
   tail.syncing ??= sync(tail);
@@ -215,6 +238,12 @@ async function write(tail: Tail): Promise<void> {
         const from = tail.from;
         await onLog(async () => { if (tail.from === from) await fs.promises.rename(from, tail.file); });
         if (tail.from === from) {
+          const stat = await fs.promises.stat(tail.file).catch(() => null);
+          if (stat && (stat.dev !== tail.fromDev || stat.ino !== tail.fromIno)) {
+            replaced.set(path.resolve(tail.file), { fromDev: tail.fromDev, fromIno: tail.fromIno, toDev: stat.dev, toIno: stat.ino });
+            tail.fromDev = stat.dev;
+            tail.fromIno = stat.ino;
+          }
           tail.from = tail.failed = null;
           tellWaiters(tail);
         }
@@ -224,6 +253,12 @@ async function write(tail: Tail): Promise<void> {
         if (all.length) {
           await replaceFile(tail.file, all, whole, undefined, () => tail.whole !== whole);
           if (tail.whole === whole) {
+            const stat = await fs.promises.stat(tail.file).catch(() => null);
+            if (stat && (stat.dev !== tail.fromDev || stat.ino !== tail.fromIno)) {
+              replaced.set(path.resolve(tail.file), { fromDev: tail.fromDev, fromIno: tail.fromIno, toDev: stat.dev, toIno: stat.ino });
+              tail.fromDev = stat.dev;
+              tail.fromIno = stat.ino;
+            }
             tail.whole = null;
             took(tail, all.reduce((sum, piece) => sum + piece.length, 0));
           }
@@ -235,7 +270,17 @@ async function write(tail: Tail): Promise<void> {
           const [piece] = pieces(tail);
           // Let go while it waited its turn (`closeLog`).
           if (!piece) return;
-          tail.handle ??= await fs.promises.open(tail.file, tail.taken ? O_WRONLY : O_WRONLY | O_CREAT, 0o600);
+          if (!tail.handle) {
+            tail.handle = await fs.promises.open(tail.file, tail.taken ? O_WRONLY : O_WRONLY | O_CREAT, 0o600);
+            if (tail.fromDev === 0 && tail.fromIno === 0) {
+              const stat = await tail.handle.stat().catch(() => null);
+              if (stat) {
+                replaced.set(path.resolve(tail.file), { fromDev: 0, fromIno: 0, toDev: stat.dev, toIno: stat.ino });
+                tail.fromDev = stat.dev;
+                tail.fromIno = stat.ino;
+              }
+            }
+          }
           for (let at = 0; at < piece.length;) {
             const { bytesWritten } = await tail.handle.write(piece, at, piece.length - at, tail.taken + at);
             if (!bytesWritten) throw new Error('The chat log write made no progress.');
@@ -300,7 +345,9 @@ export function unwritable(file: string): Error | null {
 /** Before a log is moved or deleted: written, or what the disk refuses of it let go. */
 export async function closeLog(file: string): Promise<void> {
   const error = await written(file);
-  const tail = tails.get(path.resolve(file));
+  const key = path.resolve(file);
+  replaced.delete(key);
+  const tail = tails.get(key);
   if (!error || !tail) return;
   console.error(`Poly lets go of ${tail.waiting} bytes of the chat log ${file} the disk did not take: ${error.message}`);
   held -= tail.waiting;
@@ -503,10 +550,69 @@ function repair(file: string): void {
   }
 }
 
-/** Validate in order and keep each record as it arrives, so even a log larger than one JS string can open. */
-export function readLog(file: string, keep?: (record: LogRecord) => LogRecord): LogRecord[] {
+async function openReadAsync(file: string): Promise<fs.promises.FileHandle> {
+  try { return await fs.promises.open(file, O_RDONLY | (O_NOATIME ?? 0)); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+    return fs.promises.open(file, 'r');
+  }
+}
+
+async function readHandleExact(handle: fs.promises.FileHandle, position: number, length: number, file: string): Promise<Buffer> {
+  const bytes = Buffer.allocUnsafe(length);
+  for (let done = 0; done < length;) {
+    const { bytesRead } = await handle.read(bytes, done, length - done, position + done);
+    if (!bytesRead) throw new Error(`The chat log ${file} ended during a read.`);
+    done += bytesRead;
+  }
+  return bytes;
+}
+
+/** Async torn-tail check and repair, matching `repair` without blocking the event loop. */
+async function repairAsync(file: string): Promise<void> {
+  const key = path.resolve(file);
+  if (tails.has(key)) return;
+  let torn: { start: number; size: number; whole: boolean } | null = null;
+  const handle = await openReadAsync(file);
+  try {
+    const { size } = await handle.stat();
+    if (!size || await compressedLog(handle, size)) return;
+    if ((await readHandleExact(handle, size - 1, 1, file))[0] === 0x0a) return;
+    let start = 0;
+    for (let position = size; position > 0 && !start;) {
+      const length = Math.min(CHUNK, position);
+      position -= length;
+      const newline = (await readHandleExact(handle, position, length, file)).lastIndexOf(0x0a);
+      if (newline >= 0) start = position + newline + 1;
+    }
+    let whole = true;
+    try { JSON.parse((await readHandleExact(handle, start, size - start, file)).toString('utf8')); } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      whole = false;
+    }
+    torn = { start, size, whole };
+  } finally {
+    await handle.close();
+  }
+  if (!torn || tails.has(key)) return;
+  await onDisk(async () => {
+    if (tails.has(key)) return;
+    const rw = await fs.promises.open(file, 'r+');
+    try {
+      const { size } = await rw.stat();
+      if (size !== torn.size) return;
+      if (torn.whole) await rw.write('\n', torn.size);
+      else await rw.truncate(torn.start);
+      await rw.sync();
+    } finally {
+      await rw.close();
+    }
+  });
+}
+
+/** Validate in order and keep each record as it arrives, asynchronously yielding to the event loop. */
+export async function readLogAsync(file: string, keep?: (record: LogRecord) => LogRecord): Promise<LogRecord[]> {
   const records: LogRecord[] = [];
-  scanLog(file, 'all', line => {
+  await scanLogAsync(file, line => {
     const record = numberedLine(file, line, records.length + 1);
     records.push(keep ? keep(record) : record);
     return true;
@@ -558,28 +664,138 @@ function forwardLines(visit: LineVisitor) {
   };
 }
 
+/** Async line splitter that yields to the event loop every `YIELD_MS` so large logs never starve other work. */
+function forwardLinesAsync(visit: LineVisitor) {
+  const parts: Buffer[] = [];
+  let sliceStart = performance.now();
+  return async (bytes: Buffer, offset: number, last: boolean): Promise<boolean> => {
+    for (let start = 0; start < bytes.length;) {
+      const newline = bytes.indexOf(10, start);
+      const tail = bytes.subarray(start, newline < 0 ? bytes.length : newline);
+      if (newline < 0 && !last) { parts.push(tail); break; }
+      const line = parts.length ? Buffer.concat([...parts, tail]) : tail;
+      parts.length = 0;
+      start = newline < 0 ? bytes.length : newline + 1;
+      if (line.length && !visit(line, offset + start)) return false;
+      if (performance.now() - sliceStart >= YIELD_MS) {
+        await yieldLoop();
+        sliceStart = performance.now();
+      }
+    }
+    return true;
+  };
+}
+
+async function feedBuffersAsync(
+  buffers: readonly Buffer[],
+  startOffset: number,
+  feed: (bytes: Buffer, offset: number, last: boolean) => Promise<boolean>,
+): Promise<boolean> {
+  let offset = startOffset;
+  for (let i = 0; i < buffers.length; i++) {
+    const buf = buffers[i];
+    const isLast = i === buffers.length - 1;
+    for (let pos = 0; pos < buf.length; pos += ASYNC_CHUNK) {
+      const end = Math.min(buf.length, pos + ASYNC_CHUNK);
+      if (!await feed(buf.subarray(pos, end), offset, isLast && end === buf.length)) return false;
+      offset += end - pos;
+    }
+  }
+  return true;
+}
+
+/**
+ * Full forward scan without blocking the event loop: reads in chunks via `fs.promises`, snapshots any in-memory tail
+ * bytes zero-copy, repairs torn tails asynchronously, decodes legacy gzip off-thread, and yields every `YIELD_MS`.
+ */
+export async function scanLogAsync(file: string, visit: LineVisitor): Promise<{ bytes: number; dev: number; ino: number }> {
+  const key = path.resolve(file);
+  for (;;) {
+    const tail = tails.get(key);
+    if (tail) {
+      const whole = tail.whole !== null;
+      const taken = whole ? 0 : tail.taken;
+      const buffers = [...pieces(tail)];
+      const waiting = buffers.reduce((sum, piece) => sum + piece.length, 0);
+      const total = taken + waiting;
+      const from = tail.from;
+      const feed = forwardLinesAsync(visit);
+      let dev = 0;
+      let ino = 0;
+      let keepGoing = true;
+      if (taken > 0) {
+        let handle: fs.promises.FileHandle | null = null;
+        if (from) try { handle = await openReadAsync(from); } catch { /* Moved into place meanwhile. */ }
+        handle ??= await openReadAsync(file);
+        try {
+          const stat = await handle.stat();
+          dev = stat.dev;
+          ino = stat.ino;
+          for (let offset = 0; offset < taken;) {
+            const chunk = Buffer.allocUnsafe(Math.min(ASYNC_CHUNK, taken - offset));
+            const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+            if (!bytesRead) throw new Error(`The chat log ${file} ended during a read.`);
+            const last = waiting === 0 && offset + bytesRead === taken;
+            if (!await feed(chunk.subarray(0, bytesRead), offset, last)) { keepGoing = false; break; }
+            offset += bytesRead;
+          }
+        } finally {
+          await handle.close();
+        }
+      } else {
+        const stat = (from ? await fs.promises.stat(from).catch(() => null) : null) ?? await fs.promises.stat(file).catch(() => null);
+        if (stat) { dev = stat.dev; ino = stat.ino; }
+      }
+      if (keepGoing && waiting > 0) await feedBuffersAsync(buffers, taken, feed);
+      return { bytes: total, dev, ino };
+    }
+    await repairAsync(file);
+    if (tails.has(key)) continue;
+    const handle = await openReadAsync(file);
+    try {
+      const { size, dev, ino } = await handle.stat();
+      const feed = forwardLinesAsync(visit);
+      if (await compressedLog(handle, size)) {
+        const plain = await decodeLogAsync(await handle.readFile());
+        await feedBuffersAsync([plain], 0, feed);
+        return { bytes: plain.length, dev, ino };
+      }
+      for (let offset = 0; offset < size;) {
+        const chunk = Buffer.allocUnsafe(Math.min(ASYNC_CHUNK, size - offset));
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+        if (!bytesRead) throw new Error(`The chat log ${file} ended during a read.`);
+        if (!await feed(chunk.subarray(0, bytesRead), offset, offset + bytesRead === size)) break;
+        offset += bytesRead;
+      }
+      return { bytes: size, dev, ino };
+    } finally {
+      await handle.close();
+    }
+  }
+}
+
 /** History's fallback when its index fails. Read the snapshot asynchronously, without repairing or changing the log. */
 export async function scanLogReadOnly(file: string, visit: LineVisitor): Promise<void> {
   const handle = await fs.promises.open(file, 'r');
   try {
     const { size } = await handle.stat();
-    const feed = forwardLines(visit);
+    const feed = forwardLinesAsync(visit);
     if (await compressedLog(handle, size)) {
-      feed(decodeLog(await handle.readFile()), 0, true);
+      await feedBuffersAsync([await decodeLogAsync(await handle.readFile())], 0, feed);
       return;
     }
     for (let offset = 0; offset < size;) {
-      const chunk = Buffer.allocUnsafe(Math.min(CHUNK, size - offset));
+      const chunk = Buffer.allocUnsafe(Math.min(ASYNC_CHUNK, size - offset));
       const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
       if (!bytesRead) throw new Error(`The chat log ${file} ended during a read.`);
-      if (!feed(chunk.subarray(0, bytesRead), offset, offset + bytesRead === size)) break;
+      if (!await feed(chunk.subarray(0, bytesRead), offset, offset + bytesRead === size)) break;
       offset += bytesRead;
     }
   } finally { await handle.close(); }
 }
 
-/** Scan from either end until the visitor stops. For a full forward read (`all`), inflate a legacy gzip only once. */
-export function scanLog(file: string, from: 'start' | 'end' | 'all', visit: LineVisitor): number {
+/** Scan from either end until the visitor stops (startup head/tail reads; full forward scans use `scanLogAsync`). */
+export function scanLog(file: string, from: 'start' | 'end', visit: LineVisitor): number {
   repair(file);
   return look(file, view => {
     if (view.compressed && from === 'start') {
@@ -638,8 +854,11 @@ const TAIL = 256;
  */
 export function scanLogFrom(file: string, from: number, same: { dev: number; ino: number; last: (tail: Buffer) => boolean }, visit: LineVisitor): number | null {
   repair(file);
+  const moved = replaced.get(path.resolve(file));
   return look(file, view => {
-    if (view.compressed || view.dev !== same.dev || view.ino !== same.ino || view.size < from) return null;
+    const sameFile = (view.dev === same.dev && view.ino === same.ino)
+      || (moved !== undefined && moved.fromDev === same.dev && moved.fromIno === same.ino && moved.toDev === view.dev && moved.toIno === view.ino);
+    if (view.compressed || !sameFile || view.size < from) return null;
     if (from > 0) {
       const tail = view.read(from - Math.min(TAIL, from), Math.min(TAIL, from));
       if (tail.at(-1) !== 10 || !same.last(tail)) return null;

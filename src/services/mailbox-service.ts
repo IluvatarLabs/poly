@@ -585,14 +585,15 @@ export interface MailboxCoordinatorHost {
   isClosed: () => boolean;
   holds: (entry: ChatEntry) => boolean;
   entry: (chatId: string) => ChatEntry;
-  load: (entry: ChatEntry) => LogRecord[];
+  load: (entry: ChatEntry) => Promise<LogRecord[]>;
   cwd: (entry: ChatEntry) => string;
   ownFolder: (entry: ChatEntry) => string;
   title: (entry: ChatEntry) => string;
   name: (agent: Agent) => string;
   known: (agent: Agent) => boolean;
   agents: () => AgentInfo[];
-  resolve: (entry: ChatEntry, asked: Partial<Selection>) => Selection;
+  resolve: (entry: ChatEntry, asked: Partial<Selection>) => Promise<Selection>;
+  chatAgent: (entry: ChatEntry) => Agent;
   pick: (derived: Derived, asked: Partial<Selection>) => Selection;
   projectOf: (entry: ChatEntry) => string;
   project: (id: string) => StoredProject;
@@ -690,7 +691,7 @@ export class MailboxCoordinator {
   }
 
   private agentOf(entry: ChatEntry): string {
-    return this.host.name(entry.run?.agent ?? entry.agent ?? this.host.resolve(entry, {}).agent);
+    return this.host.name(this.host.chatAgent(entry));
   }
 
   private localMachineLabel(): string {
@@ -806,9 +807,9 @@ export class MailboxCoordinator {
   }
 
   /** Local-only chat messages (`GET /api/mailbox/messages`). */
-  localMessages(chatId: string): { title: string; messages: MailboxMessage[] } {
+  async localMessages(chatId: string): Promise<{ title: string; messages: MailboxMessage[] }> {
     const entry = this.reachableEntry(chatId);
-    const records = this.host.load(entry);
+    const records = await this.host.load(entry);
     const messages = drawnOrder(shown(records, untold(derive(records)))).flatMap((record): MailboxMessage[] => (
       record.type === 'message' && (record.role === 'user' || record.role === 'assistant') && !record.displayOnly
         ? [{ role: record.role, from: record.from?.name ?? null, agent: record.agent ? this.host.name(record.agent) : null, text: record.from?.text ?? record.text }]
@@ -850,7 +851,7 @@ export class MailboxCoordinator {
   }
 
   private async accessOf(entry: ChatEntry): Promise<{ level: number | null; key: string }> {
-    const selection = this.host.resolve(entry, {});
+    const selection = await this.host.resolve(entry, {});
     const barred = ownPlanPicked(selection.agent, selection.options);
     const machineScope = this.host.remote !== null ? `remote:${this.host.remote}` : 'local';
     const key = JSON.stringify([machineScope, selection.agent, selection.access, selection.plan === true, selection.approval,
@@ -1121,7 +1122,7 @@ export class MailboxCoordinator {
     const caller = this.reachableEntry(senderId);
     const available = this.host.agents();
     const installedIds = available.filter(info => info.installed).map(info => info.id);
-    const callerAgent = caller.run?.agent ?? caller.agent ?? this.host.resolve(caller, {}).agent;
+    const callerAgent = caller.run?.agent ?? caller.agent ?? (await this.host.resolve(caller, {})).agent;
     const agentId = (input.agent ?? callerAgent) as Agent;
     const info = available.find(item => item.id === agentId);
     if (!info) {

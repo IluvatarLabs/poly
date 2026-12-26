@@ -34,7 +34,7 @@ export interface ScheduleSnapshot { tasks: ScheduledTask[]; runs: ScheduledRun[]
 type Runtime = {
   validate(input: ScheduleInput): void;
   launch(task: ScheduledTask, run: ScheduledRun, attach: (chatId: string) => void): Promise<{ chatId: string; turn: string }>;
-  recover(run: ScheduledRun): Partial<ScheduledRun>;
+  recover(run: ScheduledRun): Promise<Partial<ScheduledRun>> | Partial<ScheduledRun>;
   changed(): void;
 };
 const active = (run: ScheduledRun) => run.status === 'starting' || run.status === 'running';
@@ -138,15 +138,37 @@ export class Schedules {
     this.state = { ...read, tasks: recovered(read.tasks, read.runs) };
     for (const task of this.state.tasks) { validate(task); if (!task.id || (task.nextRunAt !== null && !Number.isFinite(Date.parse(task.nextRunAt)))) throw new Error('A stored schedule is invalid.'); }
     for (const run of this.state.runs) if (!run.id || !run.scheduleId || !['starting', 'running', 'completed', 'failed', 'interrupted'].includes(run.status)) throw new Error('A stored scheduled run is invalid.');
-    const unfinished = this.state.runs.filter(active);
-    if (unfinished.length) this.change(state => {
-      for (const run of state.runs.filter(active)) Object.assign(run, runtime.recover(run));
-    });
   }
   start(): void {
     if (this.stopped || this.timer) return;
-    this.timer = setInterval(() => this.tick(), 60_000).unref();
-    this.tick();
+    const unfinished = this.state.runs.filter(active);
+    const begin = () => {
+      if (this.stopped || this.timer) return;
+      this.timer = setInterval(() => this.tick(), 60_000).unref();
+      this.tick();
+    };
+    if (!unfinished.length) {
+      begin();
+      return;
+    }
+    void (async () => {
+      const updates = new Map<string, Partial<ScheduledRun>>();
+      for (const run of unfinished) {
+        if (this.stopped) return;
+        updates.set(run.id, await this.runtime.recover(run));
+      }
+      if (this.stopped) return;
+      this.change(state => {
+        for (const run of state.runs.filter(active)) {
+          const patch = updates.get(run.id);
+          if (patch) Object.assign(run, patch);
+        }
+      });
+      begin();
+    })().catch(error => {
+      console.error('Poly could not recover scheduled runs:', (error as Error).message);
+      begin();
+    });
   }
   close(): void { this.stopped = true; clearInterval(this.timer); }
   snapshot(): ScheduleSnapshot { return { ...structuredClone(this.state), ...(this.failure ? { error: this.failure } : {}) }; }

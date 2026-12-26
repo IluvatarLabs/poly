@@ -268,8 +268,9 @@ export function placeTop(message, place) {
 // reader within 110 px of the end, and a running turn's next drawing took them back down there: a slow scroll up was
 // taken back to the end again and again. Keys with nothing focused count where `bodyKeys()` says they are this chat's
 // (the focused pane's, as T3 gives them only to the main timeline); otherwise only keys inside the chat do.
-export function stickToEnd(scroller, bodyKeys = null) {
+export function stickToEnd(scroller, bodyKeys = null, isProgrammatic = null) {
   let released = null; // null while following; 'end' let go at the end and not yet left; 'away' let go and left it
+  let prevTop = scroller.scrollTop;
   const atEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 40;
   const letGo = () => { if (!released) released = atEnd() ? 'end' : 'away'; };
   // The person's own input lets go only where the chat itself scrolls up; a jump (`letGo`) always does.
@@ -301,26 +302,33 @@ export function stickToEnd(scroller, bodyKeys = null) {
     if (event.target === scroller && scroller.getBoundingClientRect().right - event.clientX <= bar) moveUp();
   }, { passive: true });
   (bodyKeys ? document : scroller).addEventListener('keydown', event => {
-    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
-    const up = event.key === ' ' ? event.shiftKey : !event.shiftKey && ['PageUp', 'ArrowUp', 'Home'].includes(event.key);
-    // ↑ with nothing focused scrolls no scroll area in WebKit (Page Up does), so there it moves nothing to let go for.
+    if (event.defaultPrevented || event.ctrlKey || event.isComposing) return;
+    const cmdUp = event.metaKey && !event.altKey && !event.shiftKey && event.key === 'ArrowUp';
+    const optUp = event.altKey && !event.metaKey && !event.shiftKey && event.key === 'ArrowUp';
+    const plainUp = !event.metaKey && !event.altKey && (event.key === ' ' ? event.shiftKey : !event.shiftKey && ['PageUp', 'ArrowUp', 'Home'].includes(event.key));
+    if (!cmdUp && !optUp && !plainUp) return;
+    // Plain ↑ with nothing focused scrolls no scroll area in WebKit (Page Up and ⌘↑ do), so there it moves nothing to let go for.
     const own = scroller.contains(event.target) ? !event.target.closest?.('input, textarea, select, [contenteditable]')
-      : Boolean(bodyKeys) && event.target === document.body && event.key !== 'ArrowUp' && bodyKeys();
-    if (up && own) moveUp();
+      : Boolean(bodyKeys) && event.target === document.body && (event.key !== 'ArrowUp' || cmdUp) && bodyKeys();
+    if (own) moveUp();
   });
-  // Every scroll, the person's or the page's own, says whether the end has been left, or come back to after leaving it.
+  // Only downward user movement back into the end band re-arms follow; browser scroll-clamps from widening/shrinking
+  // content or hidden tabs (`clientHeight === 0`) and programmatic restores (`isProgrammatic`) never flip follow state.
   scroller.addEventListener('scroll', () => {
-    if (!released) return;
+    const top = scroller.scrollTop;
+    const wentDown = top > prevTop;
+    prevTop = top;
+    if (!released || !scroller.clientHeight) return;
     if (!atEnd()) released = 'away';
-    else if (released === 'away') released = null;
+    else if (released === 'away' && wentDown && !isProgrammatic?.()) released = null;
   }, { passive: true });
   return {
     // Let go at the end and since left by what was drawn below (no scroll says so): coming back to the end takes it again.
-    released: () => { if (released === 'end' && !atEnd()) released = 'away'; return Boolean(released); },
+    released: () => { if (released === 'end' && scroller.clientHeight && !atEnd()) released = 'away'; return Boolean(released); },
     letGo,
-    take: () => { released = null; },
+    take: () => { released = null; prevTop = scroller.scrollTop; },
     // Put back at a message rather than the end: following waits until the reader reaches the end.
-    leave: () => { released = 'away'; },
+    leave: () => { released = 'away'; prevTop = scroller.scrollTop; },
   };
 }
 export const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' ']);
@@ -349,7 +357,7 @@ function scrollOn(scroller, by) {
 // it missed what a page of earlier turns just put in still grew by. A drawing of the page's own calls `keep` before it
 // measures anything, or what has grown since the last frame passes for where the text was; `read` once it has placed the
 // reader, as any move of its own does.
-export function holdSight(scroller, content, onMove = null) {
+export function holdSight(scroller, content, onMove = null, active = null) {
   let held = null;
   const placeOf = node => node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
   // The first of a box's children that reaches below the view's top; never one stuck there (a running turn's line).
@@ -363,7 +371,7 @@ export function holdSight(scroller, content, onMove = null) {
   };
   function read() {
     held = null;
-    if (!scroller.clientHeight) return;
+    if (!scroller.clientHeight || (active && !active())) return;
     const { top, bottom } = scroller.getBoundingClientRect();
     let node = content;
     // Down to a piece that starts in sight, or the last one lying across the view's top (a code block is one piece).
@@ -374,6 +382,7 @@ export function holdSight(scroller, content, onMove = null) {
     held = { node, at: placeOf(node) };
   }
   function keep() {
+    if (active && !active()) { held = null; return; }
     const moved = held?.node.isConnected && held.node.getBoundingClientRect().height ? placeOf(held.node) - held.at : 0;
     if (scrollOn(scroller, moved)) onMove?.();
     read();
@@ -2993,8 +3002,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
         if (fold.open === kept.drawn) return;
         opened.set(key, fold.open);
         kept.drawn = fold.open;
-        if (kept.rebuilds || (view.chat()?.status === 'running' && view.chat().turn?.id === id)) render();
-        // After this drawing, which a reader at the end follows to the end.
+        if (kept.rebuilds || (view.chat()?.status === 'running' && view.chat().turn?.id === id)) render({ keepAnchor: true });
         kept.place?.();
       });
       kept = { fold, summary, body, words: make('span', ''), chevron: svg('chevron-right'), drawn: null, rebuilds: false, place: null };
@@ -4153,6 +4161,18 @@ export function mount(poly) {
   log.setAttribute('role', 'log');
   log.setAttribute('aria-label', 'Conversation messages');
   log.setAttribute('aria-live', 'off');
+  // Theme-matched loading skeleton shown while an uncached chat with conversation history is being fetched so archive
+  // swaps and slow-link switches never flash a bare blank viewport.
+  const loadingShell = make('div', 'chat-skeleton');
+  loadingShell.setAttribute('aria-hidden', 'true');
+  loadingShell.hidden = true;
+  for (const [bubbleClass, widths] of [['chat-skeleton-bubble', ['w-88', 'w-72', 'w-48']], ['chat-skeleton-bubble chat-skeleton-bubble-short', ['w-82', 'w-60']]]) {
+    const turn = make('div', 'chat-skeleton-turn');
+    const reply = make('div', 'chat-skeleton-reply');
+    for (const width of widths) reply.append(make('div', `chat-skeleton-line ${width}`));
+    turn.append(make('div', bubbleClass), reply);
+    loadingShell.append(turn);
+  }
   const tail = make('div', 'chat-tail');
   const empty = make('h2', 'chat-empty');
   // Empty chat heading ("What should we build in {project}?"), lazy-loading its project picker (`final-conversation/later.js`).
@@ -4193,7 +4213,7 @@ export function mount(poly) {
   // Trace View's place beside the transcript, put in the column only once Trace View is first opened (`ensureTraceView`).
   const traceHost = make('div', 'trace-host');
   traceHost.hidden = true;
-  column.append(log, tail);
+  column.append(log, loadingShell, tail);
   scroller.append(pinHolder, loadingTop, empty, column);
   view.log = log;
   view.searchRoot = () => (traceView?.isShown?.() ? traceHost : log);
@@ -4561,7 +4581,7 @@ export function mount(poly) {
   }
 
   // Shared turn renderer (`createTurns`) wired to this chat's composer, Brief, cards, and render callback.
-  const turns = createTurns(view, { steps, composer, brief, cards, render: () => render({ full: true }), openSummary });
+  const turns = createTurns(view, { steps, composer, brief, cards, render: opts => render({ full: true, ...opts }), openSummary });
   const { opened, folds, turnsOf, drawTurn, failedTurn, noteNode, keyLine, handoffNode, cached, tick } = turns;
   document.addEventListener('visibilitychange', tick);
 
@@ -4698,12 +4718,15 @@ export function mount(poly) {
   }
   // ---- Drawing, and where the reader is ------------------------------------------------------------------------------
   const fromEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+  let settling = null;
   // Made before the scroll handler below, so its every scroll is read first.
-  const stick = stickToEnd(scroller, () => poly.isFocused?.() !== false);
-  // A reader following the end (`stickToEnd`) within 110 px of the true bottom tracks new content / viewport resizes.
-  const atEnd = distance => !stick.released() && !hasLater() && distance < 110;
-  // The scroll area's height the place was last set for, by `render` or by the observer of its size.
+  const stick = stickToEnd(scroller, () => poly.isFocused?.() !== false, () => Boolean(settling?.hold));
+  // Whether the reader is following the bottom: no upward navigation and within the 110 px end band.
+  const atEnd = (gap = fromEnd()) => !stick.released() && !hasLater() && gap < 110;
+  const selectionHeld = () => Boolean(traceView?.isShown?.() && traceView.hasSelectionBar?.());
+  // The scroll area's height and width the place was last set for, by `render` or by the observer of its size.
   let placedFor = 0;
+  let placedWidth = 0;
   // The reader's place read at the last scroll and not yet kept, and its timer (`keepPlace`).
   let left = null;
   let saving = null;
@@ -4726,19 +4749,20 @@ export function mount(poly) {
     return at ? traceHost.querySelector(`[data-seq="${CSS.escape(String(at))}"]`)
       : id ? traceHost.querySelector(`[data-trace-msg="${CSS.escape(id.replace(/^message-/, ''))}"]`) : null;
   };
-  let settling = null;
   const endOffset = () => scroller.scrollHeight - scroller.clientHeight;
   const settler = createScrollSettler(scroller, {
     // Each move of its own is the reader's place as it is made (`notePlace`), as a scroll of the person's is: the scroll
     // event comes only at the browser's next drawing, and a chat left before it (a send, then another chat at once) kept
     // the place it had before the move (WebKit drew nothing in the 29 ms between a send's move to the end and the switch).
     onScroll: top => { lastTop = top; notePlace(); sight.read(); },
-    onEnd: () => readEarlierAtTop(),
+    onEnd: () => { sight.read(); readEarlierAtTop(); },
     onState: run => { settling = run; },
   });
   const settle = (target, hold = false) => settler.settle(target, hold);
   const stopSettling = () => settler.cancel();
-  const sight = holdSight(scroller, column, () => { lastTop = scroller.scrollTop; });
+  // Active at a settled width; disabled during width rewraps/settles so closing a side-chat split never yanks upward,
+  // while still compensating late-loading images or diagrams above the viewport when sitting at the bottom.
+  const sight = holdSight(scroller, column, () => { lastTop = scroller.scrollTop; }, () => !restoreFor && !settling && scroller.clientWidth === placedWidth);
   // Another part of the page moving the view (find's jump to a match) is the person's navigation, as T3's `navigate`.
   view.navigate = () => { stopSettling(); stick.letGo(); };
   function toEnd() {
@@ -4771,7 +4795,7 @@ export function mount(poly) {
   // visible message id, pixel offset, and wrapped text line (`placeIn`) so resizes and incoming text stay stable.
   // Loads earlier pages automatically if the saved message lies above the currently loaded page.
   function placeNow() {
-    const held = atEnd(fromEnd()) ? null : anchor();
+    const held = atEnd() ? null : anchor();
     return held ? { ...placeIn(held.node, scroller.getBoundingClientRect().top), id: held.id, seq: Number(held.node.dataset.seq) || undefined } : 'end';
   }
   async function placeAsLeft(chatId) {
@@ -4821,12 +4845,14 @@ export function mount(poly) {
     const pinned = barFor(reply.closest('.turn')) ? bar.offsetHeight : 0;
     return scroller.scrollTop + first.getBoundingClientRect().top - scroller.getBoundingClientRect().top - (line?.offsetHeight ?? 0) - pinned;
   }
-  // Follow incoming text when within 110 px of the end: scroll to bottom, or stop at the first line of a reply taller
+  // Follow incoming text while following the end: scroll to bottom, or stop at the first line of a reply taller
   // than the viewport unless the reader has already scrolled past its stop line.
   function follow(past) {
     const reply = latestReply();
     const end = scroller.scrollHeight - scroller.clientHeight;
-    scroller.scrollTop = reply && reply.id !== past ? Math.min(end, startOf(reply)) : end;
+    const stop = reply && reply.id !== past ? Math.min(end, startOf(reply)) : end;
+    scroller.scrollTop = stop;
+    if (stop < end - 1) stick.leave();
   }
   // The latest reply's id where the reader is already past its stop line, else null; read before anything moves.
   function passed() {
@@ -4952,7 +4978,7 @@ export function mount(poly) {
     } else if (!opts?.preserveWindow && drawn && chat && !restoreFor && placedFor && !wasStale) {
       // Keep a reader's current page when the live cursor rolls past its first row. A reader
       // following the bottom returns to the live page as soon as new content arrives.
-      const following = winEnd >= winTotal && drawn.following && !stick.released() && fromEnd() < 110;
+      const following = winEnd >= winTotal && drawn.following && !stick.released();
       if (following && hasNewer()) { browsing = null; winAnchorKey = null; }
       else if (!following && !browsing && drawn.records.length && tailRecords[0]?.seq !== drawn.records[0].seq) browsing = drawn;
     }
@@ -4986,8 +5012,7 @@ export function mount(poly) {
       const liveNode = current && !inTrace ? turns.blocks().get(live.id)?.node : null;
       if (current && simpleAppend && (inTrace || (liveNode && log.contains(liveNode)))) {
         sight.keep();
-        const selectionHeld = Boolean(inTrace && traceView.hasSelectionBar?.());
-        const nearEnd = !selectionHeld && atEnd(fromEnd());
+        const nearEnd = !(inTrace && traceView.hasSelectionBar?.()) && atEnd();
         const top = scroller.scrollTop;
         const held = !nearEnd ? anchor() : null;
         const past = nearEnd ? passed() : null;
@@ -5042,8 +5067,7 @@ export function mount(poly) {
     // Prepend the remote machine's colour dot (`connectionMark`) whenever the disconnected title updates.
     if (off && !awayTitle.querySelector('[data-connection-color]')) awayTitle.prepend(connectionMark(off.id));
     sight.keep();
-    const selectionHeld = Boolean(traceActive && traceView?.isShown() && traceView.hasSelectionBar?.());
-    const nearEnd = !keepAnchor && !selectionHeld && atEnd(fromEnd());
+    const nearEnd = !keepAnchor && !selectionHeld() && atEnd();
     const top = scroller.scrollTop;
     const height = scroller.scrollHeight;
     const held = !nearEnd && !restoreFor ? anchor() : null;
@@ -5122,11 +5146,14 @@ export function mount(poly) {
     setChildren(tail, showingTrace ? [...kids, cards.node] : [cards.node]);
     // Withdrawn turns do not count as started conversation content.
     const started = entries.some(entry => !entry.loose || entry.loose.type === 'message') || Boolean(currentSending);
+    const loadingChat = Boolean(project && chatId && !chat && !off && !failed && holdsConversation(openSummary()));
+    loadingShell.hidden = !loadingChat;
+    if (loadingChat) host.setAttribute('aria-busy', 'true');
+    else host.removeAttribute('aria-busy');
     // A chat rewound to its first message is non-empty while Redo is available, and a chat with unloaded earlier pages
     // may still have visible content above (`readEarlierAtTop`). A chat still being read whose summary says it holds a
-    // conversation is never drawn as a new one: until its records come its log stays blank and the box at the pane's foot.
-    empty.hidden = !project || started || Boolean(live) || Boolean(chat?.rewound) || hasEarlierServer() || hasLater()
-      || (!chat && !off && !failed && holdsConversation(openSummary()));
+    // conversation shows the themed loading placeholder rather than the empty-chat heading or a bare blank frame.
+    empty.hidden = !project || started || Boolean(live) || Boolean(chat?.rewound) || hasEarlierServer() || hasLater() || loadingChat;
     if (project && projectName.textContent !== `${project.name}?`) projectName.textContent = `${project.name}?`;
     // While those are read with nothing drawn, the empty chat's layout stays, its heading held back: the box does not
     // drop to the pane's foot and come back up for a chat that turns out to hold no message.
@@ -5149,10 +5176,13 @@ export function mount(poly) {
       // Coming back from a `display: none` pane or hidden tab before the scroller's ResizeObserver runs.
       placeAsLeft(shownChat);
     } else if (sent) toEnd();
+    else if (nearEnd && (opts?.kept || opts?.replace)) {
+      goingUp = false;
+      toBottom.hidden = true;
+      if (shownChat) left = { chat: shownChat, place: 'end' };
+      settle(endOffset, true);
+    }
     else if (settling) { /* the settle places it, at its next frame */ }
-    // What came while a chat put back at its end was away is shown as opening it would have: at its very end, not at the
-    // first line of a long new reply as one being watched is (`follow`), unless the reader has moved since.
-    else if (nearEnd && opts?.kept && !stick.released()) settle(endOffset, true);
     else if (nearEnd) { follow(past); lastTop = scroller.scrollTop; }
     else if (held) {
       if (!stay(held) && first !== null && firstSeq !== null && first < firstSeq) scroller.scrollTop = top + (scroller.scrollHeight - height);
@@ -5167,12 +5197,13 @@ export function mount(poly) {
     }
     sight.read();
     placedFor = scroller.clientHeight;
+    if (!placedWidth && scroller.clientWidth) placedWidth = scroller.clientWidth;
     firstSeq = first;
     cachedRecLen = records.length;
     cachedLastSeq = records.at(-1)?.seq ?? 0;
     lastLiveTurnId = live?.id ?? null;
     lastTailSig = tailSignature(chat, own, currentSending);
-    toBottom.hidden = Boolean(off) || (!hasLater() && fromEnd() < 240);
+    toBottom.hidden = Boolean(off || loadingChat) || (!hasLater() && fromEnd() < 240);
     if (wasRunning && !live && chat && !opts?.kept) {
       view.announce(chat.last?.status === 'completed' ? `${view.agentName(chat.last.agent)} finished its response.` : 'The turn stopped. You can continue this chat.');
     }
@@ -5502,13 +5533,13 @@ export function mount(poly) {
   // it (`placedWidth`, below).
   function notePlace() {
     clearTimeout(saving);
-    if (restoreFor || settling?.hold || !shownChat || scroller.clientWidth !== placedWidth) return;
+    if (restoreFor || settling?.hold || !shownChat || !view.chat() || !scroller.clientHeight || scroller.clientWidth !== placedWidth) return;
     left = { chat: shownChat, place: placeNow() };
     saving = setTimeout(keepPlace, 300);
   }
   scroller.addEventListener('scroll', () => {
     const moved = scroller.scrollTop !== lastTop;
-    if (moved) goingUp = scroller.scrollTop < lastTop && fromEnd() > 1;
+    if (moved) goingUp = stick.released() && scroller.scrollTop < lastTop && fromEnd() > 1;
     lastTop = scroller.scrollTop;
     toBottom.hidden = !hasLater() && fromEnd() < 240;
     // A move up tries again a place whose read failed (`failedBefore`); a scroll of the page's own, following new text
@@ -5520,13 +5551,11 @@ export function mount(poly) {
     notePlace();
   }, { passive: true });
   // Keep scroll position stable across viewport resizes (composer growth, banners, window/pane resize, Maximize/Restore,
-  // and `.tab-body.behind` `display: none` hide/show):
-  // - When the scroller collapses to zero height (hidden tab/pane), flush any pending scroll save and mark `placedFor = 0`.
-  // - If the scroller previously had zero height (hidden/unmounted), restore the chat's saved position once visible.
-  // - If width changed (text re-wrapping), restore the last pre-resize anchor (`placedWidth` guards against browser
-  //   scroll-clamp events firing before ResizeObserver in WebKit and Chromium).
-  // - If height shrank while at the end, keep following the end (respecting a tall reply's stop line).
-  let placedWidth = 0;
+  // side-chat split open/close, and `.tab-body.behind` `display: none` hide/show):
+  // - When hidden (`clientHeight === 0`), flush any pending scroll save and mark `placedFor = 0`.
+  // - When width changes (rewrap) or coming back from hidden, restore the saved place (`'end'` or top message anchor).
+  // - When height shrinks while already in the end band (`atEnd(before)`), keep following the end; never yank a reader
+  //   who expanded a fold/step or scrolled up.
   new ResizeObserver(() => {
     if (!scroller.clientHeight) {
       if (placedFor) { keepPlace(); placedFor = 0; }
@@ -5537,7 +5566,7 @@ export function mount(poly) {
     if (width) placedWidth = width;
     if (rewrapped) {
       placedFor = scroller.clientHeight;
-      if (!restoreFor && shownChat && !settling) { keepPlace(); placeAsLeft(shownChat); }
+      if (!restoreFor && shownChat && !settling?.hold) { keepPlace(); placeAsLeft(shownChat); }
       return;
     }
     if (scroller.clientHeight === placedFor) return;
@@ -5547,13 +5576,10 @@ export function mount(poly) {
       if (!restoreFor && shownChat && !settling?.hold) placeAsLeft(shownChat);
       return;
     }
-    // Follow only when the viewport shrinks for a reader following the end (`stickToEnd`) and not scrolling upward:
-    // growing viewports self-clamp at the end, and following during an upward rail jump near the bottom would yank the
-    // reader back down.
     const shorter = scroller.clientHeight < placedFor;
     const before = fromEnd() + scroller.clientHeight - placedFor;
     placedFor = scroller.clientHeight;
-    if (shorter && atEnd(before) && !goingUp && !(traceView?.isShown() && traceView.hasSelectionBar?.())) follow(passed());
+    if (shorter && atEnd(before) && !goingUp && !selectionHeld()) follow(passed());
   }).observe(scroller);
   // The observer above is called when the box inside the padding changes, the text's width; the scroll handler's guard
   // compares the whole width. The rail's room (`createRail`, `rail-room`) is padding, and a pane widened by as much in the
@@ -5561,12 +5587,8 @@ export function mount(poly) {
   // of height took the reader back to the last one read. This observer of the whole box, made after the one above and so
   // called after it, takes that width.
   new ResizeObserver(() => { if (scroller.clientWidth) placedWidth = scroller.clientWidth; }).observe(scroller, { box: 'border-box' });
-  // The chat's tab moved to another pane (core.js `putScrollsBack`, once it is laid out there): the scroll area is given
-  // back at its top, and in a pane of another width the text is another height, so no offset holds. The chat is put back
-  // where the reader was, as when it comes on screen again (`placeAsLeft`): at its end for a reader there, who is then
-  // followed as new text comes, else the message that was at the top, where it was. That place is the one read at the
-  // last scroll (`left`, kept now), which the move, firing none, leaves as it was; a chat still being put back where it was
-  // left (`restoreFor`) is placed when its records come, as it would have been.
+  // The chat's tab moved to another pane (core.js `putScrollsBack`, once it is laid out there): reparenting resets
+  // `scrollTop` to 0, so restore the saved place (`'end'` or top message anchor).
   scroller.addEventListener('tab-moved', () => {
     if (restoreFor || !shownChat) return;
     keepPlace();
@@ -5779,7 +5801,7 @@ export function mount(poly) {
     // Read, and as it was drawn (`same`): only what waited for the read is drawn, as on a chat opened anew (its cards, the
     // first blocking one taking the focus; the message box's Stop).
     if (detail?.same) { if (poly.tabs.isShown('chat')) { cards.update(view.chat()); composer.update(); } else render(); return; }
-    render(detail?.kept ? { kept: true } : null);
+    render(detail?.kept || detail?.replace ? { kept: Boolean(detail?.kept), replace: Boolean(detail?.replace) } : null);
   });
   // Track visibility transitions for `.tab-body.behind` (`display: none`): flush any pending scroll save on hide so
   // returning from a hidden tab restores immediately without waiting for ResizeObserver, and refresh composer/rail sizing.

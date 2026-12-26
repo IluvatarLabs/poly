@@ -33,10 +33,10 @@ export interface ChatBranchHost {
   cwd: (entry: ChatEntry) => string;
   title: (entry: ChatEntry) => string;
   summary: (entry: ChatEntry) => ChatSummary;
-  load: (entry: ChatEntry) => LogRecord[];
-  facts: (entry: ChatEntry) => LogRecord[];
-  selectedAgent: (entry: ChatEntry) => Agent | null;
-  wholeRecords: (entry: ChatEntry) => LogRecord[];
+  load: (entry: ChatEntry) => Promise<LogRecord[]>;
+  facts: (entry: ChatEntry) => Promise<LogRecord[]>;
+  selectedAgent: (entry: ChatEntry) => Promise<Agent | null>;
+  wholeRecords: (entry: ChatEntry) => Promise<LogRecord[]>;
   pick: (d: Derived, input: Partial<Selection>) => Selection;
   append: (entry: ChatEntry, body: RecordBody) => void;
   appendMany: (entry: ChatEntry, bodies: RecordBody[]) => void;
@@ -155,22 +155,24 @@ export class ChatBranchService {
     return Math.max(sides.length, ...sides.map(side => side.meta.sideNumber ?? 0)) + 1;
   }
 
-  sidesOf(entry: ChatEntry): SideChat[] {
-    return this.sidesEntries(entry.id)
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-      .map(side => ({
-        id: side.id,
-        agent: side.run?.agent ?? this.host.selectedAgent(side) ?? side.agent ?? null,
-        title: this.host.title(side),
-        status: side.run ? 'running' : 'idle',
-        at: side.updatedAt,
-      }));
+  async sidesOf(entry: ChatEntry): Promise<SideChat[]> {
+    const sides = this.sidesEntries(entry.id).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return Promise.all(sides.map(async side => ({
+      id: side.id,
+      agent: side.run?.agent ?? await this.host.selectedAgent(side) ?? side.agent ?? null,
+      title: this.host.title(side),
+      status: side.run ? 'running' as const : 'idle' as const,
+      at: side.updatedAt,
+    })));
   }
 
-  sideForked(entry: ChatEntry): boolean {
-    const records = this.host.facts(entry);
+  sideForkedFrom(records: readonly LogRecord[]): boolean {
     const imported = new Set(records.flatMap(record => (record.type === 'turn' && record.cause === 'import' ? [record.turn] : [])));
     return records.some(record => record.type === 'session' && !imported.has(record.turn));
+  }
+
+  async sideForked(entry: ChatEntry): Promise<boolean> {
+    return this.sideForkedFrom(await this.host.facts(entry));
   }
 
   private async closeSideConversation(chatId: string): Promise<void> {
@@ -261,7 +263,7 @@ export class ChatBranchService {
     if ('error' in read) throw raised(read.error);
     const entry = this.host.newChat(source.project, source.worktree ? { ...source.worktree, owner: source.worktree.owner ?? source.id } : null);
     const turn = randomUUID();
-    const d = derive(this.host.load(source));
+    const d = derive(await this.host.load(source));
     const selection = this.host.pick(d, { agent });
     // A side chat forks the session at its first turn; where the source withdrew a turn its session still holds (a send
     // cancelled, a message edited), the fork starts where the source's own next turn resumes it (`forkAt`), so the
@@ -295,7 +297,7 @@ export class ChatBranchService {
   async createSideConversation(chatId: string, chosen?: Agent): Promise<ChatSummary> {
     const source = this.host.unarchivedEntry(chatId);
     if (source.meta.sideParent) throw invalid('/side works only in the main chat');
-    const all = this.host.wholeRecords(source);
+    const all = await this.host.wholeRecords(source);
     const d = derive(all);
     const own = source.run?.agent ?? source.agent;
     const agent = chosen ?? own ?? d.selection?.agent ?? null;
@@ -321,7 +323,7 @@ export class ChatBranchService {
   async forkConflictedConversation(chatId: string): Promise<ChatSummary> {
     const entry = this.host.entry(chatId);
     if (entry.run) throw new PolyError('running', 'Wait for the turn to finish.');
-    const records = this.host.load(entry);
+    const records = await this.host.load(entry);
     const end = records.findLast(record => record.type === 'turn-end');
     const session = stateOf(derive(records), 'codex').session;
     if (entry.agent !== 'codex' || !session || end?.type !== 'turn-end' || !end.error?.message.includes(`thread ${session} already has an active writer`)) {
@@ -337,7 +339,7 @@ export class ChatBranchService {
   async continueChat(chatId: string, input: BranchChatInput): Promise<ChatSummary & { draft: string; reference: string; agent: Agent }> {
     return this.host.writeIn(chatId, async () => {
       const source = this.host.entry(chatId);
-      const whole = this.host.wholeRecords(source);
+      const whole = await this.host.wholeRecords(source);
       const withdrawn = untold(derive(whole));
       const records = shown(whole, withdrawn);
       if (!records.some(r => r.type === 'message' && r.role === 'user')) throw invalid('There is no conversation to continue.');
@@ -399,8 +401,8 @@ export class ChatBranchService {
     return now ? { session: now } : null;
   }
 
-  branchPoints(chatId: string): BranchPoint[] {
-    const all = this.host.load(this.host.entry(chatId));
+  async branchPoints(chatId: string): Promise<BranchPoint[]> {
+    const all = await this.host.load(this.host.entry(chatId));
     const words = new Map<string, string>();
     for (const r of all) {
       if (r.type === 'message' && r.role === 'user' && r.turn && !words.has(r.turn)) words.set(r.turn, r.from?.text ?? r.text);
@@ -493,7 +495,7 @@ export class ChatBranchService {
     await this.host.entry(chatId).listing;
     return this.host.writeIn(chatId, async () => {
       const source = this.host.entry(chatId);
-      const all = this.host.wholeRecords(source);
+      const all = await this.host.wholeRecords(source);
       const d = derive(all);
       // The turn the fork ends with (none: it starts empty), and, where it ends inside that turn, the records kept of it.
       let point = input.turn ? d.turns.find(t => t.rec.turn === input.turn && t.end) : d.turns.findLast(t => t.end?.status === 'completed');

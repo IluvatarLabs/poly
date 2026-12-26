@@ -542,14 +542,138 @@ function acpText(content: unknown): string {
   if (block?.type === 'content') return acpText(block.content);
   return '';
 }
-/** A Claude tool result's text, as a step's output is read from it: the conversation's, and a sub-agent's. */
-export const resultText = (content: unknown): string => {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content) && content.every(part => part && typeof part === 'object')) {
-    const text = (content as { type?: string; text?: string }[]).filter(part => part.type === 'text').map(part => part.text ?? '');
-    if (text.length === content.length) return text.join('\n');
+const MIN_BASE64_LEN = 1024;
+const DATA_URI_HEAD = /^data:([^;,]{1,128});base64,/i;
+
+function isBase64Char(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+    || (code >= 48 && code <= 57) || code === 43 || code === 47 || code === 61
+    || code === 10 || code === 13;
+}
+
+/** Returns decoded byte length if `text.slice(start)` is >= `MIN_BASE64_LEN` base64 chars, else null (O(N), zero regex stack). */
+function base64PayloadBytes(text: string, start = 0): number | null {
+  if (text.length - start < MIN_BASE64_LEN) return null;
+  let nonWs = 0;
+  let pad = 0;
+  for (let i = start; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (!isBase64Char(c)) return null;
+    if (c !== 10 && c !== 13) {
+      nonWs += 1;
+      pad = c === 61 ? pad + 1 : 0;
+    }
   }
-  return JSON.stringify(content ?? '');
+  return Math.max(0, Math.floor((nonWs * 3) / 4) - Math.min(pad, 2));
+}
+
+function summarizeDataUri(text: string): string | null {
+  if (text.length < MIN_BASE64_LEN + 13) return null;
+  const first = text.charCodeAt(0);
+  if (first !== 100 && first !== 68) return null;
+  const head = DATA_URI_HEAD.exec(text.slice(0, 160));
+  if (!head) return null;
+  const bytes = base64PayloadBytes(text, head[0].length);
+  return bytes === null ? null : `[data: ${head[1]}, ${formatMediaBytes(bytes)}]`;
+}
+
+function base64ByteLength(data: string): number {
+  let nonWs = 0;
+  let pad = 0;
+  for (let i = 0; i < data.length; i++) {
+    const c = data.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) continue;
+    nonWs += 1;
+    pad = c === 61 ? pad + 1 : 0;
+  }
+  return Math.max(0, Math.floor((nonWs * 3) / 4) - Math.min(pad, 2));
+}
+
+function formatMediaBytes(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${bytes} B`;
+}
+
+function summarizeMediaBlock(part: Record<string, unknown>): string | null {
+  const type = part.type;
+  if (type === 'image' || type === 'document' || type === 'audio') {
+    const source = part.source && typeof part.source === 'object' ? part.source as Record<string, unknown> : null;
+    if (source?.type === 'base64' && typeof source.data === 'string') {
+      const media = typeof source.media_type === 'string' && source.media_type ? source.media_type : null;
+      const size = formatMediaBytes(base64ByteLength(source.data));
+      return media ? `[${type}: ${media}, ${size}]` : `[${type}: ${size}]`;
+    }
+    if (source?.type === 'url' && typeof source.url === 'string' && source.url) {
+      return `[${type}: ${source.url}]`;
+    }
+    if (typeof part.data === 'string') {
+      const media = (typeof part.mimeType === 'string' && part.mimeType) || (typeof part.media_type === 'string' && part.media_type) || null;
+      const size = formatMediaBytes(base64ByteLength(part.data));
+      return media ? `[${type}: ${media}, ${size}]` : `[${type}: ${size}]`;
+    }
+  }
+  if (type === 'resource') {
+    const res = part.resource && typeof part.resource === 'object' ? part.resource as Record<string, unknown> : null;
+    if (res && typeof res.blob === 'string') {
+      const media = typeof res.mimeType === 'string' && res.mimeType ? res.mimeType : null;
+      const size = formatMediaBytes(base64ByteLength(res.blob));
+      return media ? `[resource: ${media}, ${size}]` : `[resource: ${size}]`;
+    }
+  }
+  return null;
+}
+
+function scrubOutputValue(this: unknown, key: string, value: unknown): unknown {
+  if (typeof value === 'string') {
+    const uri = summarizeDataUri(value);
+    if (uri !== null) return uri;
+    if (key === 'data' || key === 'blob' || key === 'base64') {
+      const bytes = base64PayloadBytes(value);
+      if (bytes !== null) {
+        const holder = this && typeof this === 'object' ? this as Record<string, unknown> : null;
+        const media = (typeof holder?.media_type === 'string' && holder.media_type)
+          || (typeof holder?.mimeType === 'string' && holder.mimeType)
+          || (typeof holder?.mime_type === 'string' && holder.mime_type) || null;
+        const size = formatMediaBytes(bytes);
+        return media ? `[base64: ${media}, ${size}]` : `[base64: ${size}]`;
+      }
+    }
+    return value;
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const summary = summarizeMediaBlock(value as Record<string, unknown>);
+    if (summary !== null) return summary;
+  }
+  return value;
+}
+
+/** A tool result's text, as a step's output is read from it: the conversation's, and a sub-agent's. Base64 media blocks are summarized instead of dumped raw. */
+export const resultText = (content: unknown): string => {
+  if (typeof content === 'string') {
+    return summarizeDataUri(content) ?? content;
+  }
+  if (Array.isArray(content) && content.every(part => part && typeof part === 'object' && !Array.isArray(part))) {
+    const parts: string[] = [];
+    for (const part of content as Record<string, unknown>[]) {
+      if (part.type === 'text') {
+        const text = typeof part.text === 'string' ? part.text : '';
+        parts.push(summarizeDataUri(text) ?? text);
+      } else {
+        const media = summarizeMediaBlock(part);
+        if (media === null) {
+          parts.length = 0;
+          break;
+        }
+        parts.push(media);
+      }
+    }
+    if (parts.length === content.length) return parts.join('\n');
+  } else if (content && typeof content === 'object' && !Array.isArray(content)) {
+    const media = summarizeMediaBlock(content as Record<string, unknown>);
+    if (media !== null) return media;
+  }
+  return JSON.stringify(content ?? '', scrubOutputValue);
 };
 
 /** Maximum characters kept for the current task label on compact progress summaries (`planProgressOf`). */
@@ -1100,7 +1224,7 @@ export class Turn {
     const status = item.status === 'interrupted' ? 'interrupted' : item.status === 'declined' ? 'declined'
       : item.status === 'failed' || item.error || (typeof item.exit_code === 'number' && item.exit_code !== 0) ? 'failed' : 'ok';
     const output = item.type === 'command_execution' ? String(item.aggregated_output ?? '')
-      : item.type === 'mcp_tool_call' ? (typeof item.result === 'string' ? item.result : JSON.stringify(item.result ?? '')) : null;
+      : item.type === 'mcp_tool_call' ? resultText(item.result) : null;
     this.finish(id, { output, status, exitCode: typeof item.exit_code === 'number' ? item.exit_code : null, files: step.files, at: item.at }, step);
   }
 
@@ -1654,7 +1778,7 @@ export class Turn {
       : rawText ? rawText
       : step.output ? step.output
       : rawOut && (combined !== undefined || typeof rawOut.stdout === 'string' || typeof rawOut.stderr === 'string' || !Object.keys(rawOut).length) ? null
-      : typeof rawOut?.message === 'string' ? rawOut.message : JSON.stringify(update.rawOutput);
+      : typeof rawOut?.message === 'string' ? rawOut.message : resultText(update.rawOutput);
     this.finish(id, { output, exitCode, status: this.declined.has(id) ? 'declined' : update.status === 'failed' ? 'failed' : 'ok' });
     const paths = patch?.calls?.get(id);
     if (patch && paths?.length) {
