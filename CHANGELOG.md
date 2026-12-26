@@ -3,6 +3,20 @@
 All notable changes to Poly are documented in this file.
 Poly follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.27] - 2026-12-25
+
+**History**
+- History now refreshes the installed CLI list on each query so agents installed or reinstalled after Poly (or a remote SSH engine) started — such as Antigravity CLI — appear immediately without restarting.
+
+**Browser Tabs**
+- Typing a remote file path (`/…`, `~/…`, or pasted in quotes) into any browser tab inside an SSH chat now opens that file on the remote host instead of failing locally or searching the web.
+- Trackpad pinch-to-zoom now works in browser tabs, and `⌘0` resets pinch magnification alongside page zoom.
+- Clicking inside a split-pane browser tab updates active tab focus so `⌘+`/`⌘-`/`⌘0` zoom the browser tab instead of the chat, even when an internal web subview holds focus.
+- `⇧⌘T` now reopens the last closed tab while inside a browser tab (restoring its zoom), and right-clicking a tab now includes **Reopen closed tab**.
+
+**Chats**
+- **Restore code and conversation** and **Restore code** in the Rewind menu are now grayed out when no code changes exist to rewind.
+
 ## [0.3.26] - 2026-12-25
 
 **Rewind**

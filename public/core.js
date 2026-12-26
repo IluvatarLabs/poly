@@ -3684,6 +3684,9 @@ const closedTabs = new Map();
 function rememberClosed(chatKey, item) {
   closedTabs.set(chatKey, [item, ...(closedTabs.get(chatKey) || [])].slice(0, CLOSED_LIMIT));
 }
+function canReopenTab() {
+  return Boolean(closedTabs.get(chatKeyNow())?.length);
+}
 function reopenTab() {
   const key = chatKeyNow();
   const item = closedTabs.get(key)?.shift();
@@ -5913,4 +5916,4 @@ export const shell = {
 
 export { start };
 // Internal helpers passed to lazily loaded `final-frame/hand.js`.
-export { el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, closeOwnChat, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast };
+export { el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, closeOwnChat, canReopenTab, reopenTab, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast };

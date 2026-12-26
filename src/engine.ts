@@ -409,7 +409,7 @@ class PolyEngine implements Engine {
       },
       agentInfo: agent => (isNative(agent) ? null : this.settingsService.agents().find(item => item.id === agent) ?? null),
       root,
-      installed: () => this.infos.filter(info => info.installed).map(info => info.id),
+      installed: () => this.settingsService.refreshInstalled(),
       projectFolders: () => [...this.projectService.holding],
     });
     this.gitReviewService = new GitReviewService({

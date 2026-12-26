@@ -40,12 +40,14 @@ const CHOICES = [
 
 // The preview, then the rewind: the files that change, each with what happens to it, and how many messages leave the
 // conversation; Rewind does it.
-async function confirm(view, chatId, point, choice) {
+async function confirm(view, chatId, point, choice, initialPreview = null) {
   const { poly, make } = view;
   const ask = { turn: point.turn, code: choice.code, conversation: choice.conversation };
-  let preview;
-  try { preview = await poly.post(view.chatPath(chatId, 'rewind'), { ...ask, preview: true }); }
-  catch (error) { view.fail(error); return; }
+  let preview = initialPreview;
+  if (!preview) {
+    try { preview = await poly.post(view.chatPath(chatId, 'rewind'), { ...ask, preview: true }); }
+    catch (error) { view.fail(error); return; }
+  }
   const files = Array.isArray(preview?.files) ? preview.files : [];
   const others = Array.isArray(preview?.others) ? preview.others : [];
   const picks = others.map(file => ({ file, box: poly.ui.el('input', { type: 'checkbox' }) }));
@@ -144,10 +146,26 @@ export async function openRewind(view, anchor, turnId, { after = false, before =
     } else point = points.find(item => item.turn === turnId);
   } catch (error) { view.fail(error); return; }
   if (!point) { view.fail(after ? 'Nothing comes after this.' : 'This message can’t be rewound.'); return; }
-  view.poly.ui.menu(anchor, CHOICES.map(choice => ({
-    label: choice.label, disabled: !point.ready, title: point.ready ? '' : 'Not while the agent works',
-    run: () => { before?.(); return confirm(view, chatId, point, choice); },
-  })));
+  let preview = null;
+  let noCodeTitle = 'No code changes to rewind';
+  if (point.ready) {
+    try {
+      preview = await view.poly.post(view.chatPath(chatId, 'rewind'), { turn: point.turn, code: true, conversation: true, preview: true });
+      if (preview?.lost?.length) noCodeTitle = 'No restorable code changes from then';
+    } catch (error) {
+      if (error?.status === 404 || error?.status === 409) { view.fail(error); return; }
+      noCodeTitle = error?.message || 'Code can’t be rewound';
+    }
+  }
+  const hasCode = Boolean(preview?.files?.length || preview?.others?.length);
+  view.poly.ui.menu(anchor, CHOICES.map(choice => {
+    const disabled = !point.ready || (choice.code && !hasCode);
+    const title = !point.ready ? 'Not while the agent works' : (choice.code && !hasCode ? noCodeTitle : '');
+    return {
+      label: choice.label, disabled, title,
+      run: () => { before?.(); return confirm(view, chatId, point, choice, preview); },
+    };
+  }));
 }
 
 // The timeline: every message the chat can go back to, newest first, each with its time, its first line and the files

@@ -1,6 +1,6 @@
 // Interactive overlays loaded lazily on first use (`core.js` `hand`): modal dialogs, context menus, tab menus
 // (rename, pin, close all), pane + menus, tab drag helpers, and the ⌘/ shortcut sheet (`keys.js`).
-import { poly, shell, el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, closeOwnChat, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats } from '../core.js';
+import { poly, shell, el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, closeOwnChat, canReopenTab, reopenTab, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats } from '../core.js';
 import { splitOpens } from '../settings.js';
 
 // Its look comes first: the module is handed out once its sheet has come (`hand.css`), so nothing it draws shows unstyled.
@@ -327,6 +327,8 @@ export function tabMenu(event, id, { pane = false } = {}) {
   ...(others.length > 1 ? ['-', ...others.map(other => ({ label: shownTitle(other), checked: other.id === frontOf(leaf), run: () => { bringFront(other.id); other.focus?.(); } }))] : [])] : [];
   // Standard tab close actions (close others, close to the right, close all); each skips pinned and non-closable tabs.
   const closing = [
+    { label: 'Reopen closed tab', key: commands.keyLabel('tab.reopen'), disabled: !canReopenTab(), run: () => reopenTab() },
+    '-',
     { label: 'Close other tabs', key: commands.keyLabel('tab.close-others'), disabled: !closableIn(leaf, record.id, 'others').length, run: () => closeMany(closableIn(leaf, record.id, 'others')) },
     { label: 'Close to the right', disabled: !closableIn(leaf, record.id, 'right').length, run: () => closeMany(closableIn(leaf, record.id, 'right')) },
     { label: 'Close all tabs', disabled: !closableIn(leaf, record.id, 'all').length, run: () => closeAllIn(leaf) },

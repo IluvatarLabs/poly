@@ -472,6 +472,11 @@ export class SettingsService {
     return null;
   }
 
+  refreshInstalled(): Agent[] {
+    this.infosValue = agentInfos(this.currentValue.agents);
+    return this.infosValue.filter(info => info.installed).map(info => info.id);
+  }
+
   agents(): AgentInfo[] {
     this.infosValue = agentInfos(this.currentValue.agents);
     const memory = this.memory();

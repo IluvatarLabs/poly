@@ -55,6 +55,21 @@ final class BrowserPageView: WKWebView {
         super.keyUp(with: event)
         onInput?()
     }
+    override func magnify(with event: NSEvent) {
+        super.magnify(with: event)
+        onInput?()
+    }
+
+    /// Resolves the enclosing `BrowserPageView` whether `responder` is the web view itself or an internal WebKit subview.
+    static func from(_ responder: NSResponder?) -> BrowserPageView? {
+        if let page = responder as? BrowserPageView { return page }
+        var node = (responder as? NSView)?.superview
+        while let current = node {
+            if let page = current as? BrowserPageView { return page }
+            node = current.superview
+        }
+        return nil
+    }
 }
 
 /// Poly's window: a browser view out of sight, or beside the chat in focus, takes no keys but by a press. WebKit gives a
@@ -666,6 +681,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             let percent = min(300, max(50, (input["percent"] as? NSNumber)?.doubleValue ?? 100))
             tab.tabZoom = CGFloat(percent) / 100
             view.pageZoom = parent.pageZoom * tab.tabZoom
+            if percent == 100 { view.magnification = 1.0 }
         case "layout": try layout(tab, input, parent: parent)
         case "picture":
             // A still picture of the page, which Poly's page keeps ready under the view and shows in its place while
@@ -714,6 +730,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         view.pageZoom = parent.pageZoom
         view.isInspectable = true
         view.allowsBackForwardNavigationGestures = true
+        view.allowsMagnification = true
         view.navigationDelegate = self
         view.uiDelegate = self
         view.onFocus = { [weak self] in
@@ -892,13 +909,18 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     /// Whether the key went to the browser view that holds the window's focus.
     private func key(_ key: String, modifiers: NSEvent.ModifierFlags, window number: Int) -> Bool {
         guard let window = NSApp.window(withWindowNumber: number),
-            let view = window.firstResponder as? BrowserPageView, let tab = tabs[view.tab], tab.view === view
+            let view = BrowserPageView.from(window.firstResponder), let tab = tabs[view.tab], tab.view === view
         else { return false }
         if modifiers == [.command, .shift], key == "v" {
             let isFilePage = view.url?.isFileURL == true || view.url?.scheme?.lowercased() == Self.remoteScheme
             guard isFilePage else { return false }
             if let parent { window.makeFirstResponder(parent) }
             emit?(["kind": "key", "id": view.tab, "key": "toggle-preview"])
+            return true
+        }
+        if modifiers == [.command, .shift], key == "t" {
+            if let parent { window.makeFirstResponder(parent) }
+            emit?(["kind": "key", "id": view.tab, "key": "reopen"])
             return true
         }
         if modifiers == [.command, .shift], key == "=" || key == "+" {

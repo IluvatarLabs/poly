@@ -237,7 +237,7 @@ final class Bridge: NSObject, WKURLSchemeHandler {
         }
         // The tab's and the document's zoom commands while a browser tab's view holds focus zoom that exact browser tab
         // directly without stealing focus from the web page.
-        if let window = view.window, let browserView = window.firstResponder as? BrowserPageView {
+        if let window = view.window, let browserView = BrowserPageView.from(window.firstResponder) {
             let zoomKey: String? =
                 switch id {
                 case "tab.zoom-in", "doc.zoom-in": "zoom-in"

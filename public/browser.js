@@ -30,8 +30,15 @@ const LOCAL = /^(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[[0-9a-f:]+\])(?::\
 const HOST_PORT = /^([^\s/\\:@?#]+):\d+(?:[/?#].*)?$/;
 const URL_LIKE = /^[^\s]+\.[a-z]{2,}(\/.*)?$/i;
 const SEARCH = 'https://www.google.com/search?q=';
+function stripPathQuotes(value) {
+  if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
+    const inner = value.slice(1, -1).trim();
+    if (inner.startsWith('/') || inner === '~' || inner.startsWith('~/') || /^file:/i.test(inner)) return inner;
+  }
+  return value;
+}
 function target(text) {
-  const value = String(text || '').trim();
+  const value = stripPathQuotes(String(text || '').trim());
   if (!value) return null;
   if (value.startsWith('/') || value === '~' || value.startsWith('~/')) return { file: value };
   if (LOCAL.test(value)) return { url: new URL(`http://${value}`).href };
@@ -42,7 +49,7 @@ function target(text) {
   try {
     const url = new URL(value);
     if (url.protocol === 'http:' || url.protocol === 'https:') return { url: url.href };
-    if (url.protocol === 'file:') return { file: decodeURIComponent(url.pathname) };
+    if (url.protocol === 'file:') return { file: decodeURIComponent(url.pathname), explicitLocal: true };
     return null;
   } catch {
     const search = /\s/.test(value) || !(URL_LIKE.test(value) || value.includes('.') || value.includes(':'));
@@ -51,14 +58,34 @@ function target(text) {
   }
 }
 const trimmed = path => String(path || '').replace(/\/+$/, '');
-// The folder a file's page may read in: the project's folder that holds it (the deepest, a worktree's before its
-// repository's), as the Codex app's file preview takes the workspace's; else the app takes the file's own folder.
-function rootFor(file) {
-  const project = poly.state.project;
-  if (!project || project.connection) return null;
-  const chat = poly.state.chat && poly.state.chat.id === poly.state.chatId ? poly.state.chat : null;
+function ownFor(tab) {
+  return (tab && shell.chatTabs.all().find(chat => keyOf(chat.own) === tab.key)?.own) || poly.state;
+}
+function folderRootFor(file, own = poly.state) {
+  const project = own?.project;
+  if (!project) return null;
+  const chat = own.chat && own.chat.id === own.chatId ? own.chat : null;
   const folders = [chat?.cwd, project.path, ...(Array.isArray(project.folders) ? project.folders.map(folder => folder.path) : [])].map(trimmed).filter(Boolean);
   return folders.filter(folder => file.startsWith(`${folder}/`)).sort((a, b) => b.length - a.length)[0] || null;
+}
+// The folder a file's page may read in: the project's folder that holds it (the deepest, a worktree's before its
+// repository's), as the Codex app's file preview takes the workspace's; else the app takes the file's own folder.
+function rootFor(file, own = poly.state) {
+  if (!own?.project || own.project.connection) return null;
+  return folderRootFor(file, own);
+}
+// Remote SSH scope for resolving POSIX paths typed into a browser tab: reuse the tab's active remote scope when
+// present, or inherit the tab's own SSH chat/project scope so `/…` and `~/…` work in fresh (`⌘T`) tabs too.
+function remoteContextFor(tab) {
+  const own = ownFor(tab);
+  if (tab.remote?.file) return { base: tab.remote, own };
+  const project = own?.project || null;
+  if (!project?.connection) return null;
+  const scopeParam = own.chatId ? 'chatId' : 'projectId';
+  const scopeValue = own.chatId || project.id;
+  if (!scopeValue) return null;
+  const hostName = (poly.state.connections || []).find(item => item.id === project.connection)?.name || project.connection;
+  return { base: { root: null, scopeParam, scopeValue, folder: null, connection: project.connection, hostName }, own };
 }
 const where = tab => (tab.remote?.file ? { remote: tab.remote } : tab.file ? { file: tab.file, ...(tab.root ? { root: tab.root } : {}) } : { url: tab.url });
 const shown = tab => tab.remote?.file || tab.file || tab.url || '';
@@ -266,36 +293,42 @@ async function go(tab, text) {
   if (!next) { tab.failure = { title: 'Not an address', text: 'Enter a web address, a file path or words to search for.', url: raw }; draw(tab); return; }
   tab.failure = null;
   if (next.file) {
-    if (tab.remote?.file && !/^file:/i.test(raw) && (next.file.startsWith('/') || next.file === '~' || next.file.startsWith('~/'))) {
+    const remoteCtx = !next.explicitLocal && (next.file.startsWith('/') || next.file === '~' || next.file.startsWith('~/'))
+      ? remoteContextFor(tab) : null;
+    if (remoteCtx) {
+      const { base, own } = remoteCtx;
+      const sameHost = Boolean(base.connection && own?.project?.connection === base.connection);
       let remoteFile = next.file;
-      let nextRoot = tab.remote.root;
+      let nextRoot = base.root;
       if (remoteFile === '~' || remoteFile.startsWith('~/')) {
-        if (!tab.remote.scopeParam || !tab.remote.scopeValue) {
+        if (!base.scopeParam || !base.scopeValue) {
           tab.failure = { title: 'Can’t open this file', text: 'Give the remote file’s whole path.', url: raw };
           draw(tab);
           return;
         }
         try {
-          const query = new URLSearchParams({ [tab.remote.scopeParam]: tab.remote.scopeValue, path: '~' });
-          if (tab.remote.folder) query.set('folder', tab.remote.folder);
+          const query = new URLSearchParams({ [base.scopeParam]: base.scopeValue, path: '~' });
+          if (base.folder) query.set('folder', base.folder);
           const homeListing = await poly.get(`/api/files?${query}`);
           const remoteHome = trimmed(homeListing?.folder || homeListing?.path || '');
-          if (!remoteHome || !remoteHome.startsWith('/')) throw new Error(`Could not resolve home folder on ${tab.remote.hostName || 'remote host'}.`);
+          if (!remoteHome || !remoteHome.startsWith('/')) throw new Error(`Could not resolve home folder on ${base.hostName || 'remote host'}.`);
           remoteFile = remoteFile === '~' ? remoteHome : `${remoteHome}/${remoteFile.slice(2)}`;
           const cut = remoteFile.lastIndexOf('/');
           const parent = cut <= 0 ? '/' : remoteFile.slice(0, cut);
-          nextRoot = parent === remoteHome ? remoteFile : (nextRoot && remoteFile.startsWith(`${trimmed(nextRoot)}/`) ? nextRoot : null);
+          const matched = sameHost ? folderRootFor(remoteFile, own) : null;
+          nextRoot = parent === remoteHome ? remoteFile : (matched || (nextRoot && remoteFile.startsWith(`${trimmed(nextRoot)}/`) ? nextRoot : null));
         } catch (error) {
           tab.failure = { text: error.message, url: raw };
           draw(tab);
           return;
         }
-      } else if (nextRoot && !remoteFile.startsWith(`${trimmed(nextRoot)}/`)) {
-        nextRoot = null;
+      } else {
+        const matched = sameHost ? folderRootFor(remoteFile, own) : null;
+        nextRoot = matched || (nextRoot && remoteFile.startsWith(`${trimmed(nextRoot)}/`) ? nextRoot : null);
       }
-      Object.assign(tab, { remote: { ...tab.remote, file: remoteFile, root: nextRoot }, file: null, root: null, url: '' });
+      Object.assign(tab, { remote: { ...base, file: remoteFile, root: nextRoot }, file: null, root: null, url: '' });
     } else {
-      Object.assign(tab, { file: next.file, root: rootFor(next.file), remote: null, url: '' });
+      Object.assign(tab, { file: next.file, root: rootFor(next.file, ownFor(tab)), remote: null, url: '' });
     }
   } else {
     Object.assign(tab, { url: next.url, file: null, root: null, remote: null });
@@ -494,16 +527,18 @@ function heard(raw) {
 // what the page opens and its keys are that chat's. The app's view takes the press, so Poly's page is given one, as T3
 // Code's is (`HostedBrowserWebview.tsx`, `dismissHostPopups`); the other chat's message box lets go of its caret.
 function takeFocus(tab) {
-  if (poly.tabs.isShown(tab.id) || !inView(tab.id)) return;
+  if (!inView(tab.id)) return;
+  if (poly.tabs.isShown(tab.id) && poly.tabs.active() === tab.id) return;
   document.activeElement?.blur();
   tab.page.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
   tab.pressed = false;
 }
-// A key the app's view had (`Browser.swift`, `key`): the address, find, a new tab beside it, its close, zoom, toggle preview.
+// A key the app's view had (`Browser.swift`, `key`): the address, find, a new tab beside it, reopen, its close, zoom, toggle preview.
 function keyed(tab, key) {
   if (key === 'l') { tab.address?.focus(); tab.address?.select(); }
   else if (key === 'f') showFind(tab);
   else if (key === 't') openBrowser({ beside: tab.id }).catch(shell.fail);
+  else if (key === 'reopen') poly.commands.run('tab.reopen');
   else if (key === 'w') { poly.tabs.front(tab.id); tab.address?.focus(); poly.commands.run('tab.close'); }
   else if (key === 'zoom-in') zoomTab(tab, 1);
   else if (key === 'zoom-out') zoomTab(tab, -1);
@@ -646,7 +681,7 @@ poly.on('tabs', schedule);
 // `{ url }` a web address, `{ file, root? }` a file of this Mac, `{ remote }` a file on a connected SSH host, or nothing
 // for a new tab waiting for its address; `pane`, the pane whose + asked; `beside`, the tab whose page asked (a link to
 // a new window, ⌘T in its page): in its pane. Answers the tab's id, or null where no project is on screen to hold a tab.
-export async function openBrowser({ url = null, file = null, root = null, remote = null, pane = null, beside = null, front = true } = {}) {
+export async function openBrowser({ url = null, file = null, root = null, remote = null, pane = null, beside = null, front = true, zoom = 100 } = {}) {
   const key = keyOf(poly.state);
   if (!key) { if (url || file) await poly.browser.external(url ? { url } : { file }); return null; }
   setScope();
@@ -678,7 +713,7 @@ export async function openBrowser({ url = null, file = null, root = null, remote
     file: cleanRemote ? null : file || null,
     root: cleanRemote ? null : file ? root || rootFor(file) : null,
     remote: cleanRemote,
-    title: '', zoom: 100,
+    title: '', zoom: clampZoom(zoom),
   };
   tabs.set(tab.id, tab);
   put(tab, { pane, ...(splitBeside ? { beside: splitBeside } : {}), front });
@@ -693,7 +728,7 @@ function put(tab, place) {
     // Ended here, not as its body goes: one back with its chat behind another tab has a page loaded and no body yet.
     closing: () => { end(tab); tabs.delete(tab.id); save(tab.key); return true; },
     menu: () => tabMenuItems(tab),
-    reopen: () => openBrowser(tab.remote?.file ? { remote: tab.remote } : tab.file ? { file: tab.file, root: tab.root } : tab.url ? { url: tab.url } : {}),
+    reopen: () => openBrowser({ ...(tab.remote?.file ? { remote: tab.remote } : tab.file ? { file: tab.file, root: tab.root } : tab.url ? { url: tab.url } : {}), zoom: tab.zoom }),
     focus: () => { if (tab.opened && !tab.error && !tab.failure) call('focus', { id: tab.id }).catch(shell.fail); else tab.address?.focus(); },
     split: side => openBrowser({ beside: { tab: tab.id, side } }),
   });
