@@ -1496,7 +1496,7 @@ export async function attachSideChat(chatId) {
     className: 'dialog-wide',
     submit: 'Attach',
     body: [input, list],
-    onOpen: ({ submit }) => { submitBtn = submit; submitBtn.disabled = !selectedId; input.focus(); },
+    onOpen: node => { submitBtn = node.querySelector('button[type="submit"]'); submitBtn.disabled = !selectedId; input.focus(); },
     onSubmit: async () => {
       if (!selectedId) throw new Error('Choose a parent chat.');
       const target = candidates.find(item => item.chat.id === selectedId);

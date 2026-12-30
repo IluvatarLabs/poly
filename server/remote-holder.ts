@@ -363,8 +363,9 @@ async function main(): Promise<void> {
           const reply = await answerRequest(engine, request);
           const small = smallReplyFrame(reply);
           if (small) {
-            // Cache only successful (2xx/3xx) outcomes so transient 4xx/5xx failures can be retried cleanly.
-            if (reply.status >= 200 && reply.status < 400) {
+            // Cache only successful (2xx/3xx) outcomes so transient 4xx/5xx failures can be retried cleanly. A send's is not:
+            // the engine tells one sent again itself, and sends again one its turn never took.
+            if (reply.status >= 200 && reply.status < 400 && !pathname.endsWith('/send')) {
               record.reply = small;
               record.at = Date.now();
             }
@@ -541,7 +542,8 @@ async function main(): Promise<void> {
         // Handle engine version mismatch between newly installed bridge and running holder.
         // Ephemeral Settings host shells (`chat: ''`) end on bridge detach anyway, so only chat terminals and active
         // work hold back replacement.
-        if (bridgeVersion && engineVersion && bridgeVersion !== engineVersion) {
+        const mismatch = Boolean(bridgeVersion && engineVersion && bridgeVersion !== engineVersion);
+        if (mismatch) {
           if (!isWorkActive(false)) {
             socket.end(`${JSON.stringify({ bridgeAction: 'replace' })}\n`);
             void shutdown('replace');
@@ -557,8 +559,9 @@ async function main(): Promise<void> {
             })}\n`);
             return;
           }
-          upgradePending = true;
         }
+        // An update waits for as long as the Poly connected is another version than this engine.
+        upgradePending = mismatch;
 
         // Replace any existing bridge (same connectionId or stale foreign bridge) without triggering idle/upgrade shutdown.
         if (activeBridge) detachBridge(activeBridge, true, { check: false });

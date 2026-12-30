@@ -21,7 +21,7 @@ import type { ClaudeBlock, ClaudeMessage, EventItem, ProviderEvent, RunMetadata 
 
 import { boundedText } from './final-conversation/text.ts';
 import { ClaudeTurnPatch } from './final-conversation/claude-patch.ts';
-import { appendLiveStepOutput, type LiveMediaState, resultText, sanitizeStepOutput } from './final-conversation/step-sanitize.ts';
+import { appendLiveStepOutput, endedOutput, LIVE_TAIL, type LiveMediaState, resultText, sanitizeStepOutput } from './final-conversation/step-sanitize.ts';
 export { resultText };
 const conversationPatches = new WeakMap<Turn, string>();
 const claudePatches = new WeakMap<Turn, ClaudeTurnPatch>();
@@ -236,8 +236,6 @@ function timedCommand(step: Omit<OpenStep, 'output'>): Omit<OpenStep, 'output'> 
   return step.kind === 'command' ? { ...step, since: step.since ?? Date.now() } : step;
 }
 const now = () => new Date().toISOString();
-/** How much of a running step's output is kept live (its tail); the persisted record keeps the CLI's full output. */
-const LIVE_OUTPUT = 16_000;
 /** Default Claude prompt cache lifetime when no reading provides one. */
 const UNKNOWN_TTL_MS = 300_000;
 
@@ -421,7 +419,7 @@ export function fileChanges(changes: unknown): FileChange[] {
  * call's server, kept with its record. `since`: when a timed step began in Unix milliseconds (Codex's `startedAtMs`
  * or when a Claude thinking block began streaming), used to compute its recorded `ms`.
  */
-export interface OpenStep { id: string; kind: StepKind; title: string; input: unknown; output: string; files: FileChange[]; sub?: string; server?: string; since?: number; liveMedia?: LiveMediaState }
+export interface OpenStep { id: string; kind: StepKind; title: string; input: unknown; output: string; files: FileChange[]; sub?: string; server?: string; since?: number; liveTail?: { of: string; text: string }; liveMedia?: LiveMediaState }
 
 /**
  * A sub-agent itself, tracked as a step of kind `agent` from start until end (which may outlive the turn that
@@ -488,7 +486,7 @@ export function closeSubSteps(steps: Map<string, SubStep>, agent: Agent, append:
     if (step.agent !== agent) continue;
     steps.delete(id);
     append({
-      type: 'step', id, turn: step.turn, agent, kind: step.kind, title: step.title, input: step.input, output: sanitizeStepOutput(step.output),
+      type: 'step', id, turn: step.turn, agent, kind: step.kind, title: step.title, input: step.input, output: sanitizeStepOutput(endedOutput(step)),
       status: 'interrupted', exitCode: null, files: step.files, ...(step.sub ? { sub: step.sub } : {}),
     });
   }
@@ -714,9 +712,10 @@ export class Turn {
   private showSteps(): void {
     const subs = [...this.o.subs.values()].filter(sub => sub.turn === this.o.id).map(sub => sub.step);
     const steps = [...this.o.subSteps.values()].filter(step => step.turn === this.o.id);
-    this.live.steps = [...this.open.values(), ...steps, ...subs].map(({ id, kind, title, input, output, sub }) => ({
-      id, kind, title, input, output: sanitizeStepOutput(output.length > LIVE_OUTPUT ? output.slice(-LIVE_OUTPUT) : output) ?? '', ...(sub ? { sub } : {}),
-    }));
+    this.live.steps = [...this.open.values(), ...steps, ...subs].map(({ id, kind, title, input, output, liveTail, sub }) => {
+      const end = liveTail?.of === output ? liveTail.text : output;
+      return { id, kind, title, input, output: sanitizeStepOutput(end.length > LIVE_TAIL ? end.slice(-LIVE_TAIL) : end) ?? '', ...(sub ? { sub } : {}) };
+    });
   }
 
   // A sub-agent's own step is the chat's, not this turn's: it stays open at this turn's end (`end`), and moves no phase.
@@ -763,11 +762,11 @@ export class Turn {
     this.moved('working');
   }
 
-  // Streaming output delta (such as Codex's `item.delta`), tracking active media runs before keeping the `LIVE_OUTPUT` tail.
+  // Streaming output delta (such as Codex's `item.delta`), tracking active media runs before keeping the `LIVE_TAIL` tail.
   private delta(id: string, text: string): void {
     const step = this.open.get(id) ?? this.o.subSteps.get(id);
     if (!step || !text) return;
-    appendLiveStepOutput(step, text, LIVE_OUTPUT);
+    appendLiveStepOutput(step, text, LIVE_TAIL);
     this.showSteps();
     this.moved();
   }
@@ -935,7 +934,7 @@ export class Turn {
         this.live.text = null;
         for (const [id, step] of [...this.open]) {
           if (step.kind === 'reasoning' && !step.output.trim()) this.open.delete(id);
-          else this.finish(id, { output: step.output, status: 'interrupted' });
+          else this.finish(id, { output: endedOutput(step), status: 'interrupted' });
         }
         this.moved('working');
         return;
@@ -1340,7 +1339,7 @@ export class Turn {
         const files = step?.title === 'Write' ? step.files.map(file => ({ ...file, kind: /\bcreated\b/i.test(output) ? 'add' as const : 'update' as const })) : undefined;
         // After a Stop, Claude rejects the in-flight tool as interrupted; mark that step interrupted.
         // The same applies after Send now, whose interrupt cuts the tool for the message sent.
-        if (block.is_error && (this.stopped || this.sendingNow.size) && !this.declined.has(id)) this.finish(id, { output: step?.output ?? '', status: 'interrupted' });
+        if (block.is_error && (this.stopped || this.sendingNow.size) && !this.declined.has(id)) this.finish(id, { output: step ? endedOutput(step) : '', status: 'interrupted' });
         else this.finish(id, { output, status: this.declined.has(id) ? 'declined' : block.is_error ? 'failed' : 'ok', ...(files ? { files } : {}) });
       }
       return;
@@ -1641,6 +1640,7 @@ export class Turn {
       this.moved();
       return;
     }
+    endedOutput(step);
     const rawOut = update.rawOutput && typeof update.rawOutput === 'object' && !Array.isArray(update.rawOutput)
       ? update.rawOutput as Record<string, unknown> : null;
     const combined = rawOut && [rawOut.combinedOutput, rawOut.combined_output, rawOut.output, rawOut.text].find(v => typeof v === 'string') as string | undefined;
@@ -1736,7 +1736,7 @@ export class Turn {
     // Drop empty reasoning steps that never produced text.
     for (const [id, step] of [...this.open]) {
       if (step.kind === 'reasoning' && !step.output.trim()) this.open.delete(id);
-      else this.finish(id, { output: step.output, status: 'interrupted' });
+      else this.finish(id, { output: endedOutput(step), status: 'interrupted' });
     }
     // A sub-agent in the foreground ends with its turn.
     for (const sub of [...this.o.subs.values()].filter(item => item.turn === this.o.id && !item.background)) endSub(this.o, sub.step.id, 'stopped', null, this.o.append);

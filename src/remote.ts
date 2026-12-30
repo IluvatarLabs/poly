@@ -250,9 +250,12 @@ interface Machine {
   engine: ChildProcess | null;
   heartbeat: NodeJS.Timeout | null;
   pongTimer: NodeJS.Timeout | null;
-  pendingPing: number | null; missedPongs: number; rxAt: number;
+  /** The last ping not answered yet; whether any byte came since the last beat; the beats running with a ping out and none. */
+  pendingPing: number | null; heard: boolean; missedPongs: number;
   pending: Map<number, { resolve: (reply: RelayReply) => void; reject: (error: Error) => void; method: 'GET' | 'POST'; written: boolean }>;
   inflightGets: Map<string, Promise<RelayReply>>;
+  /** The reads that end with no progress for `limit` ms: `since`, when each was asked or last got on (`connected`'s beat). */
+  waits: Map<number, { limit: number; beats: number; end: () => void }>;
   /** The answers coming in pieces, by their ids: a file's bytes as a stream, JSON gathered whole. */
   streams: Map<number, PassThrough | { chunks: Buffer[]; done: (error: Error | null) => void }>;
   next: number;
@@ -375,7 +378,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   function machine(conn: Connection): Machine {
     return {
       conn: { ...conn }, state: 'off', line: null, details: null, held: false, attempts: 0, signInAttempts: 0, readyAt: 0, droppedAt: -Infinity, timer: null, turn: 0,
-      busy: false, step: null, engine: null, heartbeat: null, pongTimer: null, pendingPing: null, missedPongs: 0, rxAt: 0, pending: new Map(), inflightGets: new Map(), streams: new Map(), next: 0, running: new Set(), restart: false, silent: false, mastered: false,
+      busy: false, step: null, engine: null, heartbeat: null, pongTimer: null, pendingPing: null, heard: false, missedPongs: 0, pending: new Map(), inflightGets: new Map(), waits: new Map(), streams: new Map(), next: 0, running: new Set(), restart: false, silent: false, mastered: false,
       home: null, transfers: new Set(), bootId: null, lastEventId: 0, linger: null, upgradePending: false, version: null, updateAt: 0,
       settingsSync: Promise.resolve(), settingsApplied: null,
     };
@@ -423,7 +426,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
 
   function stopHeartbeat(m: Machine): void {
     if (m.heartbeat) clearInterval(m.heartbeat);
-    m.heartbeat = null; m.pendingPing = null; m.missedPongs = 0; m.rxAt = 0;
+    m.heartbeat = null; m.pendingPing = null; m.missedPongs = 0; m.heard = false;
   }
   function clearPongTimer(m: Machine): void {
     if (m.pongTimer) clearTimeout(m.pongTimer);
@@ -764,7 +767,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         { stdio: ['pipe', 'pipe', 'pipe'] },
       );
       m.engine = child;
-      m.silent = false; m.pendingPing = null; m.missedPongs = 0; m.rxAt = 0;
+      m.silent = false; m.pendingPing = null; m.missedPongs = 0; m.heard = false;
       m.settingsApplied = null;
       m.mastered = true;
       let ready = false;
@@ -776,8 +779,15 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       try {
         child.stdin.write(`${JSON.stringify({ hello: 1, lastBootId: m.bootId, lastEventId: m.lastEventId })}\n`);
       } catch { /* handled on close */ }
+      // Any byte says the link moves: on a slow one a pong waits its turn behind a file on its way.
+      child.stdout.on('data', (chunk: Buffer) => {
+        if (m.engine !== child) return;
+        clearPongTimer(m);
+        m.heard = true;
+        // More of a long line: whatever is asked waits behind it, or is it.
+        if (!chunk.includes(10)) for (const wait of m.waits.values()) wait.beats = wait.limit;
+      });
       eachLine(child.stdout, line => {
-        if (m.engine === child) clearPongTimer(m);
         let message: Record<string, unknown>;
         try {
           message = JSON.parse(line);
@@ -787,14 +797,11 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
           return;
         }
         if (m.engine !== child) return;
+        // `rx` is the bridge's own, while an upload comes in: a machine not responding responds once its engine speaks.
+        // What was read of it meanwhile may have been given up (`server/routes.ts` `projectList`): the list is read again.
+        if (ready && m.silent && !('rx' in message)) { m.silent = false; changed(m); emit({ type: 'index' }); }
         if ('pong' in message) {
-          if (m.pendingPing !== null && message.pong === m.pendingPing) m.pendingPing = null;
-          m.missedPongs = 0;
-          if (ready && m.silent) { m.silent = false; changed(m); }
-          return;
-        }
-        if ('rx' in message) {
-          if (!m.silent) { m.rxAt = performance.now(); m.missedPongs = 0; }
+          if (message.pong === m.pendingPing) m.pendingPing = null;
           return;
         }
         if (typeof message.event === 'string') {
@@ -997,14 +1004,18 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     m.busy = false;
     stopHeartbeat(m);
     m.heartbeat = setInterval(() => {
-      const uploading = !m.silent && m.rxAt > 0 && performance.now() - m.rxAt < HEARTBEAT * 2;
-      if (uploading) m.missedPongs = 0;
-      else if (m.pendingPing !== null) m.missedPongs += 1;
-      if (m.missedPongs >= 2 && !m.silent) { m.silent = true; changed(m); }
-      if (!uploading || m.pendingPing === null) {
-        const seq = ++pingSeq; m.pendingPing = seq;
-        try { m.engine?.stdin?.write(`${JSON.stringify({ ping: seq })}\n`); } catch { /* handled on close */ }
-      }
+      const late = m.pendingPing !== null;
+      const heard = m.heard;
+      m.heard = false;
+      m.missedPongs = heard || !late ? 0 : m.missedPongs + 1;
+      // A copy by `scp` shares the link and can hold every other byte back for a while.
+      const silent = m.missedPongs >= (m.transfers.size ? 6 : 2);
+      if (silent && !m.silent) { m.silent = true; changed(m); }
+      // A read's limit is counted in beats on which the link was not full. All comes in one stream: a file, or a reply half
+      // come, brings bytes and holds the pong back.
+      if (!late || !(heard || (m.transfers.size && !silent))) for (const wait of [...m.waits.values()]) if (--wait.beats < 0) wait.end();
+      const seq = ++pingSeq; m.pendingPing ??= seq;
+      try { m.engine?.stdin?.write(`${JSON.stringify({ ping: seq })}\n`); } catch { /* handled on close */ }
       if (!m.silent) updateWhenIdle(m).catch(() => { /* The link dropped or the answer was late: the next beat asks again. */ });
     }, HEARTBEAT);
     m.heartbeat.unref();
@@ -1108,7 +1119,6 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       }
       cmdId ??= randomUUID();
     }
-    let timer: NodeJS.Timeout | null = null;
     const answer = new Promise<RelayReply>((resolve, reject) => {
       const entry = { resolve, reject, method: request.method, written: false };
       m.pending.set(id, entry);
@@ -1128,7 +1138,8 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         reject(notConnected(m));
       }
       if (timeoutMs > 0) {
-        timer = setTimeout(() => {
+        const limit = Math.ceil(timeoutMs / HEARTBEAT);
+        m.waits.set(id, { limit, beats: limit, end: () => {
           const pending = m.pending.get(id) === entry;
           const stream = !pending ? m.streams.get(id) : undefined;
           if (!pending && (!stream || stream instanceof PassThrough)) return;
@@ -1136,11 +1147,10 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
           else m.streams.delete(id);
           try { m.engine?.stdin?.write(`${JSON.stringify({ cancel: id })}\n`); } catch { /* The timeout is reported below. */ }
           reject(new PolyError('unavailable', `${m.conn.name} did not answer in ${timeoutMs / 1000} s.`));
-        }, timeoutMs);
-        timer.unref();
+        } });
       }
     });
-    return answer.finally(() => { if (timer) clearTimeout(timer); }).then(reply => {
+    return answer.finally(() => m.waits.delete(id)).then(reply => {
       const where = request.path.split('?')[0];
       if (typeof reply.body === 'string' && reply.status < 300 && reply.type.startsWith('application/json') && NAMING.test(where)) {
         try { learn(m, JSON.parse(reply.body), 0); } catch { /* Not JSON after all: nothing to learn. */ }
@@ -1192,6 +1202,8 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     // coming, and a media file comes in parts of at most 8 MiB (`server/routes.ts`, `media`), so a paused movie holds
     // no more than one here. A JSON answer, which this engine reads itself (`learn`, `server/routes.ts` `answerOf`), is
     // gathered whole.
+    const wait = m.waits.get(id);
+    if (wait) wait.beats = wait.limit;
     const stream = m.streams.get(id);
     if (stream) {
       if (typeof message.piece64 === 'string') {
@@ -1369,7 +1381,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         const done = (settle: () => void) => { clearTimeout(timer); listeners.delete(look); m.restart = false; settle(); };
         const failed = () => done(() => reject(new PolyError('unavailable', `${m.conn.name} is not connected${m.details ? `: ${lastLine(m.details)}` : '.'}`)));
         const was = m.bootId;
-        const look = () => { if (m.state === 'connected') done(() => resolve({ restarted: m.bootId !== was })); else if (!['connecting', 'reconnecting', 'installing', 'cannot-connect'].includes(m.state)) failed(); };
+        const look = () => { if (m.state === 'connected') done(() => resolve({ restarted: update ? !m.upgradePending : m.bootId !== was })); else if (!['connecting', 'reconnecting', 'installing', 'cannot-connect'].includes(m.state)) failed(); };
         const timer = setTimeout(failed, RESTART_TIME);
         m.restart = update ? '--update' : '--restart';
         relink(m);
@@ -1406,7 +1418,8 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         if (waits) await linked(m);
         if (m.state !== 'connected' || !m.engine) throw notConnected(m);
         try {
-          if (!coalesceKey) return await send(m, request, timeoutMs);
+          // A read asked after a change's answer joins none asked before it.
+          if (!coalesceKey) return await send(m, request, timeoutMs).finally(() => { if (request.method === 'POST') m.inflightGets.clear(); });
           const existing = m.inflightGets.get(coalesceKey);
           if (existing) return await existing;
           const promise = send(m, request, timeoutMs);

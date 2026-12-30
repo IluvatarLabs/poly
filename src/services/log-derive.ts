@@ -14,7 +14,7 @@ import { BLOCKED } from '../final-conversation/hooks.ts';
 import { sanitizeStepOutput } from '../final-conversation/step-sanitize.ts';
 import { claudeProvider, claudeProviderKey, claudeTurnProvider, isEffort } from '../final-machines/permissions.ts';
 import { codexModel, listFetched, makerListFile } from '../final-machines/provider-catalogue.ts';
-import { givenClaudeMode, isApproval, settled } from '../permission-modes.ts';
+import { antigravityMode, givenClaudeMode, isApproval, settled } from '../permission-modes.ts';
 import { parse as parseToml } from 'smol-toml';
 import { codexHome } from '../../server/explorer.ts';
 import { harnessAcp, ownPlanPicked } from '../providers.ts';
@@ -46,7 +46,9 @@ export const chosen = (selection: Partial<Selection>, field: (typeof SELECTION_F
 export const sameSelection = (a: Selection, b: Selection): boolean =>
   SELECTION_FIELDS.every(field => chosen(a, field) === chosen(b, field)) && sameOptions(a.options, b.options);
 
-export const givenMode = (selection: Selection): string | null => givenClaudeMode(selection);
+/** The agent's own mode a selection gives its session, Claude's or Antigravity's; null for its own (CLI settings). */
+export const givenMode = (selection: Selection): string | null => (selection.agent === 'antigravity'
+  ? antigravityMode({ mode: selection.access, approvalPolicy: selection.approval, plan: selection.plan === true }) : givenClaudeMode(selection));
 
 export function lastOf(end: { status: string; category: string | null } | null): ChatSummary['last'] {
   if (!end) return null;
@@ -371,6 +373,12 @@ const copyFrom = (from: FollowUpFrom): FollowUpFrom => ({
   name: from.name, text: from.text, ...(typeof from.chat === 'string' ? { chat: from.chat } : {}),
   ...(from.mode === 'bypass' || from.mode === 'prompting' ? { mode: from.mode } : {}),
 });
+
+/** The request ids one message can go under: the page's own, sent at once, and the queue's for it. */
+export function sentIds(id: string): string[] {
+  const own = id.replace(/^follow-up:/, '');
+  return [own, `follow-up:${own}`];
+}
 
 export function copyFollowUp(item: FollowUp): FollowUp {
   const images = Array.isArray(item.images) ? item.images.filter(image => typeof image === 'string') : [];

@@ -1279,6 +1279,13 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // "CLI settings" restores them in place without restarting or sticking on an earlier pick.
     const initialValues = new Map(current().map(selector => [selector.id, ownValues.get(selector.id) ?? selector.current]));
     const explicitApplied = new Set<string>();
+    // Antigravity opens every session in its `default`, whatever its settings file names (1.6.6). Its mode, picked for the chat
+    // or named there, is given with a turn where it is another than last asked for (`wished`): what the session took by
+    // itself since, by an approved plan or a `/plan`, stands.
+    const agyMode = () => (isAntigravity ? current().find(selector => selector.category === 'mode') : undefined);
+    const wishOf = (mode: AgentSelector, input: TurnInput) => picked(mode, input) ?? antigravityCliDefault(mode);
+    let wished = agyMode()?.current;
+    let applied: { input: TurnInput; own: string | undefined } | null = null;
     // Resumed sessions run with what the chat last chose: revert each previously chosen setting to its CLI default (`WorkerConfig.left`, live `settings.json` for Antigravity).
     for (const selector of config.left ? current() : []) {
       const { id, category } = selector;
@@ -1323,6 +1330,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       setMode: async next => {
         if (isAntigravity && (skipPermissions || wantsFull(next))) return false;
         if (own.fullEnv && fullLaunch !== wantsFull({ ...(last ?? config), ...next }, config.provider)) return false;
+        wished = undefined;
         await settle({ ...(last ?? config), mode: next.mode, approvalPolicy: next.approvalPolicy, plan: next.plan });
         return true;
       },
@@ -1459,13 +1467,16 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     };
     const apply = async (input: TurnInput) => {
       for (const selector of current()) seen.set(selector.id, selector.name);
+      const agy = agyMode();
+      // A Plan picked for the chat, left by the session, is picked no more (`engine.ts` `leftPlan`).
+      if (agy && applied && antigravityMode(applied.input) === 'plan' && wished === 'plan' && agy.current !== 'plan') wished = antigravityMode({ ...applied.input, mode: 'edit', plan: false }) ?? applied.own;
       const desired = (selector: AgentSelector): { value: string | undefined; explicit: boolean } => {
+        if (selector.id === agy?.id) return { value: wishOf(selector, input) === wished ? undefined : wishOf(selector, input), explicit: false };
         const value = picked(selector, input);
         if (value !== undefined) return { value, explicit: true };
         const live = isAntigravity ? antigravityCliDefault(selector) : undefined;
         const back = selector.category === 'thought_level' ? (modelDefaultThought ?? live ?? initialValues.get(selector.id)) : (live ?? initialValues.get(selector.id));
-        const syncMode = isAntigravity && selector.category === 'mode' && live !== undefined && selector.current !== live;
-        return { value: explicitApplied.has(selector.id) || syncMode ? back : undefined, explicit: false };
+        return { value: explicitApplied.has(selector.id) ? back : undefined, explicit: false };
       };
       const applyOne = async (selector: AgentSelector): Promise<boolean> => {
         const { value, explicit } = desired(selector);
@@ -1498,7 +1509,13 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
         const now = current().find(selector => selector.id === id);
         if (now) await applyOne(now);
       }
-      if (isAntigravity) return;
+      if (isAntigravity) {
+        const mode = agyMode();
+        if (!mode) return;
+        [wished, applied] = [wishOf(mode, input), { input, own: antigravityCliDefault(mode) }];
+        callbacks.holds({ mode: input.mode, approvalPolicy: input.approvalPolicy, plan: input.plan }, mode.current, mode.current === wished);
+        return;
+      }
       const after = current();
       for (const selector of after) seen.set(selector.id, selector.name);
       if (input.model && !after.some(selector => selector.category === 'model')) missing('model', input.model);

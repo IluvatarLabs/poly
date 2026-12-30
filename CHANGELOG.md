@@ -3,6 +3,25 @@
 All notable changes to Poly are documented in this file.
 Poly follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.30] - 2026-12-30
+
+- **Update now…** no longer says nothing is running on a host it can't reach, and no longer reports a failure when the host has already updated.
+- Downloads go to the exact folder you chose, even when its name ends with a space.
+- A message is no longer sent or queued twice when the connection drops before Poly hears back, and it leaves the message box once it has arrived.
+- A new chat's first message stays with that chat if Poly reloads while sending it.
+- Long live output from Pi no longer slows down every other chat.
+- Words printed right after an image dump, and the titles in some tool results, are no longer dropped from the log.
+- When Claude's default permission mode changes outside Poly, running chats on **CLI settings** use the new mode from their next message.
+- "Allow for this session" approvals in Claude chats survive a change of Claude's default mode in Settings.
+- Antigravity chats on **CLI settings** stay out of Plan once you approve a plan, stay in it after `/plan`, and show the mode they are in.
+- Chats and files on an SSH host keep loading on a slow connection instead of failing after 30 seconds.
+- **Not responding** no longer shows on a host that is only slow, and clears as soon as the host answers.
+- A host's chats come back to the sidebar after it stalls while Poly starts.
+- **Make side chat of…** no longer shows an error and names new chats from their first message.
+- A chat attached to another project's chat keeps its own project's folders, and returns to its project when moved back.
+- Deleting a chat says when its side chats will be deleted too.
+- Settings no longer shows NOCA Controllers as found when their token can't be used.
+
 ## [0.3.29] - 2026-12-29
 
 **SSH hosts**

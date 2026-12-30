@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
-  AGENTS, PolyError, type Agent, type AgentCommand, type AgentSelector, type CompareMeta, type FollowUp, type HistoryAgent,
+  AGENTS, PolyError, type Agent, type AgentCommand, type AgentSelector, type CompareMeta, type DurableApproval, type FollowUp, type HistoryAgent,
   type LogRecord, type ProjectAction, type ProjectAppearance, type Selection, type Settings, type Worktree,
 } from '../contract.ts';
 import { imageSignature } from '../final-files/images.ts';
@@ -73,8 +73,13 @@ export type Meta = {
   sideNumber?: number;
   sideSeq?: number;
   sideOwnHistory?: boolean;
+  /** Attached under a chat of another project: the project it is from (null for General), whose folders stay its agent's (`otherFolders`); null once back in it. */
+  ownProject?: { id: string | null } | null;
   promotedFrom?: string;
   subagent?: { chat: string; id: string; type: string | null };
+  factoryWorker?: boolean;
+  factoryStoppedTurn?: string;
+  durableApprovals?: DurableApproval[];
   title: { text: string; by: 'owner' | 'agent'; turn?: string } | null;
   /** The chat's name from its first message, kept once a withdrawal changed it (`src/engine.ts`, `named`). */
   first?: string | null;
@@ -120,7 +125,7 @@ export interface Run {
   finished: boolean;
   steers: Map<string, (ok: boolean, error?: string | null) => void>;
   /** `from`: another chat's message, which its queue holds (`followUp`) until it is taken. */
-  queued: { id: string; text: string; images?: string[]; imageNames?: string[]; shell?: true; from?: FollowUp['from']; followUp?: string }[];
+  queued: { id: string; requestId?: string; text: string; images?: string[]; imageNames?: string[]; shell?: true; from?: FollowUp['from']; followUp?: string }[];
   trees: ReturnType<typeof turnTrees>;
   /** The person cancelled the send that began it: once it has ended, it is withdrawn, as an edit withdraws one (`cancelSend`). */
   withdrawn?: true;
@@ -130,8 +135,16 @@ export interface Run {
   key?: TurnKey;
   /** Stopped explicitly via `stopRun` (including during `keyRetry`'s cancel window), so `keyRefused` will not rotate or continue. */
   userStopped?: boolean;
+  /** True when stopped solely by the spawning parent lead's `stop_chat` (cleared if the user also presses Stop). */
+  stoppedByParent?: boolean;
   /** From Stop until the turn ends: marks the Stop unanswered once `STUCK_MS` pass, when Force restart is offered (`engine.ts` `cancel`). */
   stuck?: NodeJS.Timeout;
+  /** Last CLI activity timestamp (ms) and non-destructive silence-alert timer for factory workers (`factoryWorker === true`). */
+  lastActivityAt?: number;
+  stallTimer?: NodeJS.Timeout;
+  stallNotified?: boolean;
+  /** Set when parent lead explicitly invokes `stop_chat` on its hung factory worker so an unresponsive process is retired after `STUCK_MS`. */
+  forceStopOnStuck?: boolean;
 }
 
 export interface Setup {
@@ -164,6 +177,8 @@ export interface Proc {
   selectors: AgentSelector[];
   mode: string | null;
   own: string | null;
+  /** Claude's and Antigravity's: the mode its settings files named when it last took its own, and as last read for the menu; whether Claude was started with Bypass allowed; what Antigravity was started with (`launched`). */
+  ownFrom?: string | null; ownNow?: string | null; bypass?: boolean; launched?: string;
   repick: boolean;
   closing: boolean;
   exiting: boolean;

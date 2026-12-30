@@ -90,13 +90,53 @@ const TOOLS = [
         title: { type: 'string', description: 'Optional short title for the new chat.' },
         folder: { type: 'string', description: 'Optional absolute path of a folder or worktree in this chat\'s project, if different from this chat\'s folder.' },
         notify: { type: 'boolean', description: 'Whether to notify this chat when the worker finishes its turn or waits on the user (default true).' },
+        worker: { type: 'boolean', description: 'When true, starts a factory worker chat that cannot spawn child chats (default false).' },
       },
       required: ['text'],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
   },
+  {
+    name: 'request_integration_approval',
+    description: 'Requests a durable, one-click user approval card in Poly for an already-reviewed local Git integration (`factory-integrate`). Binds repo, target branch, base SHA and source SHA inside the card so it survives restarts and executes once only upon explicit user approval.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        target: { type: 'string', description: 'Target local branch to advance (default main).' },
+        source: { type: 'string', description: 'Reviewed source ref or commit SHA to integrate (default HEAD).' },
+        repo: { type: 'string', description: 'Optional absolute path to a repo/worktree of this chat\'s project (defaults to this chat\'s folder).' },
+        title: { type: 'string', description: 'Optional short summary shown on the approval card.' },
+        evidence: { type: 'string', description: 'Required concise summary shown on the card: tested revision, what actually ran on the real product, outcome, and recommendation.' },
+        caveats: { type: 'string', description: 'Optional known caveats, edge cases, or limitations to disclose before approval.' },
+      },
+      required: ['evidence'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
+  {
+    name: 'stop_chat',
+    description: 'Stops a running factory worker chat that this chat started (never normal user chats or other leads\' chats) after you have inspected it and confirmed it is stuck.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        chat: { type: 'string', description: 'The factory worker chat id started by this chat.' },
+        turn: { type: 'string', description: 'Optional exact turn id to stop so a late stop cannot cancel a newer turn.' },
+      },
+      required: ['chat'],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  },
 ];
+
+function integrationToolsAvailable(): boolean {
+  const home = process.env.HOME || '';
+  if (!home) return false;
+  return fs.existsSync(path.join(home, '.local', 'bin', 'factory-integrate'))
+    && fs.existsSync(path.join(home, '.local', 'bin', 'factory-hygiene'));
+}
 
 /** One request to the engine: written whole (a temporary name, then renamed), answered in `out/` under the same id. */
 async function ask(request: Record<string, unknown>): Promise<{ ok: boolean; text: string }> {
@@ -153,10 +193,12 @@ async function call(name: string, args: Record<string, unknown>): Promise<Record
     if (args.title !== undefined && typeof args.title !== 'string') return text('Give the title as text.', true);
     if (args.folder !== undefined && typeof args.folder !== 'string') return text('Name the folder by its absolute path.', true);
     if (args.notify !== undefined && typeof args.notify !== 'boolean') return text('notify must be true or false.', true);
+    if (args.worker !== undefined && typeof args.worker !== 'boolean') return text('worker must be true or false.', true);
     const agent = typeof args.agent === 'string' && args.agent.trim() ? args.agent.trim() : undefined;
     const title = typeof args.title === 'string' && args.title.trim() ? args.title.trim() : undefined;
     const folder = typeof args.folder === 'string' && args.folder.trim() ? args.folder.trim() : undefined;
     const notify = typeof args.notify === 'boolean' ? args.notify : true;
+    const worker = args.worker === true;
     const answer = await ask({
       op: 'start',
       text: words,
@@ -164,7 +206,41 @@ async function call(name: string, args: Record<string, unknown>): Promise<Record
       ...(title !== undefined ? { title } : {}),
       ...(folder !== undefined ? { folder } : {}),
       notify,
+      ...(worker ? { worker: true } : {}),
     });
+    return text(answer.text, !answer.ok);
+  }
+  if (name === 'request_integration_approval') {
+    for (const key of ['target', 'source', 'repo', 'title', 'evidence', 'caveats'] as const) {
+      if (args[key] !== undefined && typeof args[key] !== 'string') return text(`${key} must be text.`, true);
+    }
+    const evidence = typeof args.evidence === 'string' ? args.evidence.trim() : '';
+    if (!evidence) {
+      return text('Include concise evidence (tested revision, what actually ran, outcome, caveats, recommendation) before requesting integration approval.', true);
+    }
+    if (evidence.length > 2_000) {
+      return text('evidence must be at most 2,000 characters; shorten it so no verification detail is truncated.', true);
+    }
+    if (typeof args.caveats === 'string' && args.caveats.trim().length > 2_000) {
+      return text('caveats must be at most 2,000 characters; shorten it so no warning is truncated.', true);
+    }
+    const answer = await ask({
+      op: 'request_approval',
+      ...(typeof args.target === 'string' && args.target.trim() ? { target: args.target.trim() } : {}),
+      ...(typeof args.source === 'string' && args.source.trim() ? { source: args.source.trim() } : {}),
+      ...(typeof args.repo === 'string' && args.repo.trim() ? { repo: args.repo.trim() } : {}),
+      ...(typeof args.title === 'string' && args.title.trim() ? { title: args.title.trim() } : {}),
+      ...(typeof args.evidence === 'string' && args.evidence.trim() ? { evidence: args.evidence.trim() } : {}),
+      ...(typeof args.caveats === 'string' && args.caveats.trim() ? { caveats: args.caveats.trim() } : {}),
+    });
+    return text(answer.text, !answer.ok);
+  }
+  if (name === 'stop_chat') {
+    const target = typeof args.chat === 'string' ? args.chat.trim() : '';
+    if (!target) return text('Name the worker chat id to stop.', true);
+    if (args.turn !== undefined && typeof args.turn !== 'string') return text('turn must be text.', true);
+    const turn = typeof args.turn === 'string' && args.turn.trim() ? args.turn.trim() : undefined;
+    const answer = await ask({ op: 'stop_worker', target, ...(turn ? { turn } : {}) });
     return text(answer.text, !answer.ok);
   }
   const chat = typeof args.chat === 'string' ? args.chat.trim() : '';
@@ -191,7 +267,10 @@ if (isMainModule(import.meta.url)) {
     name: 'poly-chats',
     version: POLY_VERSION,
     // No chat to speak for, no tool: nothing that would only fail, and nothing a model is given each turn for it.
-    tools: () => (chatsIdentity() ? TOOLS : []),
+    // Hide request_integration_approval on machines without factory-integrate / factory-hygiene installed (leaves general Poly unchanged).
+    tools: () => (chatsIdentity()
+      ? (integrationToolsAvailable() ? TOOLS : TOOLS.filter(t => t.name !== 'request_integration_approval'))
+      : []),
     callTool: call,
   });
 }

@@ -89,8 +89,8 @@ export function chosenWord(agent, sel, cli) {
   return own || cli?.label ? `${own || cli.label} (CLI)` : CLI_SETTINGS;
 }
 
-// Claude Code's mode its live session reports (`ChatState.agents[agent].mode`) in its words.
-export const reportedWord = mode => AGENT_MODES.claude.find(row => row.cli === mode)?.label || (mode === 'dontAsk' ? 'Don’t ask' : mode);
+// The mode the agent's live session reports (`ChatState.agents[agent].mode`) in its words.
+export const reportedWord = (mode, agent) => AGENT_MODES[agent]?.find(row => row.cli === mode)?.label || (mode === 'dontAsk' ? 'Don’t ask' : mode);
 
 /**
  * The modes an agent offers now, in its order: Full access where offered (`fullShown`: always in the menu, by ⇧Tab once

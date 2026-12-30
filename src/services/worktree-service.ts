@@ -738,6 +738,11 @@ export class WorktreeService {
           : parentOwn ? this.host.projects.idOf(parentOwn) : curOwner ? this.host.projects.idOf(curOwner) : null;
         this.host.setMeta(entry, { projectId: parentProjectId });
       }
+      // Its folders are those of the project it now works in.
+      if (destOwner) {
+        const id = this.host.projects.idOf(destOwner);
+        this.host.setMeta(entry, { ownProject: id === entry.meta.projectId ? null : { id } });
+      }
     } else if (entry.meta.projectId === undefined && !this.host.projects.owning.has(real)) {
       this.host.setMeta(entry, { projectId: destOwner ? this.host.projects.idOf(destOwner) : curOwner ? this.host.projects.idOf(curOwner) : null });
     }

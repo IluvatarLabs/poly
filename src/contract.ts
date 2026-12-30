@@ -114,6 +114,8 @@ export interface Engine {
   /** Promotes a side chat to a standalone main chat, or attaches a chat as another main chat's side chat. */
   promoteSideChat(chatId: string): Promise<ChatSummary>;
   attachSideChat(chatId: string, parentId: string): Promise<ChatSummary>;
+  /** Waits for pending chat log writes to reach disk before acknowledging stop/decision HTTP responses. */
+  flushChat?(chatId: string): Promise<void>;
 }
 export interface ConversationPatch { turn: string; patch: string; cwd: string; undone: boolean }
 /** A hook run as its CLI reports it (`src/final-conversation/hooks.ts`): `output`, what the run said to the person;
@@ -563,9 +565,17 @@ export type RecordBody =
       sideNumber?: number | null;
       sideSeq?: number | null;
       sideOwnHistory?: boolean;
+      /** The project a chat attached under one of another project is from (`id` null for General); null once back in it. */
+      ownProject?: { id: string | null } | null;
       promotedFrom?: string | null;
       /** The Claude Code sub-agent this standalone session continues, with its agent type (`Engine.subagentSession`). */
       subagent?: { chat: string; id: string; type: string | null };
+      /** Whether this chat was started as a factory worker (`start_chat` with `worker: true`); persists across archive/delete/restore and restarts. */
+      factoryWorker?: boolean;
+      /** Last turn id explicitly stopped by the user on a factory worker so a crash mid-stop never misclassifies it as restart-cut. */
+      factoryStoppedTurn?: string;
+      /** Durable action-specific local integration approvals bound to exact repo/target/baseSha/sourceSha; survive process exit and restarts. */
+      durableApprovals?: DurableApproval[];
       turnPatch?: ConversationPatch;
       /** The files a turn changed in the chat's folders, however it changed them, from Git at its start and end (`src/git.ts`, `turnFiles`); paths absolute. */
       turnFiles?: { turn: string; files: FileChange[]; trees?: TurnTree[] };
@@ -654,6 +664,8 @@ export type RecordBody =
    */
   | {
       type: 'message'; id: string; turn: string | null; role: 'user' | 'assistant' | 'error' | 'notice';
+      /** The send that gave a user message to the running turn (`SendInput.requestId`); a turn's own is on its `turn`. */
+      requestId?: string;
       /** A user message sent from another device by Claude Code's Remote Control. */
       origin?: 'remote';
       /** A user message its agent's chat ran as a `!` command (Codex's `thread/shellCommand`, Claude's shell mode), its text with the `!`. */
@@ -1016,6 +1028,20 @@ export interface Engine {
   sendCompare(group: string, input: CompareSendInput): Promise<CompareSendResult>;
   resolveCompare(group: string, input: CompareResolveInput): Promise<CompareResolveResult>;
 }
+export interface DurableApproval {
+  id: string;
+  action: 'factory-integrate';
+  repo: string;
+  target: string;
+  baseSha: string;
+  sourceSha: string;
+  title: string;
+  description: string;
+  at: string;
+  status: 'pending' | 'executing' | 'closed' | 'denied' | 'unresolved';
+  result?: string;
+}
+
 export interface PendingRequest {
   id: string;
   /** `plan`: Claude asks to leave plan mode with a plan, or an ACP agent to switch modes (`switch_mode`); `ask.plan` is its text. */
@@ -2092,7 +2118,7 @@ export interface Remotes {
    * Force restart where the machine's engine does not answer: asked once more over a new `ssh`, ended there only if it gives
    * no answer, and started again, every agent and terminal there ended with it. Resolves once Connected (`restarted` false:
    * it answered after all, and only the link was made again); `unavailable`, with why, if it is not within a minute. With
-   * `update`, Update now: an engine there of another version than this Mac's is ended though it answers.
+   * `update`, Update now: an engine there of another version than this Mac's is ended though it answers (`restarted`: it now runs this Mac's).
    */
   restart(id: string, options?: { update?: boolean }): Promise<{ restarted: boolean }>;
   /** Syncs shared fields now and on future connects. Answers warnings from machines connected for this save. */
@@ -2151,7 +2177,7 @@ export interface ReviewInput extends Partial<Selection> { target: ReviewTarget; 
 export interface FollowUp { id: string; text: string; images?: string[]; imageNames?: string[]; shell?: true; from?: FollowUpFrom; held?: true; state: 'queued' | 'failed'; error?: string }
 export interface FollowUpFrom { name: string; text: string; chat?: string; mode?: 'bypass' | 'prompting' }
 /** A follow-up added, `before` the id it goes before (null or absent: at the end; an Undo puts one back where it was), or its text and images replaced. */
-export interface FollowUpInput { text?: string; images?: string[]; imageNames?: string[]; before?: string | null; /** Restore this deleted id from the engine's log, without sending; pause if idle. */ restore?: string }
+export interface FollowUpInput { /** The queued message's id, the page's own: asked again with it, it is queued once. */ requestId?: string; text?: string; images?: string[]; imageNames?: string[]; before?: string | null; /** Restore this deleted id from the engine's log, without sending; pause if idle. */ restore?: string }
 
 /** The user's last message edited and sent again: `turn`, the turn whose message it replaces; the rest as a send. */
 export interface EditInput extends SendInput { turn: string }
@@ -2441,7 +2467,7 @@ export interface Engine {
 
   // ---- Follow-ups, editing, handoff, reviews, trust, memories, and git ----------------------------------------------
   /** Queues a follow-up at the end (or `before`); where no turn runs and the queue is not paused, its turn starts now. */
-  addFollowUp(chatId: string, input: FollowUpInput): Promise<FollowUp>;
+  addFollowUp(chatId: string, input: FollowUpInput): Promise<FollowUp & { given?: { turn: string; message: string } }>;
   /** Replaces a follow-up's text and images; a failed one is queued again. */
   updateFollowUp(chatId: string, id: string, input: FollowUpInput): Promise<FollowUp>;
   /** Removes a follow-up from the queue. */

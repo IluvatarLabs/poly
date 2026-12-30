@@ -2,9 +2,10 @@
 // `composer.js` and `conversation.js` (and indirectly by `side.js` via `turns.sendingNode`).
 
 export function keptForm(item) {
-  if (item.file && item.savedFor) return { name: item.name, file: item.file, chat: item.savedFor };
-  if (item.path) return { name: item.name, path: item.path };
-  if (typeof item.url === 'string' && item.url.startsWith('data:')) return { name: item.name, type: item.type || '', url: item.url };
+  const of = item.of ? { of: item.of } : {};
+  if (item.file && item.savedFor) return { name: item.name, file: item.file, chat: item.savedFor, ...of };
+  if (item.path) return { name: item.name, path: item.path, ...of };
+  if (typeof item.url === 'string' && item.url.startsWith('data:')) return { name: item.name, type: item.type || '', url: item.url, ...of };
   return null;
 }
 
@@ -31,10 +32,12 @@ export function restoreFlightImages(store, head, images) {
   store.set(`${head.key}:images`, next.length ? next : undefined);
 }
 
-export function isUnsentDelivered(unsent, records) {
+// Taken by a turn or by the running turn, sent or from the queue (`follow-up:<id>`), or waiting in the queue.
+export function isUnsentDelivered(unsent, records, queue = []) {
   if (!unsent?.id) return false;
-  const list = Array.isArray(records) ? records : [];
-  return list.some(record => (record.type === 'turn' || record.type === 'message') && record.requestId === unsent.id);
+  const ids = [unsent.id, `follow-up:${unsent.id}`];
+  return queue.some(item => item.id === unsent.id)
+    || (Array.isArray(records) ? records : []).some(record => (record.type === 'turn' || record.type === 'message') && ids.includes(record.requestId));
 }
 
 export function connectionForSending(sending, connections) {

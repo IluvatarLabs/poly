@@ -33,6 +33,8 @@ export interface ChatBranchHost {
   unarchivedEntry: (chatId: string) => ChatEntry;
   cwd: (entry: ChatEntry) => string;
   connectionOf: (entry: ChatEntry) => string | null;
+  /** Whether a project is in the sidebar; null, no project, always is. */
+  hasProject: (id: string | null) => boolean;
   title: (entry: ChatEntry) => string;
   summary: (entry: ChatEntry) => ChatSummary;
   load: (entry: ChatEntry) => Promise<LogRecord[]>;
@@ -228,7 +230,10 @@ export class ChatBranchService {
       sideParent: undefined,
       sideNumber: undefined,
       ...(origin ? { promotedFrom: origin } : {}),
-      ...(entry.meta.projectId === undefined && parent?.meta.projectId !== undefined ? { projectId: parent.meta.projectId } : {}),
+      ...(entry.meta.ownProject ? {
+        projectId: [entry.meta.ownProject.id, entry.meta.projectId, parent?.meta.projectId].find(id => id !== undefined && this.host.hasProject(id)) ?? null,
+        ownProject: null,
+      } : entry.meta.projectId === undefined && parent?.meta.projectId !== undefined ? { projectId: parent.meta.projectId } : {}),
       ...(!entry.meta.forkedFrom && origin ? {
         forkedFrom: {
           chat: origin,
@@ -247,7 +252,8 @@ export class ChatBranchService {
 
   /**
    * Attaches a standalone main chat (or reassigns an existing side chat) as a side chat of another main chat on the
-   * same machine without stopping running turns or splicing the new parent's history into a standalone chat's log.
+   * same machine without stopping running turns or splicing the new parent's history into a standalone chat's log. It is
+   * listed in the parent's project; its agent keeps its own project's folders (`ownProject`).
    */
   async attachSideChat(chatId: string, parentId: string): Promise<ChatSummary> {
     const entry = this.host.entry(chatId);
@@ -269,15 +275,15 @@ export class ChatBranchService {
       : {};
     const origin = entry.meta.sideOwnHistory ? undefined : (entry.meta.promotedFrom ?? entry.meta.sideParent);
     const sameOrigin = origin === parent.id;
-    const existingTitle = entry.meta.title ?? (entry.lastSeq > 0 ? { text: this.host.title(entry), by: 'owner' as const } : null);
-    const parentProjectId = parent.meta.projectId !== undefined ? parent.meta.projectId : this.host.summary(parent).project;
+    const projectIdOf = (of: ChatEntry) => (of.meta.projectId !== undefined ? of.meta.projectId : this.host.summary(of).project);
+    const [parentProjectId, own] = [projectIdOf(parent), entry.meta.ownProject ? entry.meta.ownProject.id : projectIdOf(entry)];
     const patch: Partial<Meta> = {
       sideParent: parent.id,
       sideNumber: this.nextSide(parent),
       projectId: parentProjectId,
+      ownProject: own === parentProjectId ? null : { id: own },
       promotedFrom: origin && !sameOrigin ? origin : undefined,
       ...(origin ? {} : { sideOwnHistory: true, sideSeq: undefined }),
-      ...(existingTitle && !entry.meta.title ? { title: existingTitle } : {}),
       ...lockFollowed,
     };
     this.host.setMeta(entry, patch);

@@ -8,6 +8,8 @@ export interface RemoteRequestPolicy {
 const FAST_POLL_TIMEOUT_MS = 15_000;
 const DEFAULT_GET_TIMEOUT_MS = 30_000;
 const SLOW_READ_TIMEOUT_MS = 60_000;
+/** Over the 120 s the engine there gives Claude's plugin commands (`plugins.ts`). */
+const INTEGRATIONS_TIMEOUT_MS = 130_000;
 
 const STREAMING_PATHS = new Set(['/api/files/media', '/api/files/raw', '/api/files/asset', '/api/git/pdf']);
 const STREAMING_CHAT_MEDIA = /^\/api\/chats\/[^/]+\/(?:images|audio)\/.+$/;
@@ -20,7 +22,6 @@ function isSlowReadPath(pathname: string): boolean {
     || pathname === '/api/search'
     || pathname.startsWith('/api/history/')
     || pathname === '/api/files/search' || pathname === '/api/files/find'
-    || pathname === '/api/integrations' || pathname.startsWith('/api/integrations/')
     || pathname.startsWith('/api/providers/')
     || pathname === '/api/host-agents'
     || pathname === '/api/frame/storage'
@@ -32,7 +33,8 @@ function isCoalescedPollPath(pathname: string): boolean {
 }
 
 /**
- * Classifies an outbound remote HTTP relay request into its per-request timeout and optional in-flight coalescing key.
+ * Classifies an outbound remote HTTP relay request into how long it may go with no progress and an optional in-flight
+ * coalescing key.
  * All POSTs, Range requests, and binary/media streams are unbounded (`timeoutMs: 0`) and never coalesced; JSON poll
  * GETs coalesce strictly within the same `remoteClient` scope so single-consumer `PassThrough` streams are never shared.
  */
@@ -49,7 +51,8 @@ export function classifyRemoteRequest(request: {
   if (STREAMING_PATHS.has(pathname) || STREAMING_CHAT_MEDIA.test(pathname)) {
     return { timeoutMs: 0, coalesceKey: null };
   }
-  const timeoutMs = FAST_POLL_PATHS.has(pathname) ? FAST_POLL_TIMEOUT_MS
+  const timeoutMs = pathname === '/api/integrations' || pathname.startsWith('/api/integrations/') ? INTEGRATIONS_TIMEOUT_MS
+    : FAST_POLL_PATHS.has(pathname) ? FAST_POLL_TIMEOUT_MS
     : isSlowReadPath(pathname) ? SLOW_READ_TIMEOUT_MS
     : DEFAULT_GET_TIMEOUT_MS;
   const coalesceKey = isCoalescedPollPath(pathname)

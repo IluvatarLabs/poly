@@ -97,7 +97,7 @@ export async function runningOn(status) {
 // Update now, on a host that would take this Mac's Poly only once nothing runs there (`upgradePending`): what stops is said first.
 export async function updateHost(status, { fail = shell.fail } = {}) {
   const { id, name } = status;
-  const known = poly.raw(`/api/running?connection=${enc(id)}`, { signal: AbortSignal.timeout(3_000) }).then(answer => answer.json()).then(running => {
+  const known = poly.raw(`/api/running?connection=${enc(id)}`, { signal: AbortSignal.timeout(3_000) }).then(answer => answer.json()).then(running => (running.away ? Promise.reject(new Error('No answer.')) : running)).then(running => {
     // Every shell of a chat's there, busy or not, ends with the engine; one from before `liveTerminals` tells of its busy ones.
     const terminals = running.liveTerminals ?? running.terminals;
     const stops = [running.chats && plural(running.chats, 'running chat', 'running chats'), running.background && plural(running.background, 'chat with background work', 'chats with background work'),

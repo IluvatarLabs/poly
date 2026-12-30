@@ -48,18 +48,51 @@ enum ChatsMcp {
              "agent": {"type": "string", "description": "Optional agent id to run (for example claude, codex, antigravity, opencode). Defaults to this chat's agent."},
              "title": {"type": "string", "description": "Optional short title for the new chat."},
              "folder": {"type": "string", "description": "Optional absolute path of a folder or worktree in this chat's project, if different from this chat's folder."},
-             "notify": {"type": "boolean", "description": "Whether to notify this chat when the worker finishes its turn or waits on the user (default true)."}},
+             "notify": {"type": "boolean", "description": "Whether to notify this chat when the worker finishes its turn or waits on the user (default true)."},
+             "worker": {"type": "boolean", "description": "When true, starts a factory worker chat that cannot spawn child chats (default false)."}},
              "required": ["text"], "additionalProperties": false},
+           "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}},
+          {"name": "request_integration_approval",
+           "description": "Requests a durable, one-click user approval card in Poly for an already-reviewed local Git integration (`factory-integrate`). Binds repo, target branch, base SHA and source SHA inside the card so it survives restarts and executes once only upon explicit user approval.",
+           "inputSchema": {"type": "object", "properties": {
+             "target": {"type": "string", "description": "Target local branch to advance (default main)."},
+             "source": {"type": "string", "description": "Reviewed source ref or commit SHA to integrate (default HEAD)."},
+             "repo": {"type": "string", "description": "Optional absolute path to a repo/worktree of this chat's project (defaults to this chat's folder)."},
+             "title": {"type": "string", "description": "Optional short summary shown on the approval card."},
+             "evidence": {"type": "string", "description": "Required concise summary shown on the card: tested revision, what actually ran on the real product, outcome, and recommendation."},
+             "caveats": {"type": "string", "description": "Optional known caveats, edge cases, or limitations to disclose before approval."}},
+             "required": ["evidence"], "additionalProperties": false},
+           "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}},
+          {"name": "stop_chat",
+           "description": "Stops a running factory worker chat that this chat started (never normal user chats or other leads' chats) after you have inspected it and confirmed it is stuck.",
+           "inputSchema": {"type": "object", "properties": {
+             "chat": {"type": "string", "description": "The factory worker chat id started by this chat."},
+             "turn": {"type": "string", "description": "Optional exact turn id to stop so a late stop cannot cancel a newer turn."}},
+             "required": ["chat"], "additionalProperties": false},
            "annotations": {"readOnlyHint": false, "destructiveHint": false, "openWorldHint": false}}
         ]
         """#
 
+    private static func integrationToolsAvailable() -> Bool {
+        let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
+        let fm = FileManager.default
+        return fm.fileExists(atPath: (home as NSString).appendingPathComponent(".local/bin/factory-integrate"))
+            && fm.fileExists(atPath: (home as NSString).appendingPathComponent(".local/bin/factory-hygiene"))
+    }
+
     static func run() -> Never {
-        let tools = McpStdio.parseTools(toolsJSON)
+        let allTools = McpStdio.parseTools(toolsJSON)
         McpStdio.run(
             serverName: "poly-chats",
             // No chat to speak for, no tool: nothing that would only fail, and nothing a model is given each turn for it.
-            tools: { identity() != nil ? tools : [] },
+            tools: {
+                guard identity() != nil else { return [] }
+                if integrationToolsAvailable() { return allTools }
+                return allTools.filter {
+                    let name = ($0 as? [String: Any])?["name"] as? String
+                    return name != "request_integration_approval"
+                }
+            },
             callTool: answer)
     }
 
@@ -126,11 +159,17 @@ enum ChatsMcp {
             if let notify = arguments["notify"], boolValue(notify) == nil {
                 return reply("notify must be true or false.", isError: true)
             }
+            if let worker = arguments["worker"], boolValue(worker) == nil {
+                return reply("worker must be true or false.", isError: true)
+            }
             var request: [String: Any] = [
                 "op": "start",
                 "text": words,
                 "notify": boolValue(arguments["notify"]) ?? true,
             ]
+            if boolValue(arguments["worker"]) == true {
+                request["worker"] = true
+            }
             for key in ["agent", "title", "folder"] {
                 if let value = (arguments[key] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                     !value.isEmpty
@@ -139,6 +178,39 @@ enum ChatsMcp {
                 }
             }
             return asked(request)
+        case "request_integration_approval":
+            var request: [String: Any] = ["op": "request_approval"]
+            for key in ["target", "source", "repo", "title", "evidence", "caveats"] {
+                if let raw = arguments[key] {
+                    guard let s = raw as? String else {
+                        return reply("\(key) must be text.", isError: true)
+                    }
+                    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if (key == "evidence" || key == "caveats") && trimmed.utf16.count > 2_000 {
+                        return reply(
+                            "\(key) must be at most 2,000 characters; shorten it so nothing is truncated.",
+                            isError: true)
+                    }
+                    if !trimmed.isEmpty { request[key] = trimmed }
+                }
+            }
+            if request["evidence"] == nil {
+                return reply(
+                    "Include concise evidence (tested revision, what actually ran, outcome, caveats, recommendation) "
+                        + "before requesting integration approval.",
+                    isError: true)
+            }
+            return asked(request)
+        case "stop_chat":
+            let target = (arguments["chat"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if target.isEmpty { return reply("Name the worker chat id to stop.", isError: true) }
+            var req: [String: Any] = ["op": "stop_worker", "target": target]
+            if let rawTurn = arguments["turn"] {
+                guard let t = rawTurn as? String else { return reply("turn must be text.", isError: true) }
+                let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty { req["turn"] = trimmed }
+            }
+            return asked(req)
         default:
             break
         }

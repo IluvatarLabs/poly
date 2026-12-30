@@ -34,7 +34,7 @@ import {
 import { chatsOn } from '../final-machines/chats.ts';
 import { MAILBOX_TEXT_LIMIT } from '../final-machines/chats-mcp.ts';
 import type { IntegrationInput } from '../final-machines/integrations.ts';
-import { onDisk, replaceFile, saveJson } from '../log.ts';
+import { onDisk, replaceFile, saved, saveJson, written } from '../log.ts';
 import { profileOf, settled } from '../permission-modes.ts';
 import { ownPlanPicked } from '../providers.ts';
 import type { Turn } from '../turn.ts';
@@ -94,18 +94,30 @@ export interface MailboxChat {
   machine?: string;
 }
 export interface MailboxMessage { role: 'user' | 'assistant'; from: string | null; agent: string | null; text: string }
-export interface MailboxStartInput { text: string; agent?: string; title?: string; folder?: string; notify: boolean }
+export interface MailboxStartInput { text: string; agent?: string; title?: string; folder?: string; notify: boolean; worker?: boolean }
+export interface MailboxApprovalInput {
+  target?: string; source?: string; repo?: string; title?: string; evidence?: string; caveats?: string; requestedAt?: number;
+}
 export interface MailboxStartResult { chatId: string; reply: string }
 export type MailboxTurnOutcome = 'completed' | 'failed' | 'cut' | 'limit';
 export type MailboxWaitKind = 'approval' | 'question' | 'setup';
+
+interface PendingOutcome {
+  turnId: string;
+  status: MailboxTurnOutcome;
+  reply: string | null;
+  error: string | null;
+}
 
 interface SpawnRecord {
   childChatId: string;
   parentChatId: string;
   depth: number;
   notify: boolean;
+  worker?: boolean;
   lastNotifiedTurn: string | null;
   lastNotifiedWait: string | null;
+  pendingOutcomes?: PendingOutcome[];
 }
 
 export interface MailboxHost {
@@ -124,10 +136,20 @@ export interface MailboxHost {
   move: (chatId: string, folder: string) => Promise<string>;
   /** Creates a worker chat under the caller's project and queues its initial task at `hop`; `onCreated` runs before delivery starts. */
   start: (sender: string, input: MailboxStartInput, hop: number, onCreated?: (childId: string) => void) => Promise<MailboxStartResult>;
+  /** Creates a durable, action-specific local integration approval card bound inside the caller chat's Meta. */
+  requestApproval: (sender: string, input: MailboxApprovalInput) => Promise<string>;
+  /** Stops a hung factory worker strictly on behalf of its parent lead (optionally pinned to exact turn id). */
+  stopWorker: (sender: string, childId: string, expectedTurn?: string) => Promise<string>;
   /** Whether the chat still exists, is unarchived, and is currently running, queued to run, or waiting on the user. */
   active: (chatId: string) => boolean;
   /** Whether the chat still exists and can be reached by mailbox messages. */
   canReach: (chatId: string) => boolean;
+  /** Whether the chat was started as a factory worker (`entry.meta.factoryWorker === true`, durable across archive/restore/restart). */
+  isFactoryWorker: (chatId: string) => boolean;
+  /** Whether the parent chat already durably holds a notification for `(childId, turnId)` (atomic crash dedup). */
+  hasNotified: (parentId: string, childId: string, turnId: string) => Promise<boolean>;
+  /** Waits until the chat's queued log writes reach disk; returns true on durable write, false on error/missing chat. */
+  flushChat: (chatId: string) => Promise<boolean>;
   title: (chatId: string) => string | Promise<string>;
   agentName: (chatId: string) => string;
 }
@@ -137,14 +159,20 @@ interface Request {
   id: string;
   chat: string;
   token: string;
-  op: 'list' | 'read' | 'send' | 'move' | 'start';
+  op: 'list' | 'read' | 'send' | 'move' | 'start' | 'request_approval' | 'stop_worker';
   target?: string;
+  turn?: string;
+  source?: string;
+  repo?: string;
+  evidence?: string;
+  caveats?: string;
   limit?: number;
   text?: string;
   folder?: string;
   agent?: string;
   title?: string;
   notify?: boolean;
+  worker?: boolean;
 }
 
 function clipText(raw: string | null | undefined, max: number): string {
@@ -177,6 +205,9 @@ export class MailboxService {
   private readonly allowances = new Map<string, { left: number; at: number }>();
   /** Spawned worker chats tracked by child chat id for depth/active caps and automatic parent notifications. */
   private readonly spawned = new Map<string, SpawnRecord>();
+  private readonly notifyingTurns = new Set<string>();
+  private readonly flushingParents = new Set<string>();
+  private readonly retryParents = new Set<string>();
 
   constructor(root: string, host: MailboxHost) {
     this.dir = path.join(root, 'mailbox');
@@ -228,16 +259,98 @@ export class MailboxService {
     if (hop > (this.chains.get(chatId) ?? 0)) this.chains.set(chatId, hop);
   }
 
-  /** Clears callback tracking when a chat is deleted or archived (retaining depth on surviving children if only parent left). */
+  /** Clears callback tracking when a chat is deleted or archived; retains factory-worker parent lineage even if the worker or lead is deleted and restored via Undo. */
   forget(chatId: string): void {
-    let changed = this.spawned.delete(chatId);
+    let changed = false;
+    const selfRecord = this.spawned.get(chatId);
+    if (selfRecord && selfRecord.worker !== true && !this.host.isFactoryWorker(chatId)) {
+      this.spawned.delete(chatId);
+      changed = true;
+    }
     for (const record of this.spawned.values()) {
-      if (record.parentChatId === chatId && record.notify) {
+      if (record.parentChatId === chatId && record.notify && record.worker !== true && !this.host.isFactoryWorker(record.childChatId)) {
         record.notify = false;
         changed = true;
       }
     }
     if (changed) this.saveSpawned();
+  }
+
+  /** Returns parent chat id for a spawned child, if tracked. */
+  parentOf(childId: string): string | null {
+    return this.spawned.get(childId)?.parentChatId ?? null;
+  }
+
+  /** Waits until the latest `spawned.json` save reaches disk; returns null on success or the disk error. */
+  flushSpawned(): Promise<Error | null> {
+    return saved(this.spawnedFile);
+  }
+
+  /** Queues a durable worker turn outcome in `spawned.json` (ordered, deduped per `(child, turn)`). */
+  enqueuePendingOutcome(
+    childId: string,
+    turnId: string,
+    status: MailboxTurnOutcome,
+    reply: string | null,
+    errorMessage: string | null,
+  ): boolean {
+    const record = this.spawned.get(childId);
+    if (!record || !record.notify || record.lastNotifiedTurn === turnId) return false;
+    if (record.worker !== true && !this.host.isFactoryWorker(childId)) return false;
+    const queue = record.pendingOutcomes ?? [];
+    if (queue.some(item => item.turnId === turnId)) return true;
+    const item: PendingOutcome = {
+      turnId,
+      status,
+      reply: clipText(reply, CALLBACK_EXCERPT_LIMIT) || null,
+      error: status === 'completed' ? null : (clipText(errorMessage, CALLBACK_ERROR_LIMIT) || null),
+    };
+    record.pendingOutcomes = [...queue, item];
+    this.saveSpawned();
+    return true;
+  }
+
+  /** Flushes all durable pending worker outcomes for every parent with queued items. */
+  flushAllPendingOutcomes(): void {
+    const parents = new Set<string>();
+    for (const rec of this.spawned.values()) {
+      if (rec.notify && rec.pendingOutcomes?.length) parents.add(rec.parentChatId);
+    }
+    for (const parentId of parents) this.flushPendingOutcomes(parentId);
+  }
+
+  /**
+   * Single serialized per-parent delivery owner for all durable factory-worker outcomes (live finishes and restart cuts).
+   * Never drops an item while delivery is in flight and never exceeds the parent's mailbox capacity via concurrent races.
+   */
+  flushPendingOutcomes(parentId: string): void {
+    if (this.closed) return;
+    if (this.flushingParents.has(parentId)) {
+      this.retryParents.add(parentId);
+      return;
+    }
+    const children = [...this.spawned.values()].filter(rec => rec.parentChatId === parentId && rec.notify && rec.pendingOutcomes?.length);
+    if (!children.length) return;
+    this.flushingParents.add(parentId);
+    void (async () => {
+      try {
+        for (const rec of children) {
+          if (this.closed) break;
+          while (!this.closed && rec.notify && rec.pendingOutcomes?.length) {
+            const next = rec.pendingOutcomes[0];
+            const ok = await this.deliverOneOutcome(rec, next.turnId, next.status, next.reply, next.error);
+            if (!ok) break;
+          }
+        }
+      } catch (error) {
+        console.error(`Poly could not flush pending worker outcomes for parent ${parentId}:`, (error as Error).message);
+      } finally {
+        this.flushingParents.delete(parentId);
+        if (this.retryParents.delete(parentId) && !this.closed) {
+          queueMicrotask(() => this.flushPendingOutcomes(parentId));
+        }
+      }
+    })();
   }
 
   /** Notifies the parent chat once when a spawned child's turn finishes (`completed`, `failed`, `cut`, `limit`). */
@@ -247,29 +360,90 @@ export class MailboxService {
     status: MailboxTurnOutcome,
     reply: string | null,
     errorMessage: string | null,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const record = this.spawned.get(childId);
-    if (!record) return;
-    let changed = false;
+    if (!record) return true;
     if (record.lastNotifiedWait !== null) {
       record.lastNotifiedWait = null;
-      changed = true;
+      this.saveSpawned();
     }
+    const isWorker = record.worker === true || this.host.isFactoryWorker(childId);
+    if (isWorker) {
+      if (!record.notify) return true;
+      this.enqueuePendingOutcome(childId, turnId, status, reply, errorMessage);
+      this.flushPendingOutcomes(record.parentChatId);
+      return true;
+    }
+    return this.deliverOneOutcome(record, turnId, status, clipText(reply, CALLBACK_EXCERPT_LIMIT) || null, status === 'completed' ? null : (clipText(errorMessage, CALLBACK_ERROR_LIMIT) || null));
+  }
+
+  private async deliverOneOutcome(
+    record: SpawnRecord,
+    turnId: string,
+    status: MailboxTurnOutcome,
+    excerpt: string | null,
+    error: string | null,
+  ): Promise<boolean> {
+    const childId = record.childChatId;
+    const clearPending = (): void => {
+      if (!record.pendingOutcomes?.length) return;
+      const kept = record.pendingOutcomes.filter(item => item.turnId !== turnId);
+      record.pendingOutcomes = kept.length ? kept : undefined;
+    };
+    const key = `${childId}:${turnId}`;
     if (!record.notify || record.lastNotifiedTurn === turnId) {
-      if (changed) this.saveSpawned();
-      return;
+      const had = Boolean(record.pendingOutcomes?.some(item => item.turnId === turnId));
+      if (had) {
+        clearPending();
+        this.saveSpawned();
+      }
+      return true;
     }
-    record.lastNotifiedTurn = turnId;
-    this.saveSpawned();
+    if (this.notifyingTurns.has(key)) return false;
+    this.notifyingTurns.add(key);
+    try {
+      // Recipient-side atomic dedup across crashes: if parent already holds this finish notice, ensure parent log is flushed before marking delivered.
+      if (await this.host.hasNotified(record.parentChatId, childId, turnId)) {
+        const flushed = await this.host.flushChat(record.parentChatId);
+        if (!flushed) return false;
+        record.lastNotifiedTurn = turnId;
+        clearPending();
+        this.saveSpawned();
+        return true;
+      }
+      const title = (await this.host.title(childId)) || 'New chat';
+      const agent = this.host.agentName(childId);
+      const outcome = error ? `${status}: ${error}` : status;
+      const tag = `[turn ${turnId}]`;
+      const body = excerpt
+        ? `From chat ${childId} ("${title}", ${agent}) ${tag}: finished (${outcome}). Last reply excerpt: ${excerpt} Use read_chat to see the full output.`
+        : `From chat ${childId} ("${title}", ${agent}) ${tag}: finished (${outcome}). Use read_chat to see the full output.`;
+      const delivered = await this.notifyParent(record, body);
+      if (delivered) {
+        const flushed = await this.host.flushChat(record.parentChatId);
+        if (flushed) {
+          record.lastNotifiedTurn = turnId;
+          clearPending();
+          this.saveSpawned();
+          return true;
+        }
+      }
+      return false;
+    } finally {
+      this.notifyingTurns.delete(key);
+    }
+  }
+
+  /** Non-destructive silence alert: wakes the parent lead once without stopping the worker; returns true only if delivered. */
+  async onWorkerSuspectedStall(childId: string, turnId: string, silentSeconds: number): Promise<boolean> {
+    const record = this.spawned.get(childId);
+    if (!record || !record.notify) return true;
+    if (record.worker !== true && !this.host.isFactoryWorker(childId)) return true;
     const title = (await this.host.title(childId)) || 'New chat';
     const agent = this.host.agentName(childId);
-    const excerpt = clipText(reply, CALLBACK_EXCERPT_LIMIT);
-    const error = status === 'completed' ? '' : clipText(errorMessage, CALLBACK_ERROR_LIMIT);
-    const outcome = error ? `${status}: ${error}` : status;
-    const body = excerpt
-      ? `From chat ${childId} ("${title}", ${agent}): finished (${outcome}). Last reply excerpt: ${excerpt} Use read_chat to see the full output.`
-      : `From chat ${childId} ("${title}", ${agent}): finished (${outcome}). Use read_chat to see the full output.`;
-    await this.notifyParent(record, body);
+    const body = `From chat ${childId} ("${title}", ${agent}) [turn ${turnId}]: no CLI output for ${silentSeconds}s (still running). `
+      + `Use read_chat or inspect the workspace to judge whether it is making quiet progress or stuck; if confirmed stuck, you can stop it with stop_chat (chat: "${childId}", turn: "${turnId}") or let it continue.`;
+    return this.notifyParent(record, body);
   }
 
   /** Notifies the parent chat once when a spawned child enters a waiting state (`approval`, `question`, `setup`). */
@@ -316,14 +490,33 @@ export class MailboxService {
         pruned = true;
         continue;
       }
-      if (!this.host.canReach(rec.childChatId)) { pruned = true; continue; }
-      const notify = rec.notify === true && this.host.canReach(rec.parentChatId);
+      const isWorker = rec.worker === true || this.host.isFactoryWorker(rec.childChatId);
+      if (!isWorker && !this.host.canReach(rec.childChatId)) { pruned = true; continue; }
+      const notify = rec.notify === true && (isWorker || this.host.canReach(rec.parentChatId));
       if (notify !== (rec.notify === true)) pruned = true;
+      const raw = item as Partial<SpawnRecord> & { pendingCutTurn?: unknown };
+      const pending: PendingOutcome[] = [];
+      if (Array.isArray(raw.pendingOutcomes)) {
+        for (const p of raw.pendingOutcomes) {
+          if (p && typeof p === 'object' && typeof p.turnId === 'string' && typeof p.status === 'string') {
+            pending.push({
+              turnId: p.turnId,
+              status: p.status as MailboxTurnOutcome,
+              reply: typeof p.reply === 'string' ? p.reply : null,
+              error: typeof p.error === 'string' ? p.error : null,
+            });
+          }
+        }
+      } else if (typeof raw.pendingCutTurn === 'string') {
+        pending.push({ turnId: raw.pendingCutTurn, status: 'cut', reply: null, error: 'Poly was stopped before this turn finished.' });
+      }
       this.spawned.set(rec.childChatId, {
         childChatId: rec.childChatId,
         parentChatId: rec.parentChatId,
         depth: rec.depth,
         notify,
+        ...(isWorker ? { worker: true } : {}),
+        ...(pending.length ? { pendingOutcomes: pending } : {}),
         lastNotifiedTurn: typeof rec.lastNotifiedTurn === 'string' ? rec.lastNotifiedTurn : null,
         lastNotifiedWait: null,
       });
@@ -335,40 +528,44 @@ export class MailboxService {
     if (!this.closed) saveJson(this.spawnedFile, [...this.spawned.values()]);
   }
 
-  private async notifyParent(record: SpawnRecord, text: string): Promise<void> {
-    if (this.closed) return;
+  private async notifyParent(record: SpawnRecord, text: string): Promise<boolean> {
+    if (this.closed) return false;
     const sender = record.childChatId;
     const target = record.parentChatId;
-    if (sender === target) return;
+    if (sender === target) return false;
     if (!this.host.canReach(target)) {
-      record.notify = false;
-      this.saveSpawned();
-      return;
+      if (record.worker !== true && !this.host.isFactoryWorker(sender)) {
+        record.notify = false;
+        this.saveSpawned();
+      }
+      return false;
     }
-    if (!this.host.canReach(sender)) return;
+    if (!this.host.canReach(sender)) return false;
     const hop = (this.chains.get(sender) ?? 0) + 1;
     if (hop > CHAIN_LIMIT) {
       console.error(`Poly skipped callback from chat ${sender} to ${target}: chain limit (${CHAIN_LIMIT}) reached.`);
-      return;
+      return false;
     }
     const pair = [sender, target].sort().join(' ');
     const count = (this.pairs.get(pair) ?? 0) + 1;
     if (count > PAIR_LIMIT) {
       console.error(`Poly skipped callback from chat ${sender} to ${target}: pair limit (${PAIR_LIMIT}) reached.`);
-      return;
+      return false;
     }
     const { left, now } = this.allowance(sender);
     if (left < 1) {
       console.error(`Poly skipped callback from chat ${sender} to ${target}: rate limit reached.`);
-      return;
+      return false;
     }
     try {
       await this.host.deliver(sender, target, text, hop);
       this.allowances.set(sender, { left: left - 1, at: now });
       for (const key of [...this.pairs.keys()]) if (key !== pair && key.split(' ').includes(target)) this.pairs.delete(key);
       this.pairs.set(pair, count);
+      return true;
     } catch (error) {
       console.error(`Poly could not notify parent chat ${target} from ${sender}:`, (error as Error).message);
+      return false;
     }
   }
 
@@ -396,8 +593,10 @@ export class MailboxService {
     const file = path.join(this.inbox, name);
     const id = name.slice(0, -'.json'.length);
     let raw: string | null;
+    let mtimeMs = 0;
     try {
       const stat = fs.lstatSync(file);
+      mtimeMs = stat.mtimeMs;
       // Only a plain file of this user's, of a request's size, is read; anything else goes unread.
       const plain = stat.isFile() && (!process.getuid || stat.uid === process.getuid()) && stat.size <= FILE_BYTES;
       raw = plain ? await fs.promises.readFile(file, 'utf8') : null;
@@ -414,8 +613,15 @@ export class MailboxService {
       await this.answer(id, false, 'The request could not be read.');
       return;
     }
+    if (request.op === 'request_approval') {
+      // Do not block serial mailbox scanning for up to 30s while factory-hygiene runs.
+      void this.handle(request, mtimeMs)
+        .then(reply => this.answer(id, true, reply))
+        .catch(error => this.answer(id, false, (error as Error).message));
+      return;
+    }
     try {
-      await this.answer(id, true, await this.handle(request));
+      await this.answer(id, true, await this.handle(request, mtimeMs));
     } catch (error) {
       await this.answer(id, false, (error as Error).message);
     }
@@ -429,7 +635,7 @@ export class MailboxService {
     }
   }
 
-  private async handle(request: Request): Promise<string> {
+  private async handle(request: Request, requestedAt = 0): Promise<string> {
     if (!request || typeof request !== 'object' || request.v !== 2 || typeof request.chat !== 'string' || typeof request.token !== 'string') {
       throw new Error('The request could not be read.');
     }
@@ -455,6 +661,33 @@ export class MailboxService {
       if (!folder) throw new Error('Name the folder by its absolute path.');
       return this.host.move(sender, folder);
     }
+    if (request.op === 'stop_worker') {
+      if (this.host.isFactoryWorker(sender)) {
+        throw new Error('Not allowed: factory worker chats cannot stop other chats.');
+      }
+      const target = typeof request.target === 'string' ? request.target.trim() : '';
+      if (!target) throw new Error('Name the worker chat id to stop.');
+      const rec = this.spawned.get(target);
+      if (!rec || rec.parentChatId !== sender || (rec.worker !== true && !this.host.isFactoryWorker(target))) {
+        throw new Error('Not allowed: you can only stop factory worker chats started by this chat.');
+      }
+      const turn = typeof request.turn === 'string' && request.turn.trim() ? request.turn.trim() : undefined;
+      return await this.host.stopWorker(sender, target, turn);
+    }
+    if (request.op === 'request_approval') {
+      if (this.host.isFactoryWorker(sender)) {
+        throw new Error('Not allowed: factory worker chats cannot request integration approval directly. Report back to your parent chat.');
+      }
+      return this.host.requestApproval(sender, {
+        ...(typeof request.target === 'string' && request.target.trim() ? { target: request.target.trim() } : {}),
+        ...(typeof request.source === 'string' && request.source.trim() ? { source: request.source.trim() } : {}),
+        ...(typeof request.repo === 'string' && request.repo.trim() ? { repo: request.repo.trim() } : {}),
+        ...(typeof request.title === 'string' && request.title.trim() ? { title: request.title.trim() } : {}),
+        ...(typeof request.evidence === 'string' && request.evidence.trim() ? { evidence: request.evidence.trim() } : {}),
+        ...(typeof request.caveats === 'string' && request.caveats.trim() ? { caveats: request.caveats.trim() } : {}),
+        ...(requestedAt > 0 ? { requestedAt } : {}),
+      });
+    }
     if (request.op === 'start') {
       const text = typeof request.text === 'string' ? request.text : '';
       if (!text.trim()) throw new Error('Write the task for the new chat.');
@@ -465,10 +698,15 @@ export class MailboxService {
       if (request.title !== undefined && typeof request.title !== 'string') throw new Error('Give the title as text.');
       if (request.folder !== undefined && typeof request.folder !== 'string') throw new Error('Name the folder by its absolute path.');
       if (request.notify !== undefined && typeof request.notify !== 'boolean') throw new Error('notify must be true or false.');
+      if (request.worker !== undefined && typeof request.worker !== 'boolean') throw new Error('worker must be true or false.');
       const agent = request.agent?.trim() || undefined;
       const title = request.title?.trim() || undefined;
       const folder = request.folder?.trim() || undefined;
       const notify = request.notify !== false;
+      const worker = request.worker === true;
+      if (this.host.isFactoryWorker(sender)) {
+        throw new Error('Not started: factory worker chats cannot spawn child chats. Report back to your parent chat.');
+      }
       const senderDepth = this.spawned.get(sender)?.depth ?? 0;
       const nextDepth = senderDepth + 1;
       if (nextDepth > SPAWN_MAX_DEPTH) {
@@ -497,6 +735,7 @@ export class MailboxService {
           parentChatId: sender,
           depth: nextDepth,
           notify,
+          ...(worker ? { worker: true } : {}),
           lastNotifiedTurn: null,
           lastNotifiedWait: null,
         });
@@ -504,7 +743,7 @@ export class MailboxService {
       try {
         const result = await this.host.start(
           sender,
-          { text, ...(agent ? { agent } : {}), ...(title ? { title } : {}), ...(folder ? { folder } : {}), notify },
+          { text, ...(agent ? { agent } : {}), ...(title ? { title } : {}), ...(folder ? { folder } : {}), notify, ...(worker ? { worker: true } : {}) },
           hop,
           register,
         );
@@ -618,9 +857,11 @@ export interface MailboxCoordinatorHost {
     chatId: string,
     input: FollowUpInput,
     from: NonNullable<FollowUp['from']>,
-    options: { later?: boolean; made?: (id: string) => void },
+    options: { later?: boolean; paused?: boolean; made?: (id: string) => void },
   ) => Promise<FollowUp>;
   moveAsked: (chatId: string, folder: string) => Promise<string>;
+  requestIntegrationApproval: (chatId: string, input: MailboxApprovalInput) => Promise<string>;
+  stopWorkerChat: (parentId: string, childId: string, expectedTurn?: string) => Promise<string>;
 }
 
 /**
@@ -644,8 +885,17 @@ export class MailboxCoordinator {
       deliver: (sender, target, text, hop) => this.deliver(sender, target, text, hop),
       move: (chatId, folder) => host.moveAsked(chatId, folder),
       start: (sender, input, hop, onCreated) => this.startWorkerChat(sender, input, hop, onCreated),
+      requestApproval: (sender, input) => host.requestIntegrationApproval(sender, input),
+      stopWorker: (sender, childId, expectedTurn) => host.stopWorkerChat(sender, childId, expectedTurn),
       active: chatId => this.isActive(chatId),
       canReach: chatId => { const entry = host.entries.get(chatId); return Boolean(entry && this.reachable(entry)); },
+      isFactoryWorker: chatId => host.entries.get(chatId)?.meta.factoryWorker === true,
+      hasNotified: (parentId, childId, turnId) => this.hasParentNotified(parentId, childId, turnId),
+      flushChat: async chatId => {
+        const entry = host.entries.get(chatId);
+        if (!entry) return false;
+        return (await written(entry.file)) === null;
+      },
       title: chatId => this.mailboxTitle(chatId),
       agentName: chatId => { const entry = host.entries.get(chatId); return entry ? this.agentOf(entry) : 'Agent'; },
     });
@@ -946,8 +1196,17 @@ export class MailboxCoordinator {
       throw new Error(`Not sent: with this one, the messages from other chats waiting in "${title}" would pass the ${MAILBOX_BYTES.toLocaleString('en-US')} bytes they may hold, so its queue is full. Tell the person.`);
     }
     for (const [id, kept] of this.mailboxHops) if (kept.chat === targetId && !target.meta.followUps.some(each => each.id === id)) this.mailboxHops.delete(id);
+    // Factory traffic (worker at either end) records a pending item but never revokes an explicit USER Stop on the target.
+    // Uses persisted `factoryStoppedTurn === currentTurn` (not `end.status === 'interrupted'`) so CLI-cut turns and
+    // lead-initiated `stop_chat` redirects (`lead:<turn>`) never lock out recovery or redirection.
+    const isFactoryTraffic = this.host.entries.get(sender.id)?.meta.factoryWorker === true || target.meta.factoryWorker === true;
+    const currentTurn = target.run?.id ?? target.lastTurn;
+    const explicitUserStop = Boolean(currentTurn && target.meta.factoryStoppedTurn === currentTurn);
+    const targetStopped = isFactoryTraffic && (target.meta.followUpsPaused || explicitUserStop);
     const item = await this.host.addFollowUp(targetId, { text: words }, sent, {
-      later: true, made: id => { this.mailboxHops.set(id, { chat: targetId, hop }); },
+      later: true,
+      ...(targetStopped ? { paused: true } : {}),
+      made: id => { this.mailboxHops.set(id, { chat: targetId, hop }); },
     });
     const now = this.host.entries.get(targetId);
     const queued = now?.meta.followUps.find(each => each.id === item.id);
@@ -1100,11 +1359,50 @@ export class MailboxCoordinator {
     void this.mailbox.onWaitingChanged(entry.id, this.waitingKind(entry), entry.run?.id ?? entry.lastTurn ?? null);
   }
 
+  private async hasParentNotified(parentId: string, childId: string, turnId: string): Promise<boolean> {
+    const parent = this.host.entries.get(parentId);
+    if (!parent) return false;
+    // Match ONLY actual finish callbacks (`[turn <id>]: finished (`), never silence-suspicion alerts!
+    const marker = `[turn ${turnId}]: finished (`;
+    if (parent.meta.followUps.some(f => f.from?.chat === childId && f.text.includes(marker))) return true;
+    try {
+      const { messages } = await this.localMessages(parentId);
+      return messages.some(m => m.role === 'user' && m.from !== null && m.text.includes(childId) && m.text.includes(marker));
+    } catch {
+      return false;
+    }
+  }
+
+  parentOf(childId: string): string | null {
+    return this.mailbox.parentOf(childId);
+  }
+
+  markPendingCut(childId: string, turnId: string, reason: string): void {
+    this.mailbox.enqueuePendingOutcome(childId, turnId, 'cut', null, reason);
+  }
+
+  flushSpawned(): Promise<Error | null> {
+    return this.mailbox.flushSpawned();
+  }
+
+  flushAllPendingOutcomes(): void {
+    this.mailbox.flushAllPendingOutcomes();
+  }
+
+  flushPendingOutcomes(parentId: string): void {
+    this.mailbox.flushPendingOutcomes(parentId);
+  }
+
+  notifyWorkerSuspectedStall(entry: ChatEntry, run: Run, silentSeconds: number): Promise<boolean> {
+    if (this.host.isClosed() || !this.host.holds(entry) || run.finished || run.userStopped) return Promise.resolve(true);
+    return this.mailbox.onWorkerSuspectedStall(entry.id, run.id, silentSeconds);
+  }
+
   notifySpawnedTurnEnd(entry: ChatEntry, run: Run, outcome: ReturnType<Turn['end']> | null, reply: string | null): void {
     let status: MailboxTurnOutcome | null = null;
     if (outcome?.status === 'completed') status = 'completed';
     else if (outcome?.status === 'failed') status = outcome.error?.category === 'limit' ? 'limit' : 'failed';
-    else if (outcome?.status === 'interrupted' && (!run.turn.stopped || outcome.error?.category === 'restart')) status = 'cut';
+    else if (outcome?.status === 'interrupted' && !run.userStopped && (!run.turn.stopped || outcome.error?.category === 'restart')) status = 'cut';
     if (!status) {
       this.syncChildWaiting(entry);
       return;
@@ -1184,6 +1482,7 @@ export class MailboxCoordinator {
         projectId: callerProjectId,
         sideParent: uiParent.id,
         sideNumber,
+        ...(input.worker ? { factoryWorker: true } : {}),
         ...(cleanTitle ? { title: { text: cleanTitle, by: 'agent' } } : {}),
         ...(customFolder || (!inheritWorktree && targetFolder !== this.host.ownFolder(caller)) ? { followed: null } : {}),
       });

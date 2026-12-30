@@ -127,7 +127,8 @@ export class ProjectService {
   }
 
   otherFolders(entry: ChatEntry): string[] {
-    const owner = entry.meta.projectId === null ? undefined : entry.meta.projectId ? this.projectList.find(p => this.idOf(p) === entry.meta.projectId) : this.owning.get(entry.project);
+    const id = entry.meta.ownProject ? entry.meta.ownProject.id : entry.meta.projectId;
+    const owner = id === null ? undefined : id ? this.projectList.find(p => this.idOf(p) === id) : this.owning.get(entry.project);
     return owner ? foldersOf(owner).filter(folder => folder !== entry.project && isDirectory(folder)) : [];
   }
 
@@ -476,7 +477,7 @@ export class ProjectService {
         if (entry.project !== primary || entry.worktree !== null) {
           this.host.append(entry, { type: 'checkout', worktree: null, project: primary, moved: true });
         }
-        this.host.setMeta(entry, { projectId: target });
+        this.host.setMeta(entry, { projectId: target, ownProject: null });
         this.host.index();
         return { chat: this.host.summary(entry) };
       }
@@ -487,7 +488,7 @@ export class ProjectService {
       }
       if (entry.meta.remote?.on) this.host.setMeta(entry, { remote: { on: false, url: null, state: null } });
       for (const proc of this.host.procs) if (proc.chat === chatId) this.host.retire(proc);
-      this.host.setMeta(entry, { projectId: target });
+      this.host.setMeta(entry, { projectId: target, ownProject: null });
       this.host.index();
       return { chat: this.host.summary(entry) };
     });

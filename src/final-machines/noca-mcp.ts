@@ -89,6 +89,7 @@ export function readNocaConfigEnv(): Partial<Record<(typeof NOCA_CONTROLLER_ENV)
     if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
       value = value.slice(1, -1);
     }
+    value = value.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/)/, os.homedir());
     if (value) out[key as (typeof NOCA_CONTROLLER_ENV)[number]] = value;
   }
   return out;
@@ -138,6 +139,13 @@ function controllerBaseUrl(service: NocaServiceKind): URL {
   return parsed;
 }
 
+/** The hosts the three controllers are reached at; one whose address is refused is left out. */
+function controllerHosts(): string[] {
+  return (Object.keys(DEFAULT_PORTS) as NocaServiceKind[]).flatMap(service => {
+    try { return [controllerBaseUrl(service).hostname]; } catch { return []; }
+  });
+}
+
 function defaultNocaFile(name: 'service-auth-token' | 'ca.pem'): string {
   return path.join(os.homedir(), '.noca', name);
 }
@@ -177,11 +185,12 @@ function readBearerToken(hostname = '127.0.0.1'): string {
     || (isLoopbackHost(hostname) ? readNocaConfigEnv().NOCA_SERVICE_AUTH_TOKEN_FILE?.trim() || defaultNocaFile('service-auth-token') : '');
   if (!tokenFile) {
     throw new Error(
-      'NOCA_SERVICE_AUTH_TOKEN_FILE is not set. Refusing to send local ~/.noca/service-auth-token to a non-loopback host; set NOCA_SERVICE_AUTH_TOKEN_FILE explicitly.',
+      `The token in ~/.noca goes only to controllers on this machine, not to ${hostname}. For that host, set NOCA_SERVICE_AUTH_TOKEN_FILE in the environment.`,
     );
   }
   let raw: string;
   try {
+    if (!fs.statSync(tokenFile).isFile()) throw new Error('not a file');
     raw = fs.readFileSync(tokenFile, 'utf8');
   } catch (error) {
     if (!explicit && (error as NodeJS.ErrnoException).code === 'ENOENT') {
@@ -195,9 +204,14 @@ function readBearerToken(hostname = '127.0.0.1'): string {
     const trimmed = line.trim();
     if (!trimmed) continue;
     const token = trimmed.split('\t')[0]?.trim() || '';
-    if (token) return token;
+    if (/^[\x21-\x7e]+$/.test(token)) return token;
   }
   throw new Error(`NOCA_SERVICE_AUTH_TOKEN_FILE (${tokenFile}) contains no bearer token.`);
+}
+
+/** Whether a controller named has a token its requests would carry, read from this machine's files alone. */
+export function hasControllerToken(): boolean {
+  return controllerHosts().some(host => { try { return Boolean(readBearerToken(host)); } catch { return false; } });
 }
 
 /** Loads the optional custom CA PEM bundle from `NOCA_SERVICE_TLS_CA_FILE` (or loopback-only `~/.noca/config.env` / `~/.noca/ca.pem`). */
@@ -405,13 +419,11 @@ async function handleStatus(): Promise<Record<string, unknown>> {
       }
     }),
   );
-  const hostnames = checks.map(([service]) => {
-    try { return controllerBaseUrl(service).hostname; } catch { return ''; }
-  });
+  const hostnames = controllerHosts();
   const caFile = Boolean(process.env.NOCA_SERVICE_TLS_CA_FILE?.trim())
-    || hostnames.some(host => Boolean(host && resolveCaFile(host)));
+    || hostnames.some(host => Boolean(resolveCaFile(host)));
   const tokenFile = Boolean(process.env.NOCA_SERVICE_AUTH_TOKEN_FILE?.trim())
-    || hostnames.some(host => Boolean(host && resolveTokenFile(host)));
+    || hostnames.some(host => Boolean(resolveTokenFile(host)));
   return textResult(JSON.stringify({
     configured: { caFile, tokenFile },
     services: Object.fromEntries(entries),

@@ -917,7 +917,8 @@ export async function deleteChat(chatId) {
   const chat = summaryOf(chatId);
   const busy = holdsWork(chat);
   const own = chat ? (await withOwnTask([chat])).has(chatId) : false;
-  const after = `${own ? ' Its scheduled task will be removed, preventing future runs.' : ''} ${deleteWords(1)}`;
+  const sides = shell.projectById(chat?.project)?.sides?.filter(side => side.sideParent === chatId).length ?? 0;
+  const after = `${sides ? ` Its ${sides === 1 ? 'side chat' : `${sides} side chats`} will be deleted too.` : ''}${own ? ' Its scheduled task will be removed, preventing future runs.' : ''} ${deleteWords(1)}`;
   const yes = await askAbout(chatId, busy ? { ...stopAndDelete(chatId), body: `${stopAndDelete(chatId).body}${after}` }
     : { title: isSideChat(chat) ? 'Delete side chat?' : 'Delete chat?', body: `${quoted(chatId)} will be deleted.${after}`, confirm: 'Delete', danger: true });
   if (!yes) return;

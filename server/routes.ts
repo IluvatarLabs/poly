@@ -1366,7 +1366,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
   }
   if (where === '/api/agents') return machine ? carried(poly, machine, url, undefined, {}, context) : json(200, poly.agents());
   // Local running counts (remote work survives Mac Quit), or a single host's live count with `?connection=<id>`.
-  if (where === '/api/running') return machine ? carried(poly, machine, url, undefined, { atOnce: true }, context).catch(unlessGone(json(200, { chats: 0, background: 0, terminals: 0 }))) : json(200, poly.running());
+  if (where === '/api/running') return machine ? carried(poly, machine, url, undefined, { atOnce: true }, context).catch(unlessGone(json(200, { chats: 0, background: 0, terminals: 0, away: true }))) : json(200, poly.running());
   // Merges search hits across local and connected remote machines; `projectId` queries only its owning machine.
   if (where === '/api/search') return search(poly, url, context);
   // `Editor[]`: installed editors and terminals on this machine.
@@ -2486,7 +2486,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   const followUp = /^\/api\/chats\/([^/]+)\/follow-ups(?:\/(resume)|\/([^/]+)\/(update|delete|send|send-now))?$/.exec(where);
   if (followUp) {
     const id = segment(followUp[1]);
-    const input = pick(body, ['text', 'images', 'imageNames', 'before', 'restore']) as FollowUpInput;
+    const input = pick(body, ['text', 'images', 'imageNames', 'before', 'restore', 'requestId']) as FollowUpInput;
     if (followUp[2]) {
       await poly.resumeFollowUps(id);
       return json(200, {});
@@ -2569,11 +2569,19 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     }
     // Returns `{ command }` to resume the chat's CLI session in an external terminal.
     case 'resume-command': return requireLocalAdmin(context) ?? json(200, await poly.resumeCommand(id));
-    case 'answer': poly.answer(id, body.requestId as string, body.answer as Answer); break;
+    case 'answer':
+      poly.answer(id, body.requestId as string, body.answer as Answer);
+      await poly.flushChat?.(id);
+      break;
     // `{ requestId }` cancels a send still in progress (`cancelSend`); `{}` stops the active turn.
     case 'stop':
-      if (body.requestId !== undefined) return json(200, await poly.cancelSend(id, body.requestId as string));
+      if (body.requestId !== undefined) {
+        const res = await poly.cancelSend(id, body.requestId as string);
+        await poly.flushChat?.(id);
+        return json(200, res);
+      }
       poly.stop(id);
+      await poly.flushChat?.(id);
       break;
     case 'restart': await poly.restartSession(id); break;
     // Returns `{ failed }` for any external CLI sessions that failed to delete when delete-with-chat is enabled.

@@ -177,7 +177,7 @@ export function cycleAgentMode({ view, poly, picker, sel, running, chat, cli, ac
     return true;
   }
   if (sel.agent !== 'claude' && sel.agent !== 'antigravity') return false;
-  const live = sel.agent === 'claude' ? chat?.agents?.claude : null;
+  const live = chat?.agents?.[sel.agent];
   const inForce = live && !live.kept ? live.mode || null : null;
   const next = nextMode(sel.agent, { ...sel, approval: sel.approval || 'cli' }, {
     cli, fullShown: fullAccessConfirmed(poly.store),
@@ -2094,17 +2094,21 @@ export function createComposer(view) {
   // A message on its way stays at the head of its chat's saved draft, ahead of what is typed meanwhile (`flight`).
   const joined = (head, rest) => [head, rest].filter(Boolean).join('\n');
   const composedText = () => [input.value, ...attachments.filter(item => typeof item.text === 'string').map(item => item.text)].filter(Boolean).join('\n');
+  const writeDraft = (key, text, texts, pictures) => {
+    poly.store.set(key, text);
+    poly.store.set(`${key}:texts`, texts);
+    poly.store.set(`${key}:images`, pictures.length ? pictures : undefined);
+  };
   const saveDraft = () => { if (poly.state.project) {
     const key = draftKey();
     const head = flightFor(key);
-    poly.store.set(key, head ? joined(head.text, input.value) : input.value);
-    poly.store.set(`${key}:texts`, [...(head ? head.items : []), ...attachments.filter(item => typeof item.text === 'string')]);
-    const pictures = [...(head?.images || []), ...attachments.filter(item => typeof item.text !== 'string' && !item.refused).map(keptForm).filter(Boolean)];
-    poly.store.set(`${key}:images`, pictures.length ? pictures : undefined);
+    writeDraft(key, head ? joined(head.text, input.value) : input.value,
+      [...(head ? head.items : []), ...attachments.filter(item => typeof item.text === 'string')],
+      [...(head?.images || []), ...attachments.filter(item => typeof item.text !== 'string' && !item.refused).map(keptForm).filter(Boolean)]);
   } };
   // The pictures a saved draft holds, as the box holds them again.
   function draftImages(key, skip = 0) {
-    return stripPrefix(poly.store.get(`${key}:images`, []), skip).map(entry => {
+    const drawn = entry => {
       if (typeof entry?.file === 'string' && entry.chat === poly.state.chatId) return keptImage(view, entry.chat, entry.file, entry.name);
       if (typeof entry?.path === 'string' && entry.path) {
         const item = { name: entry.name || baseName(entry.path), path: entry.path, url: '' };
@@ -2114,12 +2118,20 @@ export function createComposer(view) {
       }
       if (typeof entry?.url === 'string' && entry.url.startsWith('data:')) return { name: entry.name || 'image', type: entry.type || '', url: entry.url };
       return null;
+    };
+    return stripPrefix(poly.store.get(`${key}:images`, []), skip).map(entry => {
+      const item = drawn(entry);
+      return item && entry.of ? Object.assign(item, { of: entry.of }) : item;
     }).filter(Boolean);
   }
-  // Clear the composer immediately on submit while keeping text and images in the saved draft until acknowledged.
-  function takeOff(key) {
-    const entry = { key, text: input.value, items: attachments.filter(item => typeof item.text === 'string'), images: attachments.filter(item => typeof item.text !== 'string' && !item.refused).map(keptForm).filter(Boolean) };
+  // Clear the composer immediately on submit while keeping text and images in the saved draft until acknowledged. `id`: the
+  // message's own, kept beside the draft and on each attachment that goes with it (`of`) until an answer is heard (`unsent`).
+  function takeOff(key, id) {
+    for (const item of attachments) item.of = id;
+    const entry = { key, again: Boolean(id) && unsent?.id === id, text: input.value, items: attachments.filter(item => typeof item.text === 'string'), images: attachments.filter(item => typeof item.text !== 'string' && !item.refused).map(keptForm).filter(Boolean) };
     flightByChat.set(key, entry);
+    unsent = null;
+    poly.store.set(`${key}:unsent`, id ? { id, text: entry.text } : undefined);
     input.value = '';
     rich?.setText('');
     attachments = [];
@@ -2134,35 +2146,70 @@ export function createComposer(view) {
   function landed(head) {
     if (!head) return;
     if (flightByChat.get(head.key) === head) flightByChat.delete(head.key);
+    poly.store.set(`${head.key}:unsent`, undefined);
     if (draftKey() === head.key) saveDraft(); else stripFlightDraft(poly.store, head);
   }
-  // Refused, cancelled, or lost: restore ahead of new typing (preserving any newly added attachments when away).
-  function giveBack(head, made, items) {
+  // The new chat its first message began is made: the message waits in that chat's draft, where a reload finds it, and New
+  // chat's box is free. What was typed since goes with it, unless New chat's box is on screen again.
+  function carryFlight(head, made) {
+    const [from, to] = [head.key, `draft:${made}`];
+    const kept = [poly.store.get(from, ''), poly.store.get(`${from}:texts`, []), poly.store.get(`${from}:images`, [])];
+    if (flightByChat.get(from) === head) flightByChat.delete(from);
+    flightByChat.set(to, head);
+    head.key = to;
+    poly.store.set(`${to}:unsent`, poly.store.get(`${from}:unsent`, undefined));
+    poly.store.set(`${from}:unsent`, undefined);
+    if (draftKey() === from) { saveDraft(); writeDraft(to, head.text, head.items, head.images); return; }
+    writeDraft(from, '', [], []);
+    if (draftKey() === to) saveDraft(); else writeDraft(to, ...kept);
+  }
+  // Refused, cancelled, or lost: restore ahead of new typing. With no answer heard, now or the time before where its machine
+  // was then not there to ask, the agent may have it (`unsent`).
+  function giveBack(head, items, error = null) {
     if (!head) return;
+    const lost = error && (error.code === 'uncertain' || !(error.status > 0) || (head.again && error.code === 'unavailable'));
     if (flightByChat.get(head.key) === head) flightByChat.delete(head.key);
+    const kept = lost ? poly.store.get(`${head.key}:unsent`, null) : null;
     const images = (items || []).filter(item => typeof item.text !== 'string');
-    if (draftKey() !== head.key && !(made && poly.state.chatId === made)) { restoreFlightImages(poly.store, head, images); return; }
-    if (draftKey() !== head.key) stripFlightDraft(poly.store, head);
-    putBack(head.text ? [head.text] : [], [...head.items, ...images]);
+    if (draftKey() === head.key) { putBack(head.text ? [head.text] : [], [...head.items, ...images]); unsent = kept; }
+    else restoreFlightImages(poly.store, head, images);
+    poly.store.set(`${head.key}:unsent`, kept || undefined);
   }
   // Auto-grow the composer from two lines up to 40% of window height before scrolling, restoring the conversation's scroll
   // position across the temporary `height: auto` measurement so the log does not jump.
   const resize = () => autoResizeInput(input, view.scroller);
-  function edited() {
-    // Words typed are a new message, the same ones too.
+  // `unsent`: the message at the head of the box that went and is not known to be taken, by its id and its words. Sent again
+  // as it is, it goes under the same id, so that its agent gets it once. Its words or attachments changed, it is a new one;
+  // what is typed after it leaves it be. `typedAfter`: that, or null once the message is no longer there.
+  function typedAfter() {
+    if (!unsent || (!unsent.text && !attachments.some(item => item.of === unsent.id))) return null;
+    const head = unsent.text && `${unsent.text}\n`;
+    return input.value === unsent.text ? '' : input.value.startsWith(head) ? input.value.slice(head.length) : null;
+  }
+  const idFor = () => (unsent && input.value === unsent.text && attachments.every(item => item.of === unsent.id) ? unsent.id : randomId());
+  function renewed() {
     if (unsent) { unsent = null; poly.store.set(`${draftKey()}:unsent`, undefined); }
+  }
+  function edited() {
+    if (typedAfter() === null) renewed();
     if (!input.value && !attachments.length) putForCompare = null;
     resize(); saveDraft(); drawAction(); drawHint();
   }
-  // A message that went before reload (`unsent`), confirmed only by exact `requestId` identity so identical queued drafts are never dropped.
+  // It was taken after all: it leaves the box, and what was typed or added after it stays. Known only by its id, so that the
+  // same words typed again are never dropped.
   function dropSent() {
-    if (!isUnsentDelivered(unsent, poly.state.records)) return;
-    const { text, images = 0 } = unsent;
-    unsent = null;
-    poly.store.set(`${draftKey()}:unsent`, undefined);
-    const draft = exportDraft();
-    const draftImages = draft.items.filter(item => typeof item.text !== 'string').length;
-    if (draft.prompt === text && draftImages === images) clearDraft(draft);
+    if (!isUnsentDelivered(unsent, poly.state.records, followUps())) return;
+    const rest = typedAfter();
+    if (rest !== null) {
+      input.value = rest;
+      rich?.setText(rest);
+      attachments = attachments.filter(item => item.of !== unsent.id);
+      drawAttachments();
+    }
+    renewed();
+    edited();
+    refusal?.();
+    refusal = null;
   }
   const exportDraft = () => ({ key: draftKey(), text: input.value, prompt: composedText().trim(), items: attachments.slice() });
   // The draft a comparison took (`exportDraft`), cleared once it has started: from the box, or from its chat's saved draft
@@ -2525,7 +2572,7 @@ export function createComposer(view) {
 
   // ---- Images and files (`createIntake`, above, wired to this composer) ----------------------------------------------
   const { drawAttachments, keep, takeFiles, pickFiles, boxPaste, mentionOf, dragOver, dragEnd, drop, upload } = createIntake(view, {
-    items: () => attachments, setItems: list => { attachments = list; }, strip, form, dropHint,
+    items: () => attachments, setItems: list => { if (attachments.some(item => item.of && !list.includes(item))) renewed(); attachments = list; }, strip, form, dropHint,
     insert: (...args) => insert(...args), saveDraft: () => saveDraft(), drawAction: () => drawAction(),
     chatOf: () => poly.state.chatId, remoteOf: () => poly.state.project?.connection || null, agent: () => selection().agent,
     off: () => off(), blocked: () => !poly.state.project || away(),
@@ -2609,7 +2656,7 @@ export function createComposer(view) {
       await broadcast.onSubmit({ text, attachments: sending, sourceChatId: poly.state.chatId });
       landed(flightEntry);
     } catch (error) {
-      giveBack(flightEntry, null, sending.filter(item => !item.refused));
+      giveBack(flightEntry, sending.filter(item => !item.refused));
       poly.ui.toast(error?.message || 'Could not send to compare panes.', { error: true });
     } finally {
       if (pendingByChat.get(startKey) === entry) pendingByChat.delete(startKey);
@@ -3032,9 +3079,9 @@ export function createComposer(view) {
     const sending = fromBox ? attachments.slice() : [];
     const fingerprintBody = { ...body };
     const fingerprint = JSON.stringify([project.id, startChatId, fingerprintBody, sending.map(item => item.text ?? item.path ?? item.url)]);
-    // The same message sent again keeps its id, so the engine sends it once: pressed again here, or after a reload while
-    // it waited for its machine (`unsent`, kept beside its draft until it is taken, refused or cancelled).
-    const requestId = retry?.key === fingerprint ? retry.id : fromBox && unsent && body.text && unsent.text === body.text ? unsent.id : randomId();
+    // The same message sent again keeps its id, so the engine sends it once: from the box, `idFor`; a card's or a
+    // Continue's, by all it carries.
+    const requestId = fromBox ? idFor() : retry?.key === fingerprint ? retry.id : randomId();
     retry = { key: fingerprint, id: requestId };
     const name = view.agentName(offer || turn?.agent || body.agent || shell.chatSummary(startChatId)?.agent);
     const after = poly.state.records?.at(-1)?.seq ?? 0;
@@ -3050,9 +3097,7 @@ export function createComposer(view) {
     let activeKey = startKey;
     const WITHDRAWN = Symbol('withdrawn');
     const imageNames = fromBox ? sending.filter(item => typeof item.text !== 'string').map(item => item.name) : (body.imageNames || []);
-    const flightEntry = fromBox ? takeOff(startDraftKey) : null;
-    const keepUnsent = on => { if (flightEntry) { if (draftKey() === startDraftKey) unsent = null; poly.store.set(`${startDraftKey}:unsent`, on && (body.text || imageNames.length) ? { text: body.text || '', images: imageNames.length, id: requestId } : undefined); } };
-    keepUnsent(true);
+    const flightEntry = fromBox ? takeOff(startDraftKey, requestId) : null;
     const sendingEntry = text || imageNames.length ? { text, images: imageNames, connection: project?.connection || null, after, chat: startChatId || null, taken: false, cancel: null, cancelling: false } : null;
     const pendingEntry = { kind: continuing ? 'continue' : 'send', cancel: null, cancelling: false };
     const clearPending = () => {
@@ -3072,14 +3117,13 @@ export function createComposer(view) {
       }
       if (edits && editing?.turn === edits) editing = null;
       retry = null;
-      keepUnsent(false);
       view.announce('Cancelled.');
       if (made && (chatKeyOf() === startKey || poly.state.chatId === made)) {
         const kept = sel;
         await Promise.resolve(poly.openChat(made)).catch(() => {});
         if (poly.state.chatId === made) sel = kept;
       }
-      if (flightEntry) giveBack(flightEntry, made, sending.filter(item => !item.refused));
+      giveBack(flightEntry, sending.filter(item => !item.refused));
       view.render();
       if (chatKeyOf() === startKey || (made && poly.state.chatId === made)) focus();
     };
@@ -3142,6 +3186,7 @@ export function createComposer(view) {
         }
         if (!chatId) throw new Error('This chat could not be made.');
         if (selOf === 'new' && poly.state.chatId === made) selOf = made;
+        if (flightEntry) carryFlight(flightEntry, made);
         // Re-key pending/sending tracking immediately from `new:<project>` to the created chat ID so Esc, Stop, and
         // inline Cancel keep finding this in-flight send during upload and `POST /send`.
         if (activeKey !== made) {
@@ -3184,8 +3229,7 @@ export function createComposer(view) {
         if (activeKey !== chatId) view.rekeySending(activeKey, chatId);
       }
       if (result?.steered && result.message && text) setKept(chatId, [...keptOf(chatId), { id: result.message, text, turn: result.turn, after }]);
-      if (flightEntry) landed(flightEntry);
-      keepUnsent(false);
+      landed(flightEntry);
       if (edits && editing?.turn === edits) editing = null;
       refusal?.();
       refusal = null;
@@ -3206,13 +3250,12 @@ export function createComposer(view) {
       settled = true;
       pendingEntry.cancel = null;
       const uncertain = error?.code === 'uncertain';
-      if (error?.status > 0 && !uncertain) keepUnsent(false);
       if (made && (chatKeyOf() === startKey || poly.state.chatId === made)) {
         const kept = sel;
         await Promise.resolve(poly.openChat(made)).catch(() => {});
         if (poly.state.chatId === made) sel = kept;
       }
-      if (flightEntry) giveBack(flightEntry, made, sending.filter(item => !item.refused));
+      giveBack(flightEntry, sending.filter(item => !item.refused), error);
       if (uncertain) {
         const retryKey = made
           ? JSON.stringify([project.id, made, fingerprintBody, sending.map(item => item.text ?? item.path ?? item.url)])
@@ -3237,7 +3280,13 @@ export function createComposer(view) {
   }
   async function finishBackgroundSend(projectId, sentChat) {
     await shell.readProjects();
-    if (poly.state.chatId === sentChat && poly.state.project?.id === projectId) await poly.newChat(projectId);
+    if (poly.state.chatId !== sentChat || poly.state.project?.id !== projectId) return;
+    // What was typed meanwhile is the next message: it goes along to New chat's box.
+    const typed = { text: input.value, items: attachments.slice() };
+    await poly.newChat(projectId);
+    if (draftKey() !== `draft:new:${projectId}`) return;
+    writeDraft(`draft:${sentChat}`, '', [], []);
+    take(typed);
   }
   poly.commands.register('composer.submitInBackground', {
     title: 'Send in Background', key: '⌘⏎',
@@ -3447,21 +3496,25 @@ export function createComposer(view) {
     if (!qKey || pendingByChat.has(qKey) || off() || !chatId || (!text && !attachments.length)) return;
     const sending = attachments.slice();
     const entry = { kind: 'queue', item: { text, images: sending.map(item => item.name), going: true }, after: followUps().length };
+    const after = poly.state.records?.at(-1)?.seq ?? 0;
     pendingByChat.set(qKey, entry);
-    const flightEntry = takeOff(draftKey());
+    const requestId = idFor();
+    const flightEntry = takeOff(draftKey(), requestId);
     update();
     try {
-      const body = text ? { text } : {};
+      const body = { requestId, ...(text ? { text } : {}) };
       const images = sending.filter(item => typeof item.text !== 'string');
       if (images.length) {
         body.images = await upload(chatId, images);
         body.imageNames = images.map(item => item.name);
       }
-      await poly.post(view.chatPath(chatId, 'follow-ups'), body);
+      // Sent before with no answer heard, it was given to the running turn, and waits there as one sent to it does.
+      const { given } = await poly.post(view.chatPath(chatId, 'follow-ups'), body);
+      if (given && text) setKept(chatId, [...keptOf(chatId), { id: given.message, text, turn: given.turn, after }]);
       landed(flightEntry);
-      view.announce('Queued.');
+      view.announce(given ? 'Sent.' : 'Queued.');
     } catch (error) {
-      giveBack(flightEntry, null, sending.filter(item => !item.refused));
+      giveBack(flightEntry, sending.filter(item => !item.refused), error);
       poly.ui.toast(error.message, { error: true });
     } finally {
       if (pendingByChat.get(qKey) === entry) pendingByChat.delete(qKey);
@@ -4045,7 +4098,7 @@ export function createComposer(view) {
       // "Accept edits · Manual chosen" (using "chosen" rather than "next turn" since an approval-granted mode
       // persists across turns until explicitly repicked in `src/engine.ts` `select`).
       const inForce = !controls ? null : view.chat()?.agents?.[sel.agent]?.mode || null;
-      const nowName = inForce ? reportedWord(inForce) : '';
+      const nowName = inForce ? reportedWord(inForce, sel.agent) : '';
       // If a mid-turn permissions change could not apply to the running turn (`agents[agent].kept`), keep the chosen mode
       // label and append "now {mode}" beside it.
       const kept = !controls ? null : view.chat()?.agents?.[sel.agent]?.kept || null;
@@ -4123,7 +4176,7 @@ export function createComposer(view) {
     drawAttachments();
     closeMention();
     retry = null;
-    unsent = poly.store.get(`${draftKey()}:unsent`, null);
+    unsent = flying ? null : poly.store.get(`${draftKey()}:unsent`, null);
     editing = null;
     watched = poly.state.chatId;
     followUpsDrawn = null;

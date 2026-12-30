@@ -15,7 +15,7 @@ import { askClaude, claudeWindow, cleanClaudeEnv, offered } from './providers.ts
 import { cannotShow, claudeAnswers, claudeQuestions, elicitationQuestions, type ElicitationParams } from './questions.ts';
 import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
 import { cutOutput, resultText } from './turn.ts';
-import { claudeAllowsBypass } from './final-machines/permissions.ts';
+import { claudeAllowsBypass, claudeStarting } from './final-machines/permissions.ts';
 import { claudeMode } from './permission-modes.ts';
 import { claudeRecords, claudeTranscript, withNarration } from './session-records.ts';
 import { POLY_VERSION } from './version.ts';
@@ -703,9 +703,15 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   let settling = false;
   // The last choice given was refused.
   let turnedDown = false;
+  // The mode the settings files named when the session last took its own: another there since is given with the next turn.
+  let ownFrom = claudeStarting(config.workspace).mode;
   const choose = (choice: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>, picked = false): Promise<void> => (choosing = choosing.catch(() => {}).then(async () => {
     const [before, was, given] = [current, named ?? permissionMode(current), permissionMode(choice)];
-    if (!picked && !turnedDown && given === permissionMode(before)) return;
+    const from = claudeStarting(config.workspace).mode;
+    const changed = !given && from !== ownFrom;
+    if (!picked && !turnedDown && given === permissionMode(before) && !changed) return;
+    // Bypass takes a process started with it (`engine.ts` `keeps`): one kept for its work asks until it ends.
+    if (!picked && changed && from === 'bypassPermissions' && !startedBypass && given === permissionMode(before)) return;
     let next = given;
     const looser = !given && was && !['default', 'plan', 'dontAsk'].includes(was);
     let reset = false;
@@ -721,7 +727,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       next ??= (await starts(before.model)).mode ?? null;
       if (!next) throw new Error('This Claude Code does not say which permission mode its own settings give: update Claude Code, or pick a mode.');
       named = (await stream!.setPermissionMode(next))?.mode ?? next;
-      if (!given) reported = named;
+      if (!given) [reported, ownFrom] = [named, from];
     } catch (error) {
       current = before;
       turnedDown = true;

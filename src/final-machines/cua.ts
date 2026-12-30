@@ -27,7 +27,7 @@ import { harnessAcp } from '../providers.ts';
 import type { AcpMcpServer } from '../worker-types.ts';
 import { acpMcpAgents, setAcpMcp } from './acp-mcp.ts';
 import { callCuaSocket, CUA_HELPER_APP, CuaSocketError, cuaSocketPaths } from './cua-mcp.ts';
-import { NOCA_CONTROLLER_ENV, readNocaConfigEnv } from './noca-mcp.ts';
+import { hasControllerToken, NOCA_CONTROLLER_ENV } from './noca-mcp.ts';
 import type { IntegrationInput, IntegrationPrograms } from './integrations.ts';
 import {
   antigravityMcp,
@@ -518,46 +518,11 @@ async function detectChrome(): Promise<CuaPrerequisites['chrome']> {
   return found(read?.stdout.trim() || null);
 }
 
-/** Pure local check (no network probe) for whether standalone NOCA controller credentials or binaries are present. */
-export function detectNocaControllers(): boolean {
-  const isFile = (filePath: string): boolean => {
-    try {
-      return fs.statSync(filePath).isFile();
-    } catch {
-      return false;
-    }
-  };
-  const tokenFile = process.env.NOCA_SERVICE_AUTH_TOKEN_FILE?.trim();
-  if (tokenFile && isFile(tokenFile)) return true;
-  const nocaDir = path.join(os.homedir(), '.noca');
-  const defaultToken = path.join(nocaDir, 'service-auth-token');
-  const cfg = readNocaConfigEnv();
-  if (Object.keys(cfg).length > 0) {
-    const cfgToken = cfg.NOCA_SERVICE_AUTH_TOKEN_FILE?.trim() || defaultToken;
-    if (isFile(cfgToken)) return true;
-  }
-  const envCa = process.env.NOCA_SERVICE_TLS_CA_FILE?.trim();
-  if (isFile(defaultToken) && (isFile(path.join(nocaDir, 'ca.pem')) || (envCa ? isFile(envCa) : false))) return true;
-  const currentServices = path.join(nocaDir, 'services', 'current');
-  if (
-    isFile(path.join(currentServices, 'computer_controller'))
-    || isFile(path.join(currentServices, 'browser_controller'))
-    || isFile(path.join(currentServices, 'terminal_controller'))
-  ) {
-    return true;
-  }
-  return Boolean(
-    resolveBinary('computer_controller')
-    || resolveBinary('browser_controller')
-    || resolveBinary('terminal_controller'),
-  );
-}
-
 async function detectPrerequisites(): Promise<CuaPrerequisites> {
   return {
     chrome: await detectChrome(),
     noca: Boolean(resolveBinary('noca')),
-    nocaControllers: detectNocaControllers(),
+    nocaControllers: hasControllerToken(),
     lightpanda: Boolean(resolveBinary('lightpanda')),
     agentBrowser: Boolean(resolveBinary('agent-browser')),
     playwrightCli: Boolean(resolveBinary('playwright-cli')),

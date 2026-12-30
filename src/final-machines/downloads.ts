@@ -118,6 +118,10 @@ export function resolveDownloadPlan(remotePath: string, options?: DownloadOption
   const cleanRemote = remotePath.length > 1 ? remotePath.replace(/\/+$/, '') : remotePath;
   const rawBase = path.posix.basename(cleanRemote);
   const base = !rawBase || rawBase === '/' || rawBase === '.' || rawBase === '..' ? 'download' : rawBase;
+  const file = path.join(folder, base);
+  if (inSessionStore(file) || inSessionStore(realpathNearest(file))) {
+    throw new PolyError('invalid', 'That destination is in a CLI’s own session store, which Poly does not change.');
+  }
   return { mode: 'folder', folder, base };
 }
 

@@ -183,9 +183,9 @@ function fact(record: LogRecord): Fact | null {
   switch (record.type) {
     case 'step': return stepFact(record);
     case 'message': {
-      const { type, seq, at, id, turn, role, agent, steer, images, imageNames, generated, displayOnly, autoReview, findings, continued, hook } = record;
+      const { type, seq, at, id, requestId, turn, role, agent, steer, images, imageNames, generated, displayOnly, autoReview, findings, continued, hook } = record;
       const text = record.text.startsWith('Turn ended by Auto-review.') || record.text === 'Usage limits reset' || isCompact(record) || refuses(record) ? record.text : '';
-      return { type, seq, at, id, turn, role, agent, steer, images, imageNames, generated, displayOnly, autoReview, findings, continued, text,
+      return { type, seq, at, id, requestId, turn, role, agent, steer, images, imageNames, generated, displayOnly, autoReview, findings, continued, text,
         ...(hook ? { hook: { ...hook, output: '' } } : {}),
         recall: role === 'user' && !steer && !record.from && !!record.text.trim(), asks: !!record.questions?.length, plan: record.plan,
         preview: role === 'user' ? preview(record.from?.text ?? record.text) : role === 'assistant' && !displayOnly ? preview(record.text) : undefined };

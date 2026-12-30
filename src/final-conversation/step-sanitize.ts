@@ -74,60 +74,55 @@ function base64ByteLength(data: string): number {
   return Math.max(0, Math.floor((nonWs * 3) / 4) - Math.min(pad, 2));
 }
 
-/** Returns decoded byte length if `text.slice(start)` is >= `MIN_BASE64_LEN` base64 chars, else null (O(N), zero regex stack). */
-function base64PayloadBytes(text: string, start = 0): number | null {
-  if (text.length - start < MIN_BASE64_LEN) return null;
+/** Returns decoded byte length if `text` is >= `min` base64 chars, else null (O(N), zero regex stack). `strict`: padded at its end alone, on one line or wrapped at one width of up to 128. */
+function base64PayloadBytes(text: string, min = MIN_BASE64_LEN, strict = false): number | null {
+  if (text.length < min) return null;
   let nonWs = 0;
   let pad = 0;
-  for (let i = start; i < text.length; i++) {
+  let width = 0;
+  let line = 0;
+  let last = false;
+  for (let i = 0; i < text.length; i++) {
     const c = text.charCodeAt(i);
     if (!isBase64Char(c)) return null;
-    if (c !== 10 && c !== 13) {
-      nonWs += 1;
-      pad = c === 61 ? pad + 1 : 0;
+    if (c === 10 || c === 13) {
+      if (line) last = width > 0 && line !== width;
+      width ||= line;
+      line = 0;
+      continue;
     }
+    if (strict && (last || (pad && c !== 61) || (width && (width > 128 || line === width)))) return null;
+    nonWs += 1;
+    line += 1;
+    pad = c === 61 ? pad + 1 : 0;
   }
-  if (nonWs < MIN_BASE64_LEN) return null;
+  if (nonWs < min || (strict && pad > 2)) return null;
   return Math.max(0, Math.floor((nonWs * 3) / 4) - Math.min(pad, 2));
 }
 
-function isLikelyBase64Data(data: string): boolean {
-  let nonWs = 0;
-  let hasDigit = false;
-  let hasSymbol = false;
-  for (let i = 0; i < data.length; i++) {
-    const c = data.charCodeAt(i);
-    if (c === 10 || c === 13) continue;
-    if (!isBase64PayloadCode(c)) return false;
-    nonWs += 1;
-    if (c >= 48 && c <= 57) hasDigit = true;
-    else if (c === 43 || c === 47 || c === 61) hasSymbol = true;
-  }
-  return nonWs >= 16 && (hasDigit || hasSymbol || nonWs >= 64);
-}
-
-function summarizeDataUri(text: string): string | null {
-  if (text.length < MIN_BASE64_LEN + 13) return null;
-  if (!matchAsciiLower(text, 0, 'data:')) return null;
-  const semi = text.indexOf(';', 5);
-  if (semi <= 5 || semi - 5 > 128) return null;
-  for (let i = 5; i < semi; i++) {
-    if (isInvalidMimeCode(text.charCodeAt(i))) return null;
-  }
-  if (!matchAsciiLower(text, semi, ';base64,')) return null;
-  const bytes = base64PayloadBytes(text, semi + 8);
-  return bytes === null ? null : `[data: ${text.slice(5, semi)}, ${formatMediaBytes(bytes)}]`;
+/**
+ * The size of the media a JSON object holds under `key`: base64, and either said to be by the object (a blob, base64 by
+ * name, a picture or a sound, a type that is no text) or, in a document, looking it: a document's own text can be of
+ * base64's letters alone, as a list of hashes is.
+ */
+function mediaBytes(holder: Record<string, unknown>, key: string, value: string, min = MIN_BASE64_LEN): number | null {
+  const mime = holder.media_type ?? holder.mimeType ?? holder.mime_type;
+  const said = key === 'blob' || key === 'base64' || ['base64', 'image', 'audio'].includes(holder.type as string) || (typeof mime === 'string' && !/^text\//i.test(mime));
+  return said || (holder.type === 'document' && base64Entropy(value, 0, value.length) >= 5.0) ? base64PayloadBytes(value, min, !said) : null;
 }
 
 const MEDIA_BLOCK_KEYS = new Set(['type', 'source', 'data', 'mimeType', 'media_type', 'resource']);
+const MEDIA_SOURCE_KEYS = new Set(['type', 'data', 'media_type', 'mimeType', 'blob', 'url']);
+const MEDIA_TYPES = new Set<unknown>(['image', 'document', 'audio', 'resource']);
 
 function isPureMediaBlock(part: Record<string, unknown>): boolean {
-  for (const key of Object.keys(part)) if (!MEDIA_BLOCK_KEYS.has(key)) return false;
-  return true;
+  const only = (value: unknown, keys: Set<string>) => !value || typeof value !== 'object' || Object.keys(value).every(key => keys.has(key));
+  return only(part, MEDIA_BLOCK_KEYS) && only(part.source, MEDIA_SOURCE_KEYS) && only(part.resource, MEDIA_SOURCE_KEYS);
 }
 
+// A block that names more than its media (an id, a title) keeps it: only the media inside goes, by `makeScrubReplacer`.
 function summarizeMediaBlock(part: Record<string, unknown>, strict = false): string | null {
-  if (strict && !isPureMediaBlock(part)) return null;
+  if (!isPureMediaBlock(part)) return null;
   const minData = strict ? MIN_BASE64_LEN : 16;
   const type = part.type;
   if (type === 'image' || type === 'document' || type === 'audio') {
@@ -140,19 +135,21 @@ function summarizeMediaBlock(part: Record<string, unknown>, strict = false): str
     if (!strict && source?.type === 'url' && typeof source.url === 'string' && source.url) {
       return `[${type}: ${source.url}]`;
     }
-    if (typeof part.data === 'string' && part.data.length >= minData && isLikelyBase64Data(part.data)) {
+    const bytes = typeof part.data === 'string' ? mediaBytes(part, 'data', part.data, minData) : null;
+    if (typeof part.data === 'string' && bytes !== null) {
       const media = (typeof part.mimeType === 'string' && part.mimeType)
         || (typeof part.media_type === 'string' && part.media_type)
         || detectBase64Mime(part.data);
-      const size = formatMediaBytes(base64ByteLength(part.data));
+      const size = formatMediaBytes(bytes);
       return media ? `[${type}: ${media}, ${size}]` : `[${type}: ${size}]`;
     }
   }
   if (type === 'resource') {
     const res = part.resource && typeof part.resource === 'object' ? part.resource as Record<string, unknown> : null;
-    if (res && typeof res.blob === 'string' && res.blob.length >= minData && isLikelyBase64Data(res.blob)) {
+    const bytes = typeof res?.blob === 'string' ? mediaBytes(res, 'blob', res.blob, minData) : null;
+    if (typeof res?.blob === 'string' && bytes !== null) {
       const media = (typeof res.mimeType === 'string' && res.mimeType) || detectBase64Mime(res.blob);
-      const size = formatMediaBytes(base64ByteLength(res.blob));
+      const size = formatMediaBytes(bytes);
       return media ? `[resource: ${media}, ${size}]` : `[resource: ${size}]`;
     }
   }
@@ -162,13 +159,13 @@ function summarizeMediaBlock(part: Record<string, unknown>, strict = false): str
 function makeScrubReplacer(onChange?: () => void) {
   return function scrubOutputValue(this: unknown, key: string, value: unknown): unknown {
     if (typeof value === 'string') {
-      const uri = summarizeDataUri(value);
-      if (uri !== null) {
+      const text = stripEmbeddedDataUris(value);
+      if (text !== value) {
         onChange?.();
-        return uri;
+        return text;
       }
       if (key === 'data' || key === 'blob' || key === 'base64') {
-        const bytes = base64PayloadBytes(value);
+        const bytes = mediaBytes((this ?? {}) as Record<string, unknown>, key, value) ?? (base64Entropy(value, 0, value.length) >= 5.0 ? base64PayloadBytes(value, MIN_BASE64_LEN, true) : null);
         if (bytes !== null) {
           onChange?.();
           const holder = this && typeof this === 'object' ? this as Record<string, unknown> : null;
@@ -209,9 +206,9 @@ function isBinaryControlOutput(text: string): boolean {
 
 /**
  * Replaces base64 media payloads inside arbitrary JSON text in place without `JSON.stringify`, preserving exact
- * formatting, key order, and numeric precision (e.g. 64-bit IDs or `1.0`).
+ * formatting, key order, and numeric precision (e.g. 64-bit IDs or `1.0`). `media`: values their own object calls media.
  */
-function scrubJsonValuesInPlace(text: string): string {
+function scrubJsonValuesInPlace(text: string, media: Set<string>): string {
   let parts: string[] | null = null;
   let lastEnd = 0;
   let prevKey: string | null = null;
@@ -245,8 +242,8 @@ function scrubJsonValuesInPlace(text: string): string {
         const rawVal = text.slice(strStart + 1, strEnd);
         const mediaKey = prevKey === 'data' || prevKey === 'blob' || prevKey === 'content';
         const tryMediaValue = (val: string): string | null => {
-          const uri = summarizeDataUri(val);
-          if (uri !== null) return uri;
+          const kept = stripEmbeddedDataUris(val);
+          if (kept !== val) return kept;
           if (!mediaKey) return null;
           const bytes = base64PayloadBytes(val);
           if (bytes === null) return null;
@@ -254,18 +251,12 @@ function scrubJsonValuesInPlace(text: string): string {
           if (mime !== null && base64Entropy(val, 0, val.length) >= 5.0) {
             return `[base64: ${mime}, ${formatMediaBytes(bytes)}]`;
           }
-          if (prevKey !== 'content') {
-            const around = text.slice(Math.max(0, strStart - 256), strStart) + text.slice(strEnd + 1, Math.min(len, strEnd + 256));
-            if (/"(?:media_type|mimeType|mime_type)"\s*:|"type"\s*:\s*"base64"/.test(around)) {
-              return `[base64: ${formatMediaBytes(bytes)}]`;
-            }
-          }
-          return null;
+          return prevKey !== 'content' && media.has(val) ? `[base64: ${formatMediaBytes(bytes)}]` : null;
         };
         let replacement: string | null = null;
         if (rawVal.indexOf('\\') === -1) {
           replacement = tryMediaValue(rawVal);
-        } else if (rawVal.startsWith('data:') || rawVal.startsWith('DATA:') || mediaKey) {
+        } else if (mediaKey || /;base64,/i.test(rawVal)) {
           try {
             replacement = tryMediaValue(JSON.parse(text.slice(strStart, strEnd + 1)) as string);
           } catch { /* keep original string */ }
@@ -302,8 +293,12 @@ function scrubStringifiedJson(text: string): string {
     || (text.includes('"data"') && (text.includes('"image"') || text.includes('"document"') || text.includes('"audio"')));
   if (!maybeMedia) return text;
   let parsed: unknown;
+  const named = new Set<string>();
   try {
-    parsed = JSON.parse(text);
+    parsed = JSON.parse(text, function (this: Record<string, unknown>, key, value: unknown) {
+      if (typeof value === 'string' && mediaBytes(this, key, value) !== null) named.add(value);
+      return value;
+    });
   } catch {
     return text;
   }
@@ -314,7 +309,7 @@ function scrubStringifiedJson(text: string): string {
     for (const part of parsed as Record<string, unknown>[]) {
       if (part.type === 'text' && Object.keys(part).every(k => k === 'type' || k === 'text')) {
         const raw = typeof part.text === 'string' ? part.text : '';
-        const cleaned = summarizeDataUri(raw) ?? raw;
+        const cleaned = stripEmbeddedDataUris(raw);
         if (cleaned !== raw) hasMedia = true;
         parts.push(cleaned);
       } else {
@@ -332,7 +327,17 @@ function scrubStringifiedJson(text: string): string {
     const media = summarizeMediaBlock(parsed as Record<string, unknown>, true);
     if (media !== null) return media;
   }
-  return scrubJsonValuesInPlace(text);
+  return scrubJsonValuesInPlace(text, named);
+}
+
+/** The line after the newline at `at`, where it is of base64's letters alone; else ''. */
+function wrappedLine(text: string, at: number): string {
+  const c = text.charCodeAt(at);
+  if (c !== 10 && c !== 13) return '';
+  const start = at + (c === 13 && text.charCodeAt(at + 1) === 10 ? 2 : 1);
+  let end = start;
+  while (end < text.length && end - start <= 128 && isBase64PayloadCode(text.charCodeAt(end))) end += 1;
+  return end === text.length || text.charCodeAt(end) === 10 || text.charCodeAt(end) === 13 ? text.slice(start, end) : '';
 }
 
 function stripEmbeddedDataUris(text: string): string {
@@ -370,7 +375,22 @@ function stripEmbeddedDataUris(text: string): string {
         break;
       }
     }
-    if (nonWs >= MIN_BASE64_LEN) {
+    // Wrapped at one width: up to the last line base64 can end on before one that is the command's own (`isOwnLine`); all its
+    // full lines where it can end on none of them, its header on the first.
+    const first = nonWs;
+    for (let at = p, total = nonWs, width = 0, ends = false, line = ''; !pad && (line = wrappedLine(text, at)) !== ''; ) {
+      width ||= Math.max(first, line.length);
+      const short = line.length < width;
+      if (width > 128 || line.length > width || isOwnLine(line, total + line.length, short)) break;
+      at += (text.charCodeAt(at) === 13 && text.charCodeAt(at + 1) === 10 ? 2 : 1) + line.length;
+      total += line.length;
+      pad = line.length - line.replace(/=+$/, '').length;
+      if (total % 4 === 0 || !ends) [p, nonWs] = [at, total];
+      ends ||= total % 4 === 0;
+      if (short) break;
+    }
+    // Lines left to the command do not leave a wrapped one too short to be media.
+    if (nonWs >= (nonWs > first ? MIN_BASE64_LEN / 2 : MIN_BASE64_LEN)) {
       const bytes = Math.max(0, Math.floor((nonWs * 3) / 4) - Math.min(pad, 2));
       const dataStart = colon - 4;
       const mime = text.slice(colon + 1, semi);
@@ -413,6 +433,18 @@ function base64Entropy(text: string, start: number, end: number): number {
   return h;
 }
 
+/**
+ * Whether a line right after wrapped base64 is the command's own (`echo passed`), not the media's: the media could not end
+ * on it, `total` characters with it, as base64 ends (`short` of the wrap width, or padded). Of those it could end on, one
+ * unpadded and a word's length is kept, being at worst a word's length of base64, and so is a longer word, or a hash, which
+ * alone can be as wide as the wrap (one colour repeated, four letters at most, as `d3d3`, is none).
+ */
+function isOwnLine(line: string, total: number, short: boolean): boolean {
+  const padded = line.includes('=');
+  if ((short || padded) && (total % 4 !== 0 || !/^[^=]*={0,2}$/.test(line))) return true;
+  return !padded && ((short && (line.length <= 24 || /^[A-Z]?[a-z]+$/.test(line))) || (/^[0-9a-f]{32,}$/.test(line) && new Set(line).size > 4));
+}
+
 function stripRawBase64Runs(text: string): string {
   if (text.length < MIN_RAW_BASE64_LEN) return text;
   let hasMagic = false;
@@ -439,6 +471,7 @@ function stripRawBase64Runs(text: string): string {
     let hasDigit = false;
     let seenPad = false;
     let lastNonWsEnd = i;
+    let own = 0;
     while (i < text.length) {
       const c = text.charCodeAt(i);
       if (c >= 65 && c <= 90) {
@@ -480,6 +513,7 @@ function stripRawBase64Runs(text: string): string {
         const nextLen = scan - next;
         if (!pure || nextLen === 0 || nextLen > wrapWidth) break;
         if (scan < text.length && text.charCodeAt(scan) !== 10 && text.charCodeAt(scan) !== 13) break;
+        if (isOwnLine(text.slice(next, scan), nonWs + nextLen, nextLen < wrapWidth)) { own = nextLen; break; }
         // An intermediate line shorter than `wrapWidth` ends the block only if it is the final line (followed by non-base64/EOF).
         if (nextLen < wrapWidth) {
           let after = scan;
@@ -497,7 +531,8 @@ function stripRawBase64Runs(text: string): string {
         break;
       }
     }
-    if (nonWs >= MIN_RAW_BASE64_LEN && hasUpper && hasLower && hasDigit && slashes * 20 <= nonWs) {
+    // `own`: a last line kept in error does not leave the rest too short to be media.
+    if (nonWs + own >= MIN_RAW_BASE64_LEN && hasUpper && hasLower && hasDigit && slashes * 20 <= nonWs) {
       // Require an explicit binary magic prefix (JPEG, PNG, GIF, WebP, PDF, ZIP, gzip) — never guess headerless
       // equal-width digests, IDs, or signatures as base64.
       const mime = detectBase64Mime(text, runStart, lastNonWsEnd);
@@ -569,6 +604,12 @@ function consumeLiveMedia(state: LiveMediaState, chunk: string): { ended: boolea
       const hasCrLf = c === 13 && pos + 1 < chunk.length && chunk.charCodeAt(pos + 1) === 10;
       const nl = hasCrLf ? '\r\n' : chunk[pos];
       const nextPos = pos + (hasCrLf ? 2 : 1);
+      // The piece before ended with a whole line, its newline first in this one.
+      if (state.pending === '' && state.pendingNewline === '') {
+        state.pendingNewline = nl;
+        pos = nextPos;
+        continue;
+      }
       const line = state.pending;
       let valid = line.length > 0 && line.length <= state.wrapWidth && detectBase64Mime(line) === null;
       let linePad = 0;
@@ -583,6 +624,7 @@ function consumeLiveMedia(state: LiveMediaState, chunk: string): { ended: boolea
             linePad += 1;
           } else if (lineSeenPad) { valid = false; break; }
         }
+        if (isOwnLine(line, state.nonWs + line.length, line.length < state.wrapWidth)) valid = false;
       }
       if (!valid) {
         const rest = state.pendingNewline + line + nl + chunk.slice(nextPos);
@@ -706,6 +748,7 @@ function detectTrailingMedia(text: string, maxLen: number | null): LiveMediaStat
           && base64Entropy(text, lineStart, runEnd) >= 5.0) {
         const finalWrap = lines > 1 ? wrapWidth : (trailingNl && len >= 60 && len <= 128 ? len : 0);
         if (finalWrap === 0 && (trailingNl || trailingPending)) return null;
+        if (lines > 1 && isOwnLine(text.slice(Math.max(text.lastIndexOf('\n', runEnd - 1), text.lastIndexOf('\r', runEnd - 1)) + 1, runEnd), nonWs, false)) return null;
         const rawPrefix = text.slice(0, lineStart);
         const cleanPrefix = sanitizeStepOutput(rawPrefix) ?? rawPrefix;
         const prefix = boundedLive(cleanPrefix, maxLen !== null ? Math.max(0, maxLen - 64) : null);
@@ -735,6 +778,8 @@ function detectTrailingMedia(text: string, maxLen: number | null): LiveMediaStat
 }
 
 const LIVE_SCAN_OVERLAP = MIN_RAW_BASE64_LEN + 256;
+/** How much of a running step's output is shown live, its end (`turn.ts`, `showSteps`); the record keeps it whole. */
+export const LIVE_TAIL = 16_000;
 
 /**
  * Appends a streamed chunk to a step's output while tracking active base64/data-URI media runs before any tail
@@ -742,7 +787,7 @@ const LIVE_SCAN_OVERLAP = MIN_RAW_BASE64_LEN + 256;
  * text stays untouched (bounded to `maxLen` when set, or full-length when `maxLen === null`).
  */
 export function appendLiveStepOutput(
-  step: { output: string; liveMedia?: LiveMediaState },
+  step: { output: string; liveTail?: { of: string; text: string }; liveMedia?: LiveMediaState },
   chunk: string,
   maxLen: number | null,
 ): void {
@@ -754,26 +799,44 @@ export function appendLiveStepOutput(
       const { ended, rest } = consumeLiveMedia(state, pending);
       const tag = formatLiveMediaTag(state);
       step.output = boundedLive(state.prefix + tag, maxLen);
+      if (maxLen === null) step.liveTail = { of: step.output, text: (state.prefix.slice(-LIVE_TAIL) + tag).slice(-LIVE_TAIL) };
       if (!ended) return;
       step.liveMedia = undefined;
       pending = rest;
       continue;
     }
-    const prevLen = step.output.length;
-    const winStart = maxLen !== null ? 0 : Math.max(0, prevLen - LIVE_SCAN_OVERLAP);
-    const head = winStart > 0 ? step.output.slice(0, winStart) : '';
-    const window = (winStart > 0 ? step.output.slice(winStart) : step.output) + pending;
+    // An output kept whole is only added to, its end kept beside it (`liveTail`): cutting the end off the whole for each
+    // piece copies all of it.
+    const kept = maxLen !== null ? '' : step.liveTail?.of === step.output ? step.liveTail.text : step.output.slice(-LIVE_TAIL);
+    const tail = maxLen !== null ? step.output : kept.slice(-LIVE_SCAN_OVERLAP);
+    const window = tail + pending;
     const trailing = detectTrailingMedia(window, maxLen);
+    const cleaned = trailing ? '' : sanitizeStepOutput(window) ?? window;
+    if (maxLen === null && !trailing && cleaned.startsWith(tail)) {
+      const added = cleaned.slice(tail.length);
+      step.output += added;
+      step.liveTail = { of: step.output, text: (kept + added).slice(-LIVE_TAIL) };
+      return;
+    }
+    const head = step.output.slice(0, step.output.length - tail.length);
     if (trailing) {
       if (head) trailing.prefix = boundedLive(head + trailing.prefix, maxLen !== null ? Math.max(0, maxLen - 64) : null);
       step.liveMedia = trailing;
       step.output = boundedLive(trailing.prefix + formatLiveMediaTag(trailing), maxLen);
       return;
     }
-    const cleaned = sanitizeStepOutput(window) ?? window;
     step.output = boundedLive(head + cleaned, maxLen);
     return;
   }
+}
+
+/** A step's output as it ends: its last line, come with no newline after it, is told from the media before it as one with. */
+export function endedOutput(step: Parameters<typeof appendLiveStepOutput>[0]): string {
+  if (step.liveMedia?.pending) {
+    appendLiveStepOutput(step, '\n', null);
+    step.output = step.output.replace(/\n$/, '');
+  }
+  return step.output;
 }
 
 /**
@@ -801,7 +864,7 @@ export const resultText = (content: unknown): string => {
         const text = typeof part.text === 'string' ? part.text : '';
         parts.push(sanitizeStepOutput(text) ?? text);
       } else {
-        const media = summarizeMediaBlock(part);
+        const media = summarizeMediaBlock(part) ?? (MEDIA_TYPES.has(part.type) && !isPureMediaBlock(part) ? JSON.stringify(part, defaultScrub) : null);
         if (media === null) {
           parts.length = 0;
           break;

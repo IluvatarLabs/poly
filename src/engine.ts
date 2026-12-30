@@ -1,6 +1,6 @@
 // Poly's engine coordinator (implements contract `Engine`). Each chat is its log; everything else is computed
 // from it or live in memory. Core turn/worker coordination lives here; cohesive domains delegate to `src/services/*`.
-import { fork } from 'node:child_process';
+import { execFile, execFileSync, fork } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -22,7 +22,7 @@ import {
   type CompareGroupStatus, type CompareResolveInput, type CompareResolveResult, type CompareSendInput,
   type CompareSendResult, type ConnectionStatus,
   type ConversationNavigation, type CreateChatOptions,
-  type CuaControlInput, type CuaFrame, type CuaLiveStatus, type EditInput, type EndedSubagent, type Engine,
+  type CuaControlInput, type CuaFrame, type CuaLiveStatus, type DurableApproval, type EditInput, type EndedSubagent, type Engine,
   type CodexMemories, type CodexMemoriesInput, type EngineEvent, type FolderListing, type FolderTrust, type FollowUp, type FollowUpInput, type GitContents,
   type GitPatch, type GitPatchSource, type GithubRepository, type HandoffInput, type HistoryAgent, type HistoryList, type HistoryListParams, type HistorySession, type HookInventory,
   type HookTrust, type HostAgent, type HunkInput, type ImportSources, type KeyAction, type KeyGroupRows, type AgentKeysView, type LimitState, type LogRecord, type MailboxDeliverResult, type MailboxSenderMeta, type McpServer,
@@ -66,7 +66,7 @@ import {
   type ChatDerivedCache, type ExtrasBase, type StartFields,
 } from './services/engine-helpers.ts';
 import {
-  IMAGE_BYTES, IMAGE_NAME, IMAGE_TYPES, SELECTION_FIELDS, TOO_LARGE, holdsWork, imageExtension, invalid, isDirectory,
+  IMAGE_BYTES, IMAGE_NAME, IMAGE_TYPES, TOO_LARGE, holdsWork, imageExtension, invalid, isDirectory,
   isNative, isTranscript, leftRunning, ofSession, primaryOf, running,
   type ChatEntry, type DeferredNote, type EngineWorkerConfig, type HeldNote, type Meta, type Of, type OwnRead, type OwnRecord, type Proc, type Run,
   type SendAnswer, type Setup,
@@ -77,15 +77,15 @@ import { HistoryService } from './services/history-service.ts';
 import { imageAt, readGeneratedImage } from './services/image-files.ts';
 import { MailboxCoordinator, type MailboxChat, type MailboxMessage } from './services/mailbox-service.ts';
 import {
-  agentRecordFilter, asked, carriedRecord, checkSelection, chosen, claudeServerName, codexProviderGone, copyFollowUp, decide, derive, followUpsOf, givenMode,
-  storedFollowUp, gone, hidden, inPlace, keptRecord, lastOf, providerKey, providerKeys, providerOf, sameSelection, refuses, scopeMatches, sessionFor, shellOf, shown,
+  agentRecordFilter, asked, carriedRecord, checkSelection, claudeServerName, codexProviderGone, copyFollowUp, decide, derive, followUpsOf, givenMode,
+  sentIds, storedFollowUp, gone, hidden, inPlace, keptRecord, lastOf, providerKey, providerKeys, providerOf, sameSelection, refuses, scopeMatches, sessionFor, shellOf, shown,
   settledTurn, splitTurnPatch, stateOf, titleOf, untold, wasSanitized, type Choice, type Derived, type Reach, type TurnInfo,
 } from './services/log-derive.ts';
 import { sanitizeStepLine, sanitizeStepOutput, streamFilteredLog } from './final-conversation/step-sanitize.ts';
 import { polyPrompts } from './final-machines/prompts.ts';
 import { codexModel, makerListFile, makerOptionOf, providerName } from './final-machines/provider-catalogue.ts';
-import { claudeProvider } from './final-machines/permissions.ts';
-import { carried, profileOf, settled } from './permission-modes.ts';
+import { antigravityPermissions, antigravityStarting, claudeAllowsBypass, claudeProvider, claudeStarting } from './final-machines/permissions.ts';
+import { antigravityFull, carried, profileOf, settled } from './permission-modes.ts';
 import { ProjectService } from './services/project-service.ts';
 import { ReaderPool } from './services/reader-pool.ts';
 import { RemoteAccessService } from './services/remote-access.ts';
@@ -113,6 +113,15 @@ const IDLE_MS: Record<string, number> = { claude: 65 * 60_000, codex: 30 * 60_00
  * `provider-acp` `ACP_STOP_CONFIRM_TIMEOUT_MS`: 10 s each). Stop itself never ends a process: neither CLI does at Esc.
  */
 const STUCK_MS = 10_000;
+/**
+ * Non-destructive output-silence suspicion threshold for `factoryWorker === true` turns (default 15 minutes; overridable
+ * via `POLY_FACTORY_STALL_MS` >= 5000 ms for testing). Alerts the parent lead once without killing the worker so quiet
+ * working jobs are never falsely terminated. Never applies to normal user chats or workers waiting on user input.
+ */
+function factoryStallMs(): number {
+  const raw = Number(process.env.POLY_FACTORY_STALL_MS);
+  return Number.isFinite(raw) && raw >= 5_000 ? Math.floor(raw) : 15 * 60_000;
+}
 /** How long a send waits on a read of the reading child (`ReaderPool.readWithin`): a large session's record takes seconds. */
 const READ_MS = 30_000;
 /**
@@ -205,6 +214,8 @@ class PolyEngine implements Engine {
   private readonly polledOnly = new WeakSet<ChatEntry>();
   // Chats whose Trace View asked for its facts in this run: their index is rebuilt with them (`ChatIndex` `trace`).
   private readonly traced = new WeakSet<ChatEntry>();
+  private readonly restartCutWorkers: { chatId: string; turnId: string }[] = [];
+  private readonly stopState = new Map<string, { epoch: number; at: number }>();
   private awakeGuard: AwakeGuard | null = null;
   private pendingIndex = false;
   private scheduled = false;
@@ -298,6 +309,7 @@ class PolyEngine implements Engine {
       unarchivedEntry: id => this.unarchivedEntry(id),
       cwd: entry => this.cwd(entry),
       connectionOf: entry => this.projects().find(p => p.id === this.projectService.projectOf(entry))?.connection ?? null,
+      hasProject: id => id === null || this.projects().some(project => project.id === id),
       title: entry => this.title(entry),
       summary: entry => this.summary(entry),
       load: entry => this.load(entry),
@@ -427,6 +439,7 @@ class PolyEngine implements Engine {
       entry: id => this.entry(id),
       holds: entry => this.holds(entry),
       load: entry => this.load(entry),
+      delivering: (chatId, id) => this.delivering(chatId, id),
       resolve: (entry, input) => this.resolve(entry, input),
       setMeta: (entry, patch) => this.setMeta(entry, patch),
       imageFile: (entry, file) => this.imageFile(entry, file),
@@ -473,6 +486,8 @@ class PolyEngine implements Engine {
       onIndex: () => this.index(),
       addFollowUp: (chatId, input, from, options) => this.followUpService.addFollowUp(chatId, input, from, options),
       moveAsked: (chatId, folder) => this.worktreeService.moveAsked(chatId, folder),
+      requestIntegrationApproval: (chatId, input) => this.requestIntegrationApproval(chatId, input),
+      stopWorkerChat: (parentId, childId, expectedTurn) => this.stopWorkerChat(parentId, childId, expectedTurn),
     });
     this.subagentService = new SubagentService({
       entries: this.entries,
@@ -591,6 +606,36 @@ class PolyEngine implements Engine {
     });
     queueMicrotask(() => { this.scheduleService.start(); });
     try { this.mailbox.start(); } catch (error) { console.error('Poly could not open its mailbox, so its chats cannot message each other:', (error as Error).message); }
+    // Factory workers (`entry.meta.factoryWorker === true`) cut by a Poly restart recover automatically without touching
+    // normal user chats or explicitly stopped chats (`followUpsPausedReason === 'interrupted'` is never auto-resumed).
+    queueMicrotask(() => {
+      if (this.closed) return;
+      for (const { chatId, turnId } of this.restartCutWorkers.splice(0)) {
+        this.mailbox.markPendingCut(chatId, turnId, POLY_STOPPED.message);
+      }
+      // Flush spawned.json to disk BEFORE delivering pending outcomes or draining worker queues.
+      void this.mailbox.flushSpawned().then(err => {
+        if (this.closed) return;
+        if (err) {
+          console.error('Poly could not flush spawned worker recovery state; holding restart-paused worker queues:', err.message);
+          return;
+        }
+        this.mailbox.flushAllPendingOutcomes();
+        for (const entry of this.entries.values()) {
+          const parentStopped = Boolean(entry.lastTurn && entry.meta.factoryStoppedTurn === `lead:${entry.lastTurn}`);
+          const userStopped = Boolean(
+            !parentStopped && (
+              (entry.lastTurn && entry.meta.factoryStoppedTurn === entry.lastTurn)
+              || (entry.end?.status === 'interrupted' && entry.end.category !== 'restart')
+            ),
+          );
+          if (entry.meta.factoryWorker === true && !entry.meta.archived && !userStopped && entry.meta.followUpsPaused && entry.meta.followUpsPausedReason === 'restart' && !entry.run) {
+            this.setMeta(entry, { followUpsPaused: false, followUpsPausedReason: undefined });
+            void this.followUpService.drain(entry);
+          }
+        }
+      });
+    });
     // Computer use left on: its helper again, as the engine starts (`CuaStreamService.follow`), read from the three CLIs'
     // MCP settings files alone (`cua.ts` `enabled`), so a launch with it off starts no Codex app-server and checks no Chrome.
     if (this.cuaStream.helper) {
@@ -755,9 +800,13 @@ class PolyEngine implements Engine {
         projectId: meta?.projectId,
         ...(meta?.sideParent ? { sideParent: meta.sideParent } : {}),
         ...(meta?.subagent ? { subagent: meta.subagent } : {}),
+        ...(meta?.factoryWorker ? { factoryWorker: true } : {}),
+        ...(typeof meta?.factoryStoppedTurn === 'string' ? { factoryStoppedTurn: meta.factoryStoppedTurn } : {}),
+        ...(Array.isArray(meta?.durableApprovals) && meta.durableApprovals.length ? { durableApprovals: meta.durableApprovals } : {}),
         ...(typeof meta?.sideNumber === 'number' ? { sideNumber: meta.sideNumber } : {}),
         ...(typeof meta?.sideSeq === 'number' ? { sideSeq: meta.sideSeq } : {}),
         ...(meta?.sideOwnHistory ? { sideOwnHistory: true } : {}),
+        ...(meta?.ownProject !== undefined ? { ownProject: meta.ownProject } : {}),
         ...(meta?.promotedFrom ? { promotedFrom: meta.promotedFrom } : {}),
         title: sidePlaceholder(meta) ? null : meta?.title ?? null, pinned: meta?.pinned === true, archived: meta?.archived === true,
         tags: Array.isArray(meta?.tags) ? meta.tags.filter(tag => typeof tag === 'string') : [],
@@ -778,16 +827,31 @@ class PolyEngine implements Engine {
       mcp: new Map(), commands: new Map(), setup, handed: tail.folder !== undefined,
     };
     this.entries.set(entry.id, entry);
+    const userStoppedThisTurn = Boolean(lastTurn && entry.meta.factoryStoppedTurn === lastTurn.turn);
+    const parentStoppedThisTurn = Boolean(lastTurn && entry.meta.factoryStoppedTurn === `lead:${lastTurn.turn}`);
+    const stoppedThisTurn = userStoppedThisTurn || parentStoppedThisTurn;
     if (lastTurn && !ended) {
       this.append(entry, {
-        type: 'turn-end', turn: lastTurn.turn, status: 'interrupted', error: POLY_STOPPED,
+        type: 'turn-end', turn: lastTurn.turn, status: 'interrupted', error: stoppedThisTurn ? null : POLY_STOPPED,
         usage: null, totals: null, context: null, cache: null, effectiveModel: null, effectiveEffort: null,
       });
+      if (stoppedThisTurn) entry.end = { status: 'interrupted', category: null };
+    }
+    const restartCut = Boolean(lastTurn && !stoppedThisTurn && (!ended || (ended.status === 'interrupted' && ended.error?.category === 'restart')));
+    if (restartCut && entry.meta.factoryWorker === true && !entry.meta.archived) {
+      this.restartCutWorkers.push({ chatId: entry.id, turnId: lastTurn!.turn });
     }
     // A queue found running on startup (its first follow-up not failed) waited for a turn's end or a start that Poly's stopping
     // or a crash cut short: it waits for the user's Resume, marked as paused after restart (never "because you interrupted"),
-    // as T3 holds a recovered queue (`ProviderRuntimeRecoveryService.ts`, `queueHeld`) and Codex holds a restored one (`tui/src/chatwidget/input_queue.rs`, `recovered_queue`).
-    if (entry.meta.followUps.find(each => !each.held)?.state === 'queued' && !entry.meta.followUpsPaused) this.setMeta(entry, { followUpsPaused: true, followUpsPausedReason: 'restart' });
+    // except for factory workers whose last turn was explicitly stopped by the user before shutdown (not parent `stop_chat`).
+    const endedByUserStop = Boolean(
+      entry.meta.factoryWorker === true
+      && (userStoppedThisTurn || (!parentStoppedThisTurn && lastTurn && ended?.status === 'interrupted' && ended.error?.category !== 'restart')),
+    );
+    if (entry.meta.followUps.find(each => !each.held)?.state === 'queued' && !entry.meta.followUpsPaused) {
+      this.setMeta(entry, { followUpsPaused: true, followUpsPausedReason: endedByUserStop ? 'interrupted' : 'restart' });
+    }
+    this.reconcileDurableApprovals(entry);
   }
 
   // ---- Events -------------------------------------------------------------------------------------------------------
@@ -988,9 +1052,9 @@ class PolyEngine implements Engine {
     return (await this.chatIndex(entry)).navigation(entry, window, all, trace);
   }
 
-  /** Retires idle workers (marks busy ones for renewal) and idles readerPool; `includeClaude` forces Claude renewal for permission writes. */
-  private renew(agent: Agent, includeClaude = false): void {
-    if (includeClaude || agent !== 'claude') for (const proc of [...this.procs]) {
+  /** Retires idle workers (marks busy ones for renewal) and idles readerPool; Claude's take a change with their next turn. */
+  private renew(agent: Agent): void {
+    if (agent !== 'claude') for (const proc of [...this.procs]) {
       if (proc.agent !== agent || proc.closing) continue;
       if (!proc.run && !this.holding(proc)) this.retire(proc);
       else proc.renew = true;
@@ -1201,8 +1265,12 @@ class PolyEngine implements Engine {
     }
     // A queued message a running turn took is out of the queue by its own record, before any meta after it is written (`append`), as `open` reads it.
     if (record.type === 'message' && record.followUp) {
+      const prevLen = entry.meta.followUps.length;
       const followUps = entry.meta.followUps.filter(each => each.id !== record.followUp);
       entry.meta = { ...entry.meta, followUps, followUpsPaused: entry.meta.followUpsPaused && followUps.some(each => !each.held) };
+      if (followUps.length < prevLen) {
+        queueMicrotask(() => this.flushWorkerOutcomesFor(entry.id));
+      }
     }
     if (record.type === 'chat') entry.worktree = record.worktree ?? null;
     // From a hand-off on, the chat works where it went: its worktree, or its project's folder (null).
@@ -1222,14 +1290,21 @@ class PolyEngine implements Engine {
       const sideSeq = record.sideSeq !== undefined ? (record.sideSeq ?? undefined) : entry.meta.sideSeq;
       const sideOwnHistory = record.sideOwnHistory !== undefined ? record.sideOwnHistory : entry.meta.sideOwnHistory;
       const promotedFrom = record.promotedFrom !== undefined ? (record.promotedFrom || undefined) : entry.meta.promotedFrom;
+      const factoryWorker = record.factoryWorker !== undefined ? record.factoryWorker : entry.meta.factoryWorker;
+      const factoryStoppedTurn = record.factoryStoppedTurn !== undefined ? record.factoryStoppedTurn : entry.meta.factoryStoppedTurn;
+      const durableApprovals = record.durableApprovals !== undefined ? record.durableApprovals : entry.meta.durableApprovals;
       entry.meta = {
         projectId: record.projectId !== undefined ? record.projectId : entry.meta.projectId,
         ...(sideParent ? { sideParent } : {}),
         ...(sideNumber !== undefined ? { sideNumber } : {}),
         ...(sideSeq !== undefined ? { sideSeq } : {}),
         ...(sideOwnHistory !== undefined ? { sideOwnHistory } : {}),
+        ownProject: record.ownProject !== undefined ? record.ownProject : entry.meta.ownProject,
         ...(promotedFrom ? { promotedFrom } : {}),
         ...(record.subagent ?? entry.meta.subagent ? { subagent: record.subagent ?? entry.meta.subagent } : {}),
+        ...(factoryWorker ? { factoryWorker: true } : {}),
+        ...(factoryStoppedTurn ? { factoryStoppedTurn } : {}),
+        ...(durableApprovals?.length ? { durableApprovals } : {}),
         ...(record.first !== undefined ? { first: record.first } : entry.meta.first !== undefined ? { first: entry.meta.first } : {}),
         title: record.title ?? entry.meta.title, pinned: record.pinned ?? entry.meta.pinned, archived: record.archived ?? entry.meta.archived,
         tags: record.tags ?? entry.meta.tags,
@@ -1269,9 +1344,13 @@ class PolyEngine implements Engine {
       ...(entry.meta.sideParent && entry.meta.sideNumber !== undefined ? { sideNumber: entry.meta.sideNumber } : {}),
       ...(entry.meta.sideSeq !== undefined ? { sideSeq: entry.meta.sideSeq } : entry.meta.sideOwnHistory ? { sideSeq: null } : {}),
       ...(entry.meta.sideOwnHistory !== undefined ? { sideOwnHistory: entry.meta.sideOwnHistory } : {}),
+      ...(entry.meta.ownProject !== undefined ? { ownProject: entry.meta.ownProject } : {}),
       ...(entry.meta.promotedFrom ? { promotedFrom: entry.meta.promotedFrom } : entry.meta.sideParent ? { promotedFrom: null } : {}),
       ...(entry.meta.first !== undefined ? { first: entry.meta.first } : {}),
       ...(entry.meta.subagent ? { subagent: entry.meta.subagent } : {}),
+      ...(entry.meta.factoryWorker ? { factoryWorker: true } : {}),
+      ...(entry.meta.factoryStoppedTurn ? { factoryStoppedTurn: entry.meta.factoryStoppedTurn } : {}),
+      ...(entry.meta.durableApprovals?.length ? { durableApprovals: entry.meta.durableApprovals } : {}),
       ...(setup ? { setup: { code: setup.code, released: setup.released } } : {}),
       ...(queue ? {
         // Another chat's words once (`storedFollowUp`): this record is written again with each change of the queue.
@@ -1292,10 +1371,22 @@ class PolyEngine implements Engine {
   }
 
   private setMeta(entry: ChatEntry, patch: Partial<Meta>): void {
+    const freedSlot = patch.followUps !== undefined && patch.followUps.length < entry.meta.followUps.length;
+    const unarchived = patch.archived === false && entry.meta.archived;
     entry.meta = { ...entry.meta, ...patch };
     // Removed tags are written as empty so the record reflects it; likewise for an emptied queue and its pause state.
     const queue = entry.meta.followUps.length > 0 || patch.followUps !== undefined || patch.followUpsPaused !== undefined;
     this.append(entry, this.metaRecord(entry, entry.meta.tags.length > 0 || patch.tags !== undefined, queue));
+    if (freedSlot || unarchived) {
+      queueMicrotask(() => this.flushWorkerOutcomesFor(entry.id));
+    }
+  }
+
+  private flushWorkerOutcomesFor(chatId: string): void {
+    if (this.closed) return;
+    this.mailbox.flushPendingOutcomes(chatId);
+    const parent = this.mailbox.parentOf(chatId);
+    if (parent) this.mailbox.flushPendingOutcomes(parent);
   }
 
   /**
@@ -2017,8 +2108,42 @@ class PolyEngine implements Engine {
   }
 
   /** What waits for the user: the running turn's approvals and questions, and a sub-agent's from between turns. */
+  private durableRequests(entry: ChatEntry): PendingRequest[] {
+    const items = entry.meta.durableApprovals ?? [];
+    const agent = entry.run?.agent ?? entry.agent ?? 'codex';
+    return items
+      .filter(item => item.status === 'pending')
+      .map(item => ({
+        id: item.id,
+        kind: 'approval' as const,
+        agent,
+        ask: {
+          tool: item.action,
+          repo: item.repo,
+          target: item.target,
+          baseSha: item.baseSha,
+          sourceSha: item.sourceSha,
+        },
+        title: item.title,
+        description: item.description,
+        choices: [
+          { id: 'approve', kind: 'once' as const, label: 'Approve integration' },
+          { id: 'deny', kind: 'deny' as const, label: 'Deny' },
+        ],
+        defaultDeny: true,
+        note: true,
+        sub: null,
+        at: item.at,
+      }));
+  }
+
   private requests(entry: ChatEntry): PendingRequest[] {
-    return [...(entry.run?.turn.live.requests ?? []), ...(entry.idle?.turn.live.requests ?? []), ...this.subagentService.offlineRequests(entry.id)];
+    return [
+      ...(entry.run?.turn.live.requests ?? []),
+      ...(entry.idle?.turn.live.requests ?? []),
+      ...this.subagentService.offlineRequests(entry.id),
+      ...this.durableRequests(entry),
+    ];
   }
 
   /**
@@ -2514,6 +2639,8 @@ class PolyEngine implements Engine {
     // Hold scheduled tasks only once nothing can refuse the delete.
     this.scheduleService.hold(entry);
     if (sessions.length) this.append(entry, { type: 'sessions-deleted' });
+    // Call mailbox.forget before removing the entry so factory-worker lineage is retained for delete/Undo.
+    this.mailbox.forget(chatId);
     this.entries.delete(chatId);
     this.pages.delete(entry);
     this.polledOnly.delete(entry);
@@ -2526,7 +2653,6 @@ class PolyEngine implements Engine {
       }
     }
     clearTimeout(entry.liveTimer);
-    this.mailbox.forget(chatId);
     this.lastSummaries.delete(chatId);
     this.remoteWaiting.delete(chatId);
     this.unreadService?.forget(chatId);
@@ -2817,7 +2943,14 @@ class PolyEngine implements Engine {
       && ((live.token !== undefined) === this.speaks(entry, live.agent, workspace) || this.holding(live) || live.bare === true)
       && (!live.renew || this.holding(live))
       && (!failed || (this.holding(live) && !(failed === 'auth' && live.agent === 'antigravity')))
-      && !live.repick && (inPlace(live.selection, selection) || (live.agent === 'claude' && holdsWork(live))) && live.child.connected;
+      && !live.repick && live.child.connected && (live.agent !== 'antigravity' || live.launched === this.launched(selection) || this.holding(live))
+      && ((inPlace(live.selection, selection) && !(live.agent === 'claude' && !live.bypass && givenMode(selection) === null && claudeAllowsBypass(workspace)))
+        || (live.agent === 'claude' && holdsWork(live)));
+  }
+
+  /** What Antigravity reads as its process starts, and keeps: Full access picked for the chat, a flag, and its own permission settings. */
+  private launched(selection: Selection): string {
+    return `${antigravityFull({ mode: selection.access, approvalPolicy: selection.approval, plan: selection.plan === true })} ${antigravityPermissions()}`;
   }
 
   /** Whether a start of the chat's agent's process on `session` forks it: a side chat's first (including one promoted before its first turn), or a sub-agent's transcript (`begin`'s `side`). */
@@ -2898,6 +3031,7 @@ class PolyEngine implements Engine {
       }
     }
     this.index();
+    for (const id of [last.id, ...last.sides]) queueMicrotask(() => this.flushWorkerOutcomesFor(id));
     return this.summary(this.entry(last.id));
   }
 
@@ -3110,8 +3244,13 @@ class PolyEngine implements Engine {
   private shownMode(entry: ChatEntry, agent: Agent, chosen: Selection | null): string | null {
     const proc = [...this.procs].find(item => item.chat === entry.id && item.agent === agent && !item.closing);
     if (!proc?.mode) return null;
-    const given = chosen?.agent === agent ? givenMode(chosen) : givenMode(proc.selection);
-    return proc.mode !== (given ?? proc.own) ? proc.mode : null;
+    const turn = chosen?.agent === agent ? chosen : proc.selection;
+    const given = givenMode(turn);
+    // Antigravity's `default`, by the name its settings give it.
+    const mode = agent === 'antigravity' && proc.mode === 'default' ? 'ask' : proc.mode;
+    const behind = turn.approval === 'cli' && given === null && proc.ownNow !== undefined && proc.ownNow !== proc.ownFrom && (proc.run !== null || this.holding(proc));
+    if (behind && agent === 'antigravity' && proc.mode === proc.own) return proc.ownFrom ?? mode;
+    return behind || proc.mode !== (given ?? proc.own) ? mode : null;
   }
 
   chatFolder(chatId: string): Pick<ChatState, 'id' | 'project' | 'cwd' | 'worktree'> {
@@ -3159,7 +3298,7 @@ class PolyEngine implements Engine {
       selection: d.selection, agents, plan: d.plan,
       turn: live ? { ...live, text: live.text ? { ...live.text } : null, steps: live.steps.map(step => ({ ...step })), requests: [...live.requests] } : null,
       // A sub-agent's request that came while no turn ran waits here, and is answered as any other.
-      pending: [...(entry.idle?.turn.live.requests ?? []), ...this.subagentService.offlineRequests(entry.id)],
+      pending: [...(entry.idle?.turn.live.requests ?? []), ...this.subagentService.offlineRequests(entry.id), ...this.durableRequests(entry)],
       last: ended?.end ? {
         turn: ended.rec.turn, agent: ended.rec.agent, cause: ended.rec.cause, status: ended.end.status, error: ended.end.error,
         startedAt: ended.rec.at, endedAt: ended.end.at,
@@ -3473,7 +3612,7 @@ class PolyEngine implements Engine {
     // last reported is no longer shown as in force (`shownMode`), as Claude Code shows the mode just chosen.
     if (picked) {
       for (const proc of this.procs) {
-        if (proc.chat !== entry.id || proc.agent !== selection.agent || proc.closing || proc.agent === 'claude') continue;
+        if (proc.chat !== entry.id || proc.agent !== selection.agent || proc.closing || proc.agent === 'claude' || (proc.agent === 'antigravity' && proc.run)) continue;
         if (this.shownMode(entry, proc.agent, current)) {
           proc.repick = true;
           proc.mode = null;
@@ -3495,19 +3634,21 @@ class PolyEngine implements Engine {
     // may not be the last it was given (an approval for the session), and says itself what it then has (`holds`).
     const proc = entry.run ? entry.run.proc : selection.agent === 'claude' ? [...this.procs].find(item => item.chat === entry.id && item.agent === 'claude' && !item.closing) : null;
     const mode = (item: Selection) => [item.access, item.approval, item.plan === true];
-    if (proc && !proc.closing && proc.agent === selection.agent && (proc.agent === 'claude' ? picked : JSON.stringify(mode(proc.selection)) !== JSON.stringify(mode(selection)))) {
+    // Claude's and Antigravity's say the mode they hold (`holds`).
+    const tells = selection.agent === 'claude' || selection.agent === 'antigravity';
+    if (proc && !proc.closing && proc.agent === selection.agent && (tells ? picked : JSON.stringify(mode(proc.selection)) !== JSON.stringify(mode(selection)))) {
       const before = proc.selection;
       const beforeMode = proc.mode;
       const updated = { ...proc.selection, access: selection.access, approval: selection.approval, plan: selection.plan };
       proc.selection = updated;
-      if (proc.agent === 'claude') proc.mode = null;
+      if (tells) proc.mode = null;
       const taken = await this.control(chatId, 'set-mode', {
         value: JSON.stringify({ mode: selection.access, approvalPolicy: selection.approval, plan: selection.plan === true }),
       }, selection.agent).then(value => value !== false, error => {
         console.error(`${this.name(selection.agent)} did not take the permission choice of chat ${entry.id} at once:`, (error as Error).message);
         return false;
       });
-      if (proc.agent !== 'claude') {
+      if (!tells) {
         if (taken) proc.mode = null;
         else proc.selection = before;
       } else if (!taken && proc.selection === updated && proc.mode === null) {
@@ -4021,12 +4162,23 @@ class PolyEngine implements Engine {
       throw new PolyError('cancelled', 'Cancelled before it reached the agent.');
     }
     if (mark) mark.holders += 1;
+    // One message asked for twice at once goes once: the second waits for the first's answer, and then finds what came of it.
+    for (let first; (first = requestId === null ? undefined : this.delivering(chatId, requestId));) await first;
+    const { promise, resolve: answered } = Promise.withResolvers<void>();
+    const key = requestId === null ? null : `${chatId}\n${sentIds(requestId)[0]}`;
+    if (key !== null) this.deliveries.set(key, promise);
     try {
       return await this.deliverOnce(chatId, input, how, requestId, mark);
     } finally {
+      if (key !== null) this.deliveries.delete(key);
+      answered();
       if (mark && --mark.holders === 0 && this.sending.get(`${chatId}\n${requestId}`) === mark) this.sending.delete(`${chatId}\n${requestId}`);
     }
   }
+
+  /** The sends not yet answered, by chat and message (`sentIds`). */
+  private readonly deliveries = new Map<string, Promise<void>>();
+  private delivering(chatId: string, id: string): Promise<void> | undefined { return this.deliveries.get(`${chatId}\n${sentIds(id)[0]}`); }
 
   /**
    * Sends currently in flight that have not reached their agent, keyed by chat and request id: `withdrawn` once
@@ -4170,24 +4322,31 @@ class PolyEngine implements Engine {
         how.taken?.();
         return { turn: entry.run?.id ?? '', duplicate: false, steered: false };
       }
+      // Sent by Enter and then queued, or the reverse, with no answer heard, it is one message under two ids (`sentIds`).
+      const ids = requestId === null ? [] : sentIds(requestId);
       const index = await this.chatIndex(entry);
       const seenSeq = entry.lastSeq;
       const state = derive(index.facts);
       if (requestId !== null) {
-        const repeat = entry.steers.get(requestId);
-        // Another chat's message, still queued though a turn now over was given it, was not taken there: it goes again.
-        if (repeat && !repeat.refused && (!how.from || repeat.turn === entry.run?.id)) {
+        // Given to a turn now over, one with no record was not taken there: it goes again.
+        const repeat = ids.map(id => entry.steers.get(id)).find(steer => steer && steer.turn === entry.run?.id);
+        if (repeat && !repeat.refused) {
           if (repeat.text !== text) throw new PolyError('reused-id', 'This request id was used for another message.');
           if (!how.from) how.taken?.();
           return { turn: repeat.turn, duplicate: true, steered: true, message: repeat.message };
         }
-        const earlier = state.turns.find(info => info.rec.requestId === requestId);
+        const taken = index.facts.find(record => record.type === 'message' && record.requestId && ids.includes(record.requestId));
+        if (taken?.type === 'message') {
+          how.taken?.();
+          return { turn: taken.turn ?? '', duplicate: true, steered: true, message: taken.id };
+        }
+        if (entry.meta.followUps.some(each => each.id === requestId)) return { turn: '', duplicate: true, steered: false };
+        const earlier = state.turns.find(info => info.rec.requestId && ids.includes(info.rec.requestId));
         if (earlier) {
           const prompt = continuing ? null : index.prompt(earlier.rec.turn);
-          const same = (continuing ? earlier.rec.cause === 'continue'
-            : earlier.rec.cause === 'send' && prompt?.text === text && JSON.stringify(prompt.images ?? []) === JSON.stringify(images)
-              && Boolean(earlier.rec.clearContext) === clearContext)
-            && SELECTION_FIELDS.every(field => input[field] === undefined || chosen(input, field) === chosen(earlier.rec, field));
+          // Sent again with no answer heard, a message can name an agent it did not before, and its pictures are kept anew.
+          const same = continuing ? earlier.rec.cause === 'continue'
+            : earlier.rec.cause === 'send' && prompt?.text === text && (prompt.images ?? []).length === images.length;
           if (!same) throw new PolyError('reused-id', 'This request id was used for another message.');
           how.taken?.();
           return { turn: earlier.rec.turn, duplicate: true, steered: false };
@@ -4336,7 +4495,7 @@ class PolyEngine implements Engine {
     const ok = await new Promise<boolean>(resolve => {
       // It waits from its `steer-result`, in the same step, so that a `taken` read with that answer finds it.
       run.steers.set(id, (value, error) => {
-        if (value && !run.finished) run.queued.push({ id, text, ...(from ? { from, followUp: requestId?.slice('follow-up:'.length) } : {}), ...(shell ? { shell } : {}), ...(images.length ? { images, ...(imageNames ? { imageNames } : {}) } : {}) });
+        if (value && !run.finished) run.queued.push({ id, text, ...(requestId !== null && !from ? { requestId } : {}), ...(from ? { from, followUp: requestId?.slice('follow-up:'.length) } : {}), ...(shell ? { shell } : {}), ...(images.length ? { images, ...(imageNames ? { imageNames } : {}) } : {}) });
         if (!value && typeof error === 'string' && error.trim()) said.words = error;
         resolve(value);
       });
@@ -4732,6 +4891,7 @@ class PolyEngine implements Engine {
     };
     entry.run = run;
     this.awake();
+    if (entry.meta.factoryWorker === true) this.armFactoryStallWatchdog(entry, run);
     return run;
   }
 
@@ -5155,10 +5315,19 @@ class PolyEngine implements Engine {
   private spawn(entry: ChatEntry, run: Run | null, config: EngineWorkerConfig, selection: Selection): Proc {
     const agent = run?.agent ?? selection.agent;
     const token = this.speaks(entry, agent, config.workspace) ? randomBytes(32).toString('base64url') : null;
+    const factoryWorker = entry.meta.factoryWorker === true;
     // Names of another Poly's, inherited by an engine started from a chat's own shell, never pass on.
-    const inherited = process.env.POLY_CHAT !== undefined || process.env.POLY_MAILBOX !== undefined;
-    const env = token ? { ...process.env, POLY_CHAT: `${entry.id}.${token}`, POLY_MAILBOX: this.mailbox.dir }
-      : inherited ? Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== 'POLY_CHAT' && name !== 'POLY_MAILBOX')) : process.env;
+    const inherited = process.env.POLY_CHAT !== undefined || process.env.POLY_MAILBOX !== undefined || process.env.FACTORY_WORKER !== undefined;
+    const baseEnv = inherited
+      ? Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== 'POLY_CHAT' && name !== 'POLY_MAILBOX' && name !== 'FACTORY_WORKER'))
+      : process.env;
+    const env = (token || factoryWorker)
+      ? {
+          ...baseEnv,
+          ...(token ? { POLY_CHAT: `${entry.id}.${token}`, POLY_MAILBOX: this.mailbox.dir } : {}),
+          ...(factoryWorker ? { FACTORY_WORKER: '1' } : {}),
+        }
+      : baseEnv;
     // ACP agents (not Antigravity, which reads mcp_config.json) get Poly's enabled servers via `mcpServers` (`acp-mcp.ts`).
     const servers = isNative(agent) || agent === 'antigravity' ? [] : [
       ...(token ? [chatsServer(`${entry.id}.${token}`, this.mailbox.dir)] : []),
@@ -5182,6 +5351,14 @@ class PolyEngine implements Engine {
     };
     // The provider's key it starts with, where Poly keeps that provider's keys: its turns are named by it.
     if (agent === 'claude' || agent === 'codex') proc.key = this.processKey(entry, agent, config.modelProvider ?? null);
+    if (agent === 'claude') {
+      proc.ownFrom = proc.ownNow = claudeStarting(config.workspace).mode;
+      proc.bypass = selection.approval === 'full' || (selection.approval === 'cli' && claudeAllowsBypass(config.workspace));
+    }
+    if (agent === 'antigravity') {
+      proc.ownFrom = proc.ownNow = antigravityStarting().mode;
+      proc.launched = this.launched(selection);
+    }
     // OpenCode, Kilo and Pi read their keys as they start: the keys Poly had given it then (`give`, `acpTurnKey`).
     if (isKeyAgent(agent)) proc.keyRevision = this.settingsService.keys.revision(agent);
     this.procs.add(proc);
@@ -5326,7 +5503,14 @@ class PolyEngine implements Engine {
         case 'holds': {
           const { mode, approvalPolicy, plan } = message.choice;
           proc.selection = { ...proc.selection, access: mode, approval: approvalPolicy, plan };
-          if (message.taken && givenMode(proc.selection) === null) proc.own = message.mode;
+          if (message.taken && givenMode(proc.selection) === null) {
+            proc.own = message.mode;
+            // Antigravity's own are those it started with (`launched`).
+            const own = proc.agent === 'claude' ? claudeStarting(this.cwd(entry)).mode : proc.ownFrom;
+            // The menu names the ones before: it reads them again.
+            if (own !== proc.ownFrom) this.emit({ type: 'agent-lists', agent: proc.agent, stamp: new Date().toISOString() });
+            proc.ownFrom = proc.ownNow = own;
+          }
           proc.mode = message.mode;
           if (message.mode !== 'bypassPermissions') this.keepAsking(entry);
           this.touched(entry);
@@ -5340,6 +5524,12 @@ class PolyEngine implements Engine {
           proc.selectors = Array.isArray(message.list) ? message.list : [];
           // Kept on this machine for ACP settings lists and resumed-session defaults (`WorkerConfig.left`).
           this.settingsService.sawSelectors(proc.agent, proc.selectors, message.opened === true);
+          // Antigravity's mode since its turn began (`holds`).
+          if (proc.agent === 'antigravity' && proc.mode !== null) {
+            const now = proc.selectors.find(selector => selector.category === 'mode')?.current ?? proc.mode;
+            if (proc.mode === 'plan' && now !== 'plan') this.leftPlan(entry, proc);
+            proc.mode = now;
+          }
           this.touched(entry);
           return;
         case 'usage':
@@ -5466,6 +5656,7 @@ class PolyEngine implements Engine {
       }
       const run = proc.run;
       if (!run || run.finished) return;
+      run.lastActivityAt = Date.now();
       switch (message.type) {
         case 'event':
           if (this.keepConversationImage(entry, run.id, message.event)) return;
@@ -5500,7 +5691,7 @@ class PolyEngine implements Engine {
             // same, naming that reply, which is not cut and is told before it (`during`, `brief.ts` `drawnOrder`).
             const during = run.turn.replyInFlight();
             this.append(entry, {
-              type: 'message', id: taken.id, turn: run.id, role: 'user', agent: run.agent, text: taken.text, ...(taken.from ? { from: taken.from } : {}), ...(taken.followUp ? { followUp: taken.followUp } : {}), steer: true, ...(during ? { during } : {}), ...(taken.shell ? { shell: true } : {}),
+              type: 'message', id: taken.id, ...(taken.requestId ? { requestId: taken.requestId } : {}), turn: run.id, role: 'user', agent: run.agent, text: taken.text, ...(taken.from ? { from: taken.from } : {}), ...(taken.followUp ? { followUp: taken.followUp } : {}), steer: true, ...(during ? { during } : {}), ...(taken.shell ? { shell: true } : {}),
               ...(taken.images?.length ? { images: taken.images, ...(taken.imageNames ? { imageNames: taken.imageNames } : {}) } : {}),
             });
             if (taken.followUp) {
@@ -5572,8 +5763,270 @@ class PolyEngine implements Engine {
     return this.settingsService.keys.act(input);
   }
 
+  private gitRev(repo: string, ref: string): string | null {
+    try {
+      const out = execFileSync('git', ['-C', repo, 'rev-parse', '--verify', ref], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      return /^[0-9a-f]{40}$/.test(out) ? out : null;
+    } catch { return null; }
+  }
+
+  private gitIsAncestor(repo: string, anc: string, desc: string): boolean {
+    try {
+      execFileSync('git', ['-C', repo, 'merge-base', '--is-ancestor', anc, desc], { stdio: 'ignore' });
+      return true;
+    } catch { return false; }
+  }
+
+  private updateDurableApproval(
+    entry: ChatEntry,
+    id: string,
+    patch: Partial<DurableApproval>,
+    noticeText?: string,
+    deferPersist = false,
+  ): void {
+    const merge = (): DurableApproval[] | null => {
+      const items = entry.meta.durableApprovals ?? [];
+      return items.some(item => item.id === id) ? items.map(item => (item.id === id ? { ...item, ...patch } : item)) : null;
+    };
+    const persist = (): void => {
+      if (this.closed || !this.holds(entry)) return;
+      const next = merge();
+      if (!next) return;
+      this.setMeta(entry, { durableApprovals: next });
+      if (noticeText) this.notice(entry, noticeText);
+      this.touched(entry);
+      this.index();
+    };
+    if (!deferPersist) {
+      try { persist(); return; } catch (err) {
+        if (!noticeText) throw err;
+        console.error('Poly could not persist durable approval outcome:', (err as Error).message);
+      }
+    }
+    const next = merge();
+    if (!next) return;
+    entry.meta = { ...entry.meta, durableApprovals: next };
+    this.touched(entry);
+    this.index();
+    setTimeout(() => {
+      if (this.closed || !this.holds(entry)) return;
+      try { persist(); } catch (err) { console.error('Poly deferred durable approval persistence failed:', (err as Error).message); }
+    }, 1_500).unref();
+  }
+
+  private reconcileDurableApprovals(entry: ChatEntry): void {
+    const items = entry.meta.durableApprovals ?? [];
+    for (const item of items) {
+      if (item.status !== 'executing') continue;
+      const actual = this.gitRev(item.repo, `refs/heads/${item.target}`);
+      if (actual && actual === item.sourceSha) {
+        this.updateDurableApproval(
+          entry,
+          item.id,
+          { status: 'closed', result: `Reconciled after restart: ${item.target} is already at ${actual.slice(0, 8)}` },
+          `Reconciled integration "${item.title}": ${item.target} already holds ${item.sourceSha.slice(0, 8)} (not re-run).`,
+        );
+      } else {
+        this.updateDurableApproval(
+          entry,
+          item.id,
+          {
+            status: 'unresolved',
+            result: `Interrupted before integration could be confirmed (target ${item.target} at ${actual?.slice(0, 8) ?? 'unknown'}).`,
+          },
+          `Integration "${item.title}" was interrupted with unconfirmed state (target ${item.target} at ${actual?.slice(0, 8) ?? 'unknown'}); manual check required.`,
+        );
+      }
+    }
+  }
+
+  async requestIntegrationApproval(
+    chatId: string,
+    input: { target?: string; source?: string; repo?: string; title?: string; evidence?: string; caveats?: string; requestedAt?: number },
+  ): Promise<string> {
+    const entry = this.entry(chatId);
+    if (entry.meta.factoryWorker === true) throw invalid('Factory worker chats cannot request integration approval.');
+    if (input.requestedAt && (this.stopState.get(entry.id)?.at ?? 0) >= input.requestedAt) {
+      throw new PolyError('unavailable', 'Chat was stopped after this approval request was queued.');
+    }
+    const callerCwd = this.cwd(entry);
+    const project = this.projectService.project(this.projectOf(entry));
+    const rawRepo = input.repo?.trim() || callerCwd;
+    const expanded = rawRepo === '~' ? os.homedir() : rawRepo.startsWith('~/') ? path.join(os.homedir(), rawRepo.slice(2)) : rawRepo;
+    if (!path.isAbsolute(expanded)) throw invalid('Give repo as an absolute path.');
+    let repo: string;
+    try { repo = fs.realpathSync(expanded); } catch { throw new PolyError('unavailable', `There is no folder at ${rawRepo}.`); }
+    if (this.projectService.holderFor(repo) !== project && !(project.folders ?? []).includes(repo) && repo !== callerCwd && repo !== project.path) {
+      throw invalid('That folder is not part of this project.');
+    }
+    const target = input.target?.trim() || 'main';
+    if (!/^[A-Za-z0-9._/-]+$/.test(target) || target.includes('..')) throw invalid('Invalid target branch name.');
+    const sourceRef = input.source?.trim() || 'HEAD';
+    const baseSha = this.gitRev(repo, `refs/heads/${target}`);
+    const sourceSha = this.gitRev(repo, `${sourceRef}^{commit}`);
+    if (!baseSha || !sourceSha) throw invalid(`Could not resolve ${target} or ${sourceRef} in ${repo}.`);
+    if (baseSha === sourceSha) throw invalid(`Branch ${target} already points to ${sourceSha.slice(0, 8)}.`);
+    if (!this.gitIsAncestor(repo, baseSha, sourceSha)) {
+      throw invalid(`Target ${target} (${baseSha.slice(0, 8)}) diverged from ${sourceSha.slice(0, 8)}; rebase and re-review first.`);
+    }
+    const stopBefore = this.stopState.get(entry.id)?.epoch ?? 0;
+    const preCheck = entry.meta.durableApprovals ?? [];
+    if (preCheck.some(item => item.repo === repo && item.target === target && item.status === 'executing')) {
+      throw invalid(`An integration for ${target} is currently executing.`);
+    }
+    if (preCheck.some(item => item.repo === repo && item.target === target && item.sourceSha === sourceSha && item.status === 'pending')) {
+      throw invalid(`An integration approval for ${target} -> ${sourceSha.slice(0, 8)} is already pending.`);
+    }
+    // Always enforce the global reviews ledger (never an agent-supplied reviews_file) and fail closed up front if the
+    // installed factory-integrate helper lacks `--expected-base` support (prevents opening cards doomed to fail on click).
+    const homeDir = process.env.HOME || os.homedir();
+    const integrateBin = path.join(homeDir, '.local', 'bin', 'factory-integrate');
+    const hygieneBin = path.join(homeDir, '.local', 'bin', 'factory-hygiene');
+    const reviewsFile = path.join(homeDir, '.config', 'agent-governance', 'reviews.jsonl');
+    await new Promise<void>((resolve, reject) => {
+      execFile('python3', [integrateBin, '--help'], { timeout: 5_000 }, (error, stdout, stderr) => {
+        if (!error && `${stdout}${stderr}`.includes('--expected-base')) return resolve();
+        reject(new PolyError('unavailable', 'Installed factory-integrate does not support --expected-base; upgrade agent-governance first.'));
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      execFile('python3', [hygieneBin, repo, baseSha, sourceSha, '--protected', '--reviews-file', reviewsFile], { timeout: 30_000 }, (error, stdout, stderr) => {
+        if (!error) return resolve();
+        reject(invalid(`Integration blocked by hygiene/review check: ${(stdout || stderr || error.message || 'failed').slice(0, 400)}`));
+      });
+    });
+    // Re-read fresh Meta after the async await so concurrent Stop/Deny/Approve updates are NEVER overwritten!
+    if (this.closed || !this.holds(entry) || entry.meta.archived) {
+      throw new PolyError('unavailable', 'Chat closed or archived while preparing integration approval.');
+    }
+    if ((this.stopState.get(entry.id)?.epoch ?? 0) !== stopBefore) {
+      throw new PolyError('unavailable', 'Chat was stopped while preparing integration approval.');
+    }
+    const fresh = entry.meta.durableApprovals ?? [];
+    if (fresh.some(item => item.repo === repo && item.target === target && item.status === 'executing')) {
+      throw invalid(`An integration for ${target} is currently executing.`);
+    }
+    if (fresh.some(item => item.repo === repo && item.target === target && item.sourceSha === sourceSha && item.status === 'pending')) {
+      throw invalid(`An integration approval for ${target} -> ${sourceSha.slice(0, 8)} is already pending.`);
+    }
+    const evidence = input.evidence?.trim();
+    const caveats = input.caveats?.trim();
+    if (!evidence) {
+      throw invalid('Include concise evidence (tested revision, what actually ran, outcome, caveats, recommendation) before requesting integration approval.');
+    }
+    if (evidence.length > 2_000) {
+      throw invalid('evidence must be at most 2,000 characters; shorten it so no verification detail is truncated.');
+    }
+    if (caveats && caveats.length > 2_000) {
+      throw invalid('caveats must be at most 2,000 characters; shorten it so no warning is truncated.');
+    }
+    const descParts = [
+      `Advance ${target} (${baseSha.slice(0, 8)} -> ${sourceSha.slice(0, 8)}) in ${path.basename(repo)} via factory-integrate.`,
+      `Evidence: ${evidence}`,
+      ...(caveats ? [`Caveats: ${caveats}`] : []),
+      `Rollback: restore ${target} to ${baseSha}`,
+    ];
+    const approval: DurableApproval = {
+      id: randomUUID(),
+      action: 'factory-integrate',
+      repo,
+      target,
+      baseSha,
+      sourceSha,
+      title: input.title?.trim().slice(0, 160) || `Integrate ${sourceSha.slice(0, 8)} into ${target}`,
+      description: descParts.join('\n'),
+      at: new Date().toISOString(),
+      status: 'pending',
+    };
+    this.setMeta(entry, { durableApprovals: [...fresh, approval] });
+    this.touched(entry);
+    this.index();
+    const writeErr = await written(entry.file);
+    if (writeErr) throw new PolyError('unavailable', `Could not persist integration approval: ${writeErr.message}`);
+    return `Requested approval ${approval.id}: ${approval.title} (${baseSha.slice(0, 8)} -> ${sourceSha.slice(0, 8)}). Waiting for user decision.`;
+  }
+
+  private answerDurableApproval(entry: ChatEntry, approval: DurableApproval, answer: Answer): void {
+    const { allow, choice, note } = answer as { allow?: unknown; choice?: unknown; note?: unknown };
+    if (typeof allow !== 'boolean') throw invalid('Allow or deny this request.');
+    if (choice !== undefined && choice !== 'approve' && choice !== 'deny') throw invalid('Choose Approve or Deny.');
+    if (choice !== undefined && (choice === 'deny') === allow) throw invalid('Choice does not match allow/deny.');
+    if (note !== undefined && typeof note !== 'string') throw invalid('A note is text.');
+    const agent = entry.run?.agent ?? entry.agent ?? 'codex';
+    const turn = entry.run?.id ?? entry.lastTurn ?? approval.id;
+    const said = !allow && typeof note === 'string' && note.trim() ? note.trim() : null;
+    if (!allow) {
+      this.updateDurableApproval(entry, approval.id, { status: 'denied', result: said ?? 'Denied by user' });
+      this.append(entry, { type: 'answer', turn, agent, kind: 'approval', asked: approval.title, answered: said ? `Denied: ${said}` : 'Denied', choice: 'deny' });
+      return;
+    }
+    const currentTarget = this.gitRev(approval.repo, `refs/heads/${approval.target}`);
+    if (currentTarget !== approval.baseSha) {
+      // Stale target: supersede as denied (NOT permanently deadlocking unresolved) so a fresh rebased/re-reviewed card can be opened!
+      this.updateDurableApproval(entry, approval.id, {
+        status: 'denied',
+        result: `Superseded: target ${approval.target} moved from ${approval.baseSha.slice(0, 8)} to ${currentTarget?.slice(0, 8) ?? 'unknown'}.`,
+      });
+      throw new PolyError('unavailable', `Target ${approval.target} moved since approval was requested; integration refused.`);
+    }
+    // Persist executing and flush chat log to disk BEFORE launching factory-integrate so a hard crash never leaves pending on disk!
+    this.updateDurableApproval(entry, approval.id, { status: 'executing' });
+    this.append(entry, { type: 'answer', turn, agent, kind: 'approval', asked: approval.title, answered: 'Approved integration', choice: 'once' });
+    const homeDir = process.env.HOME || os.homedir();
+    const bin = path.join(homeDir, '.local', 'bin', 'factory-integrate');
+    const reviewsFile = path.join(homeDir, '.config', 'agent-governance', 'reviews.jsonl');
+    const argv = [bin, '--repo', approval.repo, '--target', approval.target, '--source', approval.sourceSha, '--expected-base', approval.baseSha, '--reviews-file', reviewsFile];
+    const stopBefore = this.stopState.get(entry.id)?.epoch ?? 0;
+    void written(entry.file).then(writeErr => {
+      if (this.closed || !this.holds(entry)) return;
+      if (writeErr) {
+        const msg = `Could not persist executing state before integration: ${writeErr.message}`;
+        this.updateDurableApproval(entry, approval.id, { status: 'unresolved', result: msg }, `Integration "${approval.title}" aborted: ${msg}`, true);
+        return;
+      }
+      if ((this.stopState.get(entry.id)?.epoch ?? 0) !== stopBefore) {
+        this.updateDurableApproval(entry, approval.id, { status: 'denied', result: 'Revoked by user stop' }, `Integration "${approval.title}" revoked by user stop.`);
+        return;
+      }
+      const freshTarget = this.gitRev(approval.repo, `refs/heads/${approval.target}`);
+      if (freshTarget !== approval.baseSha) {
+        const msg = `Superseded: target ${approval.target} moved from ${approval.baseSha.slice(0, 8)} to ${freshTarget?.slice(0, 8) ?? 'unknown'} before launch.`;
+        this.updateDurableApproval(entry, approval.id, { status: 'denied', result: msg }, `Integration "${approval.title}" aborted: ${msg}`);
+        return;
+      }
+      execFile('python3', argv, { timeout: 60_000 }, (error, stdout, stderr) => {
+        if (this.closed || !this.holds(entry)) return;
+        if (error) {
+          const msg = (stdout || stderr || error.message || 'factory-integrate failed').trim().slice(0, 400);
+          this.updateDurableApproval(entry, approval.id, { status: 'unresolved', result: msg }, `Integration "${approval.title}" failed: ${msg}`);
+          return;
+        }
+        const newTarget = this.gitRev(approval.repo, `refs/heads/${approval.target}`);
+        if (newTarget !== approval.sourceSha) {
+          const msg = `Target ${approval.target} is at ${newTarget?.slice(0, 8) ?? 'unknown'}, not approved ${approval.sourceSha.slice(0, 8)}.`;
+          this.updateDurableApproval(entry, approval.id, { status: 'unresolved', result: msg }, `Integration "${approval.title}" unresolved: ${msg}`);
+          return;
+        }
+        this.updateDurableApproval(
+          entry,
+          approval.id,
+          { status: 'closed', result: `Integrated ${newTarget}` },
+          `Integrated "${approval.title}": ${approval.target} is now at ${newTarget.slice(0, 8)}.`,
+        );
+      });
+    }).catch(err => {
+      console.error('Poly durable approval flush failed:', (err as Error).message);
+    });
+  }
+
   answer(chatId: string, requestId: string, answer: Answer): void {
     const entry = this.entry(chatId);
+    const durable = (entry.meta.durableApprovals ?? []).find(item => item.id === requestId);
+    if (durable) {
+      if (durable.status !== 'pending') throw new PolyError('not-found', `This integration request is already ${durable.status}.`);
+      this.answerDurableApproval(entry, durable, answer);
+      return;
+    }
     const offline = this.subagentService.offlineHolder(entry.id);
     const holders = [
       ...(entry.run ? [{ turn: entry.run.turn, proc: entry.run.proc, id: entry.run.id }] : []),
@@ -5657,7 +6110,7 @@ class PolyEngine implements Engine {
    * finds nothing to do then.
    */
   private leftPlan(entry: ChatEntry, proc: Proc): void {
-    if (proc.agent !== 'claude') return;
+    if (proc.agent !== 'claude' && proc.agent !== 'antigravity') return;
     const current = derive(this.warmFacts(entry)).selection;
     if (current && current.agent === proc.agent && (current.access === 'read' || current.plan === true)) {
       const { plan: _plan, ...rest } = current;
@@ -5669,10 +6122,51 @@ class PolyEngine implements Engine {
     }
   }
 
+  async flushChat(chatId: string): Promise<void> {
+    const entry = this.entries.get(chatId);
+    if (!entry) return;
+    const err = await written(entry.file);
+    if (err) throw new PolyError('unavailable', `Could not persist chat state: ${err.message}`);
+  }
+
   stop(chatId: string): void {
+    this.stopInternal(chatId, false);
+  }
+
+  private stopInternal(chatId: string, byParent: boolean): void {
     const entry = this.entry(chatId);
+    const prev = this.stopState.get(entry.id);
+    this.stopState.set(entry.id, { epoch: (prev?.epoch ?? 0) + 1, at: Date.now() });
     this.clearResume(entry);
+    const pendingDurable = (entry.meta.durableApprovals ?? []).some(item => item.status === 'pending');
+    const executingDurable = (entry.meta.durableApprovals ?? []).some(item => item.status === 'executing');
     const run = entry.run;
+    if (!run && !entry.keying && !pendingDurable && !executingDurable) {
+      throw new PolyError('idle', 'No turn is running in this chat.');
+    }
+    // Persist stop origin BEFORE cancellation finishes for every stopped chat: `<turn>` for explicit user Stop (pauses
+    // inbound factory traffic on any stopped chat and prevents restart-cut recovery), `lead:<turn>` for parent lead
+    // `stop_chat` (prevents restart-cut recovery without locking the lead out of redirecting its own worker).
+    const stopTurn = run?.id ?? entry.lastTurn ?? undefined;
+    const alreadyUserStopped = Boolean(stopTurn && entry.meta.factoryStoppedTurn === stopTurn);
+    const marker = stopTurn ? (byParent && !alreadyUserStopped ? `lead:${stopTurn}` : stopTurn) : undefined;
+    if (run) run.stoppedByParent = byParent && !alreadyUserStopped;
+    const pauseQueue = !byParent && entry.meta.factoryWorker === true && entry.meta.followUps.some(each => !each.held)
+      && !(entry.meta.followUpsPaused && entry.meta.followUpsPausedReason === 'interrupted');
+    if ((marker && entry.meta.factoryStoppedTurn !== marker) || pauseQueue) {
+      this.setMeta(entry, {
+        ...(marker ? { factoryStoppedTurn: marker } : {}),
+        ...(pauseQueue ? { followUpsPaused: true, followUpsPausedReason: 'interrupted' } : {}),
+      });
+    }
+    if (pendingDurable) {
+      const next = (entry.meta.durableApprovals ?? []).map(item =>
+        item.status === 'pending' ? { ...item, status: 'denied' as const, result: 'Revoked by user stop' } : item,
+      );
+      this.setMeta(entry, { durableApprovals: next });
+      this.touched(entry);
+      this.index();
+    }
     // Stop pressed between a refused turn and the Continue its provider's next key would begin
     // (`keyRefused`) cancels that Continue.
     if (!run && entry.keying) {
@@ -5680,15 +6174,84 @@ class PolyEngine implements Engine {
       this.touched(entry);
       return;
     }
-    if (!run) throw new PolyError('idle', 'No turn is running in this chat.');
+    if (!run) return;
     this.stopRun(entry, run);
   }
 
   // The user's Stop. A turn already ending keeps the reason it ended for, while `userStopped` blocks any pending key failover.
   private stopRun(entry: ChatEntry, run: Run): void {
     run.userStopped = true;
+    clearTimeout(run.stallTimer);
     if (!run.ending) run.turn.stopped = true;
     this.cancel(entry, run);
+  }
+
+  /** Stops a hung factory worker strictly on behalf of its parent lead (never normal user chats or unrelated chats). */
+  async stopWorkerChat(parentId: string, childId: string, expectedTurn?: string): Promise<string> {
+    const parent = this.entry(parentId);
+    if (parent.meta.factoryWorker === true) throw invalid('Factory worker chats cannot stop other chats.');
+    const child = this.entry(childId);
+    if (child.meta.factoryWorker !== true || this.mailbox.parentOf(child.id) !== parent.id) {
+      throw invalid('You can only stop factory worker chats spawned by this chat.');
+    }
+    const run = child.run;
+    if (expectedTurn && run?.id !== expectedTurn) {
+      return run
+        ? `Worker chat ${child.id} is now on turn ${run.id} (not ${expectedTurn}); not stopped.`
+        : `Worker chat ${child.id} is already idle (turn ${expectedTurn} ended).`;
+    }
+    if (run) {
+      run.forceStopOnStuck = true;
+      if (run.ending && run.turn.live.stopping?.stuck) {
+        if (run.proc) void this.endNow(run.proc);
+        else this.finish(child, run, { over: false, exit: null, signal: 'SIGKILL' });
+        await this.flushChat(child.id);
+        return `Force-stopped stuck factory worker chat ${child.id}.`;
+      }
+    }
+    try {
+      this.stopInternal(child.id, true);
+    } catch (error) {
+      if (error instanceof PolyError && error.code === 'idle') {
+        return `Worker chat ${child.id} is already idle.`;
+      }
+      throw error;
+    }
+    await this.flushChat(child.id);
+    return `Stopped factory worker chat ${child.id}.`;
+  }
+
+  /**
+   * Non-destructive silence suspicion alert for `factoryWorker === true` turns (Paperclip active-run-watchdog pattern):
+   * NEVER kills a silent turn by timer alone (a quiet job may be making real progress). Alerts the parent lead once per
+   * turn to inspect via `read_chat`/workspace and judge whether to let it continue or call `stop_chat`.
+   */
+  private armFactoryStallWatchdog(entry: ChatEntry, run: Run): void {
+    if (this.closed || run.finished || run.ending || entry.meta.factoryWorker !== true) return;
+    const stallMs = factoryStallMs();
+    if (run.lastActivityAt === undefined) run.lastActivityAt = Date.now();
+    const check = (): void => {
+      if (this.closed || run.finished || run.ending || !this.holds(entry) || run.userStopped || run.stallNotified) return;
+      if (this.requests(entry).length > 0 || entry.setup?.held?.failed === true) {
+        run.lastActivityAt = Date.now();
+        run.stallTimer = setTimeout(check, stallMs).unref();
+        return;
+      }
+      const elapsed = Date.now() - (run.lastActivityAt ?? 0);
+      if (elapsed < stallMs) {
+        run.stallTimer = setTimeout(check, Math.max(500, stallMs - elapsed)).unref();
+        return;
+      }
+      run.stallNotified = true;
+      void this.mailbox.notifyWorkerSuspectedStall(entry, run, Math.round(elapsed / 1000)).then(delivered => {
+        if (!delivered && !this.closed && !run.finished && !run.ending && !run.userStopped && this.holds(entry)) {
+          run.stallNotified = false;
+          run.stallTimer = setTimeout(check, Math.min(stallMs, 30_000)).unref();
+        }
+      });
+    };
+    clearTimeout(run.stallTimer);
+    run.stallTimer = setTimeout(check, stallMs).unref();
   }
 
   /**
@@ -5719,11 +6282,24 @@ class PolyEngine implements Engine {
       this.finish(entry, run, { over: false, exit: null, signal: null });
       return;
     }
-    this.tell(run.proc, { type: 'cancel' });
+    const sendCancel = (): void => {
+      if (!run.finished && run.proc) this.tell(run.proc, { type: 'cancel' });
+    };
+    if (entry.meta.factoryWorker === true) {
+      // Persist factoryStoppedTurn before cancelling worker process so a mid-cancel crash never looks restart-cut.
+      void written(entry.file).then(() => sendCancel());
+    } else {
+      sendCancel();
+    }
     const stopping = { since: new Date().toISOString(), stuck: false };
     run.turn.live.stopping = stopping;
     run.stuck = setTimeout(() => {
       if (run.finished) return;
+      if (run.forceStopOnStuck) {
+        if (run.proc) void this.endNow(run.proc);
+        else this.finish(entry, run, { over: false, exit: null, signal: 'SIGKILL' });
+        return;
+      }
       stopping.stuck = true;
       this.touched(entry);
     }, STUCK_MS).unref();
@@ -5839,8 +6415,14 @@ class PolyEngine implements Engine {
     const result = await this.settingsService.integrations(input, projectId, options);
     if (input.kind === 'permissions' && !['list', 'read'].includes(input.action)) {
       const agent = (input.agent ?? 'codex') as Agent;
-      this.renew(agent, true);
+      this.renew(agent);
       this.emit({ type: 'agent-lists', agent, stamp: new Date().toISOString() });
+    }
+    // The menu names the mode the agent's settings give now; a process still on the one they gave before says so (`shownMode`).
+    if (input.kind === 'permissions' && input.action === 'list' && (input.agent === 'claude' || input.agent === 'antigravity') && input.chatId) {
+      const proc = [...this.procs].find(item => item.chat === input.chatId && item.agent === input.agent && !item.closing);
+      const { mode } = result as { mode: string | null };
+      if (proc && proc.ownNow !== mode) { proc.ownNow = mode; this.touched(this.entry(proc.chat)); }
     }
     if (input.kind === 'customize' && input.action === 'trust' && input.item?.key) {
       const failures = await this.reloadHooks([input.item.key]);
@@ -6003,6 +6585,7 @@ class PolyEngine implements Engine {
     if (run.finished) return;
     run.finished = true;
     clearTimeout(run.stuck);
+    clearTimeout(run.stallTimer);
     for (const resolve of run.steers.values()) resolve(false);
     run.steers.clear();
     // A message not taken by now is given to no agent and never written; the page puts it back into the box.
@@ -6507,7 +7090,7 @@ class PolyEngine implements Engine {
 
   // ---- Follow-ups (delegated to FollowUpService) --------------------------------------------------------------------
 
-  addFollowUp(chatId: string, input: FollowUpInput): Promise<FollowUp> { this.mailbox.heard(chatId); return this.followUpService.addFollowUp(chatId, input); }
+  addFollowUp(chatId: string, input: FollowUpInput): ReturnType<FollowUpService['addFollowUp']> { this.mailbox.heard(chatId); return this.followUpService.addFollowUp(chatId, input); }
   updateFollowUp(chatId: string, id: string, input: FollowUpInput): Promise<FollowUp> { return this.followUpService.updateFollowUp(chatId, id, input); }
   deleteFollowUp(chatId: string, id: string): void { this.followUpService.deleteFollowUp(chatId, id); }
   async sendFollowUp(chatId: string, id: string): Promise<SendAnswer> {

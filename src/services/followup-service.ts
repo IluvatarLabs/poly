@@ -4,7 +4,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { PolyError, type FollowUp, type FollowUpInput, type LogRecord, type Selection, type SendInput } from '../contract.ts';
 import type { Turn } from '../turn.ts';
 import { invalid, type ChatEntry, type Meta, type Run, type SendAnswer } from './engine-types.ts';
-import { copyFollowUp, derive, followUpsOf, shellOf } from './log-derive.ts';
+import { copyFollowUp, derive, followUpsOf, sentIds, shellOf } from './log-derive.ts';
 
 export interface FollowUpHost {
   isClosed: () => boolean;
@@ -12,6 +12,8 @@ export interface FollowUpHost {
   entry: (chatId: string) => ChatEntry;
   holds: (entry: ChatEntry) => boolean;
   load: (entry: ChatEntry) => Promise<LogRecord[]>;
+  /** A send of the message under way, until it is answered. */
+  delivering: (chatId: string, id: string) => Promise<void> | undefined;
   resolve: (entry: ChatEntry, input: Partial<Selection>) => Promise<Selection>;
   setMeta: (entry: ChatEntry, patch: Partial<Meta>) => void;
   imageFile: (entry: ChatEntry, file: unknown) => string;
@@ -36,7 +38,7 @@ export class FollowUpService {
    * that waits for the person's Send, which the queue passes over; `later`, answered once queued, its turn started after
    * (a send waits for its turn to start); `made`, told its id before anything starts it.
    */
-  async addFollowUp(chatId: string, input: FollowUpInput, from?: FollowUp['from'], options: { held?: boolean; later?: boolean; made?: (id: string) => void } = {}): Promise<FollowUp> {
+  async addFollowUp(chatId: string, input: FollowUpInput, from?: FollowUp['from'], options: { held?: boolean; later?: boolean; paused?: boolean; made?: (id: string) => void } = {}): Promise<FollowUp & { given?: { turn: string; message: string } }> {
     const held = options.held === true;
     if (this.host.isClosed()) throw new Error('Poly is shutting down.');
     const entry = this.host.entry(chatId);
@@ -61,24 +63,39 @@ export class FollowUpService {
       before = previous[at + 1]?.id;
     }
     const sender = from ?? restoredFrom;
+    const asked = restore === undefined && !from ? input?.requestId : undefined;
+    if (asked !== undefined && (typeof asked !== 'string' || !/^[A-Za-z0-9_-]{1,100}$/.test(asked))) throw invalid('A request id is 1 to 100 letters, digits or _ -');
     const item: FollowUp = {
-      id: randomUUID(), ...await this.followUpContent(entry, input, null, restoredShell), ...(sender ? { from: sender } : {}),
+      id: asked ?? randomUUID(), ...await this.followUpContent(entry, input, null, restoredShell), ...(sender ? { from: sender } : {}),
       ...(held || restoredHeld ? { held: true as const } : {}), state: 'queued',
     };
+    // Asked again after an answer that was lost: the agent has it, or was given it (`given`), or it waits here already.
+    if (asked !== undefined) {
+      const ids = sentIds(asked);
+      let records = await this.host.load(entry);
+      for (let first; (first = this.host.delivering(chatId, asked)); records = await this.host.load(entry)) await first;
+      const sent = records.some(record => (record.type === 'turn' || record.type === 'message') && record.requestId && ids.includes(record.requestId));
+      if (sent) return copyFollowUp(item);
+      const given = ids.map(id => entry.steers.get(id)).find(steer => steer && steer.turn === entry.run?.id);
+      if (given && entry.run?.queued.some(each => each.id === given.message)) return { ...copyFollowUp(item), given: { turn: given.turn, message: given.message } };
+      const waiting = entry.meta.followUps.find(each => each.id === asked);
+      if (waiting) return copyFollowUp(waiting);
+    }
     const queue = [...entry.meta.followUps];
     const at = before ? queue.findIndex(each => each.id === before) : -1;
     queue.splice(at < 0 ? queue.length : at, 0, item);
     options.made?.(item.id);
-    // A message put back by Undo waits rather than starting at once: the queue pauses, where it holds one that would go by
-    // itself; one holding only held messages, which go by the person's Send alone, does not.
+    // A message put back by Undo or a factory callback arriving after an explicit user Stop waits rather than starting
+    // at once: the queue pauses where it holds one that would go by itself.
+    const paused = (restore !== undefined || options.paused === true) && !entry.run && queue.some(each => !each.held);
     this.host.setMeta(entry, {
       followUps: queue,
-      ...(restore !== undefined && !entry.run && queue.some(each => !each.held) ? { followUpsPaused: true, followUpsPausedReason: entry.meta.followUpsPausedReason ?? 'interrupted' } : {}),
+      ...(paused ? { followUpsPaused: true, followUpsPausedReason: entry.meta.followUpsPausedReason ?? 'interrupted' } : {}),
     });
     // A sender is told whether the running turn took its message in: the CLI's answer, which comes at once, waited for a moment.
-    if (restore === undefined && options.later && entry.run) await Promise.race([this.steerPeers(entry), sleep(2_000, undefined, { ref: false })]);
-    else if (restore === undefined && options.later) void this.drain(entry);
-    else if (restore === undefined) await this.drain(entry);
+    if (restore === undefined && options.paused !== true && options.later && entry.run) await Promise.race([this.steerPeers(entry), sleep(2_000, undefined, { ref: false })]);
+    else if (restore === undefined && options.paused !== true && options.later) void this.drain(entry);
+    else if (restore === undefined && options.paused !== true) await this.drain(entry);
     const now = this.host.entries.get(chatId)?.meta.followUps.find(each => each.id === item.id) ?? item;
     return copyFollowUp(now);
   }
@@ -181,7 +198,8 @@ export class FollowUpService {
       return;
     }
     if (!entry.meta.followUps.some(each => !each.held) || entry.meta.followUpsPaused) return;
-    if (run.turn.stopped || outcome?.status !== 'completed') this.host.setMeta(entry, { followUpsPaused: true, followUpsPausedReason: 'interrupted' });
+    const stopPauses = (run.turn.stopped || outcome?.status !== 'completed') && !run.stoppedByParent;
+    if (stopPauses) this.host.setMeta(entry, { followUpsPaused: true, followUpsPausedReason: 'interrupted' });
     else void this.drain(entry);
   }
 

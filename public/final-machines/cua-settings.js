@@ -269,7 +269,7 @@ export function createCuaSettings({
           el('span', { class: `cua-prereq${prereqs.noca ? ' ok' : ''}` }, el('i'),
             prereqs.noca ? 'NOCA' : 'NOCA · Not installed'),
           el('span', { class: `cua-prereq${prereqs.nocaControllers ? ' ok' : ''}` }, el('i'),
-            prereqs.nocaControllers ? 'NOCA Controllers' : 'NOCA Controllers · Not installed'),
+            prereqs.nocaControllers ? 'NOCA Controllers' : 'NOCA Controllers · Not set up'),
           el('span', { class: `cua-prereq${prereqs.lightpanda ? ' ok' : ''}` }, el('i'),
             prereqs.lightpanda ? 'Lightpanda' : 'Lightpanda · Not installed'),
           el('span', { class: `cua-prereq${prereqs.agentBrowser ? ' ok' : ''}` }, el('i'),

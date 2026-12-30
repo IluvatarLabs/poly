@@ -1348,7 +1348,7 @@ const app = {
     if (app.canPickSave) {
       const prefs = (handlers?.mac ? await ask('mac', { action: 'preferences' }).catch(() => null) : null) || {};
       const toDefault = prefs.downloadToDefault === true || prefs.downloadToDefault === 'on';
-      const configured = typeof prefs.downloadFolder === 'string' ? prefs.downloadFolder.trim() : '';
+      const configured = typeof prefs.downloadFolder === 'string' ? prefs.downloadFolder : '';
       const startFolder = configured || '~/Downloads';
       if (!toDefault) {
         if (list.length === 1) {

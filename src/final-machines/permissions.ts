@@ -288,6 +288,9 @@ export async function writeCodexStarting(client: CodexClient, choice: string | n
 
 const antigravitySettingsFile = () => path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json');
 
+/** Antigravity CLI's own permission settings as they stand, word for word: it reads them as its process starts. */
+export const antigravityPermissions = (): string => JSON.stringify(AGY_PERMISSION_KEYS.map(key => readJson(antigravitySettingsFile())?.[key] ?? null));
+
 /** Antigravity CLI's starting permissions, model, and effort from `~/.gemini/antigravity-cli/settings.json`. */
 export function antigravityStarting(): StartingPermissions {
   const file = antigravitySettingsFile();
