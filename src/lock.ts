@@ -26,7 +26,7 @@ const PAUSE = new Int32Array(new SharedArrayBuffer(4));
 const OWN_MS = 20_000;
 const TERM_MS = 15_000;
 const KILL_MS = 5_000;
-/** Force restart (`endHolder`): the waits after SIGTERM, then for what ran under the holder to end as it goes (as `macos/Poly/Engine.swift` `restart`). */
+/** Force restart (`endHolder`; an update gives `TERM_MS`): the waits after SIGTERM, then for what ran under the holder to end as it goes (as `macos/Poly/Engine.swift` `restart`). */
 const FORCE_MS = 3_000;
 const UNDER_MS = 2_000;
 
@@ -244,17 +244,19 @@ async function findHolder(folder: string, remote: string | null = null): Promise
  * `folder` whatever it is doing, and every process that was under it. SIGTERM ends one that can still end in order
  * (`server/remote-holder.ts` `shutdown`), SIGKILL one that has not by `FORCE_MS`; its workers then end their agents
  * (`src/provider-worker.ts`), and what still runs `UNDER_MS` later is killed, so that no agent of the last holder writes in
- * a session the next one resumes. Any other process that holds the folder is left alone.
+ * a session the next one resumes. Any other process that holds the folder is left alone. With `to`, for Update now, which
+ * ends one that answers too: only a holder of another version than `to` is ended, with `TERM_MS` to end in order.
  */
-export async function endHolder(folder: string): Promise<void> {
+export async function endHolder(folder: string, to: string | null = null): Promise<void> {
+  if (to !== null && readHolder(folder)?.version === to) return;
   const holder = await findHolder(folder);
   if (!holder?.persistent) return;
-  console.error(`Force restart: Poly ends its engine on ${folder} (process ${holder.pid}) and starts it again.`);
+  console.error(`${to === null ? 'Force restart' : 'Update now'}: Poly ends its engine on ${folder} (process ${holder.pid}) and starts it again.`);
   const under = await childProcesses(holder.pid).catch(() => [] as number[]);
   const runs = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
   const signal = (pid: number, name: NodeJS.Signals) => { try { process.kill(pid, name); } catch { /* Gone already. */ } };
   signal(holder.pid, 'SIGTERM');
-  if (!await until(() => !runs(holder.pid), FORCE_MS) && (await processInfo(holder.pid))?.command === holder.command) signal(holder.pid, 'SIGKILL');
+  if (!await until(() => !runs(holder.pid), to === null ? FORCE_MS : TERM_MS) && (await processInfo(holder.pid))?.command === holder.command) signal(holder.pid, 'SIGKILL');
   await until(() => !runs(holder.pid) && !under.some(runs), UNDER_MS);
   for (const pid of under) signal(pid, 'SIGKILL');
 }

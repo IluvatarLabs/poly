@@ -13,6 +13,7 @@ import { createModelControl, effortWord } from './model-picker.js';
 import { providerWords, readCatalogue } from './final-settings/provider-catalogue.js';
 import { agentMark } from './marks.js';
 import { connectionMark, editActions } from './projects.js';
+import { buildSendingNode, sendingSignature } from './final-conversation/sending.js';
 
 const make = (tag, className, text) => {
   const node = document.createElement(tag);
@@ -536,7 +537,7 @@ const editableMessage = (records, chat = null) => {
   const withdrawn = withdrawnTurns(records, chat);
   const last = records.findLast(record => record.type === 'turn' && !withdrawn.has(record.turn));
   if (last?.cause !== 'send' || records.find(record => record.type === 'message' && record.role === 'user' && record.turn === last.turn)?.from) return null;
-  return records.findLast(record => record.type === 'message' && record.role === 'user' && record.turn === last.turn) || null;
+  return records.findLast(record => record.type === 'message' && record.role === 'user' && record.turn === last.turn && !record.from) || null;
 };
 // Whether a menu, popover, or dialog is open and should consume Esc first.
 const covered = () => Boolean(document.querySelector('dialog[open], :popover-open:not(#toasts)'));
@@ -3548,18 +3549,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     return node;
   }
   // ---- Pending messages not yet recorded in the log (shared by main and side chats) ----------------------------------
-  // Render an in-flight user send immediately as "Sending…" with an inline Cancel button until acknowledged.
-  function sendingNode(sending) {
-    const node = messageNode({ id: 'sending', role: 'user', text: sending.text, at: null });
-    if (sending.taken) return node;
-    node.classList.add('sending');
-    const actions = node.querySelector('.message-actions');
-    // Disable Cancel while cancellation is in flight.
-    const cancel = typeof sending.cancel === 'function' && !sending.cancelling ? button('link-btn sending-cancel', 'Cancel', () => sending.cancel()) : null;
-    if (cancel) cancel.title = 'Cancel sending (Esc)';
-    actions.replaceChildren(make('span', 'sending-label', sending.cancelling ? 'Cancelling…' : 'Sending…'), ...(cancel ? [cancel] : []));
-    return node;
-  }
+  const sendingNode = sending => buildSendingNode({ sending, connections: poly.state.connections, messageNode, make, button });
   // Pending mid-turn message (`ChatSummary.queued`): renders muted under "Waiting" until taken. In Claude chats, hover
   // actions offer Take back (same as ↑ in the composer); in Claude and Codex chats (`sendsNow`), Send now (interrupting
   // the running step to process this message next). Details live in hover tooltips; Send now disables once clicked until the
@@ -3610,7 +3600,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       out.push(node);
     }
     waitingNodes = kept;
-    const listed = Boolean(sending) && waiting.some(item => (sending.id ? item.id === sending.id : item.text === sending.text));
+    const listed = Boolean(sending) && waiting.some(item => (sending.id ? item.id === sending.id : Boolean(sending.text) && item.text === sending.text));
     // A regular send returns a durable turn id. Its prompt may already precede the
     // tail on reopen. A steer has a separate id and remains pending until reconciled.
     const acknowledged = sending?.turn && !sending.id && records[0]?.seq > sending.after + 1;
@@ -4934,7 +4924,7 @@ export function mount(poly) {
   function tailSignature(chat, own, currentSending) {
     const q = own?.queued;
     const qKey = Array.isArray(q) && q.length ? q.map(item => `${item.id}:${item.text}`).join('|') : '';
-    const sKey = currentSending ? `${currentSending.text}:${currentSending.taken}:${currentSending.cancelling}` : '';
+    const sKey = sendingSignature(currentSending, poly.state.connections);
     // In Trace View a pin's change redraws its cards; at rest the signature is as before Trace View.
     const traced = chat && page.trace.isOn(chat.id) ? `:trace:${(chat.briefPins || []).map(pin => pin.id).join(',')}` : '';
     return `${Boolean(chat?.archived)}:${Boolean(chat?.rewound)}:${chat?.plan?.length || 0}:${own?.waitingFor || ''}:${qKey}:${sKey}:${composer.pending() || ''}${traced}`;

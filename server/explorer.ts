@@ -928,11 +928,12 @@ export async function readText(folder: ExplorerFolder, relative: string, options
   return { path: relative, bytes, encoding, mtime: info.mtimeMs, size: bytes.length, hash: hashOf(bytes) };
 }
 
-/** An image's or a PDF's bytes, which the page shows as themselves. Refuses CLI session stores (including via symlinks). */
+/** An image's or a PDF's bytes, which the page shows as themselves. Refuses CLI session stores (including via symlinks) when `options.confine` is true. */
 export async function readRaw(folder: ExplorerFolder, relative: string, options: OpenOptions = {}): Promise<{ type: string; data: Buffer }> {
   if (!relative) fail('Choose a file.');
-  const target = resolveInside(folder, relative, { confine: options.confine });
-  if (inSessionStore(target)) fail(storeWords(relative), 403);
+  const confine = options.confine === true;
+  const target = resolveInside(folder, relative, { confine });
+  if (confine && inSessionStore(target)) fail(storeWords(relative), 403);
   let real: string;
   try {
     real = fs.realpathSync(target);
@@ -941,7 +942,7 @@ export async function readRaw(folder: ExplorerFolder, relative: string, options:
     if (code === 'ENOENT' || code === 'ENOTDIR') fail(`There is no ${relative}.`, 404);
     throw error;
   }
-  if (inSessionStore(real)) fail(storeWords(relative), 403);
+  if (confine && inSessionStore(real)) fail(storeWords(relative), 403);
   const { bytes } = await readRegularTarget(real, confirmAbove(options), veryLarge);
   const type = imageMime(bytes) ?? (bytes.subarray(0, 5).toString('latin1') === '%PDF-' ? 'application/pdf' : null);
   if (!type) fail('Only PNG, JPEG, GIF and WebP images and PDFs show here.', 415);

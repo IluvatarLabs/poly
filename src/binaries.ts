@@ -58,7 +58,32 @@ const SHIM_BROKEN_STDERR = /no (?:preset )?version|not installed|command not fou
 const SHIM_ENV_KEY = /^(?:ASDF|MISE|NODENV|RBENV|PYENV|RTX)_/;
 const SHIM_PROBE_MS = 1_500;
 const SHIM_CACHE_TTL_MS = 30_000;
+const BINARY_CACHE_TTL_MS = 30_000;
 const shimHealthCache = new Map<string, { ok: boolean; at: number }>();
+const resolutionCache = new Map<string, { value: string; at: number }>();
+
+/** Clears cached binary resolutions and shim probe outcomes (called on explicit CLI refreshes). */
+export function clearBinaryCache(): void {
+  resolutionCache.clear();
+  shimHealthCache.clear();
+}
+
+function cachedLookup(key: string, compute: () => string | null): string | null {
+  const now = performance.now();
+  const hit = resolutionCache.get(key);
+  if (hit && now - hit.at < BINARY_CACHE_TTL_MS) {
+    if (isExecutableFile(hit.value)) return hit.value;
+    resolutionCache.delete(key);
+  }
+  const value = compute();
+  if (value === null) {
+    resolutionCache.delete(key);
+    return null;
+  }
+  if (resolutionCache.size >= 512) resolutionCache.clear();
+  resolutionCache.set(key, { value, at: now });
+  return value;
+}
 
 function isShimPath(file: string): boolean {
   return SHIM_DIR.test(path.dirname(file));
@@ -233,7 +258,8 @@ function commandCandidates(command: string): string[] {
  * for. Every agent's command is resolved this way, including ACP agents.
  */
 export function findCommand(command: string): string | null {
-  return firstRunnable(commandCandidates(command));
+  const key = `cmd\0${command}\0${shimEnvKey()}\0${command.trim() === 'codex' ? (process.env.CODEX_INSTALL_DIR ?? '') : ''}`;
+  return cachedLookup(key, () => firstRunnable(commandCandidates(command)));
 }
 
 /** The program a bare command names on the `PATH` alone, as a login shell finds it, never the install folders; else null. */
@@ -257,6 +283,7 @@ let programs: Record<Agent, string> = {};
  */
 export function setPrograms(next: Record<Agent, string>): void {
   programs = Object.fromEntries(Object.entries(next ?? {}).filter(([, program]) => typeof program === 'string' && program.trim()));
+  resolutionCache.clear();
 }
 
 /** The program configured by the user for an agent, with `~` expanded; null if none is set. */
@@ -266,12 +293,17 @@ export function namedProgram(agent: Agent): string | null {
 
 /** The agent's executable: `override`, else the user-configured program, else `POLY_<AGENT>_BIN`, else the first installation found; null if none. */
 export function resolveBinary(provider: Agent, override?: string): string | null {
-  const chosen = override || namedProgram(provider) || process.env[`POLY_${provider.toUpperCase()}_BIN`];
-  if (!chosen) return searchBinary(provider);
-  const expanded = expandHome(chosen);
-  if (path.isAbsolute(expanded) || /[/\\]/.test(expanded)) return resolveCompanionSymlink(expanded);
-  // A command chosen by name is never silently replaced by another tool.
-  return firstRunnable(searchPath().map(folder => path.join(folder, expanded))) || expanded;
+  const custom = override ?? namedProgram(provider) ?? '';
+  const envBin = process.env[`POLY_${provider.toUpperCase()}_BIN`] ?? '';
+  const key = `bin\0${provider}\0${shimEnvKey()}\0${custom}\0${envBin}`;
+  return cachedLookup(key, () => {
+    const chosen = override || namedProgram(provider) || envBin;
+    if (!chosen) return searchBinary(provider);
+    const expanded = expandHome(chosen);
+    if (path.isAbsolute(expanded) || /[/\\]/.test(expanded)) return resolveCompanionSymlink(expanded);
+    // A command chosen by name is never silently replaced by another tool.
+    return firstRunnable(searchPath().map(folder => path.join(folder, expanded))) || expanded;
+  });
 }
 
 /**
@@ -280,18 +312,21 @@ export function resolveBinary(provider: Agent, override?: string): string | null
  * (`AgentInfo.found`, "Use the one found"); null if none.
  */
 export function searchBinary(provider: Agent): string | null {
-  const candidates = commandCandidates(provider);
-  if (provider === 'codex') {
-    if (process.platform === 'darwin') {
-      candidates.push(...applicationRoots().flatMap(root => ['ChatGPT.app', 'Codex.app'].flatMap(app => [
-        path.join(root, app, 'Contents/Resources/codex-cli/bin/codex'),
-        path.join(root, app, 'Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'),
-        path.join(root, app, 'Contents/Resources/codex'),
-      ])));
+  const key = `search\0${provider}\0${shimEnvKey()}\0${provider === 'codex' ? (process.env.CODEX_INSTALL_DIR ?? '') : ''}`;
+  return cachedLookup(key, () => {
+    const candidates = commandCandidates(provider);
+    if (provider === 'codex') {
+      if (process.platform === 'darwin') {
+        candidates.push(...applicationRoots().flatMap(root => ['ChatGPT.app', 'Codex.app'].flatMap(app => [
+          path.join(root, app, 'Contents/Resources/codex-cli/bin/codex'),
+          path.join(root, app, 'Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex'),
+          path.join(root, app, 'Contents/Resources/codex'),
+        ])));
+      }
+      candidates.push(...extensionExecutables());
     }
-    candidates.push(...extensionExecutables());
-  }
-  return firstRunnable(candidates);
+    return firstRunnable(candidates);
+  });
 }
 
 // Git by its full path. A Git once found is remembered; a missing one is looked for again.

@@ -1,5 +1,6 @@
 // Follow-up queue management: enqueue, edit, delete, undo-restore, steer/send, Send now, pause/resume, and post-turn drain.
 import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { PolyError, type FollowUp, type FollowUpInput, type LogRecord, type Selection, type SendInput } from '../contract.ts';
 import type { Turn } from '../turn.ts';
 import { invalid, type ChatEntry, type Meta, type Run, type SendAnswer } from './engine-types.ts';
@@ -17,7 +18,7 @@ export interface FollowUpHost {
   deliver: (
     chatId: string,
     input: SendInput,
-    options?: { wait?: true; taken?: () => void; rewind?: string; shell?: boolean; from?: FollowUp['from'] },
+    options?: { wait?: true; turn?: string; queued?: () => boolean; taken?: () => void; rewind?: string; shell?: boolean; from?: FollowUp['from'] },
   ) => Promise<SendAnswer>;
   /** The person's Stop of the chat's running turn. */
   stop: (chatId: string) => void;
@@ -74,7 +75,9 @@ export class FollowUpService {
       followUps: queue,
       ...(restore !== undefined && !entry.run && queue.some(each => !each.held) ? { followUpsPaused: true, followUpsPausedReason: entry.meta.followUpsPausedReason ?? 'interrupted' } : {}),
     });
-    if (restore === undefined && options.later) void this.drain(entry);
+    // A sender is told whether the running turn took its message in: the CLI's answer, which comes at once, waited for a moment.
+    if (restore === undefined && options.later && entry.run) await Promise.race([this.steerPeers(entry), sleep(2_000, undefined, { ref: false })]);
+    else if (restore === undefined && options.later) void this.drain(entry);
     else if (restore === undefined) await this.drain(entry);
     const now = this.host.entries.get(chatId)?.meta.followUps.find(each => each.id === item.id) ?? item;
     return copyFollowUp(now);
@@ -92,7 +95,7 @@ export class FollowUpService {
 
   deleteFollowUp(chatId: string, id: string): void {
     const entry = this.host.entry(chatId);
-    this.followUp(entry, id);
+    this.notGiven(entry, id);
     const queue = entry.meta.followUps.filter(each => each.id !== id);
     // A queue of held messages alone has nothing to resume: each goes only by the person's Send.
     const paused = entry.meta.followUpsPaused && queue.some(each => !each.held);
@@ -101,7 +104,7 @@ export class FollowUpService {
   }
 
   async sendFollowUp(chatId: string, id: string): Promise<SendAnswer> {
-    this.followUp(this.host.entry(chatId), id);
+    this.notGiven(this.host.entry(chatId), id);
     return this.startFollowUp(chatId, id, true);
   }
 
@@ -114,7 +117,7 @@ export class FollowUpService {
    */
   async sendFollowUpNow(chatId: string, id: string): Promise<SendAnswer | { next: true }> {
     const entry = this.host.entry(chatId);
-    this.followUp(entry, id);
+    this.notGiven(entry, id);
     const run = entry.run;
     if (!run) return this.startFollowUp(chatId, id, true);
     run.sendNext = id;
@@ -132,6 +135,17 @@ export class FollowUpService {
     const item = typeof id === 'string' ? entry.meta.followUps.find(each => each.id === id) : undefined;
     if (!item) throw new PolyError('not-found', 'There is no such queued message.');
     return item;
+  }
+
+  /** The running turn's steer of a queued message: another chat's stays queued until the agent takes it. The turn's end ends it. */
+  private given(entry: ChatEntry, id: string): { message: string; refused?: true } | undefined {
+    const steer = entry.steers.get(`follow-up:${id}`);
+    return entry.run && steer?.turn === entry.run.id ? steer : undefined;
+  }
+
+  private notGiven(entry: ChatEntry, id: string): void {
+    const steer = this.followUp(entry, id).from && this.given(entry, id);
+    if (steer && !steer.refused) throw new PolyError('running', 'The agent has this message already, and reads it at its next step.');
   }
 
   private async followUpContent(entry: ChatEntry, input: FollowUpInput, base: FollowUp | null, keptShell?: boolean): Promise<Pick<FollowUp, 'text' | 'images' | 'imageNames' | 'shell'>> {
@@ -178,37 +192,56 @@ export class FollowUpService {
   }
 
   async drain(entry: ChatEntry): Promise<void> {
-    const head = this.due(entry);
-    if (this.host.isClosed() || !this.host.holds(entry) || entry.run || !head) return;
+    if (entry.run) void this.steerPeers(entry);
+    // While Poly carries the chat on by itself (a switch at a limit, the next key), the queue waits for that turn's end.
+    else if (!entry.switching) await this.goOn(entry, this.due(entry));
+  }
+
+  /**
+   * Gives the running turn the oldest message of another chat it has not been given, one at a time: the next goes once the
+   * CLI has said yes (`steer-result`). One it refuses, or has not taken by the turn's end, is still queued, and goes as any other.
+   */
+  async steerPeers(entry: ChatEntry): Promise<void> {
+    const { run } = entry;
+    if (!run?.turn.live.steerable || entry.meta.followUpsPaused) return;
+    const peers = entry.meta.followUps.filter(each => each.from && !each.held && each.state === 'queued');
+    if (peers.some(each => run.steers.has(this.given(entry, each.id)?.message ?? ''))) return;
+    await this.goOn(entry, peers.find(each => !this.given(entry, each.id)));
+  }
+
+  private async goOn(entry: ChatEntry, item: FollowUp | undefined): Promise<void> {
+    if (this.host.isClosed() || !this.host.holds(entry) || !item) return;
     try {
-      await this.startFollowUp(entry.id, head.id, false);
+      await this.startFollowUp(entry.id, item.id, false);
     } catch (error) {
       if (!(error instanceof PolyError)) console.error(`Poly could not send a queued message of chat ${entry.id}:`, (error as Error).message);
     }
   }
 
+  /** Out of the queue, as its message reached a turn or its agent. `release`: the person's Send, which the pause does not outlast. */
+  taken(chatId: string, id: string, release = false): void {
+    const held = this.host.entries.get(chatId);
+    if (!held?.meta.followUps.some(each => each.id === id)) return;
+    const queue = held.meta.followUps.filter(each => each.id !== id);
+    const paused = held.meta.followUpsPaused && queue.some(each => !each.held) && !release;
+    this.host.setMeta(held, { followUps: queue, followUpsPaused: paused, followUpsPausedReason: paused ? held.meta.followUpsPausedReason : undefined });
+  }
+
   private async startFollowUp(chatId: string, id: string, now: boolean): Promise<SendAnswer> {
     const entry = this.host.entry(chatId);
     const item = this.followUp(entry, id);
-    const steering = now && entry.run !== null;
+    const steering = entry.run !== null;
     const requestId = `follow-up:${id}`;
-    const taken = (release: boolean) => {
-      const held = this.host.entries.get(chatId);
-      if (!held?.meta.followUps.some(each => each.id === id)) return;
-      const queue = held.meta.followUps.filter(each => each.id !== id);
-      const paused = held.meta.followUpsPaused && queue.some(each => !each.held) && !release;
-      this.host.setMeta(held, { followUps: queue, followUpsPaused: paused, followUpsPausedReason: paused ? held.meta.followUpsPausedReason : undefined });
-    };
     const { text, images, imageNames, shell, from } = copyFollowUp(item);
     const message: SendInput = { text, ...(images ? { images, ...(imageNames ? { imageNames } : {}) } : {}), requestId };
     try {
-      return await this.host.deliver(chatId, message, { taken: () => taken(now && !steering), ...(now ? {} : { wait: true as const }), shell: shell === true, ...(from ? { from } : {}) });
+      return await this.host.deliver(chatId, message, { queued: () => this.host.entries.get(chatId)?.meta.followUps.some(each => each.id === id) === true, taken: () => this.taken(chatId, id, now && !steering), ...(now ? {} : { wait: true as const, turn: entry.run?.id }), shell: shell === true, ...(from ? { from } : {}) });
     } catch (error) {
       const code = error instanceof PolyError ? error.code : null;
       if (steering || code === 'not-steerable' || (!now && code === 'running')) throw error;
       const held = this.host.entries.get(chatId);
       if (held?.meta.followUps.some(each => each.id === id)) {
-        if (derive(await this.host.load(held)).turns.some(info => info.rec.requestId === requestId)) taken(false);
+        if (derive(await this.host.load(held)).turns.some(info => info.rec.requestId === requestId)) this.taken(chatId, id);
         else this.host.setMeta(held, { followUps: held.meta.followUps.map((each): FollowUp => (each.id === id ? { ...each, state: 'failed', error: (error as Error).message } : each)) });
       }
       throw error;

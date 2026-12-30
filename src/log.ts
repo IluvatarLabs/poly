@@ -646,6 +646,7 @@ export function parseLine(file: string, line: Buffer, seq?: number): LogRecord {
 }
 
 type LineVisitor = (line: Buffer, end: number) => boolean;
+type AsyncLineVisitor = (line: Buffer, end: number) => boolean | Promise<boolean>;
 
 /** Split on LF bytes before decoding UTF-8. Join a line spanning chunks just once, when its end is known. */
 function forwardLines(visit: LineVisitor) {
@@ -665,7 +666,7 @@ function forwardLines(visit: LineVisitor) {
 }
 
 /** Async line splitter that yields to the event loop every `YIELD_MS` so large logs never starve other work. */
-function forwardLinesAsync(visit: LineVisitor) {
+function forwardLinesAsync(visit: AsyncLineVisitor) {
   const parts: Buffer[] = [];
   let sliceStart = performance.now();
   return async (bytes: Buffer, offset: number, last: boolean): Promise<boolean> => {
@@ -676,7 +677,15 @@ function forwardLinesAsync(visit: LineVisitor) {
       const line = parts.length ? Buffer.concat([...parts, tail]) : tail;
       parts.length = 0;
       start = newline < 0 ? bytes.length : newline + 1;
-      if (line.length && !visit(line, offset + start)) return false;
+      if (line.length) {
+        const keep = visit(line, offset + start);
+        if (keep instanceof Promise) {
+          if (!await keep) return false;
+          sliceStart = performance.now();
+          continue;
+        }
+        if (!keep) return false;
+      }
       if (performance.now() - sliceStart >= YIELD_MS) {
         await yieldLoop();
         sliceStart = performance.now();
@@ -708,7 +717,7 @@ async function feedBuffersAsync(
  * Full forward scan without blocking the event loop: reads in chunks via `fs.promises`, snapshots any in-memory tail
  * bytes zero-copy, repairs torn tails asynchronously, decodes legacy gzip off-thread, and yields every `YIELD_MS`.
  */
-export async function scanLogAsync(file: string, visit: LineVisitor): Promise<{ bytes: number; dev: number; ino: number }> {
+export async function scanLogAsync(file: string, visit: AsyncLineVisitor): Promise<{ bytes: number; dev: number; ino: number }> {
   const key = path.resolve(file);
   for (;;) {
     const tail = tails.get(key);
@@ -775,7 +784,7 @@ export async function scanLogAsync(file: string, visit: LineVisitor): Promise<{ 
 }
 
 /** History's fallback when its index fails. Read the snapshot asynchronously, without repairing or changing the log. */
-export async function scanLogReadOnly(file: string, visit: LineVisitor): Promise<void> {
+export async function scanLogReadOnly(file: string, visit: AsyncLineVisitor): Promise<void> {
   const handle = await fs.promises.open(file, 'r');
   try {
     const { size } = await handle.stat();

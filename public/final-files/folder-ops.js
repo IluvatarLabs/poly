@@ -128,20 +128,19 @@ export function createFolderOps({
   }
 
   async function downloadEntries(tabEntry, absPaths) {
-    let ok = 0;
-    let lastPath = '';
-    for (const absPath of absPaths) {
+    const items = absPaths.map(absPath => {
       const place = placeForAbs(absPath, tabEntry.scope);
-      try {
-        const answer = await poly.post(kit.api('/api/files/download', { folder: place.folder || undefined }, tabEntry.scope), { path: place.path });
-        ok += 1;
-        lastPath = answer.path;
-      } catch (error) {
-        shell.fail(error);
-      }
+      return {
+        url: kit.api('/api/files/download', { folder: place.folder || undefined }, tabEntry.scope),
+        path: place.path,
+        name: absPath,
+      };
+    });
+    try {
+      await poly.app.downloadRemote(items);
+    } catch (error) {
+      shell.fail(error);
     }
-    if (ok === 1) poly.ui.toast(`Downloaded to ${lastPath}`);
-    else if (ok > 1) poly.ui.toast(`Downloaded ${ok} items to Downloads`);
   }
 
   function previewFile(tabEntry, filePath, isRemote, foreignArgs) {

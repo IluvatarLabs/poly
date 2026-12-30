@@ -1322,7 +1322,10 @@ function browserNotify({ title, body, chat }) {
 const app = {
   native: Boolean(handlers?.pickFolder),
   get ios() { return Boolean(window.polyIOS); },
-  async pickFolder() { return (await ask('pickFolder')) || null; },
+  async pickFolder({ folder = '', title = '', prompt = '' } = {}) {
+    const path = await ask('pickFolder', { ...(folder ? { folder } : {}), ...(title ? { title } : {}), ...(prompt ? { prompt } : {}) });
+    return typeof path === 'string' && path ? path : null;
+  },
   // Save As of an untitled document (New File): the Mac's own save panel, in `folder`, offering `name`; the file's whole
   // path, or null where it was cancelled. Only in an app whose build has the panel (`canPickSave`); a browser, or an
   // older build, asks for a typed path instead (`final-files/pane.js` `askWhere`). New Project on this Mac gives the
@@ -1331,6 +1334,62 @@ const app = {
   async pickSaveFile({ folder = '', name = '', title = '', prompt = '', nameFieldLabel = '' } = {}) {
     const path = await ask('pickSaveFile', { folder, name, ...(title ? { title } : {}), ...(prompt ? { prompt } : {}), ...(nameFieldLabel ? { nameFieldLabel } : {}) });
     return typeof path === 'string' && path ? path : null;
+  },
+  // Downloads one or more remote SSH files/folders (`POST /api/files/download`), honoring the Mac app's download
+  // preference: OS Save/Folder dialog by default, or direct to the configured folder when `downloadToDefault` is on.
+  async downloadRemote(items) {
+    const list = Array.isArray(items) ? items.filter(item => item?.url && item?.path) : [];
+    if (!list.length) return { paths: [], cancelled: false };
+    const cleanName = raw => {
+      const name = String(raw || '').replace(/\/+$/, '').split('/').pop() || '';
+      return !name || name === '.' || name === '..' ? 'download' : name;
+    };
+    let targetBody = {};
+    if (app.canPickSave) {
+      const prefs = (handlers?.mac ? await ask('mac', { action: 'preferences' }).catch(() => null) : null) || {};
+      const toDefault = prefs.downloadToDefault === true || prefs.downloadToDefault === 'on';
+      const configured = typeof prefs.downloadFolder === 'string' ? prefs.downloadFolder.trim() : '';
+      const startFolder = configured || '~/Downloads';
+      if (!toDefault) {
+        if (list.length === 1) {
+          const destination = await app.pickSaveFile({
+            folder: startFolder,
+            name: cleanName(list[0].name || list[0].path),
+            title: 'Download',
+            prompt: 'Save',
+          });
+          if (!destination) return { paths: [], cancelled: true };
+          targetBody = { destination };
+        } else {
+          const folder = await app.pickFolder({
+            folder: startFolder,
+            title: 'Download To',
+            prompt: 'Save Here',
+          });
+          if (!folder) return { paths: [], cancelled: true };
+          targetBody = { folder };
+        }
+      } else if (configured) {
+        targetBody = { folder: configured };
+      }
+    }
+    const saved = [];
+    for (const item of list) {
+      try {
+        const answer = await post(item.url, { path: item.path, ...targetBody });
+        if (answer?.path) saved.push(answer.path);
+      } catch (error) {
+        fail(error);
+      }
+    }
+    if (saved.length === 1) {
+      toast(`Downloaded to ${saved[0]}`);
+    } else if (saved.length > 1) {
+      const parent = saved[saved.length - 1].replace(/\/+$/, '').replace(/\/[^/]*$/, '') || '/';
+      const folderName = baseName(parent) || parent;
+      toast(`Downloaded ${saved.length} items to ${folderName}`);
+    }
+    return { paths: saved, cancelled: false };
   },
   // `sound` is `default` (or absent), `none`, or a macOS sound name (Basso, Glass, Ping, Pop, Purr, Tink) passed through
   // to the native app; browser notifications do not take a sound argument.
@@ -3016,9 +3075,14 @@ function makeTabItem(record) {
   item.addEventListener('auxclick', event => { if (event.button === 1 && record.closable) { event.preventDefault(); closeByOwner(record.id); } });
   item.addEventListener('contextmenu', event => { event.preventDefault(); tabMenu(event, record.id); });
   item.draggable = true;
-  // A drag begins from the tab itself, never its ×: the drag's own start names the tab as its target wherever it was
-  // pressed, so that where the press fell is kept from the press.
-  item.addEventListener('pointerdown', event => { record.pressedClose = Boolean(event.target.closest('.pane-tab-close')); });
+  // Track whether the press started on × (for dragstart), and switch tabs on primary non-touch press so trackpad jitter never drops clicks while touch swipes still scroll.
+  item.addEventListener('pointerdown', event => {
+    record.pressedClose = Boolean(event.target.closest('.pane-tab-close'));
+    if (event.button === 0 && event.pointerType !== 'touch' && !record.pressedClose && !event.target.closest('input')) {
+      const leaf = paneHolding(recordLayout(record), record.id);
+      if (leaf && leaf.front !== record.id) bringFront(record.id);
+    }
+  });
   item.addEventListener('dragstart', event => startTabDrag(event, record));
   item.addEventListener('dragend', () => endTabDrag(record));
   item.addEventListener('keydown', event => {
@@ -3788,6 +3852,9 @@ function partsOf(leaf) {
   const noteFocus = event => {
     const layout = currentLayout();
     if (!leavesOf(layout.root).includes(leaf)) return;
+    if (event?.type === 'pointerdown' && document.activeElement instanceof HTMLElement && !node.contains(document.activeElement) && document.activeElement.closest?.('.pane')) {
+      document.activeElement.blur();
+    }
     touch(layout, leaf, event?.type === 'pointerdown' ? leaf : null);
   };
   node.addEventListener('focusin', noteFocus);
@@ -5382,10 +5449,8 @@ function adopt(scope) {
   poly.workbench = scope.workbench;
   for (const name of SCOPE_PARTS) Object.assign(poly[name], scope.parts[name]);
 }
-// The focus moves to another chat on screen: what the one leaving shows is kept as its own, with its count of navigations
-// and what it asked of its worktree; the other's becomes the page's, and the page's parts follow it. The chats' own parts
-// draw nothing again (`swapping`): each already shows its own chat.
-function focusScope(scope, { reveal = false } = {}) {
+// Move focus to another visible chat without redrawing either chat's body (`swapping`).
+function focusScope(scope, { reveal = false, leaf = null, blurOther = false } = {}) {
   if (!activeScope || !scope?.enabled || activeScope === scope) return false;
   const from = activeScope;
   for (const key of CHAT_FIELDS) from.own[key] = state[key];
@@ -5395,8 +5460,13 @@ function focusScope(scope, { reveal = false } = {}) {
   ({ route, startAsk, removed } = scope.nav);
   for (const key of CHAT_FIELDS) state[key] = scope.own[key];
   chatRecord = scope.record;
-  const scopeLeaf = paneHolding(currentLayout(), scope.record.id);
-  if (scopeLeaf) touch(currentLayout(), scopeLeaf);
+  const layout = currentLayout();
+  const scopeLeaf = (leaf && leavesOf(layout.root).includes(leaf) ? leaf : null) || paneHolding(layout, scope.record.id);
+  if (scopeLeaf) {
+    const scopeNode = paneParts.get(scopeLeaf)?.node;
+    if (blurOther && document.activeElement instanceof HTMLElement && scopeNode && !scopeNode.contains(document.activeElement) && document.activeElement.closest?.('.pane')) document.activeElement.blur();
+    touch(layout, scopeLeaf, scopeLeaf);
+  }
   // Display only the focused chat's right panel, preserving its open/closed state across focus switches.
   const open = from.panel.api.isOpen();
   from.panel.setAway(true);
@@ -5448,16 +5518,16 @@ function beginScopes() {
   activeScope = scopes[0];
   const take = event => {
     const elTarget = event.target instanceof Element ? event.target : null;
+    const paneEl = elTarget?.closest('.pane[data-pane]') || null;
+    const leaf = paneEl ? paneById(currentLayout(), paneEl.dataset.pane) : null;
     const node = elTarget?.closest('.pane-tab, .tab-body') || null;
     let record = node && (node.classList.contains('pane-tab') ? tabRecords.get(node.dataset.tab) : [...tabRecords.values()].find(item => item.body === node));
-    if (!record) {
-      const paneEl = elTarget?.closest('.pane[data-pane]');
-      const leaf = paneEl ? paneById(currentLayout(), paneEl.dataset.pane) : null;
-      const frontId = leaf ? frontOf(leaf) : null;
+    if (!record && leaf) {
+      const frontId = frontOf(leaf);
       if (frontId) record = tabRecords.get(frontId) || null;
     }
     const scope = record && scopes.find(each => each.enabled && (record.kind === 'chat' ? each.record === record : chatKeyOf(ownOf(each)) === record.chat));
-    if (scope) focusScope(scope);
+    if (scope) focusScope(scope, { leaf, blurOther: event.type === 'pointerdown' });
   };
   hostOfPanes()?.addEventListener('pointerdown', take, true);
   hostOfPanes()?.addEventListener('focusin', take);

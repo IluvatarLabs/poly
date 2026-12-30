@@ -106,6 +106,22 @@ extension AppDelegate {
                 updates.automatically = value == "on"
                 return (nativePreferences(), nil)
             }
+            if fields["key"] as? String == "downloadToDefault" {
+                let enabled: Bool
+                if let value = fields["value"] as? String, ["on", "off"].contains(value) {
+                    enabled = value == "on"
+                } else if let value = fields["value"] as? Bool {
+                    enabled = value
+                } else {
+                    return (nil, "Unknown window preference.")
+                }
+                UserDefaults.standard.set(enabled, forKey: DownloadPreferences.saveToDefaultKey)
+                return (nativePreferences(), nil)
+            }
+            if fields["key"] as? String == "downloadFolder", let raw = fields["value"] as? String {
+                if let error = DownloadPreferences.setConfiguredFolder(raw) { return (nil, error) }
+                return (nativePreferences(), nil)
+            }
             guard fields["key"] as? String == "confirmClose", let value = fields["value"] as? String,
                 ["always", "shortcut", "never"].contains(value)
             else { return (nil, "Unknown window preference.") }
@@ -200,6 +216,9 @@ extension AppDelegate {
             "launchAtLogin": loginStatus == .enabled ? "on" : "off",
             "dockIcon": UserDefaults.standard.string(forKey: "dockIcon") ?? "default",
             "searchKey": UserDefaults.standard.bool(forKey: "searchKey") ? "on" : "off",
+            "downloadToDefault": DownloadPreferences.saveToDefault,
+            "downloadFolder": DownloadPreferences.configuredFolder,
+            "downloadFolderDefault": DownloadPreferences.defaultFolderURL.path,
         ]
         if loginStatus == .requiresApproval {
             values["launchAtLoginError"] = "Approve Poly in System Settings › General › Login Items."
@@ -310,6 +329,108 @@ extension AppDelegate {
             (dark ? NSColor.white : NSColor.black).setStroke()
             mark.stroke()
             return true
+        }
+    }
+}
+
+/// Shared download destination preferences and filename helpers for WebKit views, browser tabs, and Markdown exports.
+enum DownloadPreferences {
+    static let saveToDefaultKey = "downloadToDefault"
+    static let folderKey = "downloadFolder"
+
+    static var saveToDefault: Bool {
+        UserDefaults.standard.bool(forKey: saveToDefaultKey)
+    }
+
+    static var configuredFolder: String {
+        UserDefaults.standard.string(forKey: folderKey) ?? ""
+    }
+
+    static var defaultFolderURL: URL {
+        FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+    }
+
+    static func resolvedFolderURL() -> URL {
+        let raw = configuredFolder
+        guard !raw.isEmpty else { return defaultFolderURL }
+        let expanded = (raw as NSString).expandingTildeInPath
+        return URL(filePath: expanded, directoryHint: .isDirectory)
+    }
+
+    /// Initial directory for `NSSavePanel` when a custom download folder is configured and exists as a directory.
+    static func panelDirectoryURL() -> URL? {
+        guard !configuredFolder.isEmpty else { return nil }
+        let url = resolvedFolderURL()
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return nil }
+        return url
+    }
+
+    /// Resolves and prepares the configured download folder (or `~/Downloads`), returning `nil` if invalid or
+    /// unwritable so callers can fall back to `NSSavePanel`.
+    static func preparedFolderURL() -> URL? {
+        let url = resolvedFolderURL()
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: url.path, isDirectory: &isDir) {
+            return isDir.boolValue && fm.isWritableFile(atPath: url.path) ? url : nil
+        }
+        do {
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+            return fm.isWritableFile(atPath: url.path) ? url : nil
+        } catch {
+            return nil
+        }
+    }
+
+    /// Validates and persists `downloadFolder` (empty string resets to `~/Downloads`).
+    static func setConfiguredFolder(_ raw: String) -> String? {
+        guard !raw.contains("\0") else { return "Choose a folder without NUL characters." }
+        if raw.isEmpty {
+            UserDefaults.standard.set("", forKey: folderKey)
+            return nil
+        }
+        guard raw.hasPrefix("/") || raw == "~" || raw.hasPrefix("~/") else {
+            return "Choose a folder by its full path."
+        }
+        let expanded = (raw as NSString).expandingTildeInPath
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), !isDir.boolValue {
+            return "Choose a folder, not a file."
+        }
+        let stored = raw.count > 1 ? raw.replacing(/\/+$/, with: "") : raw
+        UserDefaults.standard.set(stored, forKey: folderKey)
+        return nil
+    }
+
+    /// Sanitizes a suggested download filename to a safe single path component.
+    static func sanitizedFilename(_ suggested: String, fallback: String = "download") -> String {
+        let clean = suggested.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty, !clean.contains("\0") else { return fallback }
+        let base = (clean as NSString).lastPathComponent
+        guard !base.isEmpty, base != "/", base != ".", base != ".." else { return fallback }
+        return base
+    }
+
+    /// Computes a non-colliding file URL in `folder` (`name.ext`, `name (1).ext`, `name (2).ext`, ...).
+    static func uniqueDestination(in folder: URL, filename: String, fallback: String = "download") -> URL {
+        let base = sanitizedFilename(filename, fallback: fallback)
+        let fm = FileManager.default
+        let exists = { (url: URL) in
+            fm.fileExists(atPath: url.path) || (try? fm.attributesOfItem(atPath: url.path)) != nil
+        }
+        let direct = folder.appendingPathComponent(base, isDirectory: false)
+        if !exists(direct) { return direct }
+        let ns = base as NSString
+        let ext = ns.pathExtension
+        let stem = ext.isEmpty ? base : ns.deletingPathExtension
+        let suffix = ext.isEmpty ? "" : ".\(ext)"
+        var count = 1
+        while true {
+            let candidate = folder.appendingPathComponent("\(stem) (\(count))\(suffix)", isDirectory: false)
+            if !exists(candidate) { return candidate }
+            count += 1
         }
     }
 }

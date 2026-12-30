@@ -1501,7 +1501,7 @@ function machineRow(id, projects) {
   const name = id ? machineName(id) : 'This Mac';
   // Connected says nothing in words, its green mark says it, as Orca's host header keeps healthy silent
   // (`HostSectionHeader.tsx` `HostHeaderHealthIcon`: "only surface states needing attention").
-  const state = status && status.state !== 'connected' ? machineState(status) : null;
+  const state = status && (status.state !== 'connected' || status.silent) ? machineState(status) : null;
   const act = actLabel(status);
   const local = !id;
   const add = local ? () => poly.commands.run('project.add') : () => poly.commands.run(`connection.add-folder:${id}`);

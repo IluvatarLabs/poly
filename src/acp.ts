@@ -33,6 +33,7 @@ import { acpFilesFromUpdate, acpStepKind, acpTextFromContent, forkPoint, readAcp
 import type { AgentCommand, AgentSelector, ApprovalChoice, LiveTurn } from './contract.ts';
 
 export { antigravitySubagentInfo, antigravitySubagentsFor, readAntigravitySubagent } from './acp-antigravity.ts';
+import { antigravityCliDefault } from './final-machines/permissions.ts';
 import { antigravityFull, antigravityMode, levelOf, profileOf } from './permission-modes.ts';
 import { harnessAcp, harnessModes, offered, ownPlanPicked, type HarnessAcp } from './providers.ts';
 import {
@@ -1278,11 +1279,10 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
     // "CLI settings" restores them in place without restarting or sticking on an earlier pick.
     const initialValues = new Map(current().map(selector => [selector.id, ownValues.get(selector.id) ?? selector.current]));
     const explicitApplied = new Set<string>();
-    // A session opened again runs with what the chat last chose, which is not its default: each setting the chat chose goes back to
-    // what the agent's sessions open with (`WorkerConfig.left`). An effort is its model's own, so it goes back only with the model.
+    // Resumed sessions run with what the chat last chose: revert each previously chosen setting to its CLI default (`WorkerConfig.left`, live `settings.json` for Antigravity).
     for (const selector of config.left ? current() : []) {
       const { id, category } = selector;
-      const opens = config.left!.opens[id];
+      const opens = (isAntigravity ? antigravityCliDefault(selector) : undefined) ?? config.left!.opens[id];
       if (opens === undefined || (category === 'thought_level' && config.model)) continue;
       if (!config.left!.chose.some(input => picked(selector, input as TurnInput) !== undefined)) continue;
       initialValues.set(id, opens);
@@ -1427,11 +1427,7 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       };
     }
 
-    // What the user picked among the agent's selectors, given where it differs from what the session runs with: model
-    // first (re-reading selectors afterward, since changing models can add, remove or reset `thought_level`), then the
-    // remaining selectors (`picked`). A selector picked before and no longer picked goes back to what the session opened
-    // with (`initialValues`; a thought level to the model's own after a model change), so that "Default" is the agent's own
-    // again without a restart. A pick the session does not offer is said in the chat, once for each value, and left.
+    // Apply picks where they differ from current values: model first (re-reading selectors afterward), then remaining selectors.
     const told = new Map<string, string>();
     const unoffered = (selector: AgentSelector, value: string) => {
       if (told.get(selector.id) === value) return;
@@ -1466,8 +1462,10 @@ export async function runAcp(config: WorkerConfig, callbacks: WorkerCallbacks): 
       const desired = (selector: AgentSelector): { value: string | undefined; explicit: boolean } => {
         const value = picked(selector, input);
         if (value !== undefined) return { value, explicit: true };
-        const back = selector.category === 'thought_level' ? (modelDefaultThought ?? initialValues.get(selector.id)) : initialValues.get(selector.id);
-        return { value: explicitApplied.has(selector.id) ? back : undefined, explicit: false };
+        const live = isAntigravity ? antigravityCliDefault(selector) : undefined;
+        const back = selector.category === 'thought_level' ? (modelDefaultThought ?? live ?? initialValues.get(selector.id)) : (live ?? initialValues.get(selector.id));
+        const syncMode = isAntigravity && selector.category === 'mode' && live !== undefined && selector.current !== live;
+        return { value: explicitApplied.has(selector.id) || syncMode ? back : undefined, explicit: false };
       };
       const applyOne = async (selector: AgentSelector): Promise<boolean> => {
         const { value, explicit } = desired(selector);

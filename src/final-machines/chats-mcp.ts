@@ -54,7 +54,7 @@ const TOOLS = [
   },
   {
     name: 'send_to_chat',
-    description: 'Sends a message to another Poly chat on this machine or a connected remote machine. Its agent gets it as a message from this chat: at once if it is idle, else when its current turn ends, or when its person sends it. Its person sees it in that chat. To answer a message from another chat, send to the chat id its first line names.',
+    description: 'Sends a message to another Poly chat on this machine or a connected remote machine. Its agent gets it as a message from this chat: at once if it is idle or can take one while it works, else when its current turn ends, or when its person sends it. Its person sees it in that chat. To answer a message from another chat, send to the chat id its first line names.',
     inputSchema: {
       type: 'object',
       properties: {

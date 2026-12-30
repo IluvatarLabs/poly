@@ -1462,9 +1462,9 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
     const agent = segment(agentSetting[1]);
     const host = machine || machineFor(poly, url);
     if (host) return carried(poly, host, url, undefined, {}, context);
-    const folder = query.get('chatId') ? folderOf(poly, url, context).where.path : null;
-    const projectId = query.get('projectId') || (folder ? poly.projects().find(item => item.path === folder || (item.folders ?? []).some(entry => entry.path === folder))?.id : undefined) || undefined;
-    return json(200, await poly.integrations({ kind: 'permissions', agent, action: 'list' } as unknown as Parameters<Engine['integrations']>[0], projectId));
+    const chatId = query.get('chatId') || undefined;
+    if (chatId) folderOf(poly, url, context);
+    return json(200, await poly.integrations({ kind: 'permissions', agent, action: 'list', ...(chatId ? { chatId } : {}) } as unknown as Parameters<Engine['integrations']>[0], query.get('projectId') || undefined));
   }
   if (where === '/api/files/cli-folders') return requireLocalAdmin(context) ?? json(200, cliFolders());
   if (where === '/api/files/exists') {
@@ -2096,7 +2096,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     return json(201, poly.addConnection(input));
   }
   // Connection actions: `update`, `remove`, `connect`, and Force restart's `reach` (whether its engine answers there) and
-  // `restart` (where it does not).
+  // `restart` (where it does not; `{ update: true }`, Update now, where it is another version).
   const connection = /^\/api\/connections\/([^/]+)\/(update|remove|connect|reach|restart)$/.exec(where);
   if (connection) {
     const blocked = requireLocalAdmin(context);
@@ -2106,7 +2106,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     if (connection[2] === 'update') return json(200, await poly.updateConnection(id, pick(body, ['name', 'on', 'stop', 'host', 'port', 'identityFile']) as Parameters<Engine['updateConnection']>[1]));
     if (connection[2] === 'remove') await poly.removeConnection(id, pick(body, ['stop']) as Parameters<Engine['removeConnection']>[1]);
     else if (connection[2] === 'reach') return json(200, await poly.remotes.reach(id));
-    else if (connection[2] === 'restart') return json(200, await poly.remotes.restart(id));
+    else if (connection[2] === 'restart') return json(200, await poly.remotes.restart(id, { update: body.update === true }));
     else poly.remotes.connect(id);
     return json(200, {});
   }
@@ -2158,6 +2158,15 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     const machine = machineFor(poly, url) || url.searchParams.get('connection');
     if (!machine) throw invalid('This file is on this Mac already.');
     if (typeof body.path !== 'string' || !body.path) throw invalid('Name the file.');
+    if (body.destination !== undefined && body.folder !== undefined) {
+      throw invalid('Choose either a destination path or a download folder, not both.');
+    }
+    if (body.destination !== undefined && (typeof body.destination !== 'string' || !body.destination)) {
+      throw invalid('Name the destination by its full path.');
+    }
+    if (body.folder !== undefined && (typeof body.folder !== 'string' || !body.folder)) {
+      throw invalid('Name the download folder by its full path.');
+    }
     let full: string;
     if (path.posix.isAbsolute(body.path)) {
       full = body.path;
@@ -2167,7 +2176,12 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       const root = query.get('folder') || (chatId ? (await ask<{ chat: ChatState }>(poly, machine, `/api/chats/${encodeURIComponent(chatId)}?limit=1`)).chat.cwd : projectById(poly, query.get('projectId')).path);
       full = path.posix.join(root, body.path);
     }
-    return json(200, await poly.remotes.download(machine, full));
+    const downloadOptions = body.destination !== undefined
+      ? { destination: body.destination as string }
+      : body.folder !== undefined
+        ? { folder: body.folder as string }
+        : undefined;
+    return json(200, await poly.remotes.download(machine, full, downloadOptions));
   }
   if (where === '/api/files/upload') {
     const blocked = requireLocalAdmin(context);
@@ -2237,9 +2251,8 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     const blocked = requireChatTerminal(poly, segment(terminalPostGuard[1]), context);
     if (blocked) return blocked;
   }
-  // Forward remaining remote project, chat, and terminal POST requests to their owning engine (except project update,
-  // project remove, local image uploads by path, and SSH-wrapped resume commands).
   const there = machineFor(poly, url) || (!context?.remoteClient && FILE_WRITE_ROUTES.has(where) ? url.searchParams.get('connection') : null);
+  if (/^\/api\/chats\/[^/]+\/attach-side$/.test(where) && typeof body.parentId === 'string' && body.parentId.trim() && (poly.remotes.machineOf({ chat: body.parentId.trim() }) ?? null) !== (there ?? null)) throw invalid('Both chats must be on the same machine.');
   const project = /^\/api\/projects\/([^/]+)\/(update|remove|chats|pr-chat)$/.exec(where);
   if (there && project?.[2] !== 'update' && project?.[2] !== 'remove') {
     const fileBlocked = assertRemoteForwardedFileRequest(poly, there, url, body, context);
@@ -2296,8 +2309,8 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   if (side) return json(201, await poly.createSideConversation(segment(side[1]), body.agent === undefined ? undefined : body.agent as Agent));
   const promoteSide = /^\/api\/chats\/([^/]+)\/promote$/.exec(where);
   if (promoteSide) return json(200, await poly.promoteSideChat(segment(promoteSide[1])));
-  // Mutating folder operations run inside `writeIn` so they are refused during worktree removal/restore and awaited
-  // before removal begins.
+  const attachSide = /^\/api\/chats\/([^/]+)\/attach-side$/.exec(where);
+  if (attachSide) { if (typeof body.parentId !== 'string' || !body.parentId.trim()) throw invalid('Choose a parent chat.'); return json(200, await poly.attachSideChat(segment(attachSide[1]), body.parentId.trim())); }
   if (where === '/api/review/worktrees/chat' || where === '/api/review/worktrees/delete') {
     const machine = url.searchParams.get('connection');
     if (machine) return carried(poly, machine, url, body, {}, context);

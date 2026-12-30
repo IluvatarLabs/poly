@@ -13,14 +13,16 @@ const TONES = { connected: 'ok', connecting: 'busy', installing: 'busy', reconne
 export function machineState(status) {
   const state = status?.state || 'off';
   const name = status?.name || '';
-  const why = state === 'sign-in' ? 'Sign in once in a terminal with the sign-in command.'
+  const silent = Boolean(status?.silent && (state === 'connected' || state === 'connecting' || state === 'reconnecting'));
+  const why = silent ? null
+    : state === 'sign-in' ? 'Sign in once in a terminal with the sign-in command.'
     : state === 'cannot-connect' || state === 'needs-node' ? status?.line || null
     : state === 'install-failed' ? `Poly could not install its engine on ${name}.`
     : state === 'in-use' ? `Poly on another computer, or one running on ${name}, is using ${name}. Poly connects by itself once it lets go.`
-    : state === 'connected' && status.upgradePending ? 'Updates when idle'
+    : state === 'connected' ? [status.version && `Poly ${status.version}`, status.upgradePending && 'Updates when idle'].filter(Boolean).join(' · ') || null
     : null;
-  const tone = TONES[state] || 'bad';
-  return { word: STATE_WORDS[state] || state, tone, why, busy: tone === 'busy', problem: tone === 'bad' || tone === 'warn' };
+  const tone = silent ? 'warn' : TONES[state] || 'bad';
+  return { word: silent ? 'Not responding' : STATE_WORDS[state] || state, tone, why, busy: TONES[state] === 'busy', problem: tone === 'bad' || tone === 'warn' };
 }
 // The one act a machine's state calls for, as Settings' row stands it beside the machine (`hostRow`): Connect while Off,
 // Retry after a failure or while it waits on the person, Disconnect while Connected; none while Poly is on its way.

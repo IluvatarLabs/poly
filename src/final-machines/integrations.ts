@@ -40,6 +40,8 @@ export interface IntegrationInput {
   model?: string | null; effort?: string | null;
   /** CUA preset id (`chrome-devtools`, `peekaboo`) and Codex policy key (`browser_use`, `computer_use`). */
   preset?: string; key?: string;
+  /** Optional chat id so folder-scoped reads (`permissions`) resolve the chat's worktree `cwd`. */
+  chatId?: string;
 }
 export interface InstalledSkill { name: string; description: string; path: string | null; scope: string | null; enabled: boolean; pluginId?: string | null; removable?: boolean; place?: SkillPlace | null }
 /** Where Files opens a skill's file: one of the CLIs' own folders it lists (`cliFolders`), and the path inside it. */

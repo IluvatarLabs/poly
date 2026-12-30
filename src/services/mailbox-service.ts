@@ -223,6 +223,11 @@ export class MailboxService {
     else this.chains.delete(chatId);
   }
 
+  /** The running turn took another chat's message: it carries on the longer of the two chains. */
+  joined(chatId: string, hop: number): void {
+    if (hop > (this.chains.get(chatId) ?? 0)) this.chains.set(chatId, hop);
+  }
+
   /** Clears callback tracking when a chat is deleted or archived (retaining depth on surviving children if only parent left). */
   forget(chatId: string): void {
     let changed = this.spawned.delete(chatId);
@@ -656,6 +661,7 @@ export class MailboxCoordinator {
 
   heard(chatId: string): void { this.mailbox.heard(chatId); }
   began(chatId: string, hop: number): void { this.mailbox.began(chatId, hop); }
+  joined(chatId: string, followUp: string): void { this.mailbox.joined(chatId, this.hopFor(`follow-up:${followUp}`)); }
   forget(chatId: string): void { this.mailbox.forget(chatId); }
 
   clearChatHops(chatId: string): void {
@@ -948,8 +954,9 @@ export class MailboxCoordinator {
     let answer: string;
     if (!now || !queued) answer = `Sent to "${title}": its agent has it now.`;
     else if (queued.state === 'failed') answer = `Queued in "${title}", but it could not start there: ${queued.error ?? 'no reason given'}. Its person can send it again.`;
-    else if (now.run) answer = `Queued in "${title}": its agent is working, and gets it when its turn ends.`;
+    else if (now.run?.queued.some(each => each.followUp === item.id)) answer = `Sent to "${title}": steered into its running turn, which its agent reads at its next step.`;
     else if (now.meta.followUpsPaused) answer = `Queued in "${title}": its queue is paused, so it waits for its person.`;
+    else if (now.run) answer = `Queued in "${title}": its agent is working and has not taken it into this turn; it gets it when the turn ends, if not before.`;
     else {
       answer = now.meta.followUps.find(each => !each.held)?.id === item.id
         ? `Sent to "${title}": its agent gets it now.`

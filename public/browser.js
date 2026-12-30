@@ -140,8 +140,7 @@ async function downloadRemote(remote) {
   if (!remote?.file || !remote.scopeParam || !remote.scopeValue) return;
   const query = new URLSearchParams({ [remote.scopeParam]: remote.scopeValue });
   if (remote.folder) query.set('folder', remote.folder);
-  const answer = await poly.post(`/api/files/download?${query}`, { path: remote.file });
-  poly.ui.toast(`Downloaded to ${answer.path}`);
+  await poly.app.downloadRemote([{ url: `/api/files/download?${query}`, path: remote.file, name: remote.file }]);
 }
 function tabMenuItems(tab) {
   if (tab.remote?.file) {

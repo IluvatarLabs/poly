@@ -23,7 +23,7 @@ import {
   autoResizeInput, computeModelSelectPatch, createContextRing, createIntake, createOnChip, createRichBinding, createTaskList, cycleAgentMode, fitBar, followUpMode, followUpRows, readAsUrl, renderAcpSelectors, sendsBy, settingsDefaultsFor, wentBack, whereTreeItems,
 } from '../composer.js';
 import {
-  chosenWord, getCliPermissions, isCliFull, isNativePermissionAgent, modeRow, onCliPermissions, ownPlanPicked, permissionItems,
+  chosenWord, getCliPermissions, isCliFull, isNativePermissionAgent, modeRow, onCliPermissions, ownPlanPicked, permissionItems, refreshCliPermissions,
 } from '../final-compose/permissions.js';
 import {
   anchorInLog, anchorScrollOffset, bindScrollNav, chatViews, copySelection, createRail, createScrollSettler, createSteps, createTurns, holdSight, pageView, placeIn, sendsNow, stickToEnd, transcriptAnchor,
@@ -77,13 +77,13 @@ function forgetTab(poly, parent, id) {
   const kept = (poly.store.get(keptKey(parent), []) || []).filter(item => item?.id && item.id !== id);
   poly.store.set(keptKey(parent), kept.length ? kept : undefined);
 }
-// Close any open side-chat tab and clear its saved `side-tabs.<parent>` entry whenever a side chat is promoted to a
-// main chat (whether triggered from the side chat footer, the tab menu, the sidebar, or the Agents panel).
-rootPoly.on('side-promoted', data => {
+// Detach any open side-chat tab and clear its saved `side-tabs.<parent>` entry on promotion or re-parenting.
+const detachSideTab = data => {
   if (!data?.id) return;
   if (data.parentId) forgetTab(rootPoly, data.parentId, data.id);
   for (const open of [...panes.values()]) if (open.id === data.id) open.close();
-});
+};
+rootPoly.on('side-promoted', detachSideTab); rootPoly.on('side-attached', detachSideTab);
 // Shared helper for promoting a side chat to a standalone main chat (`projects.js` `promoteSideChat`).
 export async function promoteSideChat(chatId, parentId = null) {
   const { promoteSideChat: promote } = await import('../projects.js');
@@ -628,12 +628,17 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
   attach.append(svg('plus'));
   attach.title = 'Attach files and folders';
   attach.setAttribute('aria-label', attach.title);
-  const stopButton = button('round-btn stop-btn', '', () => onStop?.());
+  const stopButton = button('round-btn stop-btn', '', () => {
+    if (pending && flight?.cancellable) cancel();
+    else onStop?.();
+  });
   stopButton.dataset.mode = 'stop';
   stopButton.append(svg('stop'));
   stopButton.hidden = true;
   const action = make('button', 'round-btn');
   action.type = 'submit';
+  action.dataset.mode = 'send';
+  action.append(svg('send'));
   const bar = make('div', 'composer-bar');
   const controls = make('div', 'composer-controls');
   const actions = make('div', 'composer-actions');
@@ -667,11 +672,8 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
   let destroyBarObserver = null;
   if (withControls) {
     offCliPerms = onCliPermissions(() => { picker?.update(); drawPerms(); });
-    const cliPermissions = targetAgent => {
-      if (!isNativePermissionAgent(targetAgent)) return null;
-      const project = poly.state.project;
-      return getCliPermissions(poly, targetAgent, { connection: view.connection?.() || project?.connection || null, projectId: project?.id || null });
-    };
+    const cliScope = () => ({ connection: view.connection?.() || poly.state.project?.connection || null, projectId: poly.state.project?.id || null, chatId: chatOf() || null });
+    const cliPermissions = targetAgent => (isNativePermissionAgent(targetAgent) ? getCliPermissions(poly, targetAgent, cliScope()) : null);
     const permissionWord = make('span', 'permission-word');
     const permissions = button('composer-chip permissions', '', () => openPermissions());
     permissions.append(svg('approval'), permissionWord, svg('chevron-down'));
@@ -771,6 +773,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
         return;
       }
       const agent = sel.agent;
+      refreshCliPermissions(poly, agent, cliScope());
       const items = permissionItems(agent, { ...sel, approval: sel.approval || 'cli' }, {
         cli: cliPermissions(agent), agentName: displayAgent(view, agent) || 'CLI', fullShown: true,
         autoModel: agent === 'claude' ? picker?.autoMode(agent, sel.model) ?? null : null,
@@ -886,20 +889,25 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     context.draw(now, now?.status === 'running' ? now.turn?.agent : sel.agent);
     const turn = Boolean(onStop) && running();
     const cancels = pending && Boolean(flight?.cancellable);
-    const stopping = cancels || (turn && !hasMessage());
-    // Redrawn only as what it does changes: its "Esc" hint (`armStop`) stays while the turn's reads go on.
-    if (action.dataset.mode !== (stopping ? 'stop' : 'send')) {
-      action.dataset.mode = stopping ? 'stop' : 'send';
-      action.classList.remove('armed');
-      action.replaceChildren(svg(stopping ? 'stop' : 'send'));
+    if (action.dataset.mode !== 'send') {
+      action.dataset.mode = 'send';
+      action.replaceChildren(svg('send'));
     }
     const mode = poly.store.get('send-shortcut', 'enter');
     const command = mode === 'cmd' || (mode === 'cmd-multiline' && input.value.includes('\n'));
     const other = tabs() ? ` · Tab to ${queues() ? 'steer' : 'queue'}` : '';
-    action.title = cancels ? (flight.cancelling ? 'Cancelling…' : 'Cancel sending (Esc)') : stopping ? 'Stop' : pending ? 'Sending…' : `${queues() ? 'Queue' : 'Send'} ${command ? '⌘⏎' : '⏎'}${other}`;
+    action.title = pending ? 'Sending…' : `${queues() ? 'Queue' : 'Send'} ${command ? '⌘⏎' : '⏎'}${other}`;
     action.setAttribute('aria-label', action.title);
-    action.disabled = cancels ? flight.cancelling : pending || (!stopping && !hasMessage());
-    stopButton.hidden = !turn || !hasMessage() || cancels;
+    action.disabled = pending || !hasMessage();
+    stopButton.hidden = !(cancels || turn);
+    if (stopButton.hidden) {
+      stopButton.classList.remove('armed');
+      stopButton.querySelector('.key-hint')?.remove();
+    } else {
+      stopButton.title = cancels ? (flight.cancelling ? 'Cancelling…' : 'Cancel sending (Esc)') : 'Stop';
+      stopButton.setAttribute('aria-label', stopButton.title);
+      stopButton.disabled = cancels ? Boolean(flight.cancelling) : false;
+    }
   }
   const resize = () => autoResizeInput(input);
   function setText(text) {
@@ -931,6 +939,11 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
   files.addEventListener('change', () => { intake.takeFiles([...files.files]); files.value = ''; });
   input.addEventListener('paste', intake.boxPaste);
   form.addEventListener('drop', event => { event.stopPropagation(); intake.drop(event); });
+  form.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || input.disabled || event.target.closest('button, a, input, textarea, select, [contenteditable="true"], [role="button"], .attachment, .mention-list')) return;
+    event.preventDefault();
+    (rich || input).focus();
+  });
   input.addEventListener('input', () => { resize(); drawAction(); say(''); });
   const keys = event => {
     if (event.isComposing || event.keyCode === 229) return;
@@ -955,12 +968,12 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     submit();
   };
   input.addEventListener('keydown', keys);
-  // The round button: Send, Stop, or Cancel while a send is on its way, as the chat's box decides by its mode.
-  form.addEventListener('submit', event => { event.preventDefault(); if (action.disabled) return; if (pending) cancel(); else submit(); });
+  // The primary submit button always sends; Stop / Cancel lives in `stopButton` beside it.
+  form.addEventListener('submit', event => { event.preventDefault(); if (action.disabled) return; submit(); });
   // A send on its way, which its Cancel withdraws as the chat's box withdraws one (`composer.js`, `cancelSend`): before
   // it has gone, nothing is sent; once it has, the engine's `POST …/stop` with its request id takes back a send not yet
   // begun, a turn it began, or a message given to a running turn that Claude Code had not yet taken; one already given
-  // stays, and a toast says so. The round button is Cancel meanwhile, and Esc (`cancel`). The box keeps the words until
+  // stays, and a toast says so. The Stop button is Cancel meanwhile, and Esc (`cancel`). The box keeps the words until
   // the send is taken, so a send cancelled leaves them where they were. `sendTo` makes it cancellable: a queued message,
   // or a Codex sub-agent's, is not a send the engine can withdraw.
   let flight = null;
@@ -994,7 +1007,6 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
   let unanswered = null;
   async function submit(queueing = queues()) {
     if (pending) return;
-    if (Boolean(onStop) && running() && !hasMessage()) { onStop(); return; }
     if (!hasMessage()) return;
     const text = input.value;
     const items = attachments;

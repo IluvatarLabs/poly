@@ -15,6 +15,7 @@ import { askClaude, claudeWindow, cleanClaudeEnv, offered } from './providers.ts
 import { cannotShow, claudeAnswers, claudeQuestions, elicitationQuestions, type ElicitationParams } from './questions.ts';
 import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
 import { cutOutput, resultText } from './turn.ts';
+import { claudeAllowsBypass } from './final-machines/permissions.ts';
 import { claudeMode } from './permission-modes.ts';
 import { claudeRecords, claudeTranscript, withNarration } from './session-records.ts';
 import { POLY_VERSION } from './version.ts';
@@ -36,22 +37,16 @@ const permissionMode = (turn: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'
 /** A speed as Claude Code's `fastMode` (`sdk.d.ts`, `Settings.fastMode`): `fast` on, any other off, none uses the user's own setting. */
 const fastMode = (speed: string | null | undefined): boolean | null => (speed ? speed === 'fast' : null);
 
-/**
- * Claude as its CLI starts in that folder: the user's settings, CLAUDE.md files, hooks, plugins and MCP servers, and
- * Claude Code's system prompt (omitted, the SDK sends an empty one), in the permission mode of `permissionMode`. Plan mode
- * gives no list of tools, so Claude has what its CLI's plan mode has: its shell for exploring, its MCP tools, its skills
- * and its sub-agents, under the CLI's own rules. The chat's log, and a side chat's parent's, may be read without asking,
- * by an explicit `Read(/...)` allow rule. A process whose chat has Bypass permissions is started with
- * `allowDangerouslySkipPermissions`, which `bypassPermissions` requires (`sdk.d.ts`, `Options.allowDangerouslySkipPermissions`),
- * also under plan mode, so that leaving it for Bypass permissions (a plan approved) is taken in place; no other is.
- */
-export function launchOptions(config: Pick<WorkerConfig, 'mode' | 'approvalPolicy' | 'logPath' | 'parentLog' | 'plan'>): Partial<Options> {
+/** Claude launch options: user/project/local settings, Claude Code preset, permission mode, log read rule, and `allowDangerouslySkipPermissions` for explicit Full access or CLI settings resolving to `bypassPermissions`. */
+const bypassAllowed = (config: Pick<WorkerConfig, 'approvalPolicy'> & { workspace?: string | null }): boolean =>
+  config.approvalPolicy === 'full' || (config.approvalPolicy === 'cli' && claudeAllowsBypass(config.workspace ?? null));
+export function launchOptions(config: Pick<WorkerConfig, 'mode' | 'approvalPolicy' | 'logPath' | 'parentLog' | 'plan'> & { workspace?: string | null }): Partial<Options> {
   const mode = permissionMode(config);
   return {
     settingSources: ['user', 'project', 'local'],
     systemPrompt: { type: 'preset', preset: 'claude_code' },
     ...(mode ? { permissionMode: mode } : {}),
-    ...(config.approvalPolicy === 'full' ? { allowDangerouslySkipPermissions: true } : {}),
+    ...(bypassAllowed(config) ? { allowDangerouslySkipPermissions: true } : {}),
     allowedTools: [`Read(/${config.logPath})`, ...(config.parentLog ? [`Read(/${config.parentLog})`] : [])],
   };
 }
@@ -637,7 +632,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     own.add(uuid!);
     deliver({ type: 'user', uuid: uuid as UUID, parent_tool_use_id: null, shouldQuery: false, message: { role: 'user', content: note } });
   };
-  const steer = async (text: string, id: string, joined = false, images: string[] = [], note?: string) => {
+  const steer = async (text: string, id: string, joined = false, images: string[] = [], note?: string, peer?: WorkerConfig['peer']) => {
     if (!open || !inTurn || cancelled()) throw new Error('This turn has finished.');
     // Images go as image blocks beside text, as Claude Code queues a message with a pasted image while it works.
     const content = await userContent(text, images);
@@ -645,11 +640,12 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
     giveNote(note, joined ? id : undefined);
     queued.set(id, !joined);
     own.add(id);
-    given.set(id, { words: text, message: joined ? 'prompt' : id, peer: false });
+    given.set(id, { words: text, message: joined ? 'prompt' : id, peer: Boolean(peer) });
     // Its uuid is the engine's id for it: Claude Code names it so in the replies that take it (`user_message_uuids`),
     // drops it by it (`cancel_async_message`), and Stop cancels it by it while it is still queued (`interrupt`).
-    // The user's typed words are stamped as a host wrapping keyboard input must stamp them (`sdk.d.ts`, `SDKMessageOrigin`).
-    deliver({ type: 'user', uuid: id as UUID, parent_tool_use_id: null, priority: 'next', message: { role: 'user', content }, origin: HUMAN });
+    // The user's typed words are stamped as a host wrapping keyboard input must stamp them (`sdk.d.ts`, `SDKMessageOrigin`),
+    // another chat's as a peer's.
+    deliver({ type: 'user', uuid: id as UUID, parent_tool_use_id: null, priority: 'next', message: { role: 'user', content }, origin: originOf(peer) });
   };
   // Asks Claude Code to drop a note from its queue by its uuid; resolves with whether it did. A note it no longer
   // holds (passed to Claude, or folded into a request) is not dropped (`sdk.d.ts:4022-4028`). The bundle's
@@ -689,11 +685,12 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   // What a new session of the person's in this folder would start with now, on `model`, as Claude Code itself says with no
   // prompt given: its permission mode (undeclared in `sdk.d.ts`, as `getSettings` is) and its effort. CLI settings and the
   // Default effort are these: a live process has no request that gives it back its own.
+  const startedBypass = bypassAllowed(config);
   const starts = (model: string | null): Promise<{ mode?: PermissionMode; effort: EffortLevel | null }> => askClaude(config.bin, config.workspace, async claude => {
     const { current_permission_mode: mode } = await claude.initializationResult() as { current_permission_mode?: PermissionMode };
     const { applied } = await (claude as unknown as { getSettings(): Promise<{ applied?: { effort?: EffortLevel | null } }> }).getSettings();
     return { mode, effort: applied?.effort ?? null };
-  }, 30_000, { settingSources: ['user', 'project', 'local'], ...(model ? { model } : {}), ...(config.agentType ? { agent: config.agentType } : {}) });
+  }, 30_000, { settingSources: ['user', 'project', 'local'], ...(claudeAllowsBypass(config.workspace) ? { allowDangerouslySkipPermissions: true } : {}), ...(model ? { model } : {}), ...(config.agentType ? { agent: config.agentType } : {}) });
   // A permission choice given to the live session by the Agent SDK's `setPermissionMode`, as Claude Code's ⇧Tab changes its
   // mode at any time: the next call runs by it, a background sub-agent's too. One the person picks is always given; one that
   // comes with a turn only where it is not the last given, or that was refused, so that a mode the session was put in for
@@ -731,7 +728,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       if (reset && was) {
         try { named = (await stream!.setPermissionMode(was))?.mode ?? was; } catch { /* stays default */ }
       }
-      if (next !== 'bypassPermissions' || config.approvalPolicy === 'full') throw error;
+      if (next !== 'bypassPermissions' || startedBypass) throw error;
       throw new Error(`${(error as Error).message}. What it has running goes on: send this again when that has finished, or stop it first.`);
     } finally {
       await caughtUp();
@@ -989,6 +986,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
       review();
     } else if ((frame.state === 'cancelled' || frame.state === 'refused' || frame.state === 'discarded') && !withdrawing.has(id)) {
       if (queued.get(id) === false && !cancelled()) unrun = new Error(`Claude Code did not run this message (${frame.state}).`);
+      if (queued.get(id)) callbacks.untaken(id);
       queued.delete(id);
       sending.delete(id);
       if (!busy) turnOver = true;
@@ -1213,7 +1211,7 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   const planModes = async (written: boolean): Promise<PlanModes> => {
     let settings: Awaited<ReturnType<typeof sdk.resolveSettings>>['effective'] | null = null;
     try { settings = (await sdk.resolveSettings({ cwd: config.workspace })).effective; } catch (error) { console.error(`Claude's settings could not be read for its plan's choices: ${(error as Error).message}`); }
-    const bypass = config.approvalPolicy === 'full' && settings?.permissions?.disableBypassPermissionsMode !== 'disable';
+    const bypass = startedBypass && settings?.permissions?.disableBypassPermissionsMode !== 'disable';
     let auto = false;
     if (settings?.disableAutoMode !== 'disable' && settings?.permissions?.disableAutoMode !== 'disable') {
       try {

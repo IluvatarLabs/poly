@@ -166,6 +166,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         var downloads = 0
         var quietDialogs = false
         var quietDownloads = false
+        var allowMultipleDownloads = false
         /// Per-tab document zoom multiplier (`0.5...3.0`, default `1.0`), composed with `parent.pageZoom`.
         var tabZoom: CGFloat = 1.0
         /// A save panel of this tab's is showing: a second download waits for none, but for those that waited together
@@ -1251,6 +1252,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         tab.downloads = 0
         tab.quietDialogs = false
         tab.quietDownloads = false
+        tab.allowMultipleDownloads = false
     }
     /// A site's dialog, a sheet on Poly's one window. From the second a site raises in this tab, it offers to stop them,
     /// as Chrome does ("Prevent this page from creating additional dialogs"); once stopped, the site's later dialogs end
@@ -1318,9 +1320,27 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             if stop?.state == .on { tab?.quietDownloads = true }
             tab?.resume()
         }
+        if DownloadPreferences.saveToDefault, let folder = DownloadPreferences.preparedFolderURL() {
+            if let tab, tab.downloads > 1, !tab.allowMultipleDownloads, let view = download.webView {
+                let host = view.url?.host ?? view.url?.lastPathComponent ?? "This page"
+                let alert = NSAlert()
+                alert.messageText = "Allow multiple downloads from “\(host)”?"
+                alert.informativeText = "This page is trying to download another file."
+                alert.addButton(withTitle: "Allow")
+                alert.addButton(withTitle: "Block")
+                if await alert.beginSheetModal(for: window) != .alertFirstButtonReturn {
+                    tab.quietDownloads = true
+                    return nil
+                }
+                tab.allowMultipleDownloads = true
+            }
+            return DownloadPreferences.uniqueDestination(in: folder, filename: suggestedFilename)
+        }
         let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        if let dir = DownloadPreferences.panelDirectoryURL() { panel.directoryURL = dir }
         panel.accessoryView = stop
-        panel.nameFieldStringValue = (suggestedFilename as NSString).lastPathComponent
+        panel.nameFieldStringValue = DownloadPreferences.sanitizedFilename(suggestedFilename)
         return await WebView.Coordinator.destination(panel, for: window)
     }
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {

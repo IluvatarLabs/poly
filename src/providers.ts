@@ -12,11 +12,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { Options, Query } from '@anthropic-ai/claude-agent-sdk';
-import { findCommand, namedProgram, onPath, resolveBinary, searchBinary, NATIVE_NAMES } from './binaries.ts';
+import { clearBinaryCache, findCommand, namedProgram, onPath, resolveBinary, searchBinary, NATIVE_NAMES } from './binaries.ts';
 import { CODEX_COMPACT, CodexClient, codexConfigUserAgent, codexCredits, codexUsageWindows, enabledSkills } from './codex.ts';
 import { AGENTS, PolyError, type Agent, type AgentInfo, type CustomAgent, type Diagnosis, type NativeAgent, type PlanUsage, type UsageAccount, type UsageAnswer } from './contract.ts';
-import { claudeProvider } from './final-machines/permissions.ts';
-import { readJson } from './log.ts';
+import { antigravityStarting, claudeProvider, claudeStarting } from './final-machines/permissions.ts';
 import { fetchedLists, makerListFile, makerModels, matchAddress } from './final-machines/provider-catalogue.ts';
 import { codexHome } from '../server/explorer.ts';
 import { withTccTimeoutHint } from './tcc-check.ts';
@@ -784,28 +783,24 @@ function usageFailure(provider: Agent, raw: string, account = false): Pick<Read,
   return { reason: unreachableUsageMessage(provider), errorKind: 'unreachable', ...(detail ? { detail } : {}) };
 }
 
-/** Each agent's last probe of its plan usage, or the one under way. */
+/** Each agent's last plan-usage probe and any active in-flight refresh (coalesced per agent). */
 const usageRead = new Map<Agent, Promise<UsageAnswer>>();
+const usageInflight = new Map<Agent, Promise<UsageAnswer>>();
 const noReading = (reason: string): Promise<UsageAnswer> => Promise.resolve({ available: false, reason, reading: null });
 
-/**
- * Plan usage windows for one agent, as its probe last read them. The probe starts the CLI, so it runs only with
- * `refresh` (a manual Refresh) or `first`: otherwise nothing is started, and before a first reading the answer says
- * there is none (live sessions' own readings reach the page as `usage` events, in the same shape). Unreadable usage
- * says why. An ACP agent reports none, since the protocol has no usage-limit signal. `first` reads, as `refresh` does,
- * only where no reading of that agent has been made in this run of the engine; else it answers the one there is. With
- * the reading come what the CLI says it runs on and whether it is off a plan.
- */
-export function invalidateCodexModels(): void { modelLists.delete('codex'); }
-/** Clears cached model/usage probes after Settings changes an agent's executable path. */
+/** Plan usage windows for one agent; starts the CLI only on `refresh` or `first`, coalescing concurrent probes per agent. */
+export function invalidateCodexModels(): void { modelLists.delete('codex'); modelListInflight.delete('codex'); }
 export function invalidateAgentProbes(agent?: Agent): void {
-  if (agent) { modelLists.delete(agent); usageRead.delete(agent); }
-  else { modelLists.clear(); usageRead.clear(); }
+  clearBinaryCache();
+  if (agent) { modelLists.delete(agent); modelListInflight.delete(agent); usageRead.delete(agent); usageInflight.delete(agent); }
+  else { modelLists.clear(); modelListInflight.clear(); usageRead.clear(); usageInflight.clear(); }
 }
 export function providerUsage(provider: Agent, { workspace = os.homedir(), refresh = false, first = false }: { workspace?: string; refresh?: boolean; first?: boolean } = {}): Promise<UsageAnswer> {
   if (!hasDirectProbes(provider)) return noReading('This agent does not report plan usage.');
   const known = usageRead.get(provider);
   if (!refresh && !(first && !known)) return known ?? noReading('No reading yet.');
+  const inflight = usageInflight.get(provider);
+  if (inflight) return inflight;
   const promise = (isNative(provider) ? readUsage(provider, resolveBinary(provider), workspace) : readAntigravityUsage(antigravityBinary(), workspace))
     .then(({ windows, reason, extra, credits, runsOn, offPlan, plan, errorKind, detail, account }): UsageAnswer => ({
       ...(windows.length || extra || credits
@@ -818,9 +813,10 @@ export function providerUsage(provider: Agent, { workspace = os.homedir(), refre
     }))
     .catch((error): UsageAnswer => ({
       available: false, reading: null, ...usageFailure(provider, (error as Error)?.message || 'Usage could not be read.'),
-    }));
+    }))
+    .finally(() => { if (usageInflight.get(provider) === promise) usageInflight.delete(provider); });
+  usageInflight.set(provider, promise);
   usageRead.set(provider, promise);
-  // Transient unreachable reads stay in `usageRead` only while in flight so a later reload (`first=1`) can retry cleanly.
   promise.then(answer => { if (answer.errorKind === 'unreachable' && usageRead.get(provider) === promise) usageRead.delete(provider); });
   return promise;
 }
@@ -1217,55 +1213,58 @@ export function claudeCommandsIn(workspace: string): Promise<AgentCommand[]> {
   return read;
 }
 
-/** Each agent's model list, read once while Poly runs, or the read under way. */
+/** Each agent's cached model list, config key, and active in-flight lookup (coalesced before any `await`). */
 const modelLists = new Map<Agent, Promise<Record<string, unknown>>>();
-/**
- * What an agent's list was read under, so that a provider saved in Settings › Agents is followed by the list at the next
- * request: Claude Code's user settings' provider and model variables (`env`, no key's value), where a maker's page names
- * its models (`permissions.ts` `writeClaudeProvider`, run in the reader); Codex's `config.toml` as it stands, whose maker
- * tables add their models (`makerModels`).
- */
 const modelListKeys = new Map<Agent, string>();
-function modelListKey(provider: Agent): string {
+const modelListInflight = new Map<Agent, { promise: Promise<Record<string, unknown>>; refresh: boolean }>();
+async function modelListKey(provider: Agent): Promise<string> {
   if (provider === 'codex') {
-    try { const { mtimeMs, size } = fs.statSync(path.join(codexHome(), 'config.toml')); return `${mtimeMs}:${size}`; } catch { return ''; }
+    try { const { mtimeMs, size } = await fs.promises.stat(path.join(codexHome(), 'config.toml')); return `${mtimeMs}:${size}`; } catch { return ''; }
   }
   if (provider !== 'claude') return '';
   try {
     const file = path.join(path.resolve(process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude')), 'settings.json');
-    const env = (JSON.parse(fs.readFileSync(file, 'utf8')) as { env?: Record<string, unknown> } | null)?.env;
+    const env = (JSON.parse(await fs.promises.readFile(file, 'utf8')) as { env?: Record<string, unknown> } | null)?.env;
     return JSON.stringify(Object.entries(env && typeof env === 'object' ? env : {})
       .filter(([key]) => /^(?:ANTHROPIC_BASE_URL|ANTHROPIC_MODEL|ANTHROPIC_DEFAULT_[A-Z]+_MODEL|CLAUDE_CODE_USE_[A-Z]+)$/.test(key)).sort());
   } catch { return ''; }
 }
 
-/**
- * The models an agent offers: read once for each agent while Poly runs, in the folder of the first request, and again
- * with `refresh`. A list that could not be read, or a gateway's within it (`unread`), is read again at the next request.
- * An ACP agent's models come from its session (`ChatState.selectors`), so its list here is empty.
- */
+/** Models an agent offers: cached while config key is unchanged, re-read on `refresh` or `unread`, coalesced in flight. */
 export function listModels(provider: Agent, options: { workspace?: string; refresh?: boolean } = {}): Promise<Record<string, unknown>> {
   if (!hasDirectProbes(provider)) return Promise.resolve({ models: [], source: 'provider' });
+  const refresh = Boolean(options.refresh);
+  const inflight = modelListInflight.get(provider);
+  if (inflight && (!refresh || inflight.refresh)) return inflight.promise;
   const known = modelLists.get(provider);
-  const key = modelListKey(provider);
-  if (known && !options.refresh && modelListKeys.get(provider) === key) return known;
-  modelListKeys.set(provider, key);
   const workspace = options.workspace || os.homedir();
-  const promise = isNative(provider)
-    ? readModels(provider, resolveBinary(provider), workspace, Boolean(options.refresh))
-    : readAntigravityModels(antigravityBinary(), workspace);
-  modelLists.set(provider, promise);
-  promise.then(list => {
-    if (modelLists.get(provider) !== promise) return;
-    readLists.set(provider, Array.isArray(list.models) ? list.models as ListedModel[] : []);
-    if (Array.isArray(list.unread) && list.unread.length) modelLists.delete(provider);
-  }, () => { if (modelLists.get(provider) === promise) modelLists.delete(provider); });
+  const promise = (async () => {
+    const key = await modelListKey(provider);
+    if (known && !refresh && modelLists.get(provider) === known && modelListKeys.get(provider) === key) return known;
+    modelListKeys.set(provider, key);
+    const active = isNative(provider)
+      ? readModels(provider, resolveBinary(provider), workspace, refresh)
+      : readAntigravityModels(antigravityBinary(), workspace);
+    modelLists.set(provider, active);
+    try {
+      const list = await active;
+      if (modelLists.get(provider) === active) {
+        readLists.set(provider, Array.isArray(list.models) ? list.models as ListedModel[] : []);
+        if (Array.isArray(list.unread) && list.unread.length) modelLists.delete(provider);
+      }
+      return list;
+    } catch (error) {
+      if (modelLists.get(provider) === active) modelLists.delete(provider);
+      throw error;
+    }
+  })().finally(() => { if (modelListInflight.get(provider)?.promise === promise) modelListInflight.delete(provider); });
+  modelListInflight.set(provider, { promise, refresh });
   return promise;
 }
 
 /** Each agent's models as its last read list gave them; none until one was read. */
 interface ListedModel {
-  id?: unknown; model?: unknown; value?: unknown; resolvedModel?: unknown;
+  id?: unknown; model?: unknown; value?: unknown; resolvedModel?: unknown; isDefault?: unknown;
   supportedEffortLevels?: string[]; supportedReasoningEfforts?: { reasoningEffort: string }[];
 }
 const readLists = new Map<Agent, ListedModel[]>();
@@ -1273,26 +1272,28 @@ const readLists = new Map<Agent, ListedModel[]>();
 export function knownModels(provider: Agent): string[] {
   return (readLists.get(provider) ?? []).flatMap(model => (typeof (model.id ?? model.model) === 'string' ? [String(model.id ?? model.model)] : []));
 }
-/** The effort levels one of them takes, read as the page reads its row (`model-picker.js` `modelEfforts`); null where it is not known. */
-export function knownEfforts(provider: Agent, model: string): string[] | null {
-  const row = readLists.get(provider)?.find(item => [item.id, item.model, item.value, item.resolvedModel].includes(model));
+/** The effort levels a model (or CLI default when `model` is null) takes; null where unknown. */
+export function knownEfforts(provider: Agent, model: string | null): string[] | null {
+  const list = readLists.get(provider);
+  if (!list?.length) return null;
+  const pick = model ?? (provider === 'claude' ? claudeStarting(null).defaultModel : provider === 'antigravity' ? antigravityStarting().defaultModel : null);
+  const row = (pick ? list.find(item => [item.id, item.model, item.value, item.resolvedModel].includes(pick)) : null)
+    ?? (model ? null : list.find(item => item.value === 'default' || item.isDefault === true));
   return row ? row.supportedEffortLevels ?? row.supportedReasoningEfforts?.map(item => item.reasoningEffort) ?? [] : null;
 }
 
 /** Claude Code's model classes, each one's model set by `ANTHROPIC_DEFAULT_<CLASS>_MODEL` on a gateway. */
 const CLAUDE_TIERS = ['opus', 'sonnet', 'haiku', 'fable'];
-/**
- * The model classes Claude Code lists that the maker it runs on does not serve: where its settings name a maker of the
- * catalogue (`claudeProvider().named`) and map one class or more to the maker's own models (each maker's page,
- * `provider-catalogue.json`), every class left unmapped, which Claude Code would send under Anthropic's own name (the
- * Fable class, added to Claude Code after most makers' pages were written, sends `claude-fable-5-2` to Z.ai). A gateway that maps none
- * serves Claude Code's own names (OpenRouter, Vercel): nothing is left out there. Mappings are the settings' own; none is made.
- */
-function unmappedTiers(): Set<string> {
+/** Model classes unmapped by a catalogue maker's `ANTHROPIC_DEFAULT_<CLASS>_MODEL` settings (omitted so Anthropic defaults are not sent). */
+async function unmappedTiers(): Promise<Set<string>> {
   const provider = claudeProvider();
   if (provider.kind !== 'gateway' || !provider.named) return new Set();
   let settings: unknown = null;
-  try { settings = readJson(provider.file); } catch { return new Set(); }
+  try {
+    settings = JSON.parse(await fs.promises.readFile(provider.file, 'utf8'));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return new Set();
+  }
   const own = (settings && typeof settings === 'object' && 'env' in settings && settings.env && typeof settings.env === 'object' ? settings.env : {}) as Record<string, unknown>;
   const set = (tier: string) => {
     const name = `ANTHROPIC_DEFAULT_${tier.toUpperCase()}_MODEL`;
@@ -1304,12 +1305,10 @@ function unmappedTiers(): Set<string> {
 }
 
 async function readModels(provider: NativeAgent, bin: string | null, workspace: string, refresh = false): Promise<Record<string, unknown>> {
-  // An agent whose CLI is not found is refused as a turn on it is (`engine.ts`, 'not-installed'), in the same words: its
-  // models are never read from the SDK's own bundled program, which another machine's install leaves out (`remote.ts`).
   if (!bin) throw new PolyError('not-installed', `${NATIVE_NAMES[provider]}'s CLI was not found. Install it, or set POLY_${provider.toUpperCase()}_BIN to its path.`);
   if (provider === 'claude') {
     const models = await askClaude(bin, workspace, claude => claude.supportedModels());
-    const unserved = unmappedTiers();
+    const unserved = await unmappedTiers();
     return {
       models: models.filter(model => !unserved.has(model.value.replace(/\[1m\]$/i, '').toLowerCase())).map(model => ({ ...model, id: model.value, model: model.value })),
       source: 'provider', manualSelection: true,
@@ -1323,14 +1322,10 @@ async function readModels(provider: NativeAgent, bin: string | null, workspace: 
     await client.initialize();
     models = await client.list('model/list', { includeHidden: false });
     ({ config = {} } = await client.request<{ config?: Record<string, unknown> }>('config/read', { includeLayers: false, cwd: workspace }));
-    // Codex's version, as its own user agent gives it ("poly/0.174.0 (Mac OS …)"), for a gateway's catalogue.
     version = /^[^/\s]+\/(\d+\.\d+\.\d+)/.exec(codexConfigUserAgent(client))?.[1] ?? null;
   } finally {
     client.close();
   }
-  // Codex's own list, then each maker its configuration defines, its models under its name (`makerModels`); a gateway's
-  // own catalogue as read now (`readFetchedList`), or, where it could not be read, why (`unread`): its page's model alone
-  // is listed then, and any other is still a model ID away.
   const fetched = new Map<string, Record<string, unknown>[]>();
   const unread: { provider: string; providerName: string; error: string }[] = [];
   await Promise.all(fetchedLists(config).map(gateway => readFetchedList(gateway, bin, workspace, version, refresh).then(
@@ -1339,31 +1334,21 @@ async function readModels(provider: NativeAgent, bin: string | null, workspace: 
   return { models: [...models, ...makerModels(config, fetched)], source: 'provider', ...(unread.length ? { unread } : {}) };
 }
 
-/** Each reading's own file beside the list (`readFetchedList`), so that two readings under way never share one. */
 let readings = 0;
-/** Cached gateway catalogues for Codex, keyed by `<gateway.id>\0<version>`, and any fetch currently in flight. */
 const fetchedRows = new Map<string, Record<string, unknown>[]>();
 const fetchedReads = new Map<string, Promise<Record<string, unknown>[]>>();
-/**
- * A gateway's own catalogue for Codex (`fetchedLists`: OpenRouter's), which Codex asks for itself (`GET <base_url>/models
- * ?client_version=`, codex-rs `models-manager`) and cannot take: OpenRouter gives Codex's catalogue only to a client named
- * as Codex (`originator`), and at 8 MB, over the 1 MiB Codex takes from that request. Poly makes the same request (Codex's
- * version, named as Codex's) with no key, since OpenRouter gives it to anyone, and with no other data. Codex then lists it
- * itself, in a process of its own given it as its catalogue (`-c model_catalog_json`, a file Codex reads at any size), and
- * only a catalogue Codex could list becomes the provider's list (`makerListFile`), with which a chat on the provider starts
- * (`engine.ts`): one Codex cannot read never stops such a chat. Written only when it changed. Its rows are Codex's own, as
- * its `model/list` gives them for that catalogue, cached per gateway and Codex version (deduplicated while in flight; kept
- * if a later refresh fails while offline so the catalogue is not wiped). A failure with no cached rows says why, in
- * OpenRouter's or Codex's words.
- */
+const fileExists = (file: string): Promise<boolean> => fs.promises.access(file).then(() => true, () => false);
+/** Keyless gateway catalogue fetch for Codex (e.g. OpenRouter's 8 MB list), validated via Codex `-c model_catalog_json` with async file I/O. */
 async function readFetchedList(gateway: { id: string; name: string; url: string }, bin: string, workspace: string, version: string | null, refresh = false): Promise<Record<string, unknown>[]> {
   if (!version) throw new Error('Codex did not say its version, for which the catalogue is asked.');
   const target = makerListFile(gateway.id);
   const key = `${gateway.id}\0${gateway.url}\0${version}`;
-  const cached = fetchedRows.get(key);
-  if (!refresh && cached && fs.existsSync(target)) return cached;
   const running = fetchedReads.get(key);
   if (running) return running;
+  const cached = fetchedRows.get(key);
+  if (!refresh && cached && await fileExists(target)) return cached;
+  const runningAfter = fetchedReads.get(key);
+  if (runningAfter) return runningAfter;
   const read = (async (): Promise<Record<string, unknown>[]> => {
     let answer: Response;
     try {
@@ -1371,15 +1356,14 @@ async function readFetchedList(gateway: { id: string; name: string; url: string 
         headers: { originator: 'codex_cli_rs', 'user-agent': `Poly/${POLY_VERSION}` }, signal: AbortSignal.timeout(30_000),
       });
     } catch (error) {
-      // Node's own words ("fetch failed") with the cause's ("ECONNREFUSED").
       const cause = (error as { cause?: { code?: string; message?: string } }).cause;
       throw new Error(`${gateway.name} could not be reached: ${(error as Error).message}${cause?.code || cause?.message ? ` (${cause.code || cause.message})` : ''}.`);
     }
     if (!answer.ok) throw new Error(`${gateway.name} answered HTTP ${answer.status}.`);
     const text = await answer.text();
     const next = `${target}.${process.pid}-${++readings}.reading`;
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    fs.writeFileSync(next, text);
+    await fs.promises.mkdir(path.dirname(target), { recursive: true });
+    await fs.promises.writeFile(next, text);
     try {
       const client = new CodexClient({ bin, cwd: workspace, isolated: true, settings: [`model_catalog_json=${JSON.stringify(next)}`] });
       let rows: Record<string, unknown>[];
@@ -1391,18 +1375,18 @@ async function readFetchedList(gateway: { id: string; name: string; url: string 
       }
       if (!rows.length) throw new Error(`Codex lists no model of ${gateway.name}'s catalogue.`);
       let same = false;
-      try { same = fs.readFileSync(target, 'utf8') === text; } catch { /* None yet. */ }
-      if (same) fs.rmSync(next, { force: true });
-      else fs.renameSync(next, target);
+      try { same = await fs.promises.readFile(target, 'utf8') === text; } catch { /* None yet. */ }
+      if (same) await fs.promises.rm(next, { force: true });
+      else await fs.promises.rename(next, target);
       fetchedRows.set(key, rows);
       return rows;
     } catch (error) {
-      fs.rmSync(next, { force: true });
+      await fs.promises.rm(next, { force: true }).catch(() => {});
       throw error;
     }
-  })().catch(error => {
+  })().catch(async error => {
     const kept = fetchedRows.get(key);
-    if (kept && fs.existsSync(target)) return kept;
+    if (kept && await fileExists(target)) return kept;
     throw error;
   }).finally(() => {
     if (fetchedReads.get(key) === read) fetchedReads.delete(key);

@@ -3,6 +3,39 @@
 All notable changes to Poly are documented in this file.
 Poly follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.29] - 2026-12-29
+
+**SSH hosts**
+- Settings › SSH hosts, and hovering a host in the sidebar or status bar, now show which version of Poly runs there.
+- **Update now…** updates Poly on a host without waiting for its work to finish, after saying what it will stop.
+- Usage polling now runs only for the active chat's host and agent while the Usage panel is closed, eliminating unnecessary remote host wakeups and polls.
+- Remote SSH hosts now show **Not responding** with one-click **Force restart…** when a remote engine stalls (including while a message is sending), time out hung reads without dropping SSH, and avoid false warnings during slow moving uploads.
+
+**Computer Use & NOCA**
+- Settings › General › Computer & Browser Use now includes one-click machine selector chips (This Mac and connected SSH hosts) so remote computer use can be configured directly on each host.
+- NOCA Controllers now auto-discovers loopback `~/.noca/service-auth-token`, `~/.noca/ca.pem`, and `~/.noca/config.env` without requiring engine restarts, and can be enabled for ACP agents as well as Claude Code, Codex, and Antigravity.
+
+**CLI Settings Sync**
+- Changes to CLI default permissions and settings now retire idle Claude, Codex, and Antigravity workers, refresh open composers and Settings immediately, respect worktree `.claude/settings.local.json`, keep Claude `bypassPermissions` working under **CLI settings**, re-read Codex `config.toml` live on resume/revert, sync Antigravity's full 5 modes (`Accept edits` and `Plan` included), and stop cross-contaminating per-agent model/effort defaults.
+
+**Performance & Large Chats**
+- Raw base64, image, and binary blobs in tool and command output (including Codex shell commands and stringified Claude `Read` image payloads) are now stripped everywhere across live streaming, writes, legacy reads, and streamed forks/copies while keeping all plain text, reasoning, and commands intact.
+- Forking, continuing, side chats, and agent transcript exports now stream in 256 KB chunks instead of buffering gigabytes in memory, and provider/binary/port probes cache lookups and avoid unnecessary sync disk I/O.
+
+**Files & Downloads**
+- Downloads now open the macOS Save dialog by default (across remote SSH files, browser tabs, and Markdown exports), with a **Save downloads to folder** toggle and folder picker in Settings › General to save directly instead.
+- Clicking image or PDF links inside CLI folders (such as Antigravity's `brain/` artifacts and scratch images) now opens them read-only instead of showing a write-refusal error.
+
+**Chats & Side Chats**
+- Right-clicking any chat (main or side chat) now offers **Make side chat of…** / **Move to side chat of…** to attach or reassign it as a side chat of another main chat on the same machine while keeping its own conversation history and working folder intact.
+- **Message other chats** in Settings › Agents now works for connected remote SSH hosts and ACP agents (resolving remote `~/.poly/{node,engine}/current` paths automatically).
+- A message from another chat now reaches a working agent during its turn instead of waiting for the turn to end.
+- Clicking between split chats (including composer padding, conversation bodies, and tabs with minor pointer movement) now registers reliably on the first click without leaving focus stuck in the other pane.
+
+**Composer**
+- Stop now stays in its own button beside Send instead of replacing Send in place, preventing accidental stops from double-clicking Send.
+- In-flight messages stay visually distinct (**Sending…** / **Waiting for \<host\>…** / **Saving…**) until persisted on the server, and reloading or switching chats mid-send preserves attached images.
+
 ## [0.3.28] - 2026-12-26
 
 **Performance & Large Chats**

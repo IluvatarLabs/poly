@@ -133,6 +133,16 @@ async function waitForHolderReplace(sockPath: string): Promise<void> {
   }
 }
 
+/** The holder's `ready`, with the Poly version of its engine: read beside this one's, as an engine from before says only its folder. */
+function withVersion(line: string, data: unknown): string {
+  try {
+    const info = JSON.parse(String(data)) as { engineVersion?: string; version?: string };
+    const engines = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+    info.version = (JSON.parse(fs.readFileSync(path.join(engines, path.basename(info.engineVersion!), 'package.json'), 'utf8')) as { version: string }).version;
+    return JSON.stringify({ event: 'ready', data: JSON.stringify(info) });
+  } catch { return line; }
+}
+
 async function main(): Promise<void> {
   const connectionId = argValue('--remote');
   if (!connectionId) {
@@ -183,13 +193,17 @@ async function main(): Promise<void> {
     try {
       if (!sock.write(text) && !stdinPaused) {
         stdinPaused = true;
+        pauseIdle();
         process.stdin.pause();
         const resume = () => {
           sock.off('drain', resume);
           sock.off('close', resume);
           sock.off('error', resume);
           stdinPaused = false;
-          if (!exiting) process.stdin.resume();
+          if (!exiting && !sock.destroyed && sock.writable) {
+            if (attached) armIdle();
+            process.stdin.resume();
+          }
         };
         sock.once('drain', resume);
         sock.once('close', resume);
@@ -205,12 +219,20 @@ async function main(): Promise<void> {
     if (idleTimer) idleTimer.refresh();
   }
 
+  function pauseIdle(): void {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
+    }
+  }
+
   function armIdle(): void {
-    if (idleTimer) clearTimeout(idleTimer);
+    pauseIdle();
+    if (stdinPaused || exiting) return;
     idleTimer = setTimeout(() => {
       const before = received;
       setImmediate(() => {
-        if (received === before) exitBridge(0);
+        if (!stdinPaused && received === before) exitBridge(0);
       });
     }, BRIDGE_IDLE_MS);
   }
@@ -275,6 +297,20 @@ async function main(): Promise<void> {
       queuedStdin.push(line);
     }
   });
+  // Refresh the idle watchdog on raw stdin byte activity too, and pulse `{"rx":1}` while a large (>16 KB) single-line
+  // upload is actively streaming in (so Mac never misclassifies a moving slow upload as a frozen host).
+  let partialBytes = 0;
+  let lastRxAt = 0;
+  process.stdin.on('data', (chunk: Buffer | string) => {
+    resetIdle();
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    const nl = buf.lastIndexOf(0x0a);
+    partialBytes = nl === -1 ? partialBytes + buf.length : buf.length - nl - 1;
+    if (attached && !stdinPaused && partialBytes >= 16_384 && Date.now() - lastRxAt >= 2_000) {
+      lastRxAt = Date.now();
+      protocol('{"rx":1}\n');
+    }
+  });
 
   let hello: ClientHello;
   try {
@@ -286,10 +322,12 @@ async function main(): Promise<void> {
   // Force restart: a holder that gives no answer here either ends, once, and the one started after it takes its place. One
   // that answers is attached to as on any connect, with everything it runs: only the link had failed.
   let mayEnd = process.argv.includes('--restart');
-  const end = async () => {
+  const end = async (to?: string) => {
     mayEnd = false;
-    await (await import('../src/lock.ts')).endHolder(path.resolve(dataDir));
+    await (await import('../src/lock.ts')).endHolder(path.resolve(dataDir), to);
   };
+  // Update now: the holder of another version ends with all it runs, and this version's starts in its place.
+  if (process.argv.includes('--update')) await end(engineVersion);
 
   async function connectOrSpawn(): Promise<net.Socket> {
     try {
@@ -400,7 +438,7 @@ async function main(): Promise<void> {
             stdout.end(() => exitBridge(1));
             return;
           }
-          writeProtocol(socket, `${line}\n`);
+          writeProtocol(socket, `${msg.event === 'ready' ? withVersion(line, msg.data) : line}\n`);
           attached = true;
           armIdle();
           while (queuedStdin.length > 0) {

@@ -21,6 +21,8 @@ import type { ClaudeBlock, ClaudeMessage, EventItem, ProviderEvent, RunMetadata 
 
 import { boundedText } from './final-conversation/text.ts';
 import { ClaudeTurnPatch } from './final-conversation/claude-patch.ts';
+import { appendLiveStepOutput, type LiveMediaState, resultText, sanitizeStepOutput } from './final-conversation/step-sanitize.ts';
+export { resultText };
 const conversationPatches = new WeakMap<Turn, string>();
 const claudePatches = new WeakMap<Turn, ClaudeTurnPatch>();
 function keepClaudePatch(turn: Turn, cwd: string, agent: Agent, event: ProviderEvent, append: (body: RecordBody) => void): void {
@@ -419,7 +421,7 @@ export function fileChanges(changes: unknown): FileChange[] {
  * call's server, kept with its record. `since`: when a timed step began in Unix milliseconds (Codex's `startedAtMs`
  * or when a Claude thinking block began streaming), used to compute its recorded `ms`.
  */
-export interface OpenStep { id: string; kind: StepKind; title: string; input: unknown; output: string; files: FileChange[]; sub?: string; server?: string; since?: number }
+export interface OpenStep { id: string; kind: StepKind; title: string; input: unknown; output: string; files: FileChange[]; sub?: string; server?: string; since?: number; liveMedia?: LiveMediaState }
 
 /**
  * A sub-agent itself, tracked as a step of kind `agent` from start until end (which may outlive the turn that
@@ -463,7 +465,7 @@ export function subRecord(sub: OpenSub, state: string, output: string | null): R
   const ms = typeof counted === 'number' ? counted : typeof since === 'number' ? Math.max(0, Date.now() - since) : undefined;
   return {
     type: 'step', id, turn: sub.turn, agent: sub.agent, kind, title, input: given && typeof given === 'object' && !Array.isArray(given) ? input : given,
-    output, status: SUB_STATUS[state] ?? 'ok', exitCode: null, files,
+    output: sanitizeStepOutput(output), status: SUB_STATUS[state] ?? 'ok', exitCode: null, files,
     ...(ms !== undefined ? { ms } : {}), ...(typeof tokens === 'number' ? { tokens } : {}), ...(typeof tools === 'number' ? { tools } : {}),
   };
 }
@@ -486,7 +488,7 @@ export function closeSubSteps(steps: Map<string, SubStep>, agent: Agent, append:
     if (step.agent !== agent) continue;
     steps.delete(id);
     append({
-      type: 'step', id, turn: step.turn, agent, kind: step.kind, title: step.title, input: step.input, output: step.output,
+      type: 'step', id, turn: step.turn, agent, kind: step.kind, title: step.title, input: step.input, output: sanitizeStepOutput(step.output),
       status: 'interrupted', exitCode: null, files: step.files, ...(step.sub ? { sub: step.sub } : {}),
     });
   }
@@ -542,139 +544,6 @@ function acpText(content: unknown): string {
   if (block?.type === 'content') return acpText(block.content);
   return '';
 }
-const MIN_BASE64_LEN = 1024;
-const DATA_URI_HEAD = /^data:([^;,]{1,128});base64,/i;
-
-function isBase64Char(code: number): boolean {
-  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
-    || (code >= 48 && code <= 57) || code === 43 || code === 47 || code === 61
-    || code === 10 || code === 13;
-}
-
-/** Returns decoded byte length if `text.slice(start)` is >= `MIN_BASE64_LEN` base64 chars, else null (O(N), zero regex stack). */
-function base64PayloadBytes(text: string, start = 0): number | null {
-  if (text.length - start < MIN_BASE64_LEN) return null;
-  let nonWs = 0;
-  let pad = 0;
-  for (let i = start; i < text.length; i++) {
-    const c = text.charCodeAt(i);
-    if (!isBase64Char(c)) return null;
-    if (c !== 10 && c !== 13) {
-      nonWs += 1;
-      pad = c === 61 ? pad + 1 : 0;
-    }
-  }
-  return Math.max(0, Math.floor((nonWs * 3) / 4) - Math.min(pad, 2));
-}
-
-function summarizeDataUri(text: string): string | null {
-  if (text.length < MIN_BASE64_LEN + 13) return null;
-  const first = text.charCodeAt(0);
-  if (first !== 100 && first !== 68) return null;
-  const head = DATA_URI_HEAD.exec(text.slice(0, 160));
-  if (!head) return null;
-  const bytes = base64PayloadBytes(text, head[0].length);
-  return bytes === null ? null : `[data: ${head[1]}, ${formatMediaBytes(bytes)}]`;
-}
-
-function base64ByteLength(data: string): number {
-  let nonWs = 0;
-  let pad = 0;
-  for (let i = 0; i < data.length; i++) {
-    const c = data.charCodeAt(i);
-    if (c === 32 || c === 9 || c === 10 || c === 13) continue;
-    nonWs += 1;
-    pad = c === 61 ? pad + 1 : 0;
-  }
-  return Math.max(0, Math.floor((nonWs * 3) / 4) - Math.min(pad, 2));
-}
-
-function formatMediaBytes(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${bytes} B`;
-}
-
-function summarizeMediaBlock(part: Record<string, unknown>): string | null {
-  const type = part.type;
-  if (type === 'image' || type === 'document' || type === 'audio') {
-    const source = part.source && typeof part.source === 'object' ? part.source as Record<string, unknown> : null;
-    if (source?.type === 'base64' && typeof source.data === 'string') {
-      const media = typeof source.media_type === 'string' && source.media_type ? source.media_type : null;
-      const size = formatMediaBytes(base64ByteLength(source.data));
-      return media ? `[${type}: ${media}, ${size}]` : `[${type}: ${size}]`;
-    }
-    if (source?.type === 'url' && typeof source.url === 'string' && source.url) {
-      return `[${type}: ${source.url}]`;
-    }
-    if (typeof part.data === 'string') {
-      const media = (typeof part.mimeType === 'string' && part.mimeType) || (typeof part.media_type === 'string' && part.media_type) || null;
-      const size = formatMediaBytes(base64ByteLength(part.data));
-      return media ? `[${type}: ${media}, ${size}]` : `[${type}: ${size}]`;
-    }
-  }
-  if (type === 'resource') {
-    const res = part.resource && typeof part.resource === 'object' ? part.resource as Record<string, unknown> : null;
-    if (res && typeof res.blob === 'string') {
-      const media = typeof res.mimeType === 'string' && res.mimeType ? res.mimeType : null;
-      const size = formatMediaBytes(base64ByteLength(res.blob));
-      return media ? `[resource: ${media}, ${size}]` : `[resource: ${size}]`;
-    }
-  }
-  return null;
-}
-
-function scrubOutputValue(this: unknown, key: string, value: unknown): unknown {
-  if (typeof value === 'string') {
-    const uri = summarizeDataUri(value);
-    if (uri !== null) return uri;
-    if (key === 'data' || key === 'blob' || key === 'base64') {
-      const bytes = base64PayloadBytes(value);
-      if (bytes !== null) {
-        const holder = this && typeof this === 'object' ? this as Record<string, unknown> : null;
-        const media = (typeof holder?.media_type === 'string' && holder.media_type)
-          || (typeof holder?.mimeType === 'string' && holder.mimeType)
-          || (typeof holder?.mime_type === 'string' && holder.mime_type) || null;
-        const size = formatMediaBytes(bytes);
-        return media ? `[base64: ${media}, ${size}]` : `[base64: ${size}]`;
-      }
-    }
-    return value;
-  }
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    const summary = summarizeMediaBlock(value as Record<string, unknown>);
-    if (summary !== null) return summary;
-  }
-  return value;
-}
-
-/** A tool result's text, as a step's output is read from it: the conversation's, and a sub-agent's. Base64 media blocks are summarized instead of dumped raw. */
-export const resultText = (content: unknown): string => {
-  if (typeof content === 'string') {
-    return summarizeDataUri(content) ?? content;
-  }
-  if (Array.isArray(content) && content.every(part => part && typeof part === 'object' && !Array.isArray(part))) {
-    const parts: string[] = [];
-    for (const part of content as Record<string, unknown>[]) {
-      if (part.type === 'text') {
-        const text = typeof part.text === 'string' ? part.text : '';
-        parts.push(summarizeDataUri(text) ?? text);
-      } else {
-        const media = summarizeMediaBlock(part);
-        if (media === null) {
-          parts.length = 0;
-          break;
-        }
-        parts.push(media);
-      }
-    }
-    if (parts.length === content.length) return parts.join('\n');
-  } else if (content && typeof content === 'object' && !Array.isArray(content)) {
-    const media = summarizeMediaBlock(content as Record<string, unknown>);
-    if (media !== null) return media;
-  }
-  return JSON.stringify(content ?? '', scrubOutputValue);
-};
 
 /** Maximum characters kept for the current task label on compact progress summaries (`planProgressOf`). */
 const PLAN_CURRENT_MAX = 80;
@@ -845,7 +714,9 @@ export class Turn {
   private showSteps(): void {
     const subs = [...this.o.subs.values()].filter(sub => sub.turn === this.o.id).map(sub => sub.step);
     const steps = [...this.o.subSteps.values()].filter(step => step.turn === this.o.id);
-    this.live.steps = [...this.open.values(), ...steps, ...subs].map(({ id, kind, title, input, output, sub }) => ({ id, kind, title, input, output, ...(sub ? { sub } : {}) }));
+    this.live.steps = [...this.open.values(), ...steps, ...subs].map(({ id, kind, title, input, output, sub }) => ({
+      id, kind, title, input, output: sanitizeStepOutput(output.length > LIVE_OUTPUT ? output.slice(-LIVE_OUTPUT) : output) ?? '', ...(sub ? { sub } : {}),
+    }));
   }
 
   // A sub-agent's own step is the chat's, not this turn's: it stays open at this turn's end (`end`), and moves no phase.
@@ -869,7 +740,7 @@ export class Turn {
     const ms = step.since === undefined ? undefined : Math.max(0, (outcome.at ?? Date.now()) - step.since);
     this.o.append({
       type: 'step', id: step.id, turn: shared?.turn ?? (step.sub ? this.o.subs.get(step.sub)?.turn ?? this.o.id : this.o.id), agent: this.o.agent,
-      kind: step.kind, title: step.title, input: step.input, output: outcome.output, status: outcome.status,
+      kind: step.kind, title: step.title, input: step.input, output: sanitizeStepOutput(outcome.output), status: outcome.status,
       exitCode: outcome.exitCode ?? null, files: outcome.files ?? step.files, ...(step.sub ? { sub: step.sub } : {}), ...(step.server ? { server: step.server } : {}),
       ...((fallback?.sourceReads || step.sourceReads)?.length ? { sourceReads: fallback?.sourceReads || step.sourceReads } : {}),
       ...(ms === undefined ? {} : { ms }),
@@ -892,11 +763,11 @@ export class Turn {
     this.moved('working');
   }
 
-  // Streaming output delta (such as Codex's `item.delta`), keeping the tail live up to `LIVE_OUTPUT`.
+  // Streaming output delta (such as Codex's `item.delta`), tracking active media runs before keeping the `LIVE_OUTPUT` tail.
   private delta(id: string, text: string): void {
     const step = this.open.get(id) ?? this.o.subSteps.get(id);
     if (!step || !text) return;
-    step.output = (step.output + text).slice(-LIVE_OUTPUT);
+    appendLiveStepOutput(step, text, LIVE_OUTPUT);
     this.showSteps();
     this.moved();
   }
@@ -1758,8 +1629,12 @@ export class Turn {
     // runs itself is told in pieces, by Zed's `_meta` (pi-acp: `terminal_output`, then `terminal_exit`).
     const terminal = update._meta as { terminal_output?: { data?: unknown } | null; terminal_exit?: { exit_code?: unknown } | null } | null | undefined;
     const piece = typeof terminal?.terminal_output?.data === 'string' ? terminal.terminal_output.data : '';
-    if (text || piece) {
-      step.output = text || step.output + piece;
+    if (text) {
+      step.liveMedia = undefined;
+      step.output = sanitizeStepOutput(text) ?? '';
+      this.showSteps();
+    } else if (piece) {
+      appendLiveStepOutput(step, piece, null);
       this.showSteps();
     }
     if (!ending) {

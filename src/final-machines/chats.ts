@@ -13,12 +13,11 @@ import { harnessAcp } from '../providers.ts';
 import type { AcpMcpServer } from '../worker-types.ts';
 import { acpMcpAgents, acpMcpOn, setAcpMcp } from './acp-mcp.ts';
 import { parse as parseToml } from 'smol-toml';
-import { POLY_CHATS, applyPresetToHarness, readCodexState } from './cua.ts';
+import { POLY_CHATS, applyPresetToHarness, polyChatsSpec, readCodexState } from './cua.ts';
 import type { IntegrationInput, IntegrationPrograms } from './integrations.ts';
 import { claudeJsonFile, codexServerOn, readAntigravityMcpServers, readClaudeMcpServers, serverOn, type CodexRunner } from './mcp.ts';
 
 export const CHATS_SERVER = POLY_CHATS.serverName;
-const SPEC = POLY_CHATS;
 
 /**
  * For each CLI: whether the server is in its MCP settings and on; null where the CLI is not installed or could not be read.
@@ -28,7 +27,8 @@ export type ChatsState = Record<'claude' | 'codex' | 'antigravity', boolean | nu
 
 /** The server as an ACP session is given it (`mcpServers`), speaking for the chat `chat` (its id and token) into `mailbox`. */
 export function chatsServer(chat: string, mailbox: string): AcpMcpServer {
-  return { name: CHATS_SERVER, command: SPEC.mcpConfig.command, args: [...SPEC.mcpConfig.args], env: [{ name: 'POLY_CHAT', value: chat }, { name: 'POLY_MAILBOX', value: mailbox }] };
+  const spec = polyChatsSpec();
+  return { name: CHATS_SERVER, command: spec.mcpConfig.command, args: [...spec.mcpConfig.args], env: [{ name: 'POLY_CHAT', value: chat }, { name: 'POLY_MAILBOX', value: mailbox }] };
 }
 
 async function chatsState(cwd: string, programs: IntegrationPrograms, withCodex: CodexRunner): Promise<ChatsState> {
@@ -46,7 +46,7 @@ export async function chatsAction(cwd: string, input: IntegrationInput, programs
   if (input.action !== 'set') throw new PolyError('invalid', 'Choose list or set.');
   if (typeof input.enabled !== 'boolean') throw new PolyError('invalid', 'Choose on or off.');
   const agent = input.agent as string | undefined;
-  if (agent === 'claude' || agent === 'codex' || agent === 'antigravity') await applyPresetToHarness(agent, SPEC, input.enabled, cwd, programs, withCodex);
+  if (agent === 'claude' || agent === 'codex' || agent === 'antigravity') await applyPresetToHarness(agent, polyChatsSpec(), input.enabled, cwd, programs, withCodex);
   else if (typeof agent === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(agent) && agent !== 'all') {
     // Pi takes no MCP server from a client (pi-acp: `mcpCapabilities` off, its `session/new` drops `mcpServers`).
     if (input.enabled && harnessAcp(agent).clientMcp === false) throw new PolyError('invalid', `${agent === 'pi-acp' ? 'Pi' : 'This agent'} takes no MCP servers from Poly, so it cannot message other chats.`);

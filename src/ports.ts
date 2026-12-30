@@ -12,12 +12,28 @@ import { listeningPorts } from './platform/index.ts';
 // port, so left out; what that CLI starts in turn (a dev server an agent ran) is kept. The home folder, General's by
 // default, is not read, nor a folder holding it (`/Users`, `/`): every process the person runs works under it, so each
 // would count as its.
+const portsInflight = new Map<string, Promise<ProjectPorts>>();
+let homeCache: { raw: string; resolved: Promise<string | null> } | null = null;
+function homeRealpath(): Promise<string | null> {
+  const raw = os.homedir();
+  if (!homeCache || homeCache.raw !== raw) homeCache = { raw, resolved: fs.realpath(raw).catch(() => null) };
+  return homeCache.resolved;
+}
+
 export async function projectPorts(folder: string, workers: ReadonlySet<number> = new Set()): Promise<ProjectPorts> {
   const root = await fs.realpath(folder);
-  const home = await fs.realpath(os.homedir()).catch(() => null);
+  const home = await homeRealpath();
   const fromRoot = home === null ? null : path.relative(root, home);
   if (fromRoot !== null && fromRoot !== '..' && !fromRoot.startsWith(`..${path.sep}`) && !path.isAbsolute(fromRoot)) {
     return { ports: [], warnings: ['Ports are not read in the home folder or a folder holding it: every program you run works under it.'], readAt: new Date().toISOString() };
   }
-  return listeningPorts(root, workers, { trackChild: keepGit });
+  const key = `${root}\0${[...workers].sort((a, b) => a - b).join(',')}`;
+  const inflight = portsInflight.get(key);
+  if (inflight) return inflight;
+  const promise = listeningPorts(root, workers, { trackChild: keepGit })
+    .finally(() => {
+      if (portsInflight.get(key) === promise) portsInflight.delete(key);
+    });
+  portsInflight.set(key, promise);
+  return promise;
 }

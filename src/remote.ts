@@ -22,8 +22,8 @@
 // nothing is written outside `~/.poly/` there.
 // Its wire protocol matches the app's stdio pipe: a request goes as one line and its answer comes back as one; its
 // events come as `{"event", "data"}` lines; a line that is not JSON goes to the log; its stderr goes to this engine's
-// log with "[{name}]" before each line. This engine writes `{}` to it every 5 s, and the bridge ends 60 s after the
-// last line it received; the holder and its turns and terminals stay (`server/remote-holder.ts`).
+// log with "[{name}]" before each line. This engine writes `{"ping":n}` to it every 5 s, and the bridge ends 60 s after
+// the last bytes it received (paused during holder backpressure); the holder and its turns and terminals stay (`server/remote-holder.ts`).
 // Merging answers across machines is `server/routes.ts`'s job; carrying them over SSH is this file's, paired with
 // `server/remote-bridge.ts`.
 //
@@ -51,18 +51,22 @@ import { PassThrough, type Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { findCommand } from './binaries.ts';
 import { connectionArgs, type ConnectionOptions } from './final-machines/connections.ts';
-import { sshControlSocketSupport } from './platform/index.ts';
+import { commitDownloadTemp, resolveDownloadPlan, type DownloadOptions, type DownloadPlan } from './final-machines/downloads.ts';
+import { classifyRemoteRequest, needsSignIn, nodeBuild, scpTarget } from './final-machines/remote-policy.ts';
+import { moveToTrash, sshControlSocketSupport } from './platform/index.ts';
 import { CHAIN_LIMIT } from './services/mailbox-service.ts';
 import {
   PolyError, type Connection, type ConnectionLinger, type ConnectionState, type ConnectionStatus, type EngineEvent, 
   type RelayReply, type RemoteMailboxRequest, type Remotes, type SettingsPatch, type Reached,
 } from './contract.ts';
 
+export { commitDownloadTemp, resolveDownloadPlan, type DownloadOptions, type DownloadPlan };
+
 // Files carried to and from a machine by the system's `scp`.
 declare module './contract.ts' {
   interface Remotes {
-    /** A file or folder of the machine copied to this Mac's Downloads by `scp`, under a free name; its path here. */
-    download(id: string, remotePath: string): Promise<{ path: string }>;
+    /** A file or folder of the machine copied locally by `scp` to `destination`, `folder`, or `~/Downloads`. */
+    download(id: string, remotePath: string, options?: DownloadOptions): Promise<{ path: string }>;
     /** Files of this Mac dropped on a chat of the machine, copied there by `scp` into a folder of their own
      *  under its `~/.poly/drops/`, so that nothing there is written over; their paths there, for the message. */
     upload(id: string, localPaths: string[]): Promise<{ paths: string[]; dropDir?: string }>;
@@ -100,13 +104,6 @@ const NODE_SHA256: Record<string, string> = {
 const nodeName = (build: string) => `node-v${NODE_VERSION}-${build}`;
 /** The folder of cached `node_modules` under `~/.poly/deps/`: Node build (ABI/arch for `node-pty`) + lockfile hash. */
 const depsName = (build: string, hash: string) => `${nodeName(build)}-${hash}`;
-/** The build for what `uname -sm` printed, read as Orca reads it (`ssh-remote-platform.ts:9-38`); null if none. */
-function nodeBuild(uname: string | null): string | null {
-  const [system = '', processor = ''] = (uname ?? '').toLowerCase().split(/\s+/);
-  const os = system === 'linux' || system === 'darwin' ? system : null;
-  const arch = ['x86_64', 'amd64', 'x64'].includes(processor) ? 'x64' : ['aarch64', 'arm64'].includes(processor) ? 'arm64' : null;
-  return os && arch ? `${os}-${arch}` : null;
-}
 const HEARTBEAT = 5_000;
 /** An update that did not go in, for something only that machine's engine knows of (an open shell), is tried again after. */
 const UPDATE_AGAIN = 600_000;
@@ -170,15 +167,6 @@ export function shellWord(value: string, always = false): string {
 }
 const tail = (text: string): string | null => lines(text).slice(-TAIL).join('\n') || null;
 
-/** The words of a connection that `ssh` would ask a password, a passphrase, a code or a new host key of. */
-function needsSignIn(words: string): boolean {
-  const text = words.toLowerCase();
-  if (text.includes('remote host identification has changed')) return false;
-  return text.includes('host key verification failed')
-    || (text.includes('permission denied') && ['(publickey', '(keyboard-interactive', '(password'].some(method => text.includes(method)))
-    || (text.includes('signing failed') && (text.includes('sign_and_send_pubkey') || text.includes('agent')));
-}
-
 /**
  * The user, host name and port `ssh` would connect `host` with, from the user's configuration, as `ssh -G` prints
  * them, which connects to nothing; Zed asks `ssh -G` the same (`crates/remote/src/transport/ssh.rs:731-766`). Run when
@@ -238,23 +226,6 @@ function depsVersion(): string {
   })).digest('hex').slice(0, 12);
 }
 
-/**
- * Where `scp` puts a file of the other machine: `host:path`, `path` from its home; or, for a host typed as an `ssh://`
- * address, `scp`'s own `scp://` form with the absolute path, percent-encoded as Herdr encodes it (`attach.rs:1343-1359`).
- */
-function scpTarget(host: string, home: string, relative: string): string {
-  if (host.startsWith('ssh://')) {
-    const authority = host.slice('ssh://'.length).replace(/\/.*$/, '');
-    const encoded = (home ? `${home}/${relative}` : relative).replace(/[^A-Za-z0-9\-_.~/:]/g, character =>
-      [...Buffer.from(character)].map(byte => `%${byte.toString(16).toUpperCase().padStart(2, '0')}`).join(''));
-    // With the absolute path after the authority's own slash, the path is the same whether `scp` keeps that slash or not.
-    return `scp://${authority}/${encoded}`;
-  }
-  const at = host.lastIndexOf('@');
-  const name = host.slice(at + 1);
-  return `${host.slice(0, at + 1)}${name.includes(':') && !name.startsWith('[') ? `[${name}]` : name}:${relative}`;
-}
-
 interface Ran { code: number | null; out: string; err: string; all: string; late: boolean }
 
 interface Machine {
@@ -279,14 +250,16 @@ interface Machine {
   engine: ChildProcess | null;
   heartbeat: NodeJS.Timeout | null;
   pongTimer: NodeJS.Timeout | null;
+  pendingPing: number | null; missedPongs: number; rxAt: number;
   pending: Map<number, { resolve: (reply: RelayReply) => void; reject: (error: Error) => void; method: 'GET' | 'POST'; written: boolean }>;
+  inflightGets: Map<string, Promise<RelayReply>>;
   /** The answers coming in pieces, by their ids: a file's bytes as a stream, JSON gathered whole. */
   streams: Map<number, PassThrough | { chunks: Buffer[]; done: (error: Error | null) => void }>;
   next: number;
   /** The chats whose turn runs there, as its engine last said. */
   running: Set<string>;
-  /** Force restart: the next bridge ends the holder there if it gives no answer on its own socket (`restart`). */
-  restart: boolean;
+  /** Force restart: the next bridge ends the holder there if it gives no answer on its own socket; Update now: if it is another version (`restart`). */
+  restart: false | '--restart' | '--update';
   /** The bridge there is up, and the holder has given it no answer (`remote-bridge.ts`, `silent`). */
   silent: boolean;
   /** An `ssh` was started for it in this run, so a control master may stand in `/tmp/poly-ssh-<uid>/`. */
@@ -294,16 +267,11 @@ interface Machine {
   /** Its home folder, as the last check read it; the copies to and from it now running. */
   home: string | null; transfers: Set<ChildProcess>;
   /** Remote holder session resume tracking (`bootId`, last seen `eventId`) and host metadata. */
-  bootId: string | null;
-  lastEventId: number;
-  linger: ConnectionLinger | null;
-  upgradePending: boolean;
-  /** The next try at that update, on this process's clock (`updateWhenIdle`). */
-  updateAt: number;
+  bootId: string | null; lastEventId: number; linger: ConnectionLinger | null; upgradePending: boolean;
+  /** The Poly version its engine runs, as its bridge read it. */
+  version: string | null; updateAt: number;
   /** Settings writes are serialized so an older save can never arrive after a newer one. */
-  settingsSync: Promise<void>;
-  /** The desired settings object this bridge last confirmed. */
-  settingsApplied: SettingsPatch | null;
+  settingsSync: Promise<void>; settingsApplied: SettingsPatch | null;
 }
 
 // Answers that can name a chat or a terminal this engine has not heard of: the project list, a project's chats and a
@@ -372,6 +340,8 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     signIn: signIn(m.conn),
     ...(m.linger !== null ? { linger: m.linger } : {}),
     ...(m.upgradePending ? { upgradePending: true } : {}),
+    ...(m.version !== null ? { version: m.version } : {}),
+    ...(m.silent ? { silent: true } : {}),
   });
   const changed = (m: Machine) => emit({ type: 'connection', status: status(m) });
   function set(m: Machine, state: ConnectionState, line: string | null = null, details: string | null = null): void {
@@ -405,8 +375,8 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   function machine(conn: Connection): Machine {
     return {
       conn: { ...conn }, state: 'off', line: null, details: null, held: false, attempts: 0, signInAttempts: 0, readyAt: 0, droppedAt: -Infinity, timer: null, turn: 0,
-      busy: false, step: null, engine: null, heartbeat: null, pongTimer: null, pending: new Map(), streams: new Map(), next: 0, running: new Set(), restart: false, silent: false, mastered: false,
-      home: null, transfers: new Set(), bootId: null, lastEventId: 0, linger: null, upgradePending: false, updateAt: 0,
+      busy: false, step: null, engine: null, heartbeat: null, pongTimer: null, pendingPing: null, missedPongs: 0, rxAt: 0, pending: new Map(), inflightGets: new Map(), streams: new Map(), next: 0, running: new Set(), restart: false, silent: false, mastered: false,
+      home: null, transfers: new Set(), bootId: null, lastEventId: 0, linger: null, upgradePending: false, version: null, updateAt: 0,
       settingsSync: Promise.resolve(), settingsApplied: null,
     };
   }
@@ -453,7 +423,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
 
   function stopHeartbeat(m: Machine): void {
     if (m.heartbeat) clearInterval(m.heartbeat);
-    m.heartbeat = null;
+    m.heartbeat = null; m.pendingPing = null; m.missedPongs = 0; m.rxAt = 0;
   }
   function clearPongTimer(m: Machine): void {
     if (m.pongTimer) clearTimeout(m.pongTimer);
@@ -469,6 +439,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       }
     }
     m.pending.clear();
+    m.inflightGets.clear();
     // An answer cut off with its link fails where it is read, never ends as if it were whole.
     const streams = [...m.streams.values()];
     m.streams.clear();
@@ -555,6 +526,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     m.busy = false;
     if (m.timer) clearTimeout(m.timer);
     m.timer = null;
+    m.silent = false;
     stopHeartbeat(m);
     clearPongTimer(m);
     const step = m.step;
@@ -788,11 +760,11 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       const name = m.conn.name;
       const child = spawn(
         ssh,
-        [...connectionArgs(m.conn), ...SSH_OPTIONS, '--', m.conn.host, login(`exec ${node} ${script} --remote ${quote(m.conn.id)} --version ${quote(engineVer)}${m.restart ? ' --restart' : ''}`)],
+        [...connectionArgs(m.conn), ...SSH_OPTIONS, '--', m.conn.host, login(`exec ${node} ${script} --remote ${quote(m.conn.id)} --version ${quote(engineVer)}${m.restart ? ` ${m.restart}` : ''}`)],
         { stdio: ['pipe', 'pipe', 'pipe'] },
       );
       m.engine = child;
-      m.silent = false;
+      m.silent = false; m.pendingPing = null; m.missedPongs = 0; m.rxAt = 0;
       m.settingsApplied = null;
       m.mastered = true;
       let ready = false;
@@ -815,7 +787,16 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
           return;
         }
         if (m.engine !== child) return;
-        if ('pong' in message) return;
+        if ('pong' in message) {
+          if (m.pendingPing !== null && message.pong === m.pendingPing) m.pendingPing = null;
+          m.missedPongs = 0;
+          if (ready && m.silent) { m.silent = false; changed(m); }
+          return;
+        }
+        if ('rx' in message) {
+          if (!m.silent) { m.rxAt = performance.now(); m.missedPongs = 0; }
+          return;
+        }
         if (typeof message.event === 'string') {
           if (typeof message.eventId === 'number' && Number.isInteger(message.eventId)) {
             m.lastEventId = message.eventId;
@@ -835,6 +816,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
             if (nextEventId !== null && (!sameBoot || missed || replayed === 0)) m.lastEventId = nextEventId;
             m.linger = info.linger && typeof info.linger === 'object' ? info.linger as ConnectionLinger : null;
             m.upgradePending = info.upgradePending === true;
+            m.version = typeof info.version === 'string' ? info.version : null;
             connected(m);
             if (missed) {
               for (const [termId, connId] of terminals) {
@@ -891,6 +873,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         resolve();
         if (m.engine !== child) return;
         m.engine = null;
+        m.silent = false;
         stopHeartbeat(m);
         clearPongTimer(m);
         refusePending(m);
@@ -916,6 +899,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     m.busy = false;
     m.step?.kill('SIGTERM');
     m.step = null;
+    m.silent = false;
     stopHeartbeat(m);
     clearPongTimer(m);
     refusePending(m);
@@ -969,11 +953,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     relink(m);
   }
 
-  /**
-   * 2 s wall-clock jump watch (detecting macOS/laptop sleep/wake): pings every connected bridge with a 3 s pong
-   * watchdog so dead half-open SSH sessions reconnect immediately (running `retireDeadMaster`), and wakes up machines
-   * sitting on reconnect backoff (except `sign-in`) within ≤ 2 s.
-   */
+  /** 2 s jump watch (sleep/wake): 3 s pong watchdog retires dead SSH masters; wakes machines on backoff within <= 2 s. */
   let lastWakeTick = Date.now();
   function onWake(): void {
     if (closed) return;
@@ -1017,8 +997,15 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     m.busy = false;
     stopHeartbeat(m);
     m.heartbeat = setInterval(() => {
-      m.engine?.stdin?.write('{}\n');
-      updateWhenIdle(m).catch(() => { /* The link dropped or the answer was late: the next beat asks again. */ });
+      const uploading = !m.silent && m.rxAt > 0 && performance.now() - m.rxAt < HEARTBEAT * 2;
+      if (uploading) m.missedPongs = 0;
+      else if (m.pendingPing !== null) m.missedPongs += 1;
+      if (m.missedPongs >= 2 && !m.silent) { m.silent = true; changed(m); }
+      if (!uploading || m.pendingPing === null) {
+        const seq = ++pingSeq; m.pendingPing = seq;
+        try { m.engine?.stdin?.write(`${JSON.stringify({ ping: seq })}\n`); } catch { /* handled on close */ }
+      }
+      if (!m.silent) updateWhenIdle(m).catch(() => { /* The link dropped or the answer was late: the next beat asks again. */ });
     }, HEARTBEAT);
     m.heartbeat.unref();
     const bridge = m.engine;
@@ -1142,8 +1129,11 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       }
       if (timeoutMs > 0) {
         timer = setTimeout(() => {
-          if (m.pending.get(id) !== entry) return;
-          m.pending.delete(id);
+          const pending = m.pending.get(id) === entry;
+          const stream = !pending ? m.streams.get(id) : undefined;
+          if (!pending && (!stream || stream instanceof PassThrough)) return;
+          if (pending) m.pending.delete(id);
+          else m.streams.delete(id);
           try { m.engine?.stdin?.write(`${JSON.stringify({ cancel: id })}\n`); } catch { /* The timeout is reported below. */ }
           reject(new PolyError('unavailable', `${m.conn.name} did not answer in ${timeoutMs / 1000} s.`));
         }, timeoutMs);
@@ -1371,7 +1361,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       });
     },
 
-    restart(id) {
+    restart(id, { update = false } = {}) {
       const m = machines.get(id);
       if (!m) return Promise.reject(new PolyError('not-found', 'No such connection.'));
       if (!m.conn.on) return Promise.reject(notConnected(m));
@@ -1381,7 +1371,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         const was = m.bootId;
         const look = () => { if (m.state === 'connected') done(() => resolve({ restarted: m.bootId !== was })); else if (!['connecting', 'reconnecting', 'installing', 'cannot-connect'].includes(m.state)) failed(); };
         const timer = setTimeout(failed, RESTART_TIME);
-        m.restart = true;
+        m.restart = update ? '--update' : '--restart';
         relink(m);
         listeners.add(look);
       });
@@ -1411,11 +1401,17 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     async request(id: string, { waits = false, ...request }: { method: 'GET' | 'POST'; path: string; body?: string; range?: string; remoteClient?: boolean; waits?: boolean }) {
       const m = machines.get(id);
       if (!m) throw new PolyError('not-found', 'No such connection.');
+      const { timeoutMs, coalesceKey } = classifyRemoteRequest(request);
       for (;;) {
         if (waits) await linked(m);
         if (m.state !== 'connected' || !m.engine) throw notConnected(m);
         try {
-          return await send(m, request);
+          if (!coalesceKey) return await send(m, request, timeoutMs);
+          const existing = m.inflightGets.get(coalesceKey);
+          if (existing) return await existing;
+          const promise = send(m, request, timeoutMs);
+          m.inflightGets.set(coalesceKey, promise);
+          try { return await promise; } finally { if (m.inflightGets.get(coalesceKey) === promise) m.inflightGets.delete(coalesceKey); }
         } catch (error) {
           // A read the drop cut off is asked again; what changes something there is not (`refusePending`, `uncertain`).
           if (!waits || request.method !== 'GET' || (m.state as ConnectionState) !== 'reconnecting') throw error;
@@ -1440,22 +1436,25 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       mailboxHandler = handler;
     },
 
-    async download(id, remotePath) {
+    async download(id, remotePath, downloadOptions) {
       const m = connectedMachine(id);
-      if (typeof remotePath !== 'string' || !remotePath.startsWith('/') || remotePath.includes('\0')) throw new PolyError('invalid', 'Name the file by its full path there.');
+      const plan = resolveDownloadPlan(remotePath, downloadOptions);
       const scp = findCommand('scp');
       if (!scp) throw new PolyError('unavailable', 'scp is not on the login shell’s PATH.');
-      // A free name in Downloads, "name (1).ext" after "name.ext", as a browser names a second download of one name.
-      const folder = path.join(os.homedir(), 'Downloads');
-      fs.mkdirSync(folder, { recursive: true });
-      const base = path.posix.basename(remotePath) || 'download';
-      const extension = path.extname(base);
-      const stem = extension ? base.slice(0, -extension.length) : base;
-      let target = path.join(folder, base);
-      for (let count = 1; fs.existsSync(target); count++) target = path.join(folder, `${stem} (${count})${extension}`);
-      const copied = await run(m, scp, ['-r', ...OPTIONS, '--', scpTarget(m.conn.host, '', remotePath), target], { time: 30 * 60_000, transfer: true });
-      if (copied.code !== 0) throw new Error(lastLine(copied.err) ?? `scp ended with ${copied.code ?? 'a signal'}.`);
-      return { path: target };
+      const dir = plan.mode === 'destination' ? plan.parent : plan.folder;
+      fs.mkdirSync(dir, { recursive: true });
+      const tmp = path.join(dir, `.poly-download-${randomUUID()}`);
+      const cleanRemote = remotePath.length > 1 ? remotePath.replace(/\/+$/, '') : remotePath;
+      const copied = await run(m, scp, ['-r', ...OPTIONS, '--', scpTarget(m.conn.host, '', cleanRemote), tmp], { time: 30 * 60_000, transfer: true });
+      if (copied.code !== 0) {
+        fs.rmSync(tmp, { recursive: true, force: true });
+        throw new Error(lastLine(copied.err) ?? `scp ended with ${copied.code ?? 'a signal'}.`);
+      }
+      const saved = await commitDownloadTemp(tmp, plan, target => moveToTrash(target, child => {
+        m.transfers.add(child);
+        child.once('close', () => m.transfers.delete(child));
+      }));
+      return { path: saved };
     },
 
     async upload(id, localPaths) {

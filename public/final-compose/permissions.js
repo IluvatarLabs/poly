@@ -31,11 +31,11 @@ export const AGENT_MODES = {
   // Antigravity's own modes, `default`, `accept-edits`, `auto` and `plan`, each in its own words (its `agy` binary 1.5.28);
   // Full access is its `--dangerously-skip-permissions`.
   antigravity: [
-    { value: 'manual', label: 'Default', line: 'Standard\u00a0behavior' },
-    { value: 'edits', label: 'Accept edits', line: 'Auto-approve file edits, prompt for\u00a0commands' },
-    { value: 'auto', label: 'Auto', line: 'Auto-approve edits and safe commands, prompt on irreversible\u00a0actions' },
-    { value: 'plan', label: 'Plan', line: 'Research and plan without making\u00a0changes' },
-    { value: 'full', label: 'Full access', line: 'Auto-approve all tool permission requests without\u00a0prompting' },
+    { value: 'manual', cli: 'ask', label: 'Default', line: 'Standard\u00a0behavior' },
+    { value: 'edits', cli: 'accept-edits', label: 'Accept edits', line: 'Auto-approve file edits, prompt for\u00a0commands' },
+    { value: 'auto', cli: 'auto', label: 'Auto', line: 'Auto-approve edits and safe commands, prompt on irreversible\u00a0actions' },
+    { value: 'plan', cli: 'plan', label: 'Plan', line: 'Research and plan without making\u00a0changes' },
+    { value: 'full', cli: 'full', label: 'Full access', line: 'Auto-approve all tool permission requests without\u00a0prompting' },
   ],
 };
 
@@ -158,8 +158,8 @@ export function permissionItems(agent, sel, { cli, agentName, fullShown, autoMod
 export function nextMode(agent, sel, { cli, fullShown, autoModel, inForce }) {
   const rows = offeredModes(agent, sel, { cli, fullShown, autoModel });
   if (!rows.length) return null;
-  // Claude Code with no starting mode set starts in its `default` (Manual).
-  const starts = cli?.mode || (agent === 'claude' ? 'default' : null);
+  // Claude Code and Antigravity with no starting mode set start in Default (`default` / `ask`).
+  const starts = cli?.mode || (agent === 'claude' ? 'default' : agent === 'antigravity' ? 'ask' : null);
   const now = (inForce && rows.find(row => row.cli === inForce)?.value) || modeRow(agent, sel, cli)?.value || rows.find(row => row.cli && row.cli === starts)?.value;
   const next = rows[(rows.findIndex(row => row.value === now) + 1) % rows.length];
   return { row: next, patch: next.value === 'plan' ? { plan: true } : { approval: next.value, plan: false } };
@@ -184,14 +184,17 @@ export function cliEntry(answer, prev = null) {
 }
 
 // ---- Shared CLI default-permissions fetch & cache -------------------------------------------------------------------
-// Cached per `(connection, agent, project)`—including user-level defaults when no project is open—so switching chats or
-// opening Compare slots within a project avoids redundant fetches. Transient failures are not cached as null so renders
-// retry cleanly, and Settings › Agents updates propagate immediately via `cli-permissions`.
+// Cached per `(connection, agent, scope)` with stale-while-revalidate refresh on `agent-lists`, window `focus`,
+// remote `connection` reconnect, menu open, and Settings › Agents `cli-permissions` writes. User-level writes update
+// the unscoped key immediately and invalidate (re-fetch) project/chat-scoped keys so local overrides are never clobbered.
+const CLI_REFRESH_TTL_MS = 10_000;
 const cliModes = new Map();
 const cliLatest = new Map();
 const cliPending = new Set();
 const cliListeners = new Set();
-let cliSubscribed = false;
+const cliSubscribed = new WeakSet();
+let cliPoly = null;
+let cliFocusBound = false;
 
 function notifyCliListeners() {
   for (const fn of cliListeners) {
@@ -204,45 +207,130 @@ export function onCliPermissions(fn) {
   return () => { cliListeners.delete(fn); };
 }
 
-function ensureCliSubscribed(poly) {
-  if (cliSubscribed || typeof poly?.on !== 'function') return;
-  cliSubscribed = true;
-  poly.on('cli-permissions', event => {
-    if (!event?.agent) return;
-    const conn = event.connection || 'local';
-    const baseKey = `${conn}:${event.agent}`;
-    const prevLatest = cliLatest.get(baseKey);
-    const merge = prev => cliEntry(event, prev);
-    cliLatest.set(baseKey, merge(prevLatest));
-    const prefix = `${baseKey}:`;
-    for (const key of [...cliModes.keys()]) {
-      if (key.startsWith(prefix)) cliModes.set(key, merge(cliModes.get(key)));
+const cliKeyOf = (conn, agent, { projectId = null, chatId = null } = {}) => `${conn}:${agent}:${chatId ? `c:${chatId}` : projectId || ''}`;
+
+function fetchCliPermissions(poly, agent, { connection = null, projectId = null, chatId = null } = {}) {
+  if (!isNativePermissionAgent(agent) || typeof poly?.get !== 'function') return;
+  const conn = connection || 'local';
+  const key = cliKeyOf(conn, agent, { projectId, chatId });
+  if (cliPending.has(key)) return;
+  cliPending.add(key);
+  const params = new URLSearchParams();
+  if (chatId) params.set('chatId', chatId);
+  else if (projectId) params.set('projectId', projectId);
+  if (connection) params.set('connection', connection);
+  const query = params.toString() ? `?${params}` : '';
+  poly.get(`/api/agents/${enc(agent)}/default-permissions${query}`)
+    .then(
+      answer => {
+        cliPending.delete(key);
+        const value = cliEntry(answer);
+        const now = Date.now();
+        if (!cliModes.has(key) && cliModes.size >= 256) {
+          for (const [k, r] of cliModes) if (now - r.fetchedAt >= 300_000) cliModes.delete(k);
+        }
+        cliModes.set(key, { value, fetchedAt: now, stale: false, failedAt: 0, agent, connection, projectId, chatId });
+        if (!chatId && !projectId) cliLatest.set(`${conn}:${agent}`, value);
+        notifyCliListeners();
+      },
+      error => {
+        cliPending.delete(key);
+        if (error?.status === 404 || /not found/i.test(error?.message || '')) { cliModes.delete(key); return; }
+        const prev = cliModes.get(key);
+        if (prev) cliModes.set(key, { ...prev, failedAt: Date.now() });
+      },
+    );
+}
+
+/** Marks matching cached entries stale and notifies mounted composers so only active chats re-fetch on demand. */
+function markMatchingStale(match, clearBackoff = false) {
+  let marked = false;
+  for (const [key, rec] of cliModes) {
+    if (!match(key, rec)) continue;
+    rec.stale = true;
+    if (clearBackoff) rec.failedAt = 0;
+    marked = true;
+  }
+  if (marked) notifyCliListeners();
+}
+
+/** Marks cached CLI permissions stale so currently mounted composers re-fetch cleanly without fan-out or flicker. */
+export function invalidateCliPermissions(agent = null, connection = undefined) {
+  const connFilter = connection === undefined ? null : (connection || 'local');
+  markMatchingStale(key => {
+    const [kConn, kAgent] = key.split(':');
+    return (!connFilter || kConn === connFilter) && (!agent || kAgent === agent);
+  }, true);
+}
+
+/** Triggers a deduplicated refresh when missing, stale, forced, or past the lightweight TTL. */
+export function refreshCliPermissions(poly, agent = null, { connection = null, projectId = null, chatId = null, force = false } = {}) {
+  ensureCliSubscribed(poly);
+  if (agent) {
+    if (!isNativePermissionAgent(agent)) return;
+    const conn = connection || 'local';
+    const key = cliKeyOf(conn, agent, { projectId, chatId });
+    const rec = cliModes.get(key);
+    if (force || !rec || rec.stale || Date.now() - rec.fetchedAt >= CLI_REFRESH_TTL_MS) {
+      fetchCliPermissions(poly || cliPoly, agent, { connection, projectId, chatId });
     }
-    notifyCliListeners();
+    return;
+  }
+  const connFilter = connection ? connection : null;
+  const now = Date.now();
+  markMatchingStale((key, rec) => {
+    const [kConn] = key.split(':');
+    return (!connFilter || kConn === connFilter) && (force || rec.stale || now - rec.fetchedAt >= CLI_REFRESH_TTL_MS);
   });
 }
 
-export function getCliPermissions(poly, agent, { connection = null, projectId = null } = {}) {
+function ensureCliSubscribed(poly) {
+  if (poly && typeof poly.get === 'function') cliPoly = poly;
+  if (poly && !cliSubscribed.has(poly) && typeof poly.on === 'function') {
+    cliSubscribed.add(poly);
+    poly.on('cli-permissions', event => {
+      if (!event?.agent) return;
+      const conn = event.connection || 'local';
+      const baseKey = `${conn}:${event.agent}`;
+      const merge = prev => cliEntry(event, prev);
+      cliLatest.set(baseKey, merge(cliLatest.get(baseKey) ?? null));
+      const userKey = `${baseKey}:`;
+      if (cliModes.has(userKey)) {
+        const prev = cliModes.get(userKey);
+        cliModes.set(userKey, { ...prev, value: merge(prev?.value ?? null), fetchedAt: Date.now(), stale: false, failedAt: 0 });
+      }
+      markMatchingStale(key => key.startsWith(userKey) && key !== userKey, true);
+      notifyCliListeners();
+    });
+    poly.on('agent-lists', event => {
+      if (event?.agent && !isNativePermissionAgent(event.agent)) return;
+      invalidateCliPermissions(event?.agent || null, event?.connection || null);
+    });
+    poly.on('connection', event => {
+      const status = event?.status || event;
+      if (status?.state === 'connected' && status.id) invalidateCliPermissions(null, status.id);
+    });
+  }
+  if (!cliFocusBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    cliFocusBound = true;
+    window.addEventListener('focus', () => {
+      const now = Date.now();
+      markMatchingStale((_key, rec) => rec.stale || now - rec.fetchedAt >= CLI_REFRESH_TTL_MS);
+    });
+  }
+}
+
+export function getCliPermissions(poly, agent, { connection = null, projectId = null, chatId = null } = {}) {
   if (!isNativePermissionAgent(agent)) return null;
   ensureCliSubscribed(poly);
   const conn = connection || 'local';
-  const key = `${conn}:${agent}:${projectId || ''}`;
-  if (!cliModes.has(key) && !cliPending.has(key) && typeof poly?.get === 'function') {
-    cliPending.add(key);
-    const params = new URLSearchParams();
-    if (projectId) params.set('projectId', projectId);
-    else if (connection) params.set('connection', connection);
-    const query = params.toString() ? `?${params}` : '';
-    poly.get(`/api/agents/${enc(agent)}/default-permissions${query}`)
-      .then(
-        answer => {
-          cliPending.delete(key);
-          cliModes.set(key, cliEntry(answer));
-          notifyCliListeners();
-        },
-        () => { cliPending.delete(key); },
-      );
+  const key = cliKeyOf(conn, agent, { projectId, chatId });
+  const rec = cliModes.get(key);
+  const now = Date.now();
+  const backedOff = Boolean(rec?.failedAt && now - rec.failedAt < CLI_REFRESH_TTL_MS);
+  if (!rec || (!backedOff && (rec.stale || now - rec.fetchedAt >= CLI_REFRESH_TTL_MS))) {
+    fetchCliPermissions(poly, agent, { connection, projectId, chatId });
   }
-  if (cliModes.has(key)) return cliModes.get(key);
+  if (rec) return rec.value;
   return cliLatest.has(`${conn}:${agent}`) ? cliLatest.get(`${conn}:${agent}`) : null;
 }

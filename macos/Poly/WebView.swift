@@ -207,13 +207,19 @@ enum WebView {
             download.delegate = self
         }
 
-        /// Where a download goes: the save panel as a sheet on the window.
+        /// Where a download goes: directly into the configured folder when `downloadToDefault` is on, else the save
+        /// panel as a sheet on the window.
         func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String)
             async -> URL?
         {
+            if DownloadPreferences.saveToDefault, let folder = DownloadPreferences.preparedFolderURL() {
+                return DownloadPreferences.uniqueDestination(in: folder, filename: suggestedFilename)
+            }
             guard let window = download.webView?.window else { return nil }
             let panel = NSSavePanel()
-            panel.nameFieldStringValue = (suggestedFilename as NSString).lastPathComponent
+            panel.canCreateDirectories = true
+            if let dir = DownloadPreferences.panelDirectoryURL() { panel.directoryURL = dir }
+            panel.nameFieldStringValue = DownloadPreferences.sanitizedFilename(suggestedFilename)
             return await Self.destination(panel, for: window)
         }
 
@@ -230,6 +236,8 @@ enum WebView {
         }
 
         func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            let error = error as NSError
+            if error.domain == NSURLErrorDomain, error.code == NSURLErrorCancelled { return }
             guard let window = download.webView?.window else { return }
             Self.tell(window, "The download failed: \(error.localizedDescription)")
         }
@@ -352,13 +360,23 @@ enum WebView {
             default:
                 // `pickFolder`: the system's folder panel, as a sheet on the window. The answer is the folder's
                 // path, or nothing when the panel was cancelled.
+                let fields = message.body as? [String: Any]
                 let panel = NSOpenPanel()
                 panel.canChooseDirectories = true
                 panel.canChooseFiles = false
                 panel.allowsMultipleSelection = false
                 // New Folder in the panel, as Codex's and VS Code's Open Folder have it.
                 panel.canCreateDirectories = true
-                panel.prompt = "Open"
+                if let folder = fields?["folder"] as? String, !folder.isEmpty {
+                    let expanded = (folder as NSString).expandingTildeInPath
+                    panel.directoryURL = URL(filePath: expanded, directoryHint: .isDirectory)
+                }
+                if let title = fields?["title"] as? String, !title.isEmpty { panel.title = title }
+                if let prompt = fields?["prompt"] as? String, !prompt.isEmpty {
+                    panel.prompt = prompt
+                } else {
+                    panel.prompt = "Open"
+                }
                 let answer = await panel.beginSheetModal(for: window)
                 return (answer == .OK ? panel.url?.path : nil, nil)
             }

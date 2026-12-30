@@ -499,6 +499,12 @@ function chatMenuItems(anchor, chatId, extra, tail = []) {
     '-',
     ...(canSwitchWorktree ? [{ label: 'Switch worktree…', disabled: running, run: () => openChatWorktreeMenu(anchor, chatId, project).catch(shell.fail) }] : []),
     ...(side && !chat.archived ? [{ label: 'Move to main chat', run: () => promoteSideChat(chatId, chat.sideParent).catch(shell.fail) }] : []),
+    ...(!chat.archived ? [{
+      label: side ? 'Move to side chat of…' : 'Make side chat of…',
+      disabled: !side && Boolean((project?.sides || []).some(item => item.sideParent === chatId)),
+      title: !side && (project?.sides || []).some(item => item.sideParent === chatId) ? 'Move or delete this chat’s side chats first' : null,
+      run: () => attachSideChat(chatId).catch(shell.fail),
+    }] : []),
     ...(side ? [] : [{ label: 'Move to project…', disabled: running, run: () => moveChatProject(chatId).catch(shell.fail) }]),
     // Fork chat… handles both full-history forks and fresh-context forks in one dialog (details shown via tooltip).
     ...(!chat.empty && !side ? [{ label: 'Fork chat…', title: 'A new chat of its own', run: () => forkChat(chatId).catch(shell.fail) }] : []),
@@ -534,6 +540,8 @@ function chatMenuItems(anchor, chatId, extra, tail = []) {
 export const titleOf = chatId => summaryOf(chatId)?.title || '';
 export function chooseChatFolder(...args) { return import('./final-projects/dialogs.js').then(module => module.chooseChatFolder(...args)); }
 export function moveChatProject(...args) { return import('./final-projects/dialogs.js').then(module => module.moveChatProject(...args)); }
+export function attachSideChat(...args) { return import('./final-projects/dialogs.js').then(module => module.attachSideChat(...args)); }
+poly.on('side-attached', data => { if (data?.id) sideSummaries.delete(data.id); });
 // The chat's own Rewind (`conversation.js`, `chat.rewind`) lists its messages to go back to, the chat opened first.
 async function rewindChat(chatId) {
   if (poly.state.chatId !== chatId) await poly.openChat(chatId, { reveal: false });
@@ -666,7 +674,7 @@ export async function withOwnTask(chats) {
 // list while the dialog is open (e.g. deleted/archived elsewhere) so a stale prompt can never apply to another chat.
 // `known`: what it asks is still being found out: it can be confirmed once `{ words }` come, not where `cannot` is set.
 let asking = null;
-async function askAbout(chatId, { title, body, confirm, danger = false, known = null }) {
+export async function askAbout(chatId, { title, body, confirm, danger = false, known = null }) {
   if (asking) return false;
   const listed = () => listedNow(chatId);
   const was = listed();

@@ -1215,7 +1215,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     const box = make('div', 'trace-note');
     if (Number.isSafeInteger(message.seq)) box.dataset.seq = String(message.seq);
     if (message.id) box.dataset.traceNote = message.id;
-    const label = message.steer ? 'Added while working' : message.from ? `From ${message.from.name}` : '';
+    const label = message.from ? `From ${message.from.name}` : message.steer ? 'Added while working' : '';
     const refused = turn.items.some(item => item.type === 'hook' && item.hook.message === message.id);
     if (label) box.append(make('div', 'trace-note-label', refused ? `${label} · Blocked by hook` : label));
     const body = make('div', 'message-text markdown');

@@ -11,6 +11,7 @@ import {
 } from '../contract.ts';
 import { isCompact } from '../brief.ts';
 import { BLOCKED } from '../final-conversation/hooks.ts';
+import { sanitizeStepOutput } from '../final-conversation/step-sanitize.ts';
 import { claudeProvider, claudeProviderKey, claudeTurnProvider, isEffort } from '../final-machines/permissions.ts';
 import { codexModel, listFetched, makerListFile } from '../final-machines/provider-catalogue.ts';
 import { givenClaudeMode, isApproval, settled } from '../permission-modes.ts';
@@ -342,7 +343,7 @@ export function shown(records: LogRecord[], withdrawn: Set<string>): LogRecord[]
  * metadata still carrying their text. Return each unchanged record by identity so its original line can be copied.
  */
 export function agentRecordFilter(entry: ChatEntry, records: LogRecord[], withdrawn: Set<string>) {
-  const from = (entry.meta.sideParent && !ofSession(entry)) || entry.meta.promotedFrom ? records.findIndex(record => record.type === 'selection') : 0;
+  const from = ((entry.meta.sideParent && !ofSession(entry)) || entry.meta.promotedFrom) && !entry.meta.sideOwnHistory ? records.findIndex(record => record.type === 'selection') : 0;
   const first = records.find((record, index): record is Of<'message'> => index >= from && from >= 0 && record.type === 'message' && record.role === 'user' && !hidden(record, withdrawn));
   const activeFirst = first ? titleOf(first.from?.text ?? first.text) : null;
   const visible = visibleRecord(records, withdrawn);
@@ -825,11 +826,24 @@ export function splitTurnPatch(patch: string): { inside: string; skipped: string
   return { inside: kept.join(''), skipped };
 }
 
+const sanitizedSteps = new WeakSet<LogRecord>();
+export const wasSanitized = (record: LogRecord): boolean => sanitizedSteps.has(record);
+
 export function keptRecord(record: LogRecord): LogRecord {
-  if (record.type !== 'step' || record.output === null || record.output.length <= KEPT_OUTPUT) return record;
+  if (record.type !== 'step' || record.output === null) return record;
+  const sanitized = sanitizeStepOutput(record.output) ?? '';
+  const dirty = sanitized !== record.output;
+  if (sanitized.length <= KEPT_OUTPUT) {
+    if (!dirty) return record;
+    const kept: LogRecord = { ...record, output: Buffer.from(sanitized, 'utf16le').toString('utf16le') };
+    sanitizedSteps.add(kept);
+    return kept;
+  }
   // The head and tail returned by cutOutput can retain the entire string in V8. Copy just their UTF-16 code units.
-  const output = Buffer.from(cutOutput(record.output, KEPT_OUTPUT), 'utf16le').toString('utf16le');
-  return { ...record, output, outputLength: record.output.length };
+  const output = Buffer.from(cutOutput(sanitized, KEPT_OUTPUT), 'utf16le').toString('utf16le');
+  const kept: LogRecord = { ...record, output, outputLength: sanitized.length };
+  if (dirty) sanitizedSteps.add(kept);
+  return kept;
 }
 
 /**

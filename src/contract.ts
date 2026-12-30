@@ -111,8 +111,9 @@ export interface Engine {
   forkConflictedConversation(chatId: string): Promise<ChatSummary>;
   /** `agent`: the side chat's agent; when absent, uses the chat's own agent (its CLI's own fork); when different, starts a new session with the switch handoff note. */
   createSideConversation(chatId: string, agent?: Agent): Promise<ChatSummary>;
-  /** Promotes a side chat into a standalone main chat in the same project, preserving its conversation and working folder. */
+  /** Promotes a side chat to a standalone main chat, or attaches a chat as another main chat's side chat. */
   promoteSideChat(chatId: string): Promise<ChatSummary>;
+  attachSideChat(chatId: string, parentId: string): Promise<ChatSummary>;
 }
 export interface ConversationPatch { turn: string; patch: string; cwd: string; undone: boolean }
 /** A hook run as its CLI reports it (`src/final-conversation/hooks.ts`): `output`, what the run said to the person;
@@ -557,14 +558,12 @@ export type RecordBody =
       followUpsPaused?: boolean;
       /** Why the queue paused (`interrupted` or `restart`); absent reads as `interrupted` for legacy logs. */
       followUpsPausedReason?: 'interrupted' | 'restart';
-      /** Parent chat id for a side chat; explicitly `null` once promoted to a standalone main chat (`promoteSideChat`). */
+      /** Parent chat id (`null` once promoted); side number (`null` once promoted); parent log seq; own-history flag; former parent (`null` once cleared). */
       sideParent?: string | null;
-      /** A side chat's number among its parent's, given once, at its making: its name until its own first message ("Side chat N"); `null` once promoted. */
       sideNumber?: number | null;
-      /** A side chat's place in its parent: the parent's last record when it was made. What an agent of it is given of the parent's conversation ends there. */
-      sideSeq?: number;
-      /** Former parent chat id after a side chat is promoted (`promoteSideChat`): preserves switch-brief history (`sideBefore`) and first-turn session forking (`forksAtStart`). */
-      promotedFrom?: string;
+      sideSeq?: number | null;
+      sideOwnHistory?: boolean;
+      promotedFrom?: string | null;
       /** The Claude Code sub-agent this standalone session continues, with its agent type (`Engine.subagentSession`). */
       subagent?: { chat: string; id: string; type: string | null };
       turnPatch?: ConversationPatch;
@@ -680,6 +679,8 @@ export type RecordBody =
        */
       during?: string;
       agent: Agent | null; text: string; steer?: true; partial?: true; questions?: ReplyQuestion[];
+      /** The queued message (`FollowUp.id`) a running turn took: out of the queue, though the record that says so was lost to a crash. */
+      followUp?: string;
       displayOnly?: true;
       /** A `displayOnly` notice Claude Code's terminal shows: a background sub-agent's end ("Agent \"…\" finished · 15s";
        *  `src/claude.ts`, `ends`) or Fast mode not serving (`fastTold`): over the turn it leads, else in its place, never folded. */
@@ -1521,25 +1522,19 @@ export interface Connection { id: string; host: string; name: string; on: boolea
 export type ConnectionState =
   | 'connected' | 'connecting' | 'installing' | 'reconnecting' | 'off'
   | 'sign-in' | 'cannot-connect' | 'needs-node' | 'install-failed' | 'in-use';
-/**
- * A connection as Settings › Connections shows it. `line`: the short error message (`ssh`'s own last
- * line; for `needs-node`, a machine whose `uname -sm` names no build of Poly's Node.js, "Poly has no Node.js for
- * {system}."), else null; `details`: extended output behind Details (`ssh`'s, the download's or npm's last 40 lines, or the
- * engine's words), else null; `signIn`: the interactive SSH sign-in command with this data folder's ControlPath.
- */
-/**
- * Whether the host keeps Poly's background work running after SSH logout (`server/remote-linger.ts` `checkLinger`);
- * `reason` `kill-user-processes`: it runs in the login session, which logind ends at logout, and only an administrator
- * can change that (`KillUserProcesses`), so lingering is no help.
- */
+/** Whether the host keeps Poly's background work running after SSH logout (`server/remote-linger.ts` `checkLinger`); `reason: 'kill-user-processes'` means logind ends the login session at logout and only an admin can change `KillUserProcesses`. */
 export interface ConnectionLinger { keepsRunning: boolean | null; user: string | null; reason?: 'kill-user-processes' }
+/** A connection as Settings › Connections shows it (`line`: short error; `details`: extended output; `signIn`: interactive SSH command; `silent`: holder not answering). */
 export interface ConnectionStatus extends Connection {
   state: ConnectionState;
   line: string | null;
   details: string | null;
   signIn: string;
   linger?: ConnectionLinger | null;
+  /** The Poly version its engine runs, once Connected; `upgradePending`, that it is another build than this Mac's, which takes its place once nothing runs there. */
+  version?: string;
   upgradePending?: boolean;
+  silent?: boolean;
 }
 
 // ---- The engine's interface to the server ---------------------------------------------------------------------------
@@ -1962,11 +1957,7 @@ export interface CuaPresetStatus {
   installed: boolean;
   installCommand: string | null;
   serverName: string | null;
-  agents: {
-    claude: boolean | null;
-    codex: boolean | null;
-    antigravity: boolean | null;
-  };
+  agents: { claude: boolean | null; codex: boolean | null; antigravity: boolean | null; [agent: string]: boolean | null | undefined };
   /** `poly-cua` only, in the Mac app: the CLIs whose settings still run Poly's own MCP servers through Node. */
   legacyAgents?: ('claude' | 'codex' | 'antigravity')[];
   /** With `legacyAgents`: which of the servers, computer use's or Message other chats', still run through Node. */
@@ -2100,9 +2091,10 @@ export interface Remotes {
   /**
    * Force restart where the machine's engine does not answer: asked once more over a new `ssh`, ended there only if it gives
    * no answer, and started again, every agent and terminal there ended with it. Resolves once Connected (`restarted` false:
-   * it answered after all, and only the link was made again); `unavailable`, with why, if it is not within a minute.
+   * it answered after all, and only the link was made again); `unavailable`, with why, if it is not within a minute. With
+   * `update`, Update now: an engine there of another version than this Mac's is ended though it answers.
    */
-  restart(id: string): Promise<{ restarted: boolean }>;
+  restart(id: string, options?: { update?: boolean }): Promise<{ restarted: boolean }>;
   /** Syncs shared fields now and on future connects. Answers warnings from machines connected for this save. */
   settings(fields: SettingsPatch): Promise<string[]>;
   /**

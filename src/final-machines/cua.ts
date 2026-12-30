@@ -27,7 +27,7 @@ import { harnessAcp } from '../providers.ts';
 import type { AcpMcpServer } from '../worker-types.ts';
 import { acpMcpAgents, setAcpMcp } from './acp-mcp.ts';
 import { callCuaSocket, CUA_HELPER_APP, CuaSocketError, cuaSocketPaths } from './cua-mcp.ts';
-import { NOCA_CONTROLLER_ENV } from './noca-mcp.ts';
+import { NOCA_CONTROLLER_ENV, readNocaConfigEnv } from './noca-mcp.ts';
 import type { IntegrationInput, IntegrationPrograms } from './integrations.ts';
 import {
   antigravityMcp,
@@ -404,10 +404,28 @@ export const POLY_CHATS = {
     ? { command: POLY_CUA_BINARY, args: ['--chats-mcp'], env_vars: CHATS_ENV }
     : { command: MCP_NODE, args: [CHATS_MCP_SCRIPT], env_vars: CHATS_ENV },
 };
+/** Resolves `poly-chats` dynamically so remote SSH hosts always write `~/.poly/{node,engine}/current` symlinks. */
+export function polyChatsSpec(): { serverName: string; mcpConfig: { command: string; args: string[]; env_vars: string[] } } {
+  return {
+    serverName: 'poly-chats',
+    mcpConfig: POLY_CUA_BINARY
+      ? { command: POLY_CUA_BINARY, args: ['--chats-mcp'], env_vars: CHATS_ENV }
+      : { command: mcpNode(), args: [mcpScript('chats-mcp.ts')], env_vars: CHATS_ENV },
+  };
+}
 /** `poly-cua` as an ACP session is given it (`mcpServers`), with the variables naming the data folder's socket that are set. */
 export function cuaServer(): AcpMcpServer {
   return { name: MCP_PRESETS['poly-cua'].serverName, command: POLY_CUA_MCP.command, args: [...POLY_CUA_MCP.args],
     env: CUA_ENV.flatMap(name => (process.env[name] ? [{ name, value: process.env[name]! }] : [])) };
+}
+/** `noca-controllers` as an ACP session is given it (`mcpServers`), with any NOCA controller env vars that are set. */
+export function nocaControllersServer(): AcpMcpServer {
+  return {
+    name: MCP_PRESETS['noca-controllers'].serverName,
+    command: mcpNode(),
+    args: [mcpScript('noca-mcp.ts')],
+    env: NOCA_CONTROLLER_ENV.flatMap(name => (process.env[name] ? [{ name, value: process.env[name]! }] : [])),
+  };
 }
 
 interface McpPresetSpec {
@@ -501,14 +519,32 @@ async function detectChrome(): Promise<CuaPrerequisites['chrome']> {
 }
 
 /** Pure local check (no network probe) for whether standalone NOCA controller credentials or binaries are present. */
-function detectNocaControllers(): boolean {
-  const tokenFile = process.env.NOCA_SERVICE_AUTH_TOKEN_FILE?.trim();
-  if (tokenFile) {
+export function detectNocaControllers(): boolean {
+  const isFile = (filePath: string): boolean => {
     try {
-      if (fs.statSync(tokenFile).isFile()) return true;
+      return fs.statSync(filePath).isFile();
     } catch {
-      /* Missing or unreadable token file. */
+      return false;
     }
+  };
+  const tokenFile = process.env.NOCA_SERVICE_AUTH_TOKEN_FILE?.trim();
+  if (tokenFile && isFile(tokenFile)) return true;
+  const nocaDir = path.join(os.homedir(), '.noca');
+  const defaultToken = path.join(nocaDir, 'service-auth-token');
+  const cfg = readNocaConfigEnv();
+  if (Object.keys(cfg).length > 0) {
+    const cfgToken = cfg.NOCA_SERVICE_AUTH_TOKEN_FILE?.trim() || defaultToken;
+    if (isFile(cfgToken)) return true;
+  }
+  const envCa = process.env.NOCA_SERVICE_TLS_CA_FILE?.trim();
+  if (isFile(defaultToken) && (isFile(path.join(nocaDir, 'ca.pem')) || (envCa ? isFile(envCa) : false))) return true;
+  const currentServices = path.join(nocaDir, 'services', 'current');
+  if (
+    isFile(path.join(currentServices, 'computer_controller'))
+    || isFile(path.join(currentServices, 'browser_controller'))
+    || isFile(path.join(currentServices, 'terminal_controller'))
+  ) {
+    return true;
   }
   return Boolean(
     resolveBinary('computer_controller')
@@ -625,6 +661,7 @@ async function listCua(safeCwd: string, programs: IntegrationPrograms, withCodex
       ready: process.platform === 'darwin' && fs.existsSync(POLY_CUA_MCP.command === MCP_NODE ? CUA_MCP_SCRIPT : POLY_CUA_MCP.command),
       // On for an ACP agent too (`acp-mcp.json`), so the helper starts and stays for it alone (`cua-stream.ts` `follow`).
       installed: onForAny(mcpAgents(MCP_PRESETS['poly-cua'].serverName)) || acpMcpAgents('cua').length > 0,
+      agents: { ...mcpAgents(MCP_PRESETS['poly-cua'].serverName), ...Object.fromEntries(acpMcpAgents('cua').map(id => [id, true])) },
       allRead,
       ...(legacyAgents.length ? { legacyAgents, legacyServers: OWN_SERVERS.filter(name => legacyServers.has(name)), legacyByAgent } : {}),
     }),
@@ -640,7 +677,11 @@ async function listCua(safeCwd: string, programs: IntegrationPrograms, withCodex
       serverName: null,
       agents: nocaAgents,
     },
-    row('noca-controllers', { ready: fs.existsSync(NOCA_MCP_SCRIPT) }),
+    row('noca-controllers', {
+      ready: prerequisites.nocaControllers && fs.existsSync(NOCA_MCP_SCRIPT),
+      installed: onForAny(mcpAgents(MCP_PRESETS['noca-controllers'].serverName)) || acpMcpAgents('noca-controllers').length > 0,
+      agents: { ...mcpAgents(MCP_PRESETS['noca-controllers'].serverName), ...Object.fromEntries(acpMcpAgents('noca-controllers').map(id => [id, true])) },
+    }),
     row('lightpanda', { ready: prerequisites.lightpanda, installCommand: 'brew install lightpanda-io/browser/lightpanda' }),
     {
       id: 'agent-browser',
@@ -852,11 +893,18 @@ export async function cuaAction(
     }
     if (typeof input.enabled !== 'boolean') throw new PolyError('invalid', 'Choose Enable or Disable.');
     const target = (input.agent as string | undefined) ?? 'all';
-    // An ACP agent takes `poly-cua` in its sessions' own `mcpServers`, its switch kept in the data folder (`acp-mcp.ts`).
+    // Non-native ACP agents take `poly-cua` or `noca-controllers` via session `mcpServers` (`acp-mcp.ts`);
+    // `'claude'`, `'codex'`, `'antigravity'`, and `'all'` fall through below to `applyPresetToHarness` (writing each CLI's own config).
     if (!['claude', 'codex', 'antigravity', 'all'].includes(target)) {
-      if (presetId !== 'poly-cua' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(target)) throw new PolyError('invalid', 'Choose Claude Code, Codex, Antigravity, or All.');
-      if (input.enabled && harnessAcp(target).clientMcp === false) throw new PolyError('invalid', `${target === 'pi-acp' ? 'Pi' : 'This agent'} takes no MCP servers from Poly, so it cannot use computer use.`);
-      setAcpMcp('cua', target, input.enabled);
+      if ((presetId !== 'poly-cua' && presetId !== 'noca-controllers')
+        || ['claude', 'codex', 'antigravity', 'all'].includes(target.toLowerCase())
+        || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(target)) {
+        throw new PolyError('invalid', 'Choose Claude Code, Codex, Antigravity, or All.');
+      }
+      if (input.enabled && harnessAcp(target).clientMcp === false) {
+        throw new PolyError('invalid', `${target === 'pi-acp' ? 'Pi' : 'This agent'} takes no MCP servers from Poly, so it cannot use computer use.`);
+      }
+      setAcpMcp(presetId === 'poly-cua' ? 'cua' : 'noca-controllers', target, input.enabled);
       return listCua(safeCwd, programs, withCodex);
     }
     let spec: Pick<McpPresetSpec, 'serverName' | 'mcpConfig'> = MCP_PRESETS[presetId as McpPresetSpec['id']];

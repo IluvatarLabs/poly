@@ -212,7 +212,7 @@ function changeRecord(record: LogRecord): LogRecord {
 
 /** Legacy side chats copied the parent's turns before their first selection. Their usage is the parent's alone. */
 export function sideRecords(entry: ChatEntry, records: LogRecord[], own = records.find(record => record.type === 'selection')?.seq): LogRecord[] {
-  if (!own || ((!entry.meta.sideParent || ofSession(entry)) && !entry.meta.promotedFrom)) return records;
+  if (!own || entry.meta.sideOwnHistory || ((!entry.meta.sideParent || ofSession(entry)) && !entry.meta.promotedFrom)) return records;
   return records.map(record => (record.seq < own && record.type === 'turn-end' && (record.totals || record.context || record.cache || record.spend)
     ? { ...record, totals: null, context: null, cache: null, spend: null } : record));
 }
@@ -437,6 +437,7 @@ export class ChatIndex {
   }
 
   private first(entry: ChatEntry, window: boolean): number {
+    if (entry.meta.sideOwnHistory) return 1;
     const side = entry.meta.sideParent && (!ofSession(entry) || entry.meta.subagent);
     if (window && side) return this.selection ?? this.ends.length + 1;
     return entry.meta.promotedFrom ? this.selection ?? 1 : 1;

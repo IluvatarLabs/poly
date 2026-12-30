@@ -1,6 +1,6 @@
-import { poly, shell } from './core.js';
+import { plural, poly, shell } from './core.js';
 import { actLabel, connectionLabel, machineState } from './final-sidebar/shared.js';
-import { forceRestartHost, machineAddItems } from './projects.js';
+import { askAbout, forceRestartHost, machineAddItems } from './projects.js';
 
 const { el } = poly.ui;
 
@@ -94,6 +94,24 @@ export async function runningOn(status) {
   if (terminals) parts.push(terminals === 1 ? '1 terminal is running a command' : `${terminals} terminals are running commands`);
   return { count: chats + terminals, words: parts.length ? `${parts.join(' and ')} there.` : '' };
 }
+// Update now, on a host that would take this Mac's Poly only once nothing runs there (`upgradePending`): what stops is said first.
+export async function updateHost(status, { fail = shell.fail } = {}) {
+  const { id, name } = status;
+  const known = poly.raw(`/api/running?connection=${enc(id)}`, { signal: AbortSignal.timeout(3_000) }).then(answer => answer.json()).then(running => {
+    // Every shell of a chat's there, busy or not, ends with the engine; one from before `liveTerminals` tells of its busy ones.
+    const terminals = running.liveTerminals ?? running.terminals;
+    const stops = [running.chats && plural(running.chats, 'running chat', 'running chats'), running.background && plural(running.background, 'chat with background work', 'chats with background work'),
+      terminals && plural(terminals, 'terminal', 'terminals')].filter(Boolean);
+    return { words: stops.length ? `This stops ${stops.join(', ').replace(/, ([^,]*)$/, ' and $1')} on ${name}. Conversations stay.` : `Nothing is running on ${name}.` };
+  }, () => ({ words: `Poly isn't answering on ${name}. Updating it stops every agent and terminal there. Conversations stay.` }));
+  if (!(await askAbout(null, { title: `Update Poly on ${name}?`, confirm: 'Update now', body: 'Checking what is running…', known }))) return;
+  const resume = shell.holdReads(1_000);
+  try {
+    const { restarted } = await poly.post(`/api/connections/${enc(id)}/restart`, { update: true });
+    if (!restarted) throw new Error(`Poly on ${name} did not update. Try again.`);
+    toast(`Poly updated on ${name}`);
+  } catch (error) { fail(error.message || String(error)); } finally { resume(); }
+}
 // `poly.state.connections` takes the engine's answer to a change made here when no newer state has arrived (core's
 // `post`), so every view reflects the engine's latest state.
 export async function updateMachine(status, patch, { fail = shell.fail, after = () => {} } = {}) {
@@ -151,15 +169,15 @@ export function machineItems(status, { place = 'sidebar', ...options } = {}) {
   const { busy, problem } = machineState(status);
   const away = connected ? null : `${status.name} is not connected`;
   const act = place === 'settings' ? null : machineAct(status, options);
-  const offWhile = status.on && !connected ? [
-    { label: 'Disconnect', run: () => disconnectMachine(status, options) },
-    ...(!['connecting', 'reconnecting', 'cannot-connect'].includes(status.state) ? [] : [{ label: 'Force restart…', run: () => forceRestartHost(status.id).catch(error => (options.fail || shell.fail)(error.message)) }]),
-  ] : [];
+  const forceRestart = status.on && (connected || status.silent || ['connecting', 'reconnecting', 'cannot-connect'].includes(status.state))
+    ? [{ label: 'Force restart…', run: () => forceRestartHost(status.id).catch(error => (options.fail || shell.fail)(error.message)) }] : [];
+  const offWhile = status.on && !connected ? [{ label: 'Disconnect', run: () => disconnectMachine(status, options) }] : [];
   const editor = !status.port && !status.identityFile && !/^ssh:\/\//.test(status.host)
     ? [{ label: 'Open in VS Code…', disabled: !connected, title: away, run: () => openHostEditor(status).catch(error => (options.fail || shell.fail)(error.message)) }] : [];
+  const update = connected && status.upgradePending && place !== 'settings' ? [{ label: 'Update now…', run: () => updateHost(status, options) }] : [];
   const items = place === 'settings'
-    ? [{ label: 'Edit…', run: () => connectionDialog(options.after || (() => {}), '', status).catch(error => (options.fail || shell.fail)(error.message)) }, ...offWhile, '-']
-    : [...(act ? [act] : []), ...(problem || busy ? offWhile : []), ...(status.state === 'sign-in' ? [{ label: 'Copy sign-in command', run: () => copySignIn(status, options) }] : []), '-'];
+    ? [{ label: 'Edit…', run: () => connectionDialog(options.after || (() => {}), '', status).catch(error => (options.fail || shell.fail)(error.message)) }, ...offWhile, ...forceRestart, '-']
+    : [...update, ...(act ? [act] : []), ...(problem || busy ? offWhile : []), ...forceRestart, ...(status.state === 'sign-in' ? [{ label: 'Copy sign-in command', run: () => copySignIn(status, options) }] : []), '-'];
   items.push(
     // Its three ways to add a project (`projects.js`), waiting while it is not connected.
     ...machineAddItems(status.id, { away }),

@@ -362,13 +362,15 @@ export interface WorkerCallbacks {
    * `taken` and `takeBack` name it. `joined`: the note is a turn's own prompt, which the worker joined to a turn the
    * agent started by itself, its record the turn's and `id` the worker's own; it is never withdrawn.
    */
-  steerable(handler: ((text: string, id: string, joined?: boolean, images?: string[], note?: string) => Promise<void>) | null): void;
+  steerable(handler: ((text: string, id: string, joined?: boolean, images?: string[], note?: string, peer?: WorkerConfig['peer']) => Promise<void>) | null): void;
   /**
    * The agent took these notes (by their `steer` id) into its work: Claude Code's `user_message_uuids` on a reply or a
    * result, or its first model request after them; Codex's `userMessage` item that carries the id. Reported once each,
    * before the end of the turn that took them.
    */
   taken(ids: string[]): void;
+  /** Claude Code will not run this note (`command_lifecycle` `cancelled`, `refused`, `discarded`). */
+  untaken(id: string): void;
   /** The commands the agent lists for the session, whole, each time it reports them (Claude, an ACP agent). */
   commands(list: AgentCommand[]): void;
   /**
@@ -523,7 +525,11 @@ export type ParentMessage =
   /** A message for the running turn. `id` is a UUID: the CLI takes it as the message's own, and `taken` names it. */
   | { type: 'steer'; id: string; text: string;
       /** The message's images, as absolute paths, given to the running turn as its CLI takes them. */
-      images?: string[] }
+      images?: string[];
+      /** Set for another chat's message to Claude (`WorkerConfig.peer`). */
+      peer?: WorkerConfig['peer'];
+      /** The `turn-end`s the engine has had of this worker: a message for a turn that is over reaches no later one. */
+      ended: number }
   /**
    * `mcp-status` answers `McpStatus[]`; `mcp-reconnect` takes the server's name as `arg`; `take-back` takes the
    * waiting messages' `steer` ids as `ids` and answers `string[]`, those the agent dropped; `send-now` takes one
@@ -576,10 +582,12 @@ export type ChildMessage =
   /** Claude Code's Remote Control as it now stands, or the CLI's words where it could not be turned on or off. */
   | { type: 'remote'; remote: RemoteState }
   /**
-   * As `WorkerCallbacks.taken`. Never before the `steer-result` of the same id; always before the `turn-end` of the
+   * As `WorkerCallbacks.taken`. It can come before the `steer-result` of the same id; always before the `turn-end` of the
    * turn that took them. A note of the turn that no `taken` names by its `turn-end` was given to no agent.
    */
   | { type: 'taken'; ids: string[] }
+  /** As `WorkerCallbacks.untaken`. */
+  | { type: 'untaken'; id: string }
   /** As `WorkerCallbacks.commands`, whenever it comes, between turns too; the whole list, which replaces the last. */
   | { type: 'commands'; list: AgentCommand[] }
   | { type: 'failure'; message: string; category: string }

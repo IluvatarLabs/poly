@@ -498,8 +498,8 @@ export function files(poly, kit, seen) {
         await poly.open('browser', { url: answer.url });
       } catch (error) { shell.fail(error); }
     } });
-    // Download a remote file or folder to this Mac's Downloads folder (`remotes.download` via `scp`).
-    if (name) opening.push({ label: 'Download', run: () => download(place) });
+    // Download a remote file or folder (`remotes.download` via `scp`).
+    if (name && !poly.state.remoteSession?.remote) opening.push({ label: 'Download', run: () => download(place) });
     const items = [...opening, '-', ...copyItems(place, file)];
     // A CLI's single file (its `CLAUDE.md`, `settings.json` …) stands alone: nothing is made, copied or removed beside it.
     if (entry && !(entry.top && entry.kind === 'file')) {
@@ -597,8 +597,11 @@ export function files(poly, kit, seen) {
   }
   async function download(place) {
     try {
-      const answer = await poly.post(kit.api('/api/files/download', { folder: place.folder || undefined }, place.scope), { path: place.path });
-      poly.ui.toast(`Downloaded to ${answer.path}`);
+      await poly.app.downloadRemote([{
+        url: kit.api('/api/files/download', { folder: place.folder || undefined }, place.scope),
+        path: place.path,
+        name: pathOf(place),
+      }]);
     } catch (error) { shell.fail(error); }
   }
   // A move by drag, within one folder of the tree, as a rename to the folder dropped on (`/api/files/rename`); between

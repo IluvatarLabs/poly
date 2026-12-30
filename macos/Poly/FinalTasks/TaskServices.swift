@@ -68,12 +68,20 @@ enum TaskServices {
         switch fields["action"] as? String {
         case "savePlan":
             guard let text = fields["text"] as? String else { return (nil, "A plan needs text.") }
-            let panel = NSSavePanel()
-            if let title = fields["title"] as? String, !title.isEmpty { panel.title = title }
             let rawName = (fields["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let baseName = rawName.isEmpty ? "plan.md" : URL(fileURLWithPath: rawName).lastPathComponent
-            panel.nameFieldStringValue =
-                baseName.isEmpty || baseName == "/" || baseName == "." || baseName == ".." ? "plan.md" : baseName
+            let suggested = DownloadPreferences.sanitizedFilename(rawName, fallback: "plan.md")
+            if DownloadPreferences.saveToDefault, let folder = DownloadPreferences.preparedFolderURL() {
+                let url = DownloadPreferences.uniqueDestination(in: folder, filename: suggested, fallback: "plan.md")
+                do {
+                    try text.write(to: url, atomically: true, encoding: .utf8)
+                    return (true, nil)
+                } catch { return (nil, error.localizedDescription) }
+            }
+            let panel = NSSavePanel()
+            panel.canCreateDirectories = true
+            if let dir = DownloadPreferences.panelDirectoryURL() { panel.directoryURL = dir }
+            if let title = fields["title"] as? String, !title.isEmpty { panel.title = title }
+            panel.nameFieldStringValue = suggested
             panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
             guard await panel.beginSheetModal(for: window) == .OK, let url = panel.url else { return (false, nil) }
             do {

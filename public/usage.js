@@ -2,10 +2,11 @@
 // initial readings), window labels/levels/bars, and per-machine agent groups rendered by `drawGroups` (the right panel's
 // lower Usage section). Each window follows `PlanUsage.windows`
 // (`src/contract.ts`: `used` percentage 0–100, `resetsAt` ISO timestamp or null). Healthy readings auto-refresh every
-// 2 minutes while the window is visible and online, plus on window focus / visibility return when older than 60 seconds
-// (no polling while hidden or offline). Unreachable reads preserve the last reading with its timestamp under a plain
-// error line + Retry + raw tooltip, retrying on `online` and exponential backoff while visible (30s doubling to 15m).
-// The composer ring and model menu render the tightest window using `level`, `leftText`, and `tightest`.
+// 2 minutes while a usage surface is open (or every 5 minutes for only the active chat's host + agent when closed), plus
+// on window focus / visibility return when older than 3 minutes (no polling while hidden, offline, or on silent hosts).
+// Unreachable reads preserve the last reading with its timestamp under a plain error line + Retry + raw tooltip, retrying
+// on `online` and exponential backoff while visible (30s doubling to 15m). The composer ring and model menu render the
+// tightest window using `level`, `leftText`, and `tightest`.
 import { poly, settingsForHost, shell } from './core.js';
 import { agentMark, agentName } from './marks.js';
 import { STATE_WORDS } from './projects.js';
@@ -151,11 +152,28 @@ const refreshing = new Set();
 // (30s doubling up to 15m, resetting on reconnect or manual retry).
 const RETRY_BASE_MS = 30_000;
 const RETRY_MAX_MS = 15 * 60 * 1000;
-// Background auto-refresh cadence for healthy quota readings while visible and online.
+// Background auto-refresh cadence for healthy quota readings while visible and online: 2 min while a usage surface is
+// open, 5 min for only the active chat's host + agent when closed, and 3 min on focus/visibility return.
 const AUTO_REFRESH_MS = 120_000;
+const BACKGROUND_REFRESH_MS = 5 * 60_000;
 const AUTO_CHECK_MS = 15_000;
-const FOCUS_STALE_MS = 60_000;
+const FOCUS_STALE_MS = 3 * 60_000;
 const failures = new Map();
+let sectionHost = null;
+let sectionOpen = false;
+let sectionFolded = {};
+const sectionVisible = () => Boolean(sectionHost && !sectionHost.hidden && sectionOpen);
+const hostShownInSection = connection => {
+  if (!sectionVisible()) return false;
+  if (!connection) return (poly.state.connections || []).length === 0 || !sectionFolded[''];
+  return !sectionFolded[connection];
+};
+const usageSurfaceOpen = () => {
+  if (detailOpen()) return true;
+  if (!sectionVisible()) return false;
+  if (hostShownInSection(null)) return true;
+  return (poly.state.connections || []).some(status => status?.id && hostShownInSection(status.id));
+};
 const agentLabel = agent => agentName(agent, (poly.state.agents || []).find(item => item.id === agent)?.name);
 const unreachableLine = agent => `Couldn't reach ${agentLabel(agent)}'s usage.`;
 function clearFailure(key) {
@@ -186,7 +204,7 @@ function scheduleFailure(agent, connection, message, detail, resetStreak = false
 function connectionReady(connection) {
   if (!connection) return true;
   const status = (poly.state.connections || []).find(item => item.id === connection);
-  return status?.state === 'connected';
+  return status?.state === 'connected' && !status?.silent;
 }
 function maybeAutoRetry(key, force = false) {
   const fail = failures.get(key);
@@ -234,7 +252,18 @@ export const unreachable = (agent, connection = null) => {
   const fail = failures.get(keyOf(agent, connection));
   return fail ? { message: fail.message, detail: fail.detail } : null;
 };
-const runsOn = (agent, connection = null) => answers.get(keyOf(agent, connection))?.runsOn || null;
+const runsOn = (agent, connection = null) => {
+  const key = keyOf(agent, connection);
+  const found = answers.get(key)?.runsOn || null;
+  if (!found && !firstAsked.has(key) && connectionReady(connection)) {
+    const info = agentInfoOn(agent, connection);
+    if (info && reportsPlanUsage(info) && info.installed) {
+      firstAsked.add(key);
+      ask(agent, connection, 'first=1');
+    }
+  }
+  return found;
+};
 export const offPlan = (agent, connection = null) => Boolean(answers.get(keyOf(agent, connection))?.offPlan);
 // Fallback status line when no windows or unreachable error are shown: "Refreshing…", "Pay per token", or the CLI's own
 // non-error reason ("Not available for this account"); null where there is nothing to say, the engine's "Not reported"
@@ -307,12 +336,46 @@ function firstReadings(agents, connection = null) {
 // Antigravity exposes plan usage (`agy usage --json`) alongside Claude and Codex.
 const reportsPlanUsage = agent => agent.kind === 'native' || agent.id === 'antigravity';
 const usageIds = list => (list || []).filter(agent => reportsPlanUsage(agent) && agent.installed).map(agent => agent.id);
+const activeConnection = () => poly.state.project?.connection || null;
+let pickedTarget = null;
+export function setActiveTarget(agent, connection = null) {
+  const next = agent ? { agent, connection: connection || null } : null;
+  if (pickedTarget?.agent === next?.agent && pickedTarget?.connection === next?.connection) return;
+  pickedTarget = next;
+  if (next) demandReadings();
+}
+function activeTarget() {
+  if (!poly.state.project) return null;
+  const connection = activeConnection();
+  if (!connectionReady(connection)) return null;
+  const list = connection ? poly.state.remoteAgents?.[connection] : poly.state.agents;
+  const ids = usageIds(list);
+  if (!ids.length) return null;
+  const chat = poly.state.chat && poly.state.chat.id === poly.state.chatId ? poly.state.chat : null;
+  const summary = poly.state.chatId ? shell.chatSummary?.(poly.state.chatId) : null;
+  const settings = settingsForHost(connection);
+  const picked = pickedTarget && pickedTarget.connection === connection ? pickedTarget.agent : null;
+  const agent = picked || chat?.selection?.agent || summary?.agent || settings?.start?.agent || settings?.order?.[0] || ids[0];
+  return ids.includes(agent) ? { agent, connection } : null;
+}
 function remoteFirstReadings() {
+  const active = activeTarget();
   for (const status of poly.state.connections || []) {
-    if (status?.state !== 'connected') continue;
+    if (!status?.id || !connectionReady(status.id)) continue;
     const listed = poly.state.remoteAgents?.[status.id];
     if (!Array.isArray(listed)) continue;
-    firstReadings(usageIds(listed), status.id);
+    const ids = usageIds(listed);
+    if (!ids.length) continue;
+    if (hostShownInSection(status.id)) {
+      firstReadings(ids, status.id);
+      continue;
+    }
+    const wanted = [];
+    if (active && active.connection === status.id && ids.includes(active.agent)) wanted.push(active.agent);
+    if (detailOpen() && detailState?.connection === status.id && ids.includes(detailState.agent) && !wanted.includes(detailState.agent)) {
+      wanted.push(detailState.agent);
+    }
+    if (wanted.length) firstReadings(wanted, status.id);
   }
 }
 function retryFailuresFor(connection = null, reset = false) {
@@ -327,23 +390,54 @@ function retryFailuresFor(connection = null, reset = false) {
   }
 }
 // Refresh stale healthy usage readings periodically while visible and online, and on focus/visibility return when older
-// than `FOCUS_STALE_MS`. Never polls while hidden or offline, and skips agents already in-flight or in failure backoff.
+// than `FOCUS_STALE_MS`. When no usage surface is open, only the active chat's host + agent is refreshed (at the calmer
+// `BACKGROUND_REFRESH_MS` cadence); opening Usage polls all visible unfolded machines immediately.
 function autoTargets() {
-  const targets = usageIds(poly.state.agents).map(agent => ({ agent, connection: null }));
-  for (const status of poly.state.connections || []) {
-    if (!status?.id || !connectionReady(status.id)) continue;
-    const listed = poly.state.remoteAgents?.[status.id];
-    if (!listed?.length) continue;
-    for (const agent of usageIds(listed)) targets.push({ agent, connection: status.id });
+  const seen = new Set();
+  const targets = [];
+  const push = (agent, connection) => {
+    const key = keyOf(agent, connection);
+    if (seen.has(key)) return;
+    seen.add(key);
+    targets.push({ agent, connection });
+  };
+  const active = activeTarget();
+  if (active) push(active.agent, active.connection);
+  if (!usageSurfaceOpen()) return targets;
+  if (sectionVisible()) {
+    if (hostShownInSection(null)) {
+      for (const agent of usageIds(poly.state.agents)) push(agent, null);
+    }
+    for (const status of poly.state.connections || []) {
+      if (!status?.id || !hostShownInSection(status.id) || !connectionReady(status.id)) continue;
+      const listed = poly.state.remoteAgents?.[status.id];
+      if (!listed?.length) continue;
+      for (const agent of usageIds(listed)) push(agent, status.id);
+    }
+  }
+  if (detailOpen() && detailState?.agent && connectionReady(detailState.connection || null)) {
+    const conn = detailState.connection || null;
+    const info = agentInfoOn(detailState.agent, conn);
+    const isPlan = Boolean(info ? (reportsPlanUsage(info) && info.installed) : (detailState.agent === 'claude' || detailState.agent === 'codex' || detailState.agent === 'antigravity'));
+    if (isPlan) push(detailState.agent, conn);
   }
   return targets;
+}
+function demandReadings({ refresh = false } = {}) {
+  for (const { agent, connection } of autoTargets()) {
+    const key = keyOf(agent, connection);
+    if (firstAsked.has(key)) continue;
+    firstAsked.add(key);
+    ask(agent, connection, 'first=1');
+  }
+  if (refresh) refreshStale(AUTO_REFRESH_MS);
 }
 function lastCheckedAt(agent, connection) {
   const readMs = Date.parse(reading(agent, connection)?.at || '');
   const answerMs = answers.get(keyOf(agent, connection))?.at ?? 0;
   return Math.max(Number.isFinite(readMs) ? readMs : 0, answerMs);
 }
-function refreshStale(minAgeMs = AUTO_REFRESH_MS) {
+function refreshStale(minAgeMs = usageSurfaceOpen() ? AUTO_REFRESH_MS : BACKGROUND_REFRESH_MS) {
   if (document.hidden || navigator.onLine === false) return 0;
   const now = Date.now();
   let started = 0;
@@ -363,7 +457,7 @@ function syncAutoRefresh() {
     if (autoTimer) { clearInterval(autoTimer); autoTimer = 0; }
     return;
   }
-  if (!autoTimer) autoTimer = setInterval(() => refreshStale(AUTO_REFRESH_MS), AUTO_CHECK_MS);
+  if (!autoTimer) autoTimer = setInterval(() => refreshStale(), AUTO_CHECK_MS);
 }
 // Lightweight 60s local redraw tick while visible so countdowns (`resetCountdown`) stay current without polling CLIs.
 const tickListeners = new Set();
@@ -387,9 +481,11 @@ poly.on('agents', agents => { agentsListed = true; firstReadings(usageIds(agents
 poly.on('connection', event => {
   const status = event?.status || event;
   remoteFirstReadings();
-  if (status?.state === 'connected' && status.id) retryFailuresFor(status.id, true);
+  if (status?.state === 'connected' && !status?.silent && status.id) retryFailuresFor(status.id, true);
 });
 poly.on('index', remoteFirstReadings);
+poly.on('route', () => demandReadings());
+poly.on('chat', () => demandReadings());
 // A live reading arriving with a turn clears any unreachable state for that agent on that host.
 poly.on('usage', event => { if (event?.reading && event.agent) clearFailure(keyOf(event.agent, event.connection || null)); });
 // Auto-retry unreachable reads and auto-refresh stale healthy readings on reconnect, visibility return, and window focus.
@@ -833,6 +929,7 @@ export function openDetail({ agent, connection = null, anchor = null, placement 
   anchor?.setAttribute('aria-expanded', 'true');
   if (!detailOpen()) pop.showPopover();
   if (!detailUntick) detailUntick = onCountdownTick(drawDetail);
+  demandReadings({ refresh: true });
   drawDetail();
   pop.focus({ preventScroll: true });
   return true;
@@ -890,6 +987,10 @@ export function mountSection(host) {
   const saved = poly.store.get(SECTION, null) || {};
   let open = saved.open !== false;
   const folded = { ...(saved.folded || {}) };
+  sectionHost = host;
+  sectionOpen = open;
+  sectionFolded = folded;
+  let wasVisible = false;
   const keep = () => poly.store.set(SECTION, { open, folded: { ...folded } });
   let groups = [];
   const when = el('span', { class: 'usage-foot-checked' });
@@ -906,15 +1007,20 @@ export function mountSection(host) {
   host.append(node);
   function setOpen(value) {
     open = value;
+    sectionOpen = open;
     keep();
     draw();
   }
   const onFold = (key, shut) => {
     if (shut) folded[key] = true; else delete folded[key];
     keep();
+    if (!shut && sectionVisible()) demandReadings({ refresh: true });
     draw();
   };
   function draw() {
+    const nowVisible = sectionVisible();
+    if (nowVisible && !wasVisible) demandReadings({ refresh: true });
+    wasVisible = nowVisible;
     if (host.hidden) return;
     groups = usageGroups();
     toggle.setAttribute('aria-expanded', String(open));

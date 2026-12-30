@@ -72,6 +72,7 @@ export type Meta = {
   sideParent?: string;
   sideNumber?: number;
   sideSeq?: number;
+  sideOwnHistory?: boolean;
   promotedFrom?: string;
   subagent?: { chat: string; id: string; type: string | null };
   title: { text: string; by: 'owner' | 'agent'; turn?: string } | null;
@@ -118,7 +119,8 @@ export interface Run {
   ending: boolean;
   finished: boolean;
   steers: Map<string, (ok: boolean, error?: string | null) => void>;
-  queued: { id: string; text: string; images?: string[]; imageNames?: string[]; shell?: true }[];
+  /** `from`: another chat's message, which its queue holds (`followUp`) until it is taken. */
+  queued: { id: string; text: string; images?: string[]; imageNames?: string[]; shell?: true; from?: FollowUp['from']; followUp?: string }[];
   trees: ReturnType<typeof turnTrees>;
   /** The person cancelled the send that began it: once it has ended, it is withdrawn, as an edit withdraws one (`cancelSend`). */
   withdrawn?: true;
@@ -155,6 +157,8 @@ export interface Proc {
   note?: HeldNote;
   child: ChildProcess;
   run: Run | null;
+  /** The `turn-end`s heard of it (`worker-types.ts` `steer`). */
+  ended: number;
   tasks: TaskInfo[];
   scheduled: number | null;
   selectors: AgentSelector[];
@@ -231,7 +235,8 @@ export interface ChatEntry {
   carry?: boolean;
   ownRead?: { key: string; read: OwnRecord };
   run: Run | null;
-  steers: Map<string, { turn: string; text: string; message: string }>;
+  /** By request id. `refused`: its CLI said it will not run it (`untaken`). */
+  steers: Map<string, { turn: string; text: string; message: string; refused?: true }>;
   commands: Map<Agent, AgentCommand[]>;
   setup: Setup | null;
   handed: boolean;

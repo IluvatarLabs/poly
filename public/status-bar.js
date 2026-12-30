@@ -272,7 +272,7 @@ export function mount(frame) {
     const any = (poly.state.connections || []).length > 0;
     if (id) {
       const { word, tone, why } = machineState(status);
-      const away = status?.state !== 'connected';
+      const away = status?.state !== 'connected' || Boolean(status?.silent);
       setData(machine, 'tone', away ? tone : '');
       machine.replaceChildren(
         ...[connectionMark(id), el('span', { class: 'status-words' }, machineName(id)), away ? el('span', { class: 'status-state' }, word) : null].filter(Boolean),

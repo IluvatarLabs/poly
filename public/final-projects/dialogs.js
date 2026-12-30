@@ -1432,6 +1432,91 @@ export function editTags({ startAdding = false } = {}) {
 }
 
 
+// Assign a main chat (or reassign an existing side chat) as a side chat of another main chat on the same machine.
+export async function attachSideChat(chatId) {
+  const summary = summaryOf(chatId);
+  if (!summary || summary.archived) return false;
+  const sourceProject = shell.projectById(summary.project);
+  const machine = sourceProject?.connection || null;
+  const candidates = [];
+  for (const project of shell.ordered(poly.state.projects)) {
+    if ((project.connection || null) !== machine) continue;
+    for (const chat of project.chats || []) {
+      if (chat.archived || chat.sideParent || chat.id === chatId || chat.id === summary.sideParent) continue;
+      candidates.push({ chat, project, sameProject: project.id === summary.project });
+    }
+  }
+  candidates.sort((a, b) =>
+    Number(b.sameProject) - Number(a.sameProject)
+    || (b.chat.updatedAt || '').localeCompare(a.chat.updatedAt || ''));
+  if (!candidates.length) {
+    toast('No other main chats on this machine to attach to.', { error: true });
+    return false;
+  }
+  const input = el('input', { class: 'input', type: 'search', placeholder: 'Search chats…', autocomplete: 'off', 'aria-label': 'Parent chat' });
+  input.spellcheck = false;
+  const list = el('div', { class: 'dialog-scroll folder-list', role: 'radiogroup', 'aria-label': 'Parent chat' });
+  let selectedId = candidates[0].chat.id;
+  let submitBtn = null;
+
+  function draw() {
+    const words = input.value.trim().toLocaleLowerCase();
+    const shown = candidates.filter(({ chat, project }) => !words
+      || `${chat.title || ''} ${project.name || ''}`.toLocaleLowerCase().includes(words));
+    if (selectedId && !shown.some(item => item.chat.id === selectedId)) selectedId = shown[0]?.chat.id || '';
+    else if (!selectedId && shown.length) selectedId = shown[0].chat.id;
+    if (submitBtn) submitBtn.disabled = !selectedId;
+    if (!shown.length) {
+      list.replaceChildren(el('p', { class: 'pick-state' }, 'No matching chats.'));
+      return;
+    }
+    list.replaceChildren(...shown.map(({ chat, project }) => {
+      const checked = selectedId === chat.id;
+      const radio = el('input', { type: 'radio', name: 'attach-side-parent', value: chat.id, checked });
+      const detail = [project.standalone ? 'General' : project.name, chat.updatedAt ? age(chat.updatedAt) : ''].filter(Boolean).join(' · ');
+      const row = el('label', { class: `pick-row${checked ? ' selected' : ''}` },
+        radio,
+        el('span', { class: 'pick-text' },
+          el('span', { class: 'pick-name' }, chat.title || 'New chat'),
+          el('span', { class: 'pick-detail' }, detail)));
+      radio.addEventListener('change', () => {
+        selectedId = chat.id;
+        if (submitBtn) submitBtn.disabled = false;
+        for (const item of list.querySelectorAll('.pick-row')) item.classList.toggle('selected', item === row);
+      });
+      return row;
+    }));
+  }
+  input.addEventListener('input', draw);
+  draw();
+
+  const label = summary.sideParent ? 'Move to side chat of' : 'Make side chat of';
+  return Boolean(await shell.dialog({
+    title: machine ? connectionLabel(machine, label) : label,
+    className: 'dialog-wide',
+    submit: 'Attach',
+    body: [input, list],
+    onOpen: ({ submit }) => { submitBtn = submit; submitBtn.disabled = !selectedId; input.focus(); },
+    onSubmit: async () => {
+      if (!selectedId) throw new Error('Choose a parent chat.');
+      const target = candidates.find(item => item.chat.id === selectedId);
+      const previousParent = summary.sideParent || null;
+      const attached = await poly.post(`/api/chats/${enc(chatId)}/attach-side`, { parentId: selectedId });
+      shell.emit('side-attached', { id: chatId, parentId: previousParent, nextParentId: selectedId });
+      await shell.readProjects();
+      const { reopenSideChat } = await import('../final-conversation/side.js');
+      await reopenSideChat(poly, {
+        parentId: selectedId,
+        sideId: chatId,
+        agent: attached?.agent || summary.agent || null,
+        title: attached?.title || summary.title || 'Side chat',
+      });
+      toast(`Moved to side chat of ${target?.chat.title || 'main chat'}`);
+      return true;
+    },
+  }));
+}
+
 // Singleton Projects index tab opened in the current chat's panes: if left open in another chat's hidden panes, close it
 // first so `poly.tabs.open` opens it in the active panes instead of focusing an off-screen tab.
 export async function openProjects() {

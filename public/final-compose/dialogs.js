@@ -63,7 +63,7 @@ export function composerDialogs({ view, poly, running, handoff, onFollowUp, back
   const sendFollowUp = item => onFollowUp(item, async chatId => {
     const after = poly.state.records?.at(-1)?.seq ?? 0;
     const result = await poly.post(followUpPath(chatId, item.id, 'send'), {});
-    if (result?.steered && result.message && item.text) setKept(chatId, [...keptOf(chatId), { id: result.message, text: item.text, turn: result.turn, after }]);
+    if (result?.steered && result.message && item.text && !item.from) setKept(chatId, [...keptOf(chatId), { id: result.message, text: item.text, turn: result.turn, after }]);
   });
   // "Create and checkout branch" dialog: suggests Settings' branch prefix plus the first five words of the chat title
   // (treating the prefix alone as empty), strips spaces and characters Git disallows, and rejects names ending in "/" or

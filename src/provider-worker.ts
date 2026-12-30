@@ -31,13 +31,9 @@ let finished = false;
  * end nor its Stop answers it; the engine does.
  */
 const waiting = new Map<string, { settle: (value: unknown) => void; sub: boolean }>();
-let steer: ((text: string, id: string, joined?: boolean, images?: string[], note?: string) => Promise<void>) | null = null;
-/**
- * Notes whose `steer-result` has not been sent yet, and the ids the agent took meanwhile: a Codex `userMessage` item can
- * come before `turn/steer` answers, and the engine reads `taken` only for a note it was told it holds.
- */
-const unanswered = new Set<string>();
-let heldTaken: string[] = [];
+let steer: ((text: string, id: string, joined?: boolean, images?: string[], note?: string, peer?: WorkerConfig['peer']) => Promise<void>) | null = null;
+/** The ends of turns sent so far (`turn-end`), by which a message for a turn already over is known. */
+let ended = 0;
 /** What the engine can ask the live adapter for; null while it can take none. */
 let controls: AdapterControls | null = null;
 /** Settles once the adapter first takes what the engine asks, or has ended without. */
@@ -158,10 +154,10 @@ const answerOf = (value: unknown): ApprovalAnswer =>
   value && typeof value === 'object' && typeof (value as ApprovalAnswer).allow === 'boolean' ? value as ApprovalAnswer : { allow: false };
 // Gives the running turn a note from the user, at once, under the engine's id for it, or, `joined`, a turn's own prompt
 // under an id of the worker's, with its images as its CLI takes them and its note apart (`WorkerConfig.note`); resolves with why it could not, or null.
-const note = async (text: string, id: string, joined = false, images: string[] = [], apart?: string): Promise<string | null> => {
+const note = async (text: string, id: string, joined = false, images: string[] = [], apart?: string, peer?: WorkerConfig['peer']): Promise<string | null> => {
   try {
     if (!steer || cancelled) return 'This run cannot take more input now.';
-    await steer(text, id, joined, images, apart);
+    await steer(text, id, joined, images, apart, peer);
     return null;
   } catch (failure) {
     return (failure as Error).message;
@@ -286,6 +282,7 @@ const forwardMetadata = (metadata: RunMetadata) => {
 
 function autonomousEnded(failure: Error | null): void {
   active = false; cancelled = false; release();
+  ended += 1;
   send({ type: 'turn-end', self, failure: failure ? reported(failure) : null });
 }
 function waitTurn(): Promise<TurnInput | null> {
@@ -356,12 +353,8 @@ async function runProcess(config: WorkerConfig): Promise<void> {
     remote: remote => send({ type: 'remote', remote }),
     waitTurn,
     commands: list => send({ type: 'commands', list }),
-    // An id whose `steer-result` is still to go waits for it (`unanswered`).
-    taken: ids => {
-      const ready = ids.filter(id => !unanswered.has(id));
-      heldTaken.push(...ids.filter(id => unanswered.has(id)));
-      if (ready.length) send({ type: 'taken', ids: ready });
-    },
+    taken: ids => send({ type: 'taken', ids }),
+    untaken: id => send({ type: 'untaken', id }),
   };
   const run = config.provider === 'claude' ? runClaude : config.provider === 'codex' ? runCodex : runAcp;
   try {
@@ -392,14 +385,9 @@ process.on('message', async (message: ParentMessage) => {
     }
     case 'steer': {
       const id = String(message.id);
-      unanswered.add(id);
-      const error = await note(String(message.text), id, false, Array.isArray(message.images) ? message.images.map(String) : []);
+      const error = message.ended !== ended ? 'This turn has finished.'
+        : await note(String(message.text), id, false, Array.isArray(message.images) ? message.images.map(String) : [], undefined, message.peer);
       send({ type: 'steer-result', id, ok: !error, error });
-      unanswered.delete(id);
-      const ready = heldTaken.filter(each => !unanswered.has(each));
-      heldTaken = heldTaken.filter(each => unanswered.has(each));
-      const kept = error ? ready.filter(each => each !== id) : ready;
-      if (kept.length) send({ type: 'taken', ids: kept });
       return;
     }
     case 'control': {
@@ -438,7 +426,10 @@ process.on('message', async (message: ParentMessage) => {
         const error = await note(String(message.turn.prompt), randomUUID(), true, message.turn.images ?? [], message.turn.note);
         if (!error) {
           self = false;
-          if (acpTakeover && !active) send({ type: 'turn-end', self: false, failure: null });
+          if (acpTakeover && !active) {
+            ended += 1;
+            send({ type: 'turn-end', self: false, failure: null });
+          }
           return;
         }
         // For an ACP agent whose autonomous turn cannot be steered (no `_session/steering`, or already finished and only

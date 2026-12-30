@@ -970,8 +970,9 @@ export class SettingsService {
   async integrations(input: IntegrationInput, projectId?: string, options?: { fresh?: boolean }): Promise<unknown> {
     if (!input || typeof input !== 'object') throw invalid('Choose an integration action.');
     const host = this.host!;
+    const chat = input.chatId ? host.entries.get(input.chatId) : null;
     const project = projectId ? host.project(projectId) : null;
-    const cwd = project ? primaryOf(project) : os.homedir();
+    const cwd = chat ? host.cwd(chat) : project ? primaryOf(project) : os.homedir();
     const agent = input.agent ?? 'codex';
     // What a Claude Code provider's Save would replace or take out (`permissions.ts` `claudeProviderChanges`): one file read
     // here, in the engine, so that it never waits behind the reader child's other reads (Settings' model lists).

@@ -48,7 +48,9 @@ export const ANTIGRAVITY_CHOICES: Record<string, {
   artifactReviewPolicy?: string;
 }> = {
   ask: { label: 'Ask for approval', agentMode: '', toolPermission: 'request-review', enableTerminalSandbox: false, allowNonWorkspaceAccess: false },
+  'accept-edits': { label: 'Accept edits', agentMode: 'accept-edits', toolPermission: 'request-review', enableTerminalSandbox: false, allowNonWorkspaceAccess: false },
   auto: { label: 'Auto (sandboxed)', agentMode: 'auto', toolPermission: 'request-review', enableTerminalSandbox: true, allowNonWorkspaceAccess: false },
+  plan: { label: 'Plan', agentMode: 'plan', toolPermission: 'request-review', enableTerminalSandbox: false, allowNonWorkspaceAccess: false },
   full: { label: 'Full access (Always proceed)', agentMode: 'accept-edits', toolPermission: 'always-proceed', enableTerminalSandbox: false, allowNonWorkspaceAccess: true, artifactReviewPolicy: 'always-proceed' },
 };
 const AGY_PERMISSION_KEYS = ['agentMode', 'toolPermission', 'enableTerminalSandbox', 'allowNonWorkspaceAccess', 'artifactReviewPolicy'] as const;
@@ -80,7 +82,9 @@ export interface StartingPermissions {
   builtins?: Record<string, boolean> | null;
 }
 
-const MANAGED = '/Library/Application Support/ClaudeCode/managed-settings.json';
+const MANAGED = process.platform === 'darwin'
+  ? '/Library/Application Support/ClaudeCode/managed-settings.json'
+  : '/etc/claude-code/managed-settings.json';
 const readJson = (file: string): Record<string, unknown> | null => {
   try { const value = JSON.parse(fs.readFileSync(file, 'utf8')); return value && typeof value === 'object' && !Array.isArray(value) ? value : null; }
   catch { return null; }
@@ -133,7 +137,16 @@ export function claudeStarting(cwd: string | null): StartingPermissions {
   // Claude Code's own order: its environment's model, else its settings' (`claude.ts`, `ownModel`).
   const first = (pick: (settings: Record<string, unknown>) => unknown) => parsed.map(({ settings }) => settings && pick(settings))
     .find((value): value is string => typeof value === 'string' && Boolean(value.trim()))?.trim();
+  const envValue = (key: string): string | null => {
+    for (const { settings } of parsed) {
+      const env = settings && object(settings.env);
+      if (env && Object.hasOwn(env, key)) return text(env[key]);
+    }
+    return text(process.env[key]);
+  };
   const defaultModel = first(settings => object(settings.env).ANTHROPIC_MODEL) ?? (process.env.ANTHROPIC_MODEL || first(settings => settings.model) || null);
+  const envEffort = normalizeEffort(envValue('CLAUDE_CODE_EFFORT_LEVEL'));
+  const defaultEffort = envEffort && isEffort('claude', envEffort) ? envEffort : null;
   // Merge per-model effort overrides from lowest precedence (user) to highest (managed).
   for (let i = parsed.length - 1; i >= 0; i -= 1) {
     const ms = parsed[i].settings?.modelSettings;
@@ -154,13 +167,19 @@ export function claudeStarting(cwd: string | null): StartingPermissions {
     label: mode ? CLAUDE_MODES[mode] : null,
     file: file ?? (fs.existsSync(user) ? user : null),
     defaultModel,
-    // Claude Code runs a model at its `modelSettings` level, else at the model's own: 2.1.356 sends the top-level
-    // `effortLevel` for none of its current models, so that one is not named as what Default runs.
-    defaultEffort: null,
+    // Claude Code runs a model at `CLAUDE_CODE_EFFORT_LEVEL`, else its `modelSettings` level, else the model's own:
+    // 2.1.356 ignores top-level `effortLevel` for current models, so that key is not named as Default.
+    defaultEffort,
     ...(Object.keys(modelEfforts).length ? { modelEfforts } : {}),
     auto: !off(settings => settings.disableAutoMode) && !off(settings => permissionsOf(settings).disableAutoMode),
     bypass: !off(settings => permissionsOf(settings).disableBypassPermissionsMode),
   };
+}
+
+/** Whether Claude Code's merged settings in `cwd` start in `bypassPermissions` (and do not disable bypass mode). */
+export function claudeAllowsBypass(cwd: string | null): boolean {
+  const start = claudeStarting(cwd);
+  return start.mode === 'bypassPermissions' && start.bypass !== false;
 }
 
 /**
@@ -182,6 +201,24 @@ export function writeClaudeStarting(mode: string | null): StartingPermissions {
 }
 
 type ConfigRead = { config?: Record<string, unknown>; origins?: Record<string, { name?: { file?: string } } | null> };
+/**
+ * Live `model`, `effort`, and `serviceTier` defaults read from Codex's `config/read` (`model`,
+ * `model_reasoning_effort`, `service_tier`). Returns `null` when `config` is absent.
+ */
+export interface CodexStartingSettings {
+  model: string | null;
+  effort: string | null;
+  serviceTier: string | null;
+}
+
+export function codexStartingSettings(config: Record<string, unknown> | null | undefined): CodexStartingSettings | null {
+  if (!config || typeof config !== 'object') return null;
+  const tier = text(config.service_tier);
+  const serviceTier = (tier === 'fast' ? 'priority' : tier)
+    ?? ((config.notice as { fast_default_opt_out?: unknown } | null | undefined)?.fast_default_opt_out === true ? 'default' : null);
+  return { model: text(config.model), effort: text(config.model_reasoning_effort), serviceTier };
+}
+
 /** Codex's starting permissions for `cwd`, by its own `config/read` (every layer merged as Codex merges them). */
 export async function codexStarting(client: CodexClient, cwd: string | null): Promise<StartingPermissions> {
   const read = await client.request<ConfigRead>('config/read', { includeLayers: false, ...(cwd ? { cwd } : {}) });
@@ -271,15 +308,43 @@ export function antigravityStarting(): StartingPermissions {
   if (!settings || !AGY_PERMISSION_KEYS.some(key => Object.hasOwn(settings, key))) {
     return { agent: 'antigravity', mode: null, label: null, file: fs.existsSync(file) ? file : null, defaultModel, defaultEffort };
   }
+  const rawAgentMode = settings.agentMode === 'default' ? '' : (settings.agentMode ?? '');
   const found = Object.entries(ANTIGRAVITY_CHOICES).find(([, choice]) =>
-    (settings.agentMode ?? '') === choice.agentMode
-    && settings.toolPermission === choice.toolPermission
+    rawAgentMode === choice.agentMode
+    && (settings.toolPermission ?? 'request-review') === choice.toolPermission
     && (settings.enableTerminalSandbox ?? false) === choice.enableTerminalSandbox
     && (settings.allowNonWorkspaceAccess ?? false) === choice.allowNonWorkspaceAccess
     && (choice.artifactReviewPolicy === undefined
       ? settings.artifactReviewPolicy === undefined
       : settings.artifactReviewPolicy === choice.artifactReviewPolicy));
   return { agent: 'antigravity', mode: found ? found[0] : 'custom', label: found ? found[1].label : 'Custom (settings.json)', file, defaultModel, defaultEffort };
+}
+
+/**
+ * Antigravity's current CLI default value for an ACP selector (`mode`, `model`, `thought_level`) read live from
+ * `~/.gemini/antigravity-cli/settings.json`, matched against the session's offered options (`src/acp.ts`).
+ */
+export function antigravityCliDefault(
+  selector: { category?: string | null; options: { value: string; name?: string }[] },
+): string | undefined {
+  const start = antigravityStarting();
+  const find = (wanted: string | null | undefined): string | undefined => {
+    if (!wanted) return undefined;
+    const low = wanted.toLowerCase();
+    return selector.options.find(opt => opt.value === wanted || opt.value.toLowerCase() === low || opt.name?.toLowerCase() === low)?.value;
+  };
+  if (selector.category === 'mode') {
+    if (start.mode === 'custom') {
+      const raw = text(readJson(antigravitySettingsFile())?.agentMode);
+      return find(raw === '' || !raw ? 'default' : raw);
+    }
+    const mode = start.mode === 'accept-edits' || start.mode === 'auto' || start.mode === 'plan' ? start.mode
+      : start.mode === 'full' ? 'accept-edits' : 'default';
+    return find(mode);
+  }
+  if (selector.category === 'model') return find(start.defaultModel);
+  if (selector.category === 'thought_level') return find(start.defaultEffort);
+  return undefined;
 }
 
 /**

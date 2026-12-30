@@ -8,7 +8,8 @@ import {
 } from '../contract.ts';
 import { drawnOrder } from '../brief.ts';
 import { classifyError } from '../providers.ts';
-import { onDisk } from '../log.ts';
+import { onDisk, parseLine, scanLogAsync, typeOf, written } from '../log.ts';
+import { sanitizeStepLine, sanitizeStepOutput, streamFilteredLog } from '../final-conversation/step-sanitize.ts';
 import { createWorktree } from '../worktree.ts';
 import { readEnvironment } from '../final-projects/environments.ts';
 import {
@@ -31,12 +32,12 @@ export interface ChatBranchHost {
   entry: (chatId: string) => ChatEntry;
   unarchivedEntry: (chatId: string) => ChatEntry;
   cwd: (entry: ChatEntry) => string;
+  connectionOf: (entry: ChatEntry) => string | null;
   title: (entry: ChatEntry) => string;
   summary: (entry: ChatEntry) => ChatSummary;
   load: (entry: ChatEntry) => Promise<LogRecord[]>;
   facts: (entry: ChatEntry) => Promise<LogRecord[]>;
   selectedAgent: (entry: ChatEntry) => Promise<Agent | null>;
-  wholeRecords: (entry: ChatEntry) => Promise<LogRecord[]>;
   pick: (d: Derived, input: Partial<Selection>) => Selection;
   append: (entry: ChatEntry, body: RecordBody) => void;
   appendMany: (entry: ChatEntry, bodies: RecordBody[]) => void;
@@ -64,57 +65,71 @@ const SKIP_FORK_RECORD_TYPES = new Set<LogRecord['type']>([
 const refusesOf = (kept: Set<LogRecord>, record: LogRecord): boolean => record.type === 'message' && refuses(record) && (typeof record.hook?.message !== 'string'
   || record.hook.message === 'prompt' || [...kept].some(item => item.type === 'message' && item.id === record.hook!.message));
 
-/**
- * Copies standing records into a forked chat as they stand, as before Trace View. Only Trace View's pins are remapped
- * through the new log's sequence numbers (capturing `entry.lastSeq + 1` before each append so automatic `META_SPAN`
- * meta writes never skew `seqMap`), with any pins/unpins recorded after `afterSeq` that reference copied records. A side
- * chat's pin of its parent's record (`parent`), which names no record copied, stays behind, as the parent's own pins do.
- */
-export function copyForkRecords(
+const FORK_FLUSH_BYTES = 256 * 1024;
+
+interface ForkCopyState {
+  seqMap: Map<number, number>;
+  turns: Set<string>;
+  copiedPins: Set<string>;
+}
+
+function appendForkRecord(
   entry: ChatEntry,
-  records: LogRecord[],
-  all: LogRecord[],
-  afterSeq: number,
+  record: LogRecord,
+  state: ForkCopyState,
   append: (entry: ChatEntry, body: RecordBody) => void,
   now: Map<string, string>,
-  drop: ReadonlySet<string> = new Set(),
+  drop: ReadonlySet<string>,
+): boolean {
+  if (SKIP_FORK_RECORD_TYPES.has(record.type)) return false;
+  const { seq: oldSeq, at: _at, ...body } = record;
+  const appendOne = (nextBody: RecordBody) => {
+    const nextSeq = entry.lastSeq + 1;
+    append(entry, nextBody);
+    state.seqMap.set(oldSeq, nextSeq);
+  };
+  if (body.type === 'turn') state.turns.add(body.turn);
+  if (body.type === 'step') body.output = sanitizeStepOutput(body.output);
+  if (body.type === 'turn-trees') {
+    body.trees = drop.has(body.trees[0]?.folder ?? '')
+      ? []
+      : body.trees.filter(one => !drop.has(one.folder)).map(one => ({ ...one, folder: now.get(one.folder) ?? one.folder }));
+  }
+  if (body.type === 'brief-pin') {
+    const mapped = body.parent ? undefined : state.seqMap.get(body.recordSeq);
+    if (!mapped) return false;
+    appendOne({ ...body, recordSeq: mapped });
+    state.copiedPins.add(body.id);
+    return true;
+  }
+  if (body.type === 'brief-unpin') {
+    if (!state.copiedPins.has(body.id)) return false;
+    appendOne(body);
+    state.copiedPins.delete(body.id);
+    return true;
+  }
+  appendOne(body);
+  return true;
+}
+
+function appendForkTail(
+  entry: ChatEntry,
+  all: LogRecord[],
+  afterSeq: number,
+  state: ForkCopyState,
+  append: (entry: ChatEntry, body: RecordBody) => void,
+  now: Map<string, string>,
+  drop: ReadonlySet<string>,
 ): void {
-  const seqMap = new Map<number, number>();
-  const turns = new Set<string>();
-  const copiedPins = new Set<string>();
   const inDrop = (file: string) => [...drop].some(folder => file === folder || file.startsWith(`${folder}${path.sep}`));
   const appendOne = (oldSeq: number, body: RecordBody) => {
     const nextSeq = entry.lastSeq + 1;
     append(entry, body);
-    seqMap.set(oldSeq, nextSeq);
+    state.seqMap.set(oldSeq, nextSeq);
   };
-  for (const record of records) {
-    if (SKIP_FORK_RECORD_TYPES.has(record.type)) continue;
-    const { seq: oldSeq, at: _at, ...body } = record;
-    if (body.type === 'turn') turns.add(body.turn);
-    if (body.type === 'turn-trees') {
-      body.trees = drop.has(body.trees[0]?.folder ?? '')
-        ? []
-        : body.trees.filter(one => !drop.has(one.folder)).map(one => ({ ...one, folder: now.get(one.folder) ?? one.folder }));
-    }
-    if (body.type === 'brief-pin') {
-      const mapped = body.parent ? undefined : seqMap.get(body.recordSeq);
-      if (!mapped) continue;
-      appendOne(oldSeq, { ...body, recordSeq: mapped });
-      copiedPins.add(body.id);
-      continue;
-    }
-    if (body.type === 'brief-unpin') {
-      if (!copiedPins.has(body.id)) continue;
-      appendOne(oldSeq, body);
-      copiedPins.delete(body.id);
-      continue;
-    }
-    appendOne(oldSeq, body);
-  }
   for (const record of all) {
     // What a copied turn changed, logged once it had ended.
-    if (record.type === 'meta' && record.turnFiles && turns.has(record.turnFiles.turn)) {
+    if (record.type === 'meta' && record.turnFiles && state.turns.has(record.turnFiles.turn)) {
       const { files, trees, ...rest } = record.turnFiles;
       const keptFiles = drop.size ? files.filter(file => !inDrop(file.path) && !(file.to && inDrop(file.to))) : files;
       const keptTrees = trees ? trees.filter(tree => !drop.has(tree.folder)).map(tree => ({ ...tree, folder: now.get(tree.folder) ?? tree.folder })) : undefined;
@@ -125,15 +140,15 @@ export function copyForkRecords(
     }
     if (record.seq <= afterSeq) continue;
     if (record.type === 'brief-pin') {
-      const mapped = record.parent ? undefined : seqMap.get(record.recordSeq);
+      const mapped = record.parent ? undefined : state.seqMap.get(record.recordSeq);
       if (!mapped) continue;
       const { seq: oldSeq, at: _at, ...body } = record;
       appendOne(oldSeq, { ...body, recordSeq: mapped });
-      copiedPins.add(body.id);
-    } else if (record.type === 'brief-unpin' && copiedPins.has(record.id)) {
+      state.copiedPins.add(body.id);
+    } else if (record.type === 'brief-unpin' && state.copiedPins.has(record.id)) {
       const { seq: oldSeq, at: _at, ...body } = record;
       appendOne(oldSeq, body);
-      copiedPins.delete(body.id);
+      state.copiedPins.delete(body.id);
     }
   }
 }
@@ -207,17 +222,18 @@ export class ChatBranchService {
     const lockFollowed = entry.meta.followed === undefined && resolvedCwd !== ownFolder
       ? { followed: { folder: resolvedCwd } }
       : {};
+    const origin = entry.meta.sideOwnHistory ? undefined : (entry.meta.promotedFrom ?? parentId);
     // Leave `title` unset when empty so the first prompt sent in the promoted chat (or CLI auto-title) names it naturally.
     const patch: Partial<Meta> = {
       sideParent: undefined,
       sideNumber: undefined,
-      promotedFrom: parentId,
+      ...(origin ? { promotedFrom: origin } : {}),
       ...(entry.meta.projectId === undefined && parent?.meta.projectId !== undefined ? { projectId: parent.meta.projectId } : {}),
-      ...(!entry.meta.forkedFrom ? {
+      ...(!entry.meta.forkedFrom && origin ? {
         forkedFrom: {
-          chat: parentId,
-          title: parent ? this.host.title(parent) : 'Main chat',
-          forked: Boolean(parent?.meta.forkedFrom),
+          chat: origin,
+          title: (origin === parentId ? parent : this.host.entries.get(origin)) ? this.host.title((origin === parentId ? parent : this.host.entries.get(origin))!) : 'Main chat',
+          forked: Boolean((origin === parentId ? parent : this.host.entries.get(origin))?.meta.forkedFrom),
         },
       } : {}),
       ...lockFollowed,
@@ -225,6 +241,49 @@ export class ChatBranchService {
     this.host.setMeta(entry, patch);
     this.host.touched(entry);
     if (parent) this.host.touched(parent);
+    this.host.index();
+    return this.host.summary(entry);
+  }
+
+  /**
+   * Attaches a standalone main chat (or reassigns an existing side chat) as a side chat of another main chat on the
+   * same machine without stopping running turns or splicing the new parent's history into a standalone chat's log.
+   */
+  async attachSideChat(chatId: string, parentId: string): Promise<ChatSummary> {
+    const entry = this.host.entry(chatId);
+    const parent = this.host.entries.get(parentId);
+    if (!parent) throw invalid('Choose an existing main chat.');
+    if (entry.id === parent.id) throw invalid('A chat cannot be its own side chat.');
+    if (ofSession(entry) || entry.meta.subagent) throw invalid('Only a regular chat can become a side chat.');
+    if (parent.meta.sideParent || ofSession(parent) || parent.meta.subagent) throw invalid('Choose a main chat as the parent.');
+    if (entry.meta.archived || parent.meta.archived) throw invalid('Unarchive both chats before attaching a side chat.');
+    if (this.host.connectionOf(entry) !== this.host.connectionOf(parent)) throw invalid('Both chats must be on the same machine.');
+    if (this.sidesEntries(entry.id).length > 0) throw invalid('Move or delete this chat’s side chats first.');
+    if (entry.meta.sideParent === parent.id) return this.host.summary(entry);
+    const previousParent = entry.meta.sideParent ? this.host.entries.get(entry.meta.sideParent) : undefined;
+    const resolvedCwd = this.host.cwd(entry);
+    const parentCwd = this.host.cwd(parent);
+    const ownFolder = entry.worktree?.path ?? entry.project;
+    const lockFollowed = entry.meta.followed === undefined && (resolvedCwd !== ownFolder || resolvedCwd !== parentCwd)
+      ? { followed: { folder: resolvedCwd } }
+      : {};
+    const origin = entry.meta.sideOwnHistory ? undefined : (entry.meta.promotedFrom ?? entry.meta.sideParent);
+    const sameOrigin = origin === parent.id;
+    const existingTitle = entry.meta.title ?? (entry.lastSeq > 0 ? { text: this.host.title(entry), by: 'owner' as const } : null);
+    const parentProjectId = parent.meta.projectId !== undefined ? parent.meta.projectId : this.host.summary(parent).project;
+    const patch: Partial<Meta> = {
+      sideParent: parent.id,
+      sideNumber: this.nextSide(parent),
+      projectId: parentProjectId,
+      promotedFrom: origin && !sameOrigin ? origin : undefined,
+      ...(origin ? {} : { sideOwnHistory: true, sideSeq: undefined }),
+      ...(existingTitle && !entry.meta.title ? { title: existingTitle } : {}),
+      ...lockFollowed,
+    };
+    this.host.setMeta(entry, patch);
+    this.host.touched(entry);
+    this.host.touched(parent);
+    if (previousParent) this.host.touched(previousParent);
     this.host.index();
     return this.host.summary(entry);
   }
@@ -249,7 +308,7 @@ export class ChatBranchService {
         if (record.type === 'message') bodies.push({ type: 'message', id: randomUUID(), turn, role: record.role, agent, text: record.text });
         else if (record.type === 'step') {
           bodies.push({
-            type: 'step', id: randomUUID(), turn, agent, kind: record.kind, title: record.title, input: record.input, output: record.output,
+            type: 'step', id: randomUUID(), turn, agent, kind: record.kind, title: record.title, input: record.input, output: sanitizeStepOutput(record.output),
             status: record.status, exitCode: record.exitCode, files: Array.isArray(record.files) ? record.files : [], ...(record.server ? { server: record.server } : {}),
           } as RecordBody);
         }
@@ -297,7 +356,7 @@ export class ChatBranchService {
   async createSideConversation(chatId: string, chosen?: Agent): Promise<ChatSummary> {
     const source = this.host.unarchivedEntry(chatId);
     if (source.meta.sideParent) throw invalid('/side works only in the main chat');
-    const all = await this.host.wholeRecords(source);
+    const all = await this.host.facts(source);
     const d = derive(all);
     const own = source.run?.agent ?? source.agent;
     const agent = chosen ?? own ?? d.selection?.agent ?? null;
@@ -339,19 +398,25 @@ export class ChatBranchService {
   async continueChat(chatId: string, input: BranchChatInput): Promise<ChatSummary & { draft: string; reference: string; agent: Agent }> {
     return this.host.writeIn(chatId, async () => {
       const source = this.host.entry(chatId);
-      const whole = await this.host.wholeRecords(source);
-      const withdrawn = untold(derive(whole));
-      const records = shown(whole, withdrawn);
+      const all = await this.host.load(source);
+      const withdrawn = untold(derive(all));
+      const records = shown(all, withdrawn);
       if (!records.some(r => r.type === 'message' && r.role === 'user')) throw invalid('There is no conversation to continue.');
-      const filter = agentRecordFilter(source, whole, withdrawn);
+      const filter = agentRecordFilter(source, all, withdrawn);
       const entry = await this.branchDestination(source, input.worktree === true);
       try {
         const directory = this.host.attachments(entry);
         const context = path.join(directory, 'prior-conversation.jsonl');
-        const lines = records.flatMap(record => filter(record) ?? []).map(kept => Buffer.from(`${JSON.stringify(kept)}\n`));
         await onDisk(() => fs.promises.mkdir(directory, { recursive: true, mode: 0o700 }));
         await this.copyHistoryAttachments(source, entry, records);
-        await onDisk(() => fs.promises.writeFile(context, Buffer.concat(lines), { flag: 'wx', mode: 0o600 }));
+        let index = 0;
+        await streamFilteredLog(source.file, context, line => {
+          if (index >= all.length) return 'stop';
+          const record = all[index++];
+          const kept = filter(record);
+          if (!kept) return null;
+          return kept === record ? sanitizeStepLine(line) : Buffer.from(JSON.stringify(kept));
+        }, { flag: 'wx', mode: 0o600 });
         const selection = this.host.pick(derive(records), {});
         const reference = `References prior conversation: ${this.host.title(source)}\nPrevious context is saved at ${context}.`;
         const draft = `${reference} Read it when needed to continue this work.`;
@@ -453,7 +518,7 @@ export class ChatBranchService {
     };
   }
 
-  private copyRecordsToFork(source: ChatEntry, entry: ChatEntry, records: LogRecord[], all: LogRecord[], afterSeq: number): void {
+  private async copyRecordsToFork(source: ChatEntry, entry: ChatEntry, records: LogRecord[], all: LogRecord[], afterSeq: number): Promise<void> {
     // The folders the source's turns ran in, each by the fork's own in its place: a rewind of the fork never reaches the
     // folder the source works in where the fork has a worktree of its own, nor any followed worktree the fork does not inherit.
     const now = checkouts(all);
@@ -480,7 +545,34 @@ export class ChatBranchService {
       for (const folder of followed) if (folder !== entryOwn) drop.add(folder);
     }
     for (const [folder, at] of now) if (at === sourceOwn) now.set(folder, entryOwn);
-    copyForkRecords(entry, records, all, afterSeq, (target, body) => this.host.append(target, body), now, drop);
+    const state: ForkCopyState = { seqMap: new Map(), turns: new Set(), copiedPins: new Set() };
+    const append = (target: ChatEntry, body: RecordBody) => this.host.append(target, body);
+    const keptSeqs = new Set(records.map(record => record.seq));
+    const maxSeq = records.at(-1)?.seq ?? 0;
+    if (keptSeqs.size > 0) {
+      let lineNo = 0;
+      let buffered = 0;
+      await scanLogAsync(source.file, async line => {
+        const seq = ++lineNo;
+        if (seq > maxSeq) return false;
+        if (!keptSeqs.has(seq)) return true;
+        const kind = typeOf(line);
+        if (kind && SKIP_FORK_RECORD_TYPES.has(kind as LogRecord['type'])) return true;
+        const before = entry.size;
+        if (appendForkRecord(entry, parseLine(source.file, line, seq), state, append, now, drop)) {
+          buffered += Math.max(0, entry.size - before);
+          if (buffered >= FORK_FLUSH_BYTES) {
+            buffered = 0;
+            const err = await written(entry.file);
+            if (err) throw err;
+          }
+        }
+        return true;
+      });
+    }
+    appendForkTail(entry, all, afterSeq, state, append, now, drop);
+    const err = await written(entry.file);
+    if (err) throw err;
   }
 
   /**
@@ -495,7 +587,7 @@ export class ChatBranchService {
     await this.host.entry(chatId).listing;
     return this.host.writeIn(chatId, async () => {
       const source = this.host.entry(chatId);
-      const all = await this.host.wholeRecords(source);
+      const all = await this.host.load(source);
       const d = derive(all);
       // The turn the fork ends with (none: it starts empty), and, where it ends inside that turn, the records kept of it.
       let point = input.turn ? d.turns.find(t => t.rec.turn === input.turn && t.end) : d.turns.findLast(t => t.end?.status === 'completed');
@@ -540,7 +632,7 @@ export class ChatBranchService {
     const entry = await this.branchDestination(source, worktree);
     try {
       await this.copyHistoryAttachments(source, entry, records);
-      this.copyRecordsToFork(source, entry, records, all, last);
+      await this.copyRecordsToFork(source, entry, records, all, last);
       if (open) this.host.append(entry, { type: 'turn-end', turn: open, status: 'completed', error: null, usage: null, totals: null, context: null, cache: null, effectiveModel: null, effectiveEffort: null });
       this.host.append(entry, { type: 'selection', ...this.host.pick(derive(records), { agent }) });
       // Forked before the chat's first message, it is a new chat with that message in its box.
@@ -569,7 +661,7 @@ export class ChatBranchService {
     const entry = early ?? await this.branchDestination(source, false);
     try {
       await this.copyHistoryAttachments(source, entry, records);
-      this.copyRecordsToFork(source, entry, records, all, last);
+      await this.copyRecordsToFork(source, entry, records, all, last);
       // Native fork succeeded (Claude, Codex, or ACP `session/fork`); when an ACP agent does not advertise
       // `sessionCapabilities.fork`, `forked` is null so the first turn opens a new session with the switch note.
       if (forked) {

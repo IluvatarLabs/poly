@@ -6,6 +6,8 @@
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
 import { POLY_VERSION } from '../version.ts';
 import { isMainModule, serveMcpStdio, textResult } from './mcp-stdio.ts';
 
@@ -64,15 +66,49 @@ function normalizeHost(raw: string, varName: string): string {
   return trimmed;
 }
 
+const NOCA_ENV_SET = new Set<string>(NOCA_CONTROLLER_ENV);
+
+/** Reads allowlisted `NOCA_*` overrides from optional `~/.noca/config.env`; explicit `process.env` always wins. */
+export function readNocaConfigEnv(): Partial<Record<(typeof NOCA_CONTROLLER_ENV)[number], string>> {
+  const file = path.join(os.homedir(), '.noca', 'config.env');
+  let raw: string;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch {
+    return {};
+  }
+  const out: Partial<Record<(typeof NOCA_CONTROLLER_ENV)[number], string>> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).replace(/^export\s+/, '').trim();
+    if (!NOCA_ENV_SET.has(key)) continue;
+    let value = trimmed.slice(eq + 1).trim();
+    if ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'"))) {
+      value = value.slice(1, -1);
+    }
+    if (value) out[key as (typeof NOCA_CONTROLLER_ENV)[number]] = value;
+  }
+  return out;
+}
+
+function nocaEnv(key: (typeof NOCA_CONTROLLER_ENV)[number], fileEnv = readNocaConfigEnv()): string {
+  return process.env[key]?.trim() || fileEnv[key]?.trim() || '';
+}
+
 /** Resolves and validates the HTTPS base URL for one NOCA standalone controller service. */
 function controllerBaseUrl(service: NocaServiceKind): URL {
-  const { env } = process;
+  const fileEnv = readNocaConfigEnv();
   const overrideKey =
     service === 'computer' ? 'NOCA_COMPUTER_URL'
       : service === 'browser' ? 'NOCA_BROWSER_URL'
       : 'NOCA_TERMINAL_URL';
-  const override = env[overrideKey]?.trim();
-  const hostKey = env.NOCA_SERVICE_HOST?.trim() ? 'NOCA_SERVICE_HOST' : 'NOCA_CONTROLLER_HOST';
+  const override = nocaEnv(overrideKey, fileEnv);
+  const serviceHost = nocaEnv('NOCA_SERVICE_HOST', fileEnv);
+  const controllerHost = nocaEnv('NOCA_CONTROLLER_HOST', fileEnv);
+  const hostKey = serviceHost ? 'NOCA_SERVICE_HOST' : 'NOCA_CONTROLLER_HOST';
   let parsed: URL;
   if (override) {
     try {
@@ -84,7 +120,7 @@ function controllerBaseUrl(service: NocaServiceKind): URL {
       throw new Error(`${overrideKey} must not include a query string or fragment.`);
     }
   } else {
-    const host = normalizeHost(env.NOCA_SERVICE_HOST || env.NOCA_CONTROLLER_HOST || '127.0.0.1', hostKey);
+    const host = normalizeHost(serviceHost || controllerHost || '127.0.0.1', hostKey);
     const bracketed = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
     try {
       parsed = new URL(`https://${bracketed}:${DEFAULT_PORTS[service]}`);
@@ -102,16 +138,57 @@ function controllerBaseUrl(service: NocaServiceKind): URL {
   return parsed;
 }
 
-/** Reads the bearer token from `NOCA_SERVICE_AUTH_TOKEN_FILE` (first non-empty line, stripping any tab-delimited scope suffix). */
-function readBearerToken(): string {
-  const tokenFile = process.env.NOCA_SERVICE_AUTH_TOKEN_FILE?.trim();
+function defaultNocaFile(name: 'service-auth-token' | 'ca.pem'): string {
+  return path.join(os.homedir(), '.noca', name);
+}
+
+/** True when the controller target is local loopback (`127.0.0.1`, `localhost`, or `::1`). */
+export function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase();
+  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+}
+
+/** Resolves the bearer-token file path: explicit `process.env` wins; `~/.noca/config.env` & `~/.noca/service-auth-token` are loopback-only. */
+export function resolveTokenFile(hostname = '127.0.0.1'): string | null {
+  const explicit = process.env.NOCA_SERVICE_AUTH_TOKEN_FILE?.trim();
+  if (explicit) return explicit;
+  if (!isLoopbackHost(hostname)) return null;
+  const fromConfig = readNocaConfigEnv().NOCA_SERVICE_AUTH_TOKEN_FILE?.trim();
+  if (fromConfig) return fs.existsSync(fromConfig) ? fromConfig : null;
+  const fallback = defaultNocaFile('service-auth-token');
+  return fs.existsSync(fallback) ? fallback : null;
+}
+
+/** Resolves the optional TLS CA bundle path: explicit `process.env` wins; `~/.noca/config.env` & `~/.noca/ca.pem` are loopback-only. */
+export function resolveCaFile(hostname = '127.0.0.1'): string | null {
+  const explicit = process.env.NOCA_SERVICE_TLS_CA_FILE?.trim();
+  if (explicit) return explicit;
+  if (!isLoopbackHost(hostname)) return null;
+  const fromConfig = readNocaConfigEnv().NOCA_SERVICE_TLS_CA_FILE?.trim();
+  if (fromConfig) return fs.existsSync(fromConfig) ? fromConfig : null;
+  const fallback = defaultNocaFile('ca.pem');
+  return fs.existsSync(fallback) ? fallback : null;
+}
+
+/** Reads the bearer token from `NOCA_SERVICE_AUTH_TOKEN_FILE` (or loopback-only `~/.noca/config.env` / `~/.noca/service-auth-token`). */
+function readBearerToken(hostname = '127.0.0.1'): string {
+  const explicit = process.env.NOCA_SERVICE_AUTH_TOKEN_FILE?.trim();
+  const tokenFile = explicit
+    || (isLoopbackHost(hostname) ? readNocaConfigEnv().NOCA_SERVICE_AUTH_TOKEN_FILE?.trim() || defaultNocaFile('service-auth-token') : '');
   if (!tokenFile) {
-    throw new Error('NOCA_SERVICE_AUTH_TOKEN_FILE is not set. Point it at the private bearer-token file for your NOCA controllers.');
+    throw new Error(
+      'NOCA_SERVICE_AUTH_TOKEN_FILE is not set. Refusing to send local ~/.noca/service-auth-token to a non-loopback host; set NOCA_SERVICE_AUTH_TOKEN_FILE explicitly.',
+    );
   }
   let raw: string;
   try {
     raw = fs.readFileSync(tokenFile, 'utf8');
   } catch (error) {
+    if (!explicit && (error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new Error(
+        `NOCA_SERVICE_AUTH_TOKEN_FILE is not set and default token file (${tokenFile}) was not found. Install NOCA controllers or set NOCA_SERVICE_AUTH_TOKEN_FILE.`,
+      );
+    }
     throw new Error(`Could not read NOCA_SERVICE_AUTH_TOKEN_FILE (${tokenFile}): ${(error as Error).message}`);
   }
   for (const line of raw.split(/\r?\n/)) {
@@ -123,14 +200,24 @@ function readBearerToken(): string {
   throw new Error(`NOCA_SERVICE_AUTH_TOKEN_FILE (${tokenFile}) contains no bearer token.`);
 }
 
-/** Loads the optional custom CA PEM bundle from `NOCA_SERVICE_TLS_CA_FILE` (system CAs used if unset). */
-function readCaBundle(): Buffer | undefined {
-  const caFile = process.env.NOCA_SERVICE_TLS_CA_FILE?.trim();
-  if (!caFile) return undefined;
+/** Loads the optional custom CA PEM bundle from `NOCA_SERVICE_TLS_CA_FILE` (or loopback-only `~/.noca/config.env` / `~/.noca/ca.pem`). */
+export function readCaBundle(hostname = '127.0.0.1'): Buffer | undefined {
+  const explicit = process.env.NOCA_SERVICE_TLS_CA_FILE?.trim();
+  if (explicit) {
+    try {
+      return fs.readFileSync(explicit);
+    } catch (error) {
+      throw new Error(`Could not read NOCA_SERVICE_TLS_CA_FILE (${explicit}): ${(error as Error).message}`);
+    }
+  }
+  if (!isLoopbackHost(hostname)) return undefined;
+  const fromConfig = readNocaConfigEnv().NOCA_SERVICE_TLS_CA_FILE?.trim();
+  const fallback = fromConfig || defaultNocaFile('ca.pem');
   try {
-    return fs.readFileSync(caFile);
+    return fs.readFileSync(fallback);
   } catch (error) {
-    throw new Error(`Could not read NOCA_SERVICE_TLS_CA_FILE (${caFile}): ${(error as Error).message}`);
+    if (!fromConfig && (error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw new Error(`Could not read ${fromConfig ? 'NOCA_SERVICE_TLS_CA_FILE' : 'default NOCA CA file'} (${fallback}): ${(error as Error).message}`);
   }
 }
 
@@ -146,8 +233,8 @@ interface RequestOptions { query?: Record<string, string | number | undefined>; 
 /** Sends one authenticated HTTPS request to a NOCA controller without following redirects. */
 function requestController(service: NocaServiceKind, method: 'GET' | 'POST' | 'DELETE', routePath: string, options: RequestOptions): Promise<ControllerResponse> {
   const base = controllerBaseUrl(service);
-  const token = readBearerToken();
-  const ca = readCaBundle();
+  const token = readBearerToken(base.hostname);
+  const ca = readCaBundle(base.hostname);
   const target = new URL(`${base.origin}${base.pathname.replace(/\/+$/, '')}${routePath}`);
   for (const [k, v] of Object.entries(options.query ?? {})) if (v !== undefined && v !== '') target.searchParams.set(k, String(v));
   const payload = options.json !== undefined ? Buffer.from(JSON.stringify(options.json), 'utf8') : null;
@@ -318,8 +405,16 @@ async function handleStatus(): Promise<Record<string, unknown>> {
       }
     }),
   );
+  const hostnames = checks.map(([service]) => {
+    try { return controllerBaseUrl(service).hostname; } catch { return ''; }
+  });
+  const caFile = Boolean(process.env.NOCA_SERVICE_TLS_CA_FILE?.trim())
+    || hostnames.some(host => Boolean(host && resolveCaFile(host)));
+  const tokenFile = Boolean(process.env.NOCA_SERVICE_AUTH_TOKEN_FILE?.trim())
+    || hostnames.some(host => Boolean(host && resolveTokenFile(host)));
   return textResult(JSON.stringify({
-    configured: { caFile: Boolean(process.env.NOCA_SERVICE_TLS_CA_FILE), tokenFile: Boolean(process.env.NOCA_SERVICE_AUTH_TOKEN_FILE) }, services: Object.fromEntries(entries),
+    configured: { caFile, tokenFile },
+    services: Object.fromEntries(entries),
   }));
 }
 
