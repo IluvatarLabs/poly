@@ -10,9 +10,9 @@
 // - Git branch + worktree + dirty diff (`git`): branch icon, branch name, worktree mark if in a linked worktree, and
 //   `+added −removed` (or changed file count when no line diff); cached per `(chatId, cwd)` and refreshed only on chat
 //   switch, turn end, or git/index changes; click opens the right panel's `Changes` tab.
-// - Activity (`attention`): "1 needs you · 2 working" across every chat, so that from any chat one line says whether
-//   anything elsewhere needs the person; a click shows those chats and no others in the sidebar (the State filter's
-//   Needs you and Running, a chip saying so); shown only while one waits or works. Under 1280 px, icon and figure.
+// - Activity (`attention`): "1 needs you · 1 problem · 2 working" across every chat, so that from any chat one line says
+//   whether anything elsewhere needs the person; a click shows those chats and no others in the sidebar (the State filter,
+//   a chip saying so); shown only while there is one. Under 1280 px, icon and figure.
 // - Ports (`ports`): the open project's listening ports (`GET /api/project-ports`, the right panel's Ports), the first
 //   and how many more (under 1100 px its number alone); read at a project's change and every 15 s while the page is in
 //   sight, none of the agent CLIs Poly runs nor in the home folder (`ports.ts`); click opens Ports.
@@ -264,29 +264,45 @@ export function mount(frame) {
   const focused = selector => [...document.querySelectorAll(selector)].find(node => !node.closest('.chat-away')) || null;
 
   // ---- 1. Machine & connection state ---------------------------------------------------------------------------------
+  let machineDrawn = '';
   function drawMachine() {
-    if (!items.machine) { machine.hidden = true; return; }
-    machine.hidden = false;
+    if (!items.machine) {
+      if (machineDrawn !== 'off') { machineDrawn = 'off'; machine.hidden = true; }
+      return;
+    }
     const id = poly.state.project?.connection || null;
     const status = id ? connectionOf(id) : null;
     const any = (poly.state.connections || []).length > 0;
     if (id) {
       const { word, tone, why } = machineState(status);
       const away = status?.state !== 'connected' || Boolean(status?.silent);
+      const name = machineName(id);
+      const title = [`${name} · ${word}`, why].filter(Boolean).join('\n');
+      const mark = connectionMark(id);
+      const key = `r|${id}|${name}|${away ? tone : ''}|${word}|${title}|${mark.outerHTML}`;
+      if (machineDrawn === key) return;
+      machineDrawn = key;
+      machine.hidden = false;
       setData(machine, 'tone', away ? tone : '');
       machine.replaceChildren(
-        ...[connectionMark(id), el('span', { class: 'status-words' }, machineName(id)), away ? el('span', { class: 'status-state' }, word) : null].filter(Boolean),
+        ...[mark, el('span', { class: 'status-words' }, name), away ? el('span', { class: 'status-state' }, word) : null].filter(Boolean),
       );
-      machine.title = [`${machineName(id)} · ${word}`, why].filter(Boolean).join('\n');
+      machine.title = title;
+      machine.setAttribute('aria-label', title.replace('\n', '. '));
     } else {
+      const title = any ? 'This Mac' : 'This Mac · Add an SSH host';
+      const key = `l|${title}`;
+      if (machineDrawn === key) return;
+      machineDrawn = key;
+      machine.hidden = false;
       setData(machine, 'tone', '');
       machine.replaceChildren(
         el('span', { class: 'connection-mark', 'data-tone': 'local' }, icon('server')),
         el('span', { class: 'status-words' }, 'This Mac'),
       );
-      machine.title = any ? 'This Mac' : 'This Mac · Add an SSH host';
+      machine.title = title;
+      machine.setAttribute('aria-label', title.replace('\n', '. '));
     }
-    machine.setAttribute('aria-label', machine.title.replace('\n', '. '));
   }
   function machineMenu(anchor) {
     const id = poly.state.project?.connection || null;
@@ -359,18 +375,31 @@ export function mount(frame) {
     const scope = gitScope();
     if (scope) fetchGit(scope, { force });
   }
+  let gitDrawn = '';
   function drawGit() {
-    if (!items.git) { git.hidden = true; return; }
+    if (!items.git) {
+      if (gitDrawn !== 'off') { gitDrawn = 'off'; git.hidden = true; }
+      return;
+    }
     const scope = gitScope();
-    if (!scope) { git.hidden = true; return; }
+    if (!scope) {
+      if (gitDrawn !== 'off') { gitDrawn = 'off'; git.hidden = true; }
+      return;
+    }
     const cached = gitCache.get(scope.key) || null;
     const review = scope.chatId ? poly.review?.reading?.(scope.chatId) || null : null;
     const isRepo = review ? review.repo !== false
       : cached?.fetchedAt ? cached.repo
       : Boolean(scope.checkout?.branch || scope.checkout?.commit || scope.checkout?.kind === 'worktree' || scope.project?.repo);
-    if (!isRepo) { git.hidden = true; return; }
+    if (!isRepo) {
+      if (gitDrawn !== 'off') { gitDrawn = 'off'; git.hidden = true; }
+      return;
+    }
     const branch = cached?.branch || scope.checkout?.branch || scope.checkout?.tree?.name || scope.checkout?.commit || '';
-    if (!branch) { git.hidden = true; return; }
+    if (!branch) {
+      if (gitDrawn !== 'off') { gitDrawn = 'off'; git.hidden = true; }
+      return;
+    }
 
     const isWorktree = Boolean(
       scope.checkout?.kind === 'worktree'
@@ -383,6 +412,10 @@ export function mount(frame) {
     const changed = Number(diff?.changed) || 0;
     const added = diff?.added !== null && diff?.added !== undefined ? Number(diff.added) || 0 : 0;
     const removed = diff?.removed !== null && diff?.removed !== undefined ? Number(diff.removed) || 0 : 0;
+
+    const key = `${branch}|${isWorktree ? 1 : 0}|${changed}|${added}|${removed}`;
+    if (gitDrawn === key) return;
+    gitDrawn = key;
 
     let diffNode = null;
     if (changed > 0) {
@@ -416,19 +449,20 @@ export function mount(frame) {
   // Drawn again only where its counts changed: each write to the bar measures it again (`fitSoon`).
   let attentionDrawn = '';
   function drawAttention() {
-    const { needs, working } = items.attention ? attentionCounts() : { needs: 0, working: 0 };
-    if (attentionDrawn === `${needs} ${working}`) return;
-    attentionDrawn = `${needs} ${working}`;
-    attention.hidden = !needs && !working;
+    const { needs, problems, running } = items.attention ? attentionCounts() : { needs: 0, problems: 0, running: 0 };
+    if (attentionDrawn === `${needs} ${problems} ${running}`) return;
+    attentionDrawn = `${needs} ${problems} ${running}`;
+    attention.hidden = !needs && !problems && !running;
     if (attention.hidden) return;
     const part = (tone, mark, words, count) => [mark, el('span', { class: 'status-words status-attn-words', dataset: { tone } }, words),
       el('span', { class: 'status-num status-attn-num', dataset: { tone } }, String(count))];
+    const troubles = `${problems} ${problems === 1 ? 'problem' : 'problems'}`;
     attention.replaceChildren(...[
-      ...(needs ? part('warn', icon('approval'), `${needs} ${needs === 1 ? 'needs' : 'need'} you`, needs) : []),
-      needs && working ? el('span', { class: 'status-sep', 'aria-hidden': 'true' }, '·') : null,
-      ...(working ? part('work', el('span', { class: 'spinner' }), `${working} working`, working) : []),
-    ].filter(Boolean));
-    const sentence = [needs ? `${needs} ${needs === 1 ? 'chat needs' : 'chats need'} you` : '', working ? `${working} working` : ''].filter(Boolean).join(' · ');
+      needs ? part('warn', icon('approval'), `${needs} ${needs === 1 ? 'needs' : 'need'} you`, needs) : null,
+      problems ? part('danger', icon('failed'), troubles, problems) : null,
+      running ? part('work', el('span', { class: 'spinner' }), `${running} working`, running) : null,
+    ].filter(Boolean).flatMap((nodes, at) => (at ? [el('span', { class: 'status-sep', 'aria-hidden': 'true' }, '·'), ...nodes] : nodes)));
+    const sentence = [needs ? `${needs} ${needs === 1 ? 'chat needs' : 'chats need'} you` : '', problems ? troubles : '', running ? `${running} working` : ''].filter(Boolean).join(' · ');
     // No key named: ⌥⌘U is Activity's, which shows the unread chats too.
     attention.title = `${sentence}\nClick to show them in the sidebar`;
     attention.setAttribute('aria-label', `${sentence}. Show them in the sidebar`);
@@ -460,13 +494,20 @@ export function mount(frame) {
       portsTimer = setTimeout(readPorts, PORTS_EVERY);
     });
   }
+  let portsDrawn = '';
   function drawPorts() {
     const list = items.ports && portsAnswer && poly.state.project && portsAnswer.project === poly.state.project.id ? [...new Set(portsAnswer.ports.map(port => port.port))] : [];
-    ports.hidden = !list.length;
-    if (ports.hidden) return;
+    if (!list.length) {
+      if (portsDrawn !== 'off') { portsDrawn = 'off'; ports.hidden = true; }
+      return;
+    }
+    const lines = portsAnswer.ports.map(port => `${port.address && !['*', '0.0.0.0', '::'].includes(port.address) ? port.address : 'localhost'}:${port.port}${port.process ? ` · ${port.process}` : ''}`);
+    const key = `${list.join(',')}|${lines.join(',')}`;
+    if (portsDrawn === key) return;
+    portsDrawn = key;
+    ports.hidden = false;
     // Under 1100 px the port's number alone, how many more in the tooltip (`styles.css`).
     ports.replaceChildren(...[icon('globe'), el('span', { class: 'status-words' }, el('span', { class: 'status-long' }, ':'), String(list[0])), list.length > 1 ? el('span', { class: 'status-num status-more status-long' }, `+${list.length - 1}`) : null].filter(Boolean));
-    const lines = portsAnswer.ports.map(port => `${port.address && !['*', '0.0.0.0', '::'].includes(port.address) ? port.address : 'localhost'}:${port.port}${port.process ? ` · ${port.process}` : ''}`);
     ports.title = `Listening: ${lines.join(', ')}\nClick to open Ports`;
     ports.setAttribute('aria-label', `${list.length === 1 ? 'Port' : 'Ports'} ${list.join(', ')} listening. Open Ports`);
   }
@@ -482,15 +523,18 @@ export function mount(frame) {
   const KINDS = { agent: ['agent', 'agents'], command: ['command', 'commands'], task: ['task', 'tasks'], side: ['side chat', 'side chats'] };
   const kindOf = task => (KINDS[task.kind] ? task.kind : 'task');
   const workName = task => String((task.kind === 'agent' ? subagentName(task) : task.title || task.name) || (task.kind === 'side' ? 'Side chat' : 'Background task')).trim();
+  let agentsDrawn = '';
+  let terminalsDrawn = '';
   function drawActivity() {
     const chat = focusedChat();
     const on = items.agents && poly.state.project;
     const background = on ? (chat?.background || []).filter(task => task.state === 'running' || task.state === 'waiting') : [];
-    const sides = on ? (chat?.sides || []).filter(side => side.status === 'running').map(side => ({ ...side, kind: 'side' })) : [];
+    const sides = on ? (chat?.sides || []).filter(side => side.status !== 'idle').map(side => ({ ...side, kind: 'side' })) : [];
     const live = [...background, ...sides];
-    const waiting = background.some(task => task.state === 'waiting');
-    agents.hidden = live.length === 0;
-    if (!agents.hidden) {
+    const waiting = live.some(task => (task.state || task.status) === 'waiting');
+    if (live.length === 0) {
+      if (agentsDrawn !== 'off') { agentsDrawn = 'off'; agents.hidden = true; }
+    } else {
       const counted = Object.entries(KINDS).map(([kind, [one, many]]) => {
         const count = live.filter(task => kindOf(task) === kind).length;
         return count ? { count, words: `${count} ${count === 1 ? one : many}` } : null;
@@ -498,42 +542,54 @@ export function mount(frame) {
       const said = counted.map(part => part.words).join(' · ');
       // Short, the first kind and how many more, as the ports item says its first and "+N" (`fitWork`, `styles.css`).
       const short = `${counted[0].words}${live.length > counted[0].count ? ` +${live.length - counted[0].count}` : ''}`;
-      setData(agents, 'tone', waiting ? 'warn' : 'work');
-      // Under 600 px the agent's mark in the spinner's place; one waiting keeps its approval mark there, as above.
-      const mark = waiting ? null : icon('agent');
-      mark?.classList.add('status-narrow');
-      agents.replaceChildren(...[waiting ? icon('approval') : el('span', { class: 'spinner' }), mark,
-        el('span', { class: 'status-words status-wide' }, el('span', { class: 'status-long' }, said), el('span', { class: 'status-short' }, short)),
-        el('span', { class: 'status-num status-narrow' }, String(live.length))].filter(Boolean));
       const shown = live.slice(0, 8).map(task => `${workName(task)} (${KINDS[kindOf(task)][0]})`);
-      agents.title = [`At work: ${said}`, ...shown, live.length > shown.length ? `and ${live.length - shown.length} more` : '',
+      const title = [`At work: ${said}`, ...shown, live.length > shown.length ? `and ${live.length - shown.length} more` : '',
         waiting ? 'One waits for you' : '', 'Click to open Agents'].filter(Boolean).join('\n');
-      agents.setAttribute('aria-label', `At work: ${said}${waiting ? ', one waits for you' : ''}. Open Agents`);
+      const key = `${waiting ? 1 : 0}|${live.length}|${said}|${short}|${title}`;
+      if (agentsDrawn !== key) {
+        agentsDrawn = key;
+        agents.hidden = false;
+        setData(agents, 'tone', waiting ? 'warn' : 'work');
+        // Under 600 px the agent's mark in the spinner's place; one waiting keeps its approval mark there, as above.
+        const mark = waiting ? null : icon('agent');
+        mark?.classList.add('status-narrow');
+        agents.replaceChildren(...[waiting ? icon('approval') : el('span', { class: 'spinner' }), mark,
+          el('span', { class: 'status-words status-wide' }, el('span', { class: 'status-long' }, said), el('span', { class: 'status-short' }, short)),
+          el('span', { class: 'status-num status-narrow' }, String(live.length))].filter(Boolean));
+        agents.title = title;
+        agents.setAttribute('aria-label', `At work: ${said}${waiting ? ', one waits for you' : ''}. Open Agents`);
+      }
     }
 
     const openTerms = items.terminals && poly.state.project && poly.tabs?.list ? poly.tabs.list().filter(tab => tab.kind === 'terminal').length : 0;
-    terminals.hidden = openTerms === 0;
-    if (!terminals.hidden) {
-      terminals.replaceChildren(icon('terminal'), el('span', { class: 'status-num' }, String(openTerms)));
-      const words = `${openTerms} open ${openTerms === 1 ? 'terminal' : 'terminals'}`;
-      terminals.title = `${words}\nClick to toggle terminal`;
-      terminals.setAttribute('aria-label', `${words}. Toggle terminal`);
+    const termsKey = String(openTerms);
+    if (terminalsDrawn !== termsKey) {
+      terminalsDrawn = termsKey;
+      terminals.hidden = openTerms === 0;
+      if (!terminals.hidden) {
+        terminals.replaceChildren(icon('terminal'), el('span', { class: 'status-num' }, String(openTerms)));
+        const words = `${openTerms} open ${openTerms === 1 ? 'terminal' : 'terminals'}`;
+        terminals.title = `${words}\nClick to toggle terminal`;
+        terminals.setAttribute('aria-label', `${words}. Toggle terminal`);
+      }
     }
   }
 
   // ---- 3b. Live CUA pill (shown while CUA is active, paused, taken over, or stopped/locked) --------------------------
   let cuaState = null;
+  let cuaDrawn = '';
   function drawCua() {
     const active = Boolean(cuaState?.active);
     const killed = Boolean(cuaState?.killed);
     const paused = Boolean(cuaState?.paused);
     const visible = cuaState?.available !== false && (active || killed || paused);
-    cua.hidden = !visible;
-    if (!visible) return;
+    if (!visible) {
+      if (cuaDrawn !== 'off') { cuaDrawn = 'off'; cua.hidden = true; }
+      return;
+    }
     const takeover = Boolean(cuaState?.takenOver);
     const label = killed ? 'CUA · Stopped' : takeover ? 'CUA · Takeover' : paused ? 'CUA · Paused' : 'CUA';
-    setData(cua, 'tone', (killed || paused || takeover) ? 'warn' : 'work');
-    cua.replaceChildren(el('span', { class: 'status-cua-dot', 'aria-hidden': 'true' }), icon('monitor'), el('span', { class: 'status-words' }, label));
+    const tone = (killed || paused || takeover) ? 'warn' : 'work';
     // The chat whose agent is using the computer, where Poly started it (`CuaLiveStatus.chat`); the viewer opens beside it.
     const chat = cuaState?.chat ? shell.chatSummary(cuaState.chat) : null;
     const clickHint = killed
@@ -546,7 +602,14 @@ export function mount(frame) {
       clickHint,
       active && !paused && !killed && !takeover ? 'Esc stops it' : '',
     ].filter(Boolean);
-    cua.title = lines.join('\n');
+    const title = lines.join('\n');
+    const key = `${label}|${tone}|${title}`;
+    if (cuaDrawn === key) return;
+    cuaDrawn = key;
+    cua.hidden = false;
+    setData(cua, 'tone', tone);
+    cua.replaceChildren(el('span', { class: 'status-cua-dot', 'aria-hidden': 'true' }), icon('monitor'), el('span', { class: 'status-words' }, label));
+    cua.title = title;
     cua.setAttribute('aria-label', `${label}. Open Live CUA Viewer`);
   }
   poly.on('cua', event => {
@@ -561,8 +624,12 @@ export function mount(frame) {
   }, () => {}));
 
   // ---- 4. Active model · effort · elevated permission mode -----------------------------------------------------------
+  let modelDrawn = '';
   function drawModel() {
-    if (!items.model || !poly.state.project) { model.hidden = true; return; }
+    if (!items.model || !poly.state.project) {
+      if (modelDrawn !== 'off') { modelDrawn = 'off'; model.hidden = true; }
+      return;
+    }
     const trigger = watched?.[0] || focused('.picker-trigger');
     const effortEl = watched?.[1] || focused('.effort-control');
     const permEl = watched?.[2] || focused('.permissions');
@@ -570,7 +637,10 @@ export function mount(frame) {
     const chat = focusedChat();
     const sel = chat?.selection || null;
     // No agent installed (the new chat's box, `model-picker.js`): no agent or mode named, as the box names none.
-    if (trigger?.hasAttribute('data-no-agent')) { model.hidden = true; return; }
+    if (trigger?.hasAttribute('data-no-agent')) {
+      if (modelDrawn !== 'off') { modelDrawn = 'off'; model.hidden = true; }
+      return;
+    }
 
     let mark = null;
     let agentLabel = '';
@@ -590,7 +660,10 @@ export function mount(frame) {
       modelLabel = sel?.model || '';
     }
     const primaryLabel = modelLabel || agentLabel;
-    if (!primaryLabel) { model.hidden = true; return; }
+    if (!primaryLabel) {
+      if (modelDrawn !== 'off') { modelDrawn = 'off'; model.hidden = true; }
+      return;
+    }
 
     let effortLabel = '';
     // The effort in the words the control uses: "High effort", an ACP agent's own ("Medium thinking", "Thinking off",
@@ -623,6 +696,10 @@ export function mount(frame) {
     else if (fullOn) badge = { label: modeWord || 'Full access', tone: 'warn' };
     else if (modeWord) badge = { label: modeWord, tone: 'muted', plain: true };
 
+    const key = `${mark?.outerHTML || ''}|${agentLabel}|${primaryLabel}|${effortLabel}|${effortTitle}|${badge?.label || ''}|${badge?.tone || ''}|${badge?.plain ? 1 : 0}`;
+    if (modelDrawn === key) return;
+    modelDrawn = key;
+
     model.hidden = false;
     model.replaceChildren(
       ...[
@@ -647,8 +724,12 @@ export function mount(frame) {
   // Context remaining shown in words ("{n}% context left"), matching Claude Code's prompt footer. Uses each CLI adapter's
   // own figure: Codex reports percent remaining, Claude reports percent used, and ACP agents report `used` of `window`;
   // hidden when unavailable. Amber at 25% left, red at 10%.
+  let contextDrawn = '';
   function drawContext() {
-    if (!items.context || !poly.state.project) { context.hidden = true; return; }
+    if (!items.context || !poly.state.project) {
+      if (contextDrawn !== 'off') { contextDrawn = 'off'; context.hidden = true; }
+      return;
+    }
     const chat = focusedChat();
     const agent = chat?.status === 'running' ? chat.turn?.agent : chat?.selection?.agent || chat?.agent;
     const reading = (chat?.status === 'running' ? chat.turn?.context : null) || (agent ? chat?.agents?.[agent]?.context : null) || null;
@@ -660,9 +741,15 @@ export function mount(frame) {
     } else if (typeof reading?.percent === 'number' && (reading.sense === 'left' || reading.sense === 'used')) {
       left = Math.round(reading.sense === 'left' ? reading.percent : 100 - reading.percent);
     }
-    context.hidden = left === null;
-    if (context.hidden) return;
+    if (left === null) {
+      if (contextDrawn !== 'off') { contextDrawn = 'off'; context.hidden = true; }
+      return;
+    }
     left = Math.max(0, Math.min(100, left));
+    const key = `${left}|${figures || ''}`;
+    if (contextDrawn === key) return;
+    contextDrawn = key;
+    context.hidden = false;
     setData(context, 'level', left <= 10 ? 'critical' : left <= 25 ? 'low' : '');
     const words = `${left}% context left`;
     // Under 1100 px use the compact form ("31% ctx") so the branch name keeps room (`styles.css`).
@@ -672,8 +759,12 @@ export function mount(frame) {
   }
 
   // ---- 6. Plan usage -------------------------------------------------------------------------------------------------
+  let usageDrawn = '';
   function drawUsage() {
-    if (!items.usage || !poly.state.project) { usage.hidden = true; return; }
+    if (!items.usage || !poly.state.project) {
+      if (usageDrawn !== 'off') { usageDrawn = 'off'; usage.hidden = true; }
+      return;
+    }
     const ring = watched?.[4] || focused('.usage-ring');
     const figure = watched?.[5] || focused('.usage-figure');
     const figureShown = Boolean(figure && !figure.hidden && figure.textContent);
@@ -686,19 +777,26 @@ export function mount(frame) {
     // misread as 5-hour limits.
     const windowName = ringShown ? ring.dataset.window || '' : '';
     const label = figureShown ? figure.textContent : share ? `${share} left` : failed ? 'Usage unavailable' : '';
-    usage.hidden = !label;
-    if (usage.hidden) return;
+    if (!label) {
+      if (usageDrawn !== 'off') { usageDrawn = 'off'; usage.hidden = true; }
+      return;
+    }
     const level = figureShown ? ''
       : failed && !share ? 'critical'
       : stale ? (ring.dataset.level === 'critical' ? 'critical' : 'low')
       : ring.dataset.level || '';
-    setData(usage, 'level', level);
     const mark = figureShown ? null : ring.querySelector('.agent-mark')?.cloneNode(true) || null;
-    // The window's name given up under 1100 px (`styles.css`), what is left of it kept.
+    const title = figureShown ? figure.title : ring.title;
     const named = !figureShown && share && windowName;
+    const key = `${label}|${level}|${named ? windowName : ''}|${mark?.outerHTML || ''}|${title}`;
+    if (usageDrawn === key) return;
+    usageDrawn = key;
+    usage.hidden = false;
+    setData(usage, 'level', level);
+    // The window's name given up under 1100 px (`styles.css`), what is left of it kept.
     usage.replaceChildren(...[mark, el('span', { class: 'status-words' }, named ? [el('span', { class: 'status-long' }, `${windowName} `), label] : label)].filter(Boolean));
-    usage.title = figureShown ? figure.title : ring.title;
-    usage.setAttribute('aria-label', `Usage. ${usage.title.replace(/\n/g, ' ')}`);
+    usage.title = title;
+    usage.setAttribute('aria-label', `Usage. ${title.replace(/\n/g, ' ')}`);
   }
 
   // ---- 6b. Pending Sparkle update & native diagnostics bridge (Mac app only; zero chrome when up to date) ------------

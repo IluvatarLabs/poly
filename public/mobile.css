@@ -256,10 +256,6 @@
   background: var(--warning-bg);
   color: var(--warn);
 }
-.shell.phone-ui .mi-filter-count.is-accent {
-  background: color-mix(in srgb, var(--accent) 18%, transparent);
-  color: var(--link);
-}
 .shell.phone-ui .mi-filter-pill.is-active .mi-filter-count {
   background: color-mix(in srgb, var(--on-primary) 20%, transparent);
   color: var(--on-primary);
@@ -329,7 +325,7 @@
   text-align: left;
 }
 .shell.phone-ui .mi-card-waiting {
-  border-left: 3px solid var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 55%, var(--border-strong));
 }
 .shell.phone-ui .mi-card:active {
   background: var(--active);
@@ -369,6 +365,8 @@
   font-weight: var(--weight-medium);
   white-space: nowrap;
 }
+.shell.phone-ui .mi-card[data-tone="danger"] { border-color: color-mix(in srgb, var(--danger) 55%, var(--border-strong)); }
+.shell.phone-ui .mi-card[data-tone="danger"] .mi-wait-status { color: var(--danger); }
 .shell.phone-ui .mi-wait-status .icon {
   width: 14px;
   height: 14px;
@@ -445,7 +443,7 @@
   flex: none;
 }
 .shell.phone-ui .mi-row-spinner {
-  color: var(--accent);
+  color: var(--fg-muted);
 }
 .shell.phone-ui .mi-row-age {
   color: var(--fg-muted);
@@ -495,17 +493,12 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.shell.phone-ui .mi-running-text {
-  color: var(--link);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-}
 .shell.phone-ui .mi-unread-dot {
   flex: none;
   width: 8px;
   height: 8px;
   border-radius: 9999px;
-  background: var(--success);
+  background: var(--gemini);
 }
 
 /* Empty & Revoked centered states (Fig 2a & Fig 2c) */
@@ -682,7 +675,7 @@
   line-height: 16px;
 }
 .shell.phone-ui .mc-sub[data-tone="warn"] { color: var(--warn); font-weight: var(--weight-medium); }
-.shell.phone-ui .mc-sub[data-tone="work"] { color: var(--link); font-weight: var(--weight-medium); }
+.shell.phone-ui .mc-sub[data-tone="danger"] { color: var(--danger); font-weight: var(--weight-medium); }
 .shell.phone-ui .mc-sub-spinner { width: 11px; height: 11px; }
 
 .shell.phone-ui .mc-tool-btn {

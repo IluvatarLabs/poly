@@ -10,6 +10,8 @@
 import { poly, shell } from './core.js';
 import { agentMark, baseName, copyText, folderWords, machineName, notConnected, tagChips, tagMenu, tagNames } from './projects.js';
 import { connectionMark } from './final-sidebar/shared.js';
+import { subagentArchived } from './final-frame/agents.js';
+import { onMinute } from './usage.js';
 
 const { el, icon, menu, toast } = poly.ui;
 const enc = encodeURIComponent;
@@ -66,6 +68,8 @@ export function lowerDivider(part, body) {
   };
   apply(typeof saved().height === 'number' ? saved().height : null);
   let dragging = null;
+  const finishUp = () => stop(true);
+  const finishCancel = () => stop(false);
   handle.addEventListener('pointerdown', event => {
     if (event.button !== 0) return;
     event.preventDefault();
@@ -73,9 +77,13 @@ export function lowerDivider(part, body) {
     document.body.append(dragging.cover);
     handle.classList.add('dragging');
     handle.setPointerCapture(event.pointerId);
+    window.addEventListener('pointerup', finishUp);
+    window.addEventListener('pointercancel', finishCancel);
+    window.addEventListener('blur', finishCancel);
   });
   handle.addEventListener('pointermove', event => {
     if (!dragging || event.pointerId !== dragging.pointer) return;
+    if (!handle.isConnected) { stop(false); return; }
     dragging.height = fit(dragging.size - (event.clientY - dragging.from));
   });
   const stop = save => {
@@ -84,6 +92,9 @@ export function lowerDivider(part, body) {
     cover.remove();
     dragging = null;
     handle.classList.remove('dragging');
+    window.removeEventListener('pointerup', finishUp);
+    window.removeEventListener('pointercancel', finishCancel);
+    window.removeEventListener('blur', finishCancel);
     if (!save) apply(before);
     else if (height !== null) keepHeight(height);
   };
@@ -172,15 +183,30 @@ export function mount(host) {
     return true;
   }
   // A press is held from the pointer's or the key's going down on the part until it comes up and its click has run.
+  let pressTimer = 0;
+  const releaseNow = () => {
+    clearTimeout(pressTimer);
+    pressTimer = 0;
+    if (!pressing) return;
+    pressing = false;
+    if (waiting) { waiting = false; draw(); }
+  };
+  const hold = () => {
+    pressing = true;
+    clearTimeout(pressTimer);
+    pressTimer = setTimeout(releaseNow, 1000);
+  };
   const release = () => {
     if (!pressing) return;
-    setTimeout(() => { pressing = false; if (waiting) { waiting = false; draw(); } }, 0);
+    clearTimeout(pressTimer);
+    pressTimer = setTimeout(releaseNow, 0);
   };
-  host.addEventListener('pointerdown', () => { pressing = true; }, true);
-  host.addEventListener('keydown', event => { if (event.key === ' ' || event.key === 'Enter') pressing = true; }, true);
+  host.addEventListener('pointerdown', hold, true);
+  host.addEventListener('keydown', event => { if (event.key === ' ' || event.key === 'Enter') hold(); }, true);
   window.addEventListener('pointerup', release, true);
   window.addEventListener('pointercancel', release, true);
   window.addEventListener('keyup', release, true);
+  window.addEventListener('blur', releaseNow);
 
   // A line of the list over Sources: its mark, its words, what stands at its right; a click opens what it names.
   function line({ mark, label, title = null, end = [], run = null, kind = null }) {
@@ -224,7 +250,7 @@ export function mount(host) {
   // panel's Agents count), with agent marks and working/done counts; clicking opens Agents.
   function subagentsLine(chat) {
     const running = (chat?.background || []).filter(task => task.kind === 'agent');
-    const ended = (chat?.subagents || []).filter(item => !running.some(task => task.id === item.id));
+    const ended = (chat?.subagents || []).filter(item => !running.some(task => task.id === item.id) && !subagentArchived(chat, item));
     const all = [...running, ...ended];
     if (!all.length) return null;
     const working = all.filter(task => task.state === 'running' || task.state === 'waiting').length;
@@ -362,8 +388,13 @@ export function mount(host) {
       if (!fits()) counted.classList.add('tight');
     }
   }
-  if (typeof ResizeObserver === 'function') new ResizeObserver(fitServers).observe(body);
-  const sourcesAnchor = () => body.querySelector('[data-line="mcp"]') || body.querySelector('[data-line="sources"]') || toggle;
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => { fitServers(); if (open) drawPop(); });
+    ro.observe(body);
+    ro.observe(host);
+  }
+  const sourcesAnchor = (kind = null) => (kind && body.querySelector(`[data-line="${kind}"]`))
+    || body.querySelector('[data-line="mcp"]') || body.querySelector('[data-line="sources"]') || toggle;
   let hidden = false;
   function drawChat(force = false) {
     const chatId = poly.state.chatId;
@@ -382,7 +413,8 @@ export function mount(host) {
     };
     if (paint(body, LINES.filter(([id]) => lineShown(id)).map(([id]) => lines[id]()).filter(Boolean), force)) fitServers();
     if (open) {
-      popAnchor = sourcesAnchor();
+      const nextAnchor = sourcesAnchor(popAnchorKind);
+      if (nextAnchor !== popAnchor) { popAnchor = nextAnchor; bindPop(); }
       drawPop(force);
     }
   }
@@ -390,16 +422,29 @@ export function mount(host) {
   // ---- The list over Sources -------------------------------------------------------------------------------------------
   let open = false;
   let popAnchor = null;
+  let popAnchorKind = null;
   let popChat = null;
+  let disposePop = null;
+  function bindPop() {
+    disposePop?.();
+    disposePop = open && popAnchor ? poly.ui.bindOverlay(pop, popAnchor, {
+      onReposition: () => drawPop(),
+      onClose: () => { if (pop.matches(':popover-open')) pop.hidePopover(); },
+      closeOnScroll: false,
+    }) : null;
+  }
   function openList(anchor) {
+    if (poly.ui.wasToggleDismissed(anchor)) return;
     if (!more) { loadMore().then(() => openList(anchor)).catch(shell.fail); return; }
     if (pop.matches(':popover-open')) { pop.hidePopover(); return; }
     open = true;
     popAnchor = anchor;
+    popAnchorKind = anchor?.dataset?.line || null;
     popChat = poly.state.chatId;
     servers = null;
     readServers();
     pop.showPopover();
+    bindPop();
     drawPop(true);
     pop.querySelector('button')?.focus();
   }
@@ -418,6 +463,8 @@ export function mount(host) {
   pop.addEventListener('toggle', event => {
     if (event.newState !== 'closed') return;
     open = false;
+    disposePop?.();
+    disposePop = null;
     if (popAnchor?.isConnected && (pop.contains(document.activeElement) || document.activeElement === document.body)) popAnchor.focus();
   });
   // Query live MCP server status from the chat's running process when the popover opens; supports Reconnect on Claude.
@@ -459,7 +506,7 @@ export function mount(host) {
   // Changes follows the status bar's Git item visibility until the user explicitly toggles it.
   poly.on('prefs', event => { if (drawnOnce && (event?.key === 'status-bar' || event?.key === 'status-bar.items')) draw(); });
   document.addEventListener('visibilitychange', ifDrawn(draw));
-  window.addEventListener('resize', () => drawPop());
+  onMinute(ifDrawn(draw));
   return {
     redraw: () => { if (drawnOnce) draw(true); },
     // History occupies the full sidebar height while open, so hide this card until History closes.

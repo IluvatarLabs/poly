@@ -51,17 +51,35 @@ final class MainWindow {
         window.isExcludedFromWindowsMenu = true
         content = NSView(frame: size)
         window.contentView = content
-        // Default size, centred; restore the saved frame from the last launch when present. A frame saved from a
-        // screen it no longer fits opens at the default size, centred, keeping bounds within a display's work area.
+        // Default size, centred; restore the saved frame from the last launch when present. Keep the saved size when
+        // the title-bar band intersects a screen's work area, constraining partially off-screen frames instead of
+        // resetting them; fall back to the default size only when no screen holds the title band.
         window.center()
         _ = window.setFrameUsingName(Self.frameName)
-        if !NSScreen.screens.contains(where: { $0.visibleFrame.contains(window.frame) }) {
+        let restored = window.frame
+        let bandHeight = min(44, restored.height)
+        let titleBand = NSRect(
+            x: restored.minX, y: restored.maxY - bandHeight, width: restored.width, height: bandHeight)
+        if let screen = NSScreen.screens.max(by: {
+            Self.area(titleBand.intersection($0.visibleFrame)) < Self.area(titleBand.intersection($1.visibleFrame))
+        }), titleBand.intersects(screen.visibleFrame) {
+            if !screen.visibleFrame.contains(restored) {
+                var fitted = restored
+                fitted.size.width = max(minSize.width, min(fitted.width, screen.visibleFrame.width))
+                fitted.size.height = max(minSize.height, min(fitted.height, screen.visibleFrame.height))
+                window.setFrame(window.constrainFrameRect(fitted, to: screen), display: false)
+            }
+        } else {
             window.setContentSize(defaultSize)
             window.center()
         }
         _ = window.setFrameAutosaveName(Self.frameName)
         update()
         watch()
+    }
+
+    private static func area(_ rect: NSRect) -> CGFloat {
+        rect.isNull ? 0 : rect.width * rect.height
     }
 
     /// Default/fallback 1280 × 820 window size, clamped to the main screen's visible work area and floored by

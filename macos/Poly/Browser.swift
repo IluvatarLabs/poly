@@ -77,7 +77,7 @@ final class BrowserPageView: WKWebView {
 /// could take the typing in the message box.
 final class PolyWindow: NSWindow {
     override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
-        if let page = responder as? BrowserPageView, !page.given,
+        if let page = BrowserPageView.from(responder), !page.given,
             page.isHiddenOrHasHiddenAncestor || !page.inFocus && NSApp.currentEvent?.type != .leftMouseDown
         {
             return false
@@ -678,6 +678,10 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             view.given = true
             view.window?.makeFirstResponder(view)
             view.given = false
+        case "focusParent":
+            if let window = view.window, BrowserPageView.from(window.firstResponder) === view {
+                window.makeFirstResponder(parent)
+            }
         case "zoom":
             let percent = min(300, max(50, (input["percent"] as? NSNumber)?.doubleValue ?? 100))
             tab.tabZoom = CGFloat(percent) / 100
@@ -810,7 +814,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     /// went on in that page meanwhile (`keep`).
     private func layout(_ tab: Tab, _ input: [String: Any], parent: WKWebView) throws {
         let window = tab.view.window
-        let held = window?.firstResponder === tab.view
+        let held = BrowserPageView.from(window?.firstResponder) === tab.view
         let covered = input["covered"] as? Bool == true
         tab.view.inFocus = input["inFocus"] as? Bool == true
         tab.surface.isHidden = input["visible"] as? Bool != true
@@ -835,7 +839,10 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         tab.surface.setBoundsSize(frame)
         tab.view.frame = tab.surface.bounds
         tab.view.pageZoom = zoom * tab.tabZoom
-        if tab.heldKeys, input["keep"] as? Bool != true, window?.firstResponder === parent {
+        let parentHasFocus =
+            BrowserPageView.from(window?.firstResponder) == nil
+            && (window?.firstResponder as? NSView)?.isDescendant(of: parent) == true
+        if tab.heldKeys, input["keep"] as? Bool != true, parentHasFocus {
             tab.view.given = true
             window?.makeFirstResponder(tab.view)
             tab.view.given = false
@@ -849,7 +856,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
         for key in keys { dropRemoteTask(key) }
         tab.remoteScopes.removeAll()
         tab.lastRemoteURL = nil
-        if let window = tab.view.window, window.firstResponder === tab.view, let parent {
+        if let window = tab.view.window, BrowserPageView.from(window.firstResponder) === tab.view, let parent {
             window.makeFirstResponder(parent)
         }
         tab.watches = []
@@ -924,6 +931,10 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             emit?(["kind": "key", "id": view.tab, "key": "reopen"])
             return true
         }
+        if modifiers == [.command, .shift], key == "g" {
+            emit?(["kind": "key", "id": view.tab, "key": "find-prev"])
+            return true
+        }
         if modifiers == [.command, .shift], key == "=" || key == "+" {
             emit?(["kind": "key", "id": view.tab, "key": "zoom-in"])
             return true
@@ -934,6 +945,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
             case ".": stop(tab)
             case "[": view.goBack()
             case "]": view.goForward()
+            case "g": emit?(["kind": "key", "id": view.tab, "key": "find-next"])
             case "=", "+": emit?(["kind": "key", "id": view.tab, "key": "zoom-in"])
             case "-": emit?(["kind": "key", "id": view.tab, "key": "zoom-out"])
             case "0": emit?(["kind": "key", "id": view.tab, "key": "zoom-reset"])

@@ -14,6 +14,7 @@ import { providerWords, readCatalogue } from './final-settings/provider-catalogu
 import { agentMark } from './marks.js';
 import { connectionMark, editActions } from './projects.js';
 import { buildSendingNode, sendingSignature } from './final-conversation/sending.js';
+import { createChatScroll } from './final-conversation/scroll.js';
 
 const make = (tag, className, text) => {
   const node = document.createElement(tag);
@@ -37,8 +38,9 @@ const failIn = poly => (error, retry = null) => poly.ui.toast(typeof error === '
 const copyButtonOf = (svg, announce) => (label, text) => {
   const node = button('copy-btn', '', async () => {
     try {
-      if (typeof text !== 'function') await navigator.clipboard.writeText(text);
-      else await navigator.clipboard.write([new ClipboardItem({ 'text/plain': Promise.resolve().then(text).then(words => new Blob([words], { type: 'text/plain' })) })]);
+      const value = typeof text === 'function' ? text() : text;
+      if (typeof value === 'string') await navigator.clipboard.writeText(value);
+      else await navigator.clipboard.write([new ClipboardItem({ 'text/plain': Promise.resolve(value).then(words => new Blob([words], { type: 'text/plain' })) })]);
     } catch { announce('Copy failed'); return; }
     node.classList.add('copied');
     node.replaceChildren(svg('check'));
@@ -241,10 +243,62 @@ export function transcriptAnchor(log, scroller) {
   const frame = scroller.getBoundingClientRect().top;
   for (const child of log.children) {
     if (child.getBoundingClientRect().bottom <= frame) continue;
-    const candidates = child.dataset.seq ? [child] : child.querySelectorAll('[data-seq], .message[id]');
+    const candidates = child.dataset.seq ? [child] : child.querySelectorAll('[data-seq], .message[id], .message-reply');
     for (const node of candidates) {
       const box = node.getBoundingClientRect();
-      if (box.height && box.bottom > frame && node.checkVisibility()) return { id: node.id || `record:${node.dataset.seq}`, offset: box.top - frame, node };
+      if (box.height > 0 && box.bottom > frame && node.checkVisibility()) {
+        const turn = node.closest('section.turn');
+        return {
+          id: node.id || (node.dataset.seq ? `record:${node.dataset.seq}` : null),
+          offset: box.top - frame,
+          node,
+          turnId: turn?.dataset.turn || null,
+          isLiveReply: Boolean(turn?.classList.contains('turn-live') && node.classList.contains('message-reply') && !node.closest('.turn-fold')),
+        };
+      }
+    }
+  }
+  return null;
+}
+// When a running turn finishes while the reader is scrolled up, keep its fold open if collapsing it would hide the
+// reader's anchor, shrink visible fold content in the viewport, or force WebKit to clamp `scrollTop`.
+export function preserveCompletingFolds(log, scroller, scroll, turns, held, liveId) {
+  if (!scroller.clientHeight || scroll.isFollowing()) return;
+  const scrollerRect = scroller.getBoundingClientRect();
+  for (const section of log.querySelectorAll(':scope > section.turn.turn-live')) {
+    const id = section.dataset.turn;
+    if (!id || id === liveId) continue;
+    const key = `fold:${id}`;
+    if (turns.opened.has(key)) continue;
+    const fold = section.querySelector(':scope > .turn-fold');
+    if (!fold || !fold.open) continue;
+    const foldBody = fold.querySelector(':scope > .fold-body') || fold;
+    const foldBodyRect = foldBody.getBoundingClientRect();
+    if (foldBodyRect.height <= 0) continue;
+    const anchorInside = Boolean(held?.node && fold.contains(held.node));
+    const intersectsViewport = foldBodyRect.bottom > scrollerRect.top && foldBodyRect.top < scrollerRect.bottom;
+    const wouldClamp = scroll.fromEnd() < foldBodyRect.height + 2;
+    if (anchorInside || intersectsViewport || wouldClamp) turns.opened.set(key, true);
+  }
+}
+// Resolve a captured transcript anchor after DOM updates, requiring visibility (`checkVisibility()` + non-zero height)
+// and falling back to the turn's finalized `.message-reply` or nearest visible sibling outside a collapsed fold.
+export function resolveTranscriptAnchor(log, held) {
+  if (!held) return null;
+  const isVis = node => Boolean(node && node.isConnected && node.checkVisibility() && node.getBoundingClientRect().height > 0);
+  const exact = held.id ? anchorInLog(log, held.id) : null;
+  if (isVis(exact)) return exact;
+  if (isVis(held.node) && log.contains(held.node)) return held.node;
+  if (held.turnId) {
+    const section = log.querySelector(`section.turn[data-turn="${CSS.escape(held.turnId)}"]`);
+    if (section) {
+      if (held.isLiveReply) {
+        const replies = [...section.querySelectorAll(':scope > .message-reply')].filter(isVis);
+        if (replies.length) return replies.at(-1);
+      }
+      const outside = [...section.querySelectorAll(':scope > .message-reply, :scope > .prompt-pin > .message, :scope > .note')].filter(isVis);
+      if (outside.length) return outside[0];
+      if (isVis(section)) return section;
     }
   }
   return null;
@@ -261,78 +315,6 @@ export function placeTop(message, place) {
   const line = Number.isSafeInteger(place.char) && Number.isFinite(place.charOffset) ? textTop(message, place.char) : null;
   return line === null ? message.getBoundingClientRect().top - place.offset : line - place.charOffset;
 }
-// Whether a reader still follows a chat's end, decided as T3 Code's timeline decides it (`timelineViewport.ts`
-// `navigationReleasesFollow`, `transitionTimelineFollow`; `timelineScrollTarget.ts`): the person's own move up (a wheel, a
-// finger, Page Up, ↑, Home or ⇧Space, a press on the scroll bar, a jump: `letGo`) lets the end go at once, however near
-// it they still are, wherever the area itself would scroll up. It is taken again once they have left the end and scrolled
-// back to it (within T3's 40 px, `TIMELINE_FOLLOW_REARM_THRESHOLD_PX`), or asked for it (`take`). Distance alone held a
-// reader within 110 px of the end, and a running turn's next drawing took them back down there: a slow scroll up was
-// taken back to the end again and again. Keys with nothing focused count where `bodyKeys()` says they are this chat's
-// (the focused pane's, as T3 gives them only to the main timeline); otherwise only keys inside the chat do.
-export function stickToEnd(scroller, bodyKeys = null, isProgrammatic = null) {
-  let released = null; // null while following; 'end' let go at the end and not yet left; 'away' let go and left it
-  let prevTop = scroller.scrollTop;
-  const atEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 40;
-  const letGo = () => { if (!released) released = atEnd() ? 'end' : 'away'; };
-  // The person's own input lets go only where the chat itself scrolls up; a jump (`letGo`) always does.
-  const moveUp = () => { if (scroller.scrollTop > 0) letGo(); };
-  // A move an inner area takes (a step's output scrolling, or stopping at its own edge) is that area's, not the chat's.
-  const inner = target => {
-    for (let node = target instanceof Element ? target : null; node && node !== scroller; node = node.parentElement) {
-      const style = getComputedStyle(node);
-      if ((style.overflowY === 'auto' || style.overflowY === 'scroll')
-        && (node.scrollTop > 0 || style.overscrollBehaviorY === 'contain' || style.overscrollBehaviorY === 'none')) return true;
-    }
-    return false;
-  };
-  scroller.addEventListener('wheel', event => {
-    if (!event.ctrlKey && !event.shiftKey && event.deltaY < 0 && Math.abs(event.deltaX) <= -event.deltaY && !inner(event.target)) moveUp();
-  }, { passive: true });
-  // A finger moving down pulls the chat up; measured from its highest point since the touch began, so a slow drag adds up,
-  // past the drift of a tap (10 px, about where iOS starts a scroll).
-  let touchY = null;
-  scroller.addEventListener('touchstart', event => { touchY = event.touches[0]?.clientY ?? null; }, { passive: true });
-  scroller.addEventListener('touchmove', event => {
-    const y = event.touches[0]?.clientY ?? null;
-    if (touchY === null || y === null) return;
-    if (y < touchY) touchY = y;
-    else if (y > touchY + 10 && !inner(event.target)) moveUp();
-  }, { passive: true });
-  scroller.addEventListener('pointerdown', event => {
-    const bar = Math.max(16, (scroller.offsetWidth - scroller.clientWidth) / 2);
-    if (event.target === scroller && scroller.getBoundingClientRect().right - event.clientX <= bar) moveUp();
-  }, { passive: true });
-  (bodyKeys ? document : scroller).addEventListener('keydown', event => {
-    if (event.defaultPrevented || event.ctrlKey || event.isComposing) return;
-    const cmdUp = event.metaKey && !event.altKey && !event.shiftKey && event.key === 'ArrowUp';
-    const optUp = event.altKey && !event.metaKey && !event.shiftKey && event.key === 'ArrowUp';
-    const plainUp = !event.metaKey && !event.altKey && (event.key === ' ' ? event.shiftKey : !event.shiftKey && ['PageUp', 'ArrowUp', 'Home'].includes(event.key));
-    if (!cmdUp && !optUp && !plainUp) return;
-    // Plain ↑ with nothing focused scrolls no scroll area in WebKit (Page Up and ⌘↑ do), so there it moves nothing to let go for.
-    const own = scroller.contains(event.target) ? !event.target.closest?.('input, textarea, select, [contenteditable]')
-      : Boolean(bodyKeys) && event.target === document.body && (event.key !== 'ArrowUp' || cmdUp) && bodyKeys();
-    if (own) moveUp();
-  });
-  // Only downward user movement back into the end band re-arms follow; browser scroll-clamps from widening/shrinking
-  // content or hidden tabs (`clientHeight === 0`) and programmatic restores (`isProgrammatic`) never flip follow state.
-  scroller.addEventListener('scroll', () => {
-    const top = scroller.scrollTop;
-    const wentDown = top > prevTop;
-    prevTop = top;
-    if (!released || !scroller.clientHeight) return;
-    if (!atEnd()) released = 'away';
-    else if (released === 'away' && wentDown && !isProgrammatic?.()) released = null;
-  }, { passive: true });
-  return {
-    // Let go at the end and since left by what was drawn below (no scroll says so): coming back to the end takes it again.
-    released: () => { if (released === 'end' && scroller.clientHeight && !atEnd()) released = 'away'; return Boolean(released); },
-    letGo,
-    take: () => { released = null; prevTop = scroller.scrollTop; },
-    // Put back at a message rather than the end: following waits until the reader reaches the end.
-    leave: () => { released = 'away'; prevTop = scroller.scrollTop; },
-  };
-}
-export const SCROLL_KEYS = new Set(['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown', ' ']);
 export function anchorInLog(log, domId) {
   if (!domId) return null;
   if (domId.startsWith('record:')) return log.querySelector(`[data-seq="${CSS.escape(domId.slice(7))}"]`);
@@ -342,94 +324,6 @@ export function anchorInLog(log, domId) {
 export function anchorScrollOffset(scroller, node, place) {
   const max = scroller.scrollHeight - scroller.clientHeight;
   return Math.max(0, Math.min(max, scroller.scrollTop + placeTop(node, place) - scroller.getBoundingClientRect().top));
-}
-// Scrolls on by what the text in sight has moved, never to a place: a trackpad goes on scrolling while the page draws (WebKit
-// scrolls on a thread of its own), and a place set (`scrollTop`) takes that back: up to 395 px, as a page of earlier turns
-// came. By whole pixels, as the thread and the page round the rest apart.
-function scrollOn(scroller, by) {
-  const top = Math.round(by);
-  if (top) scroller.scrollBy({ top, behavior: 'instant' });
-  return top;
-}
-// Keeps the text in sight where it is when what is above it changes size after it was drawn (an image or a diagram come, a
-// step's output), as T3 Code's list does (`maintainVisibleContentPosition`): the first piece that starts in sight is read
-// at every scroll, and what it has moved on the page by the next drawing is scrolled, before that drawing. The browser's
-// own scroll anchoring is off (`chat.css`, `overflow-anchor`): WebKit's forgets its piece at every move a script makes, so
-// it missed what a page of earlier turns just put in still grew by. A drawing of the page's own calls `keep` before it
-// measures anything, or what has grown since the last frame passes for where the text was; `read` once it has placed the
-// reader, as any move of its own does.
-export function holdSight(scroller, content, onMove = null, active = null) {
-  let held = null;
-  const placeOf = node => node.getBoundingClientRect().top - scroller.getBoundingClientRect().top + scroller.scrollTop;
-  // The first of a box's children that reaches below the view's top; never one stuck there (a running turn's line).
-  const firstIn = (parent, top) => {
-    for (const child of parent.children) {
-      const box = child.getBoundingClientRect();
-      if (!box.height && getComputedStyle(child).display === 'contents') { const inside = firstIn(child, top); if (inside) return inside; }
-      if (box.height && box.bottom > top && child.checkVisibility() && getComputedStyle(child).position !== 'sticky') return child;
-    }
-    return null;
-  };
-  function read() {
-    held = null;
-    if (!scroller.clientHeight || (active && !active())) return;
-    const { top, bottom } = scroller.getBoundingClientRect();
-    let node = content;
-    // Down to a piece that starts in sight, or the last one lying across the view's top (a code block is one piece).
-    for (let next = firstIn(node, top); next && next.getBoundingClientRect().top < bottom; next = firstIn(node, top)) {
-      node = next;
-      if (node.localName === 'pre' || node.getBoundingClientRect().top >= top) break;
-    }
-    held = { node, at: placeOf(node) };
-  }
-  function keep() {
-    if (active && !active()) { held = null; return; }
-    const moved = held?.node.isConnected && held.node.getBoundingClientRect().height ? placeOf(held.node) - held.at : 0;
-    if (scrollOn(scroller, moved)) onMove?.();
-    read();
-  }
-  scroller.addEventListener('scroll', keep, { passive: true });
-  new ResizeObserver(keep).observe(content);
-  // What a click opens or shuts is placed by the click's own drawing.
-  content.addEventListener('click', () => { held = null; }, true);
-  return { keep, read };
-}
-export function createScrollSettler(scroller, { maxFrames = 60, onScroll = null, onEnd = null, onState = null } = {}) {
-  let active = null;
-  const setActive = run => { active = run; onState?.(run); };
-  function settle(target, hold = false) {
-    active?.cancel();
-    const run = { hold, cancelled: false, frame: 0 };
-    run.cancel = () => { run.cancelled = true; cancelAnimationFrame(run.frame); if (active === run) setActive(null); };
-    setActive(run);
-    let frames = 0;
-    let stable = 0;
-    const ended = () => { run.cancel(); onEnd?.(); };
-    const reconcile = () => {
-      if (run.cancelled) return;
-      const offset = scroller.clientHeight ? target() : undefined;
-      frames += 1;
-      if (offset === undefined || frames > maxFrames) return ended();
-      if (Math.abs(scroller.scrollTop - offset) > 1) { stable = 0; scroller.scrollTop = offset; onScroll?.(scroller.scrollTop); }
-      else if (++stable >= 2) return ended();
-      run.frame = requestAnimationFrame(reconcile);
-    };
-    if (target) reconcile();
-    return run;
-  }
-  return { settle, cancel: () => active?.cancel(), current: () => active };
-}
-export function bindScrollNav(scroller, onNav, { keyTarget = scroller, onWheel = null, onKey = null } = {}) {
-  scroller.addEventListener('wheel', event => {
-    if (event.ctrlKey) return;
-    if (onWheel) onWheel(event, onNav); else onNav();
-  }, { passive: true });
-  scroller.addEventListener('touchmove', onNav, { passive: true });
-  scroller.addEventListener('pointerdown', onNav, { passive: true });
-  keyTarget.addEventListener('keydown', event => {
-    if (!SCROLL_KEYS.has(event.key)) return;
-    if (onKey) onKey(event, onNav); else onNav();
-  });
 }
 let markedLoad;
 const loadMarked = () => {
@@ -2035,7 +1929,9 @@ export function createSteps(view) {
     const wholeStep = () => (asked ||= view.poly.get(`${view.chatPath(view.chat()?.id, 'output')}?seq=${step.seq}`)
       .then(answer => stepView({ ...step, output: String(answer?.output ?? ''), outputLength: undefined }))
       .catch(error => { asked = null; throw error; }));
-    entry.append(line, view.copyButton('Copy', cut ? () => wholeStep().then(copyText) : copyText(shown)));
+    let latestCopy = copyText(shown);
+    entry.setCopy = next => { latestCopy = next; };
+    entry.append(line, view.copyButton('Copy', cut ? () => wholeStep().then(copyText) : () => latestCopy));
     if (cuaStep(step)) {
       entry.append(liveViewButton());
       if (step.status === 'running') entry.dataset.running = '';
@@ -2047,6 +1943,8 @@ export function createSteps(view) {
     let text = shown.output;
     let filled = false;
     let all = false;
+    let plainTextNode = null;
+    let cutNode = null;
     const tail = step.kind === 'command' || step.title === 'Bash';
     const cutLine = words => {
       const said = make('div', 'step-output-cut');
@@ -2058,13 +1956,13 @@ export function createSteps(view) {
     const atEnd = () => output.scrollHeight - output.scrollTop - output.clientHeight <= 4;
     const draw = () => {
       const follow = tail && atEnd();
-      output.replaceChildren();
-      if (shown.image) { view.appendImage(output, 'Inspected image', shown.image, false); return; }
-      if (shown.thought) { view.markdown(output, text, step.status === 'running'); return; }
+      if (shown.image) { output.replaceChildren(); view.appendImage(output, 'Inspected image', shown.image, false); return; }
+      if (shown.thought) { output.replaceChildren(); view.markdown(output, text, step.status === 'running'); return; }
       const part = all ? null : boundOf(text, tail);
       const body = part ?? text;
-      if (part !== null && tail) output.append(cutLine('Earlier output not shown'));
       if (shown.diff) {
+        output.replaceChildren();
+        if (part !== null && tail) output.append(cutLine('Earlier output not shown'));
         const rows = body.split('\n');
         rows.forEach((row, index) => {
           let className = 'diff-row';
@@ -2073,8 +1971,25 @@ export function createSteps(view) {
           else if (row.startsWith('⋯ ')) className += ' folded';
           output.append(make('span', className, index < rows.length - 1 ? `${row}\n` : row));
         });
-      } else output.append(document.createTextNode(body));
-      if (part !== null && !tail) output.append(cutLine('Later output not shown'));
+        if (part !== null && !tail) output.append(cutLine('Later output not shown'));
+      } else {
+        // Update plain command/tool output in place via a single Text node so live chunks preserve text selection and
+        // keep the "Show all" button alive across streaming ticks.
+        if (!plainTextNode || plainTextNode.parentNode !== output) {
+          plainTextNode = document.createTextNode(body);
+          output.replaceChildren(plainTextNode);
+        } else if (body !== plainTextNode.data) {
+          if (body.startsWith(plainTextNode.data)) plainTextNode.appendData(body.slice(plainTextNode.data.length));
+          else plainTextNode.data = body;
+        }
+        if (part !== null) {
+          cutNode ||= cutLine(tail ? 'Earlier output not shown' : 'Later output not shown');
+          if (tail && cutNode.parentNode !== output) output.prepend(cutNode);
+          else if (!tail && cutNode.parentNode !== output) output.append(cutNode);
+        } else if (cutNode?.parentNode === output) {
+          cutNode.remove();
+        }
+      }
       if (follow) output.scrollTop = output.scrollHeight;
     };
     const fill = () => {
@@ -2110,7 +2025,7 @@ export function createSteps(view) {
     if (old && old.key === key) {
       if (old.output !== shown.output) {
         if (!shown.diff) old.node.setOutput?.(shown.output);
-        old.node.querySelector(':scope > .copy-btn')?.replaceWith(view.copyButton('Copy', copyText(shown)));
+        old.node.setCopy?.(copyText(shown));
         old.output = shown.output;
       }
       return old;
@@ -2194,7 +2109,11 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
   }
   // Format the active phase and elapsed seconds (or wait duration from `PendingRequest.at` / last event). While an
   // approval or question card is waiting, display "Working for {time}" without shimmer since the card explains the wait.
-  const phaseOf = live => (live.requests?.length ? { text: 'Working', since: live.startedAt, wait: true } : phaseIn(live, view.agentName(live.agent)));
+  const phaseOf = live => {
+    if (live.requests?.length) return { text: 'Working', since: live.startedAt, wait: true };
+    const summary = shell.chatSummary(view.chat().id);
+    return summary?.state === 'stuck' ? { text: 'No output for', since: summary.silentSince, wait: true, stuck: true } : phaseIn(live, view.agentName(live.agent));
+  };
   const progressWords = make('span', 'running-words shine-host');
   const wordsText = document.createTextNode('');
   progressWords.append(wordsText);
@@ -2210,6 +2129,8 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     const phase = phaseOf(live);
     if (wordsText.data !== phase.text) { wordsText.data = phase.text; wordsCopy.textContent = phase.text; }
     if (wordsShine.hidden !== phase.wait) wordsShine.hidden = phase.wait;
+    progressWords.classList.toggle('warn', Boolean(phase.stuck));
+    progressTime.classList.toggle('warn', Boolean(phase.stuck));
     const since = Date.parse(phase.since);
     const time = Number.isFinite(since) ? span(Date.now() - since) : '';
     if (progressTime.textContent !== time) progressTime.textContent = time;
@@ -2981,32 +2902,30 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       const wordsTop = () => (summary.firstElementChild ?? summary).getBoundingClientRect().top;
       const ownTop = () => { summary.style.position = 'static'; const top = wordsTop(); summary.style.position = ''; return top; };
       summary.addEventListener('click', () => {
-        opened.set(key, !fold.open);
-        const pane = fold.closest('.chat-scroll');
-        if (!pane) return;
-        // Put back at the next frame and the one after, whatever drew the turn meanwhile (the `toggle`'s drawing, or a
-        // drawing that came before the `toggle` and made it a no-op), and after the `toggle`'s drawing where it comes
-        // later: shut, the words where they stood; opened, the line at its own place where it stood, its steps under it,
-        // where it was stuck. As far as the area scrolls: at a chat's end, with less than the area's height under it,
-        // the shut line stands lower.
         const opening = !fold.open;
-        const at = wordsTop();
-        const place = () => {
-          if (!pane.contains(summary)) return;
-          const moved = (opening ? ownTop() : wordsTop()) - at;
-          if (Math.abs(moved) > 1) pane.scrollTop += moved;
-        };
-        kept.place = place;
-        requestAnimationFrame(() => { place(); requestAnimationFrame(() => { if (kept.place === place) { place(); kept.place = null; } }); });
+        opened.set(key, opening);
+        kept.pendingClick = { opening, at: wordsTop() };
       });
       fold.addEventListener('toggle', () => {
-        if (fold.open === kept.drawn) return;
-        opened.set(key, fold.open);
-        kept.drawn = fold.open;
-        if (kept.rebuilds || (view.chat()?.status === 'running' && view.chat().turn?.id === id)) render({ keepAnchor: true });
-        kept.place?.();
+        const click = kept.pendingClick;
+        kept.pendingClick = null;
+        if (fold.open !== kept.drawn) {
+          opened.set(key, fold.open);
+          kept.drawn = fold.open;
+          if (kept.rebuilds || (view.chat()?.status === 'running' && view.chat().turn?.id === id)) render({ keepAnchor: true });
+        }
+        if (click) {
+          const pane = fold.closest('.chat-scroll');
+          if (pane && pane.contains(summary)) {
+            const moved = (click.opening ? ownTop() : wordsTop()) - click.at;
+            if (Math.abs(moved) > 1) {
+              const write = view.writeScroll || (fn => fn());
+              write(() => { pane.scrollTop += moved; });
+            }
+          }
+        }
       });
-      kept = { fold, summary, body, words: make('span', ''), chevron: svg('chevron-right'), drawn: null, rebuilds: false, place: null };
+      kept = { fold, summary, body, words: make('span', ''), chevron: svg('chevron-right'), drawn: null, rebuilds: false, pendingClick: null };
       folds.set(key, kept);
     }
     const open = opened.get(key) ?? running;
@@ -3515,12 +3434,15 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     if (!running && liveTailState && !liveTailState.node.isConnected) clearLiveTail();
     // Rewind targets a send or Continue by id. Its prompt and end need never share a page.
     const own = node.querySelector(':scope > .prompt-pin > .message > .message-actions');
-    own?.querySelector('.rewind-btn')?.remove();
+    const existingRewind = own?.querySelector('.rewind-btn') || null;
     if (!session && own && idle && !chat?.archived) {
       const id = turn.id;
       const offer = cause => {
-        if (cause !== 'send' && cause !== 'continue') return;
+        if (cause !== 'send' && cause !== 'continue') { existingRewind?.remove(); return; }
+        if (existingRewind && existingRewind.dataset.turn === id) return;
+        existingRewind?.remove();
         const back = button('copy-btn rewind-btn', '', () => rewinding().then(module => module.openRewind(view, back, id)).catch(view.fail));
+        back.dataset.turn = id;
         back.title = 'Rewind';
         back.setAttribute('aria-label', 'Rewind to before this message');
         back.append(svg('undo'));
@@ -3529,22 +3451,29 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       const cause = turn.cause || (chat.last?.turn === id && chat.last.cause);
       if (cause) offer(cause);
       else view.turnRecords(chat.id, id, 'prompts').then(({ rows }) => {
-        if (view.chat()?.id === chat.id && blocks.get(id)?.signature === signature && node.contains(own) && !own.querySelector('.rewind-btn')) {
+        if (view.chat()?.id === chat.id && blocks.get(id)?.signature === signature && node.contains(own)) {
           offer(rows.find(row => row.type === 'turn')?.cause);
         }
       }).catch(view.fail);
-    }
+    } else existingRewind?.remove();
     // Show hook-runs icon in the prompt's actions (or reply's if prompt-less) for ended turns (`later.js`, `hookStats`).
     const row = node.querySelector(':scope > .prompt-pin > .message > .message-actions') || [...node.querySelectorAll(':scope > .message-reply > .message-actions')].at(-1);
-    row?.querySelector('.hook-btn')?.remove();
+    const existingHook = row?.querySelector('.hook-btn') || null;
     if (row && hooks.length && !running) {
-      const stats = button('copy-btn hook-btn', '', () => later().then(module => module.hookStats(view, hooks)).catch(view.fail));
-      stats.classList.toggle('warn', hooks.some(hook => /^(blocked|failed|error)$/.test(hook.status)));
-      stats.title = 'Hook stats';
-      stats.setAttribute('aria-label', 'Hook stats');
-      stats.append(svg('list'));
-      row.insertBefore(stats, row.querySelector(':scope > time')?.nextSibling || row.firstChild);
-    }
+      const warn = hooks.some(hook => /^(blocked|failed|error)$/.test(hook.status));
+      if (existingHook) {
+        existingHook._hooks = hooks;
+        existingHook.classList.toggle('warn', warn);
+      } else {
+        const stats = button('copy-btn hook-btn', '', () => later().then(module => module.hookStats(view, stats._hooks)).catch(view.fail));
+        stats._hooks = hooks;
+        stats.classList.toggle('warn', warn);
+        stats.title = 'Hook stats';
+        stats.setAttribute('aria-label', 'Hook stats');
+        stats.append(svg('list'));
+        row.insertBefore(stats, row.querySelector(':scope > time')?.nextSibling || row.firstChild);
+      }
+    } else existingHook?.remove();
     blocks.set(turn.id, { node, signature, prompt: turn.prompt, promptPin, headCache, switchCache });
     return node;
   }
@@ -3945,13 +3874,12 @@ export function createRail(view, { scroller, log, rows, reveal }) {
       // For a screen reader, the card's words in sentences: the message, what the turn made, then its reply.
       const made = [files.length ? `${plural(files.length, 'file')} changed` : '', images ? `${plural(images, 'image')} generated` : ''].filter(Boolean).join(', ');
       const label = `Jump to message ${index + 1}: ${[words ? cut(words, 80) : 'Image message', made, reply ? `Reply: ${cut(reply, 80)}` : ''].filter(Boolean).map(sentence).join(' ')}`;
-      // Smooth-scroll only when the target is within one viewport height (otherwise jump immediately; always immediate
-      // under Reduce motion).
+      // Jump atomically through `writeScroll` so rail clicks near the bottom during streaming never re-arm auto-follow.
       const mark = before.get(row.message) || button('message-rail-jump', '', async () => {
         const target = await reveal(row.message, row.seq);
         if (!target) return;
-        const far = Math.abs(target.getBoundingClientRect().top - scroller.getBoundingClientRect().top) > scroller.clientHeight;
-        target.scrollIntoView({ block: 'start', behavior: far || document.documentElement.hasAttribute('data-reduce-motion') ? 'instant' : 'smooth' });
+        const write = view.writeScroll || (fn => fn());
+        write(() => { target.scrollIntoView({ block: 'start', behavior: 'instant' }); });
       });
       // Trace View's marks (its rows carry these only while it is on); none on the rail at rest.
       if (traceMode) {
@@ -4177,11 +4105,8 @@ export function mount(poly) {
   empty.append('What should we build in ', projectChoice);
   // Expose this column's project picker button so the composer's ⌥⇧⌘O shortcut opens it.
   view.projectChoice = projectChoice;
-  // While a turn runs, its next drawing would stop a smooth scroll where it is (holding the message at the top): the end is
-  // then gone to and held by `toEnd`'s settle, as T3 Code's `scrollToEnd` settles on the measured end after its scroll.
   const toBottom = button('to-bottom', '', () => {
-    if (hasLater() || fromEnd() > scroller.clientHeight * 2 || view.chat()?.status === 'running') toEnd();
-    else { stopSettling(); stick.take(); scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' }); }
+    toEnd();
     composer.focus();
   });
   toBottom.append(svg('arrow-down'));
@@ -4208,13 +4133,9 @@ export function mount(poly) {
   view.log = log;
   view.searchRoot = () => (traceView?.isShown?.() ? traceHost : log);
   view.scroller = scroller;
-  // Scroll newly arriving approval/question cards into view (`cards.js`) with minimal scrolling so they stay visible.
-  view.reveal = node => {
-    const frame = scroller.getBoundingClientRect();
-    const box = node.getBoundingClientRect();
-    const under = box.bottom + 24 - frame.bottom;
-    if (under > 0) scroller.scrollTop += Math.min(under, Math.max(0, box.top - frame.top));
-  };
+  // Scroll newly arriving approval/question cards into view (`cards.js`) only when following or already intersecting.
+  view.reveal = node => scroll.revealCard(node);
+  view.writeScroll = fn => scroll.writeScroll(fn);
   // Disconnected-machine / load-error placeholder shown in place of the conversation with Connect/Connections or Retry.
   const away = make('div', 'chat-away');
   const awayTitle = make('p', 'chat-away-title');
@@ -4378,9 +4299,8 @@ export function mount(poly) {
     reveal: async (id, seq) => {
       const chatId = view.chat()?.id;
       if (!chatId || poly.state.chatId !== chatId) return null;
-      stick.letGo();
+      scroll.navigate();
       if (traceView?.isShown()) {
-        stopSettling();
         const existing = traceHost.querySelector(`[data-trace-msg="${CSS.escape(id)}"]`);
         if (existing) return existing;
         const entry = await revealAt(chatId, { id, seq });
@@ -4389,11 +4309,10 @@ export function mount(poly) {
         return traceCardInHost(entry.id);
       }
       const existing = log.querySelector(`#message-${CSS.escape(id)}`);
-      if (existing) { stopSettling(); return existing; }
-      stopSettling();
+      if (existing) return existing;
       await revealAt(chatId, { id, seq });
       const target = poly.state.chatId === chatId ? log.querySelector(`#message-${CSS.escape(id)}`) : null;
-      if (target) stopSettling();
+      if (target) scroll.cancelRestore();
       return target;
     },
   });
@@ -4498,8 +4417,7 @@ export function mount(poly) {
           onRevealTurn: async turnId => {
             const chatId = view.chat()?.id;
             if (!chatId || poly.state.chatId !== chatId) return null;
-            stick.letGo();
-            stopSettling();
+            scroll.navigate();
             const shown = traceCardInHost(turnId);
             if (shown) return shown;
             const row = messageRail.rowsData().find(item => item.turn === turnId);
@@ -4510,7 +4428,7 @@ export function mount(poly) {
             return traceCardInHost(turnId);
           },
           onCardsDrawn: () => find.refresh(),
-          onPage: older => { stopSettling(); goingUp = older; return movePage(older); },
+          onPage: older => { scroll.cancelRestore(); return movePage(older); },
           hasEarlier: () => winStart > 0 || hasEarlierServer(),
           hasLater,
           // The chat's own menu items and words, for Trace View's right-click menu and pinned excerpts.
@@ -4533,7 +4451,7 @@ export function mount(poly) {
   }
 
   view.syncTraceMode = on => {
-    stopSettling();
+    scroll.cancelRestore();
     if (!on) {
       if (causalFocus) setCausalFocus(null);
       render({ full: true });
@@ -4684,7 +4602,7 @@ export function mount(poly) {
     winStart = start;
     winEnd = end;
   }
-  function reconcileWindow(entries, { nearEnd, sent, preserveWindow }) {
+  function reconcileWindow(entries, { nearEnd, following, sent, preserveWindow, visibleTurnId }) {
     const total = entries.length;
     const firstKey = total ? entryKey(entries[0]) : null;
     if (!total) {
@@ -4694,12 +4612,40 @@ export function mount(poly) {
     } else if (winAnchorKey === null || sent) {
       snapWindowToTail(total);
       winAnchorKey = firstKey;
-    } else if (firstKey !== winAnchorKey || (nearEnd && winEnd >= winTotal && total > winTotal)) {
+    } else if (firstKey !== winAnchorKey) {
+      if (following && nearEnd) {
+        snapWindowToTail(total);
+      } else {
+        // Reader is scrolled up: keep the visible/mounted anchor turn inside the window rather than snapping to tail.
+        const mountedKey = visibleTurnId ? `turn:${visibleTurnId}`
+          : (winEntries[winStart] ? entryKey(winEntries[winStart]) : null);
+        const foundIndex = mountedKey ? entries.findIndex(entry => entryKey(entry) === mountedKey) : -1;
+        if (foundIndex >= 0) {
+          const prevCount = Math.max(WINDOW_TURNS, Math.min(WINDOW_MAX, (winEnd - winStart) || WINDOW_TURNS));
+          const oldStartOffset = visibleTurnId && winEntries[winStart]
+            ? Math.max(0, winEntries.slice(winStart, winEnd).findIndex(entry => entryKey(entry) === mountedKey))
+            : 0;
+          winStart = Math.max(0, foundIndex - oldStartOffset);
+          winEnd = Math.min(total, winStart + prevCount);
+          if (foundIndex >= winEnd) {
+            winEnd = Math.min(total, foundIndex + Math.ceil(WINDOW_TURNS / 2));
+            winStart = Math.max(0, winEnd - prevCount);
+          }
+        } else {
+          winStart = Math.max(0, Math.min(winStart, Math.max(0, total - 1)));
+          winEnd = Math.min(total, Math.max(winStart + 1, winStart + WINDOW_TURNS));
+        }
+      }
+      winAnchorKey = firstKey;
+    } else if (nearEnd && following && winEnd >= winTotal && total > winTotal) {
       snapWindowToTail(total);
       winAnchorKey = firstKey;
     } else if (winEnd >= winTotal) {
       winEnd = Math.min(total, winStart + WINDOW_MAX);
-      if (winStart >= winEnd) snapWindowToTail(total);
+      if (winStart >= winEnd) {
+        if (following) snapWindowToTail(total);
+        else { winStart = Math.max(0, total - WINDOW_TURNS); winEnd = total; }
+      }
     }
     winEnd = Math.max(0, Math.min(winEnd, total));
     winStart = Math.max(0, Math.min(winStart, winEnd));
@@ -4707,28 +4653,12 @@ export function mount(poly) {
     winEntries = entries;
   }
   // ---- Drawing, and where the reader is ------------------------------------------------------------------------------
-  const fromEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-  let settling = null;
-  // Made before the scroll handler below, so its every scroll is read first.
-  const stick = stickToEnd(scroller, () => poly.isFocused?.() !== false, () => Boolean(settling?.hold));
-  // Whether the reader is following the bottom: no upward navigation and within the 110 px end band.
-  const atEnd = (gap = fromEnd()) => !stick.released() && !hasLater() && gap < 110;
   const selectionHeld = () => Boolean(traceView?.isShown?.() && traceView.hasSelectionBar?.());
-  // The scroll area's height and width the place was last set for, by `render` or by the observer of its size.
-  let placedFor = 0;
-  let placedWidth = 0;
+  // Whether this scroller has been laid out and placed at a non-zero height.
+  let placed = false;
   // The reader's place read at the last scroll and not yet kept, and its timer (`keepPlace`).
   let left = null;
   let saving = null;
-  // Going to the end, and putting a chat back where it was left, are one settle, T3 Code's (`useTimelinePositionRestore.ts`,
-  // `settleListScroll`): scroll to the target, then correct against the page every frame, as what is drawn after it (a
-  // diagram, maths) moves the target, until the view holds it for two frames, at most 60. The person's own navigation
-  // (a wheel, a touch, a press, a scroll key: `timelineViewport.ts`, `subscribe`) cancels it where it is. A settle that
-  // puts a chat back holds its own scrolls from being kept as the place (`holdProgrammaticScroll`).
-  // Whether the last scroll moved the reader up, away from the end (a wheel, a key, a rail jump's smooth scroll), and not
-  // the browser putting a reader back at a nearer end. Declared here so programmatic scroll restores can sync `lastTop`.
-  let lastTop = 0;
-  let goingUp = false;
   // Scoped message lookup so forked Compare panes sharing identical `message-<uuid>` DOM ids always target this log.
   const messageInLog = domId => anchorInLog(log, domId);
   const traceCardInHost = turnId => (turnId ? traceHost.querySelector(`.trace-card[data-turn="${CSS.escape(turnId)}"]`) : null);
@@ -4739,53 +4669,82 @@ export function mount(poly) {
     return at ? traceHost.querySelector(`[data-seq="${CSS.escape(String(at))}"]`)
       : id ? traceHost.querySelector(`[data-trace-msg="${CSS.escape(id.replace(/^message-/, ''))}"]`) : null;
   };
-  const endOffset = () => scroller.scrollHeight - scroller.clientHeight;
-  const settler = createScrollSettler(scroller, {
-    // Each move of its own is the reader's place as it is made (`notePlace`), as a scroll of the person's is: the scroll
-    // event comes only at the browser's next drawing, and a chat left before it (a send, then another chat at once) kept
-    // the place it had before the move (WebKit drew nothing in the 29 ms between a send's move to the end and the switch).
-    onScroll: top => { lastTop = top; notePlace(); sight.read(); },
-    onEnd: () => { sight.read(); readEarlierAtTop(); },
-    onState: run => { settling = run; },
+  const resolveAnchor = held => {
+    if (!held) return null;
+    if (!traceView?.isShown()) return resolveTranscriptAnchor(log, held);
+    const found = anchorTarget(held);
+    return found && found.isConnected && found.checkVisibility() && found.getBoundingClientRect().height > 0 ? found : null;
+  };
+  const scroll = createChatScroll(scroller, {
+    bodyKeys: () => poly.isFocused?.() !== false,
+    hasEarlier: () => winStart > 0 || hasEarlierServer(),
+    hasLater,
+    selectionHeld,
+    onUserScroll: ({ goingUp, moved, following }) => {
+      toBottom.hidden = !hasLater() && scroll.fromEnd() < 240;
+      // A move up tries again a place whose read failed (`failedBefore`); following new text down does not.
+      if (goingUp) failedBefore = null;
+      if (moved && goingUp && readable()) { if (nearTop()) loadEarlier(); else if (nearFirst()) movePage(true, false, true); }
+      if (moved && !goingUp && hasLater() && scroll.fromEnd() < Math.max(240, scroller.clientHeight * 0.5)) readLaterAtBottom();
+      if (!goingUp && !hasLater() && following && browsing) {
+        browsing = null;
+        winAnchorKey = null;
+        render({ full: true });
+      }
+      if (!pinFrame) pinFrame = requestAnimationFrame(pin);
+      notePlace();
+    },
+    onWheelEdge: event => {
+      // A collapsed turn or a page containing only bookkeeping can be shorter than the viewport.
+      // A wheel at that edge must still make progress even when the browser fires no scroll event.
+      if (event.deltaY < 0 && scroller.scrollTop <= 1) loadEarlier();
+      if (event.deltaY > 0 && scroll.fromEnd() <= 1) loadLater();
+    },
+    onHide: () => {
+      if (placed) { keepPlace(); placed = false; }
+    },
+    onRestore: ({ reason }) => {
+      if (reason === 'shown') {
+        if (placed) return;
+        placed = true;
+        if (!restoreFor && shownChat && !scroll.isRestoring()) placeAsLeft(shownChat);
+        return;
+      }
+      placed = true;
+      if (!restoreFor && shownChat && !scroll.isRestoring()) {
+        keepPlace();
+        placeAsLeft(shownChat);
+      }
+    },
+    onHeightShrinkFollowing: () => {
+      follow(passed());
+    },
+    onProgrammaticScroll: () => {
+      toBottom.hidden = !hasLater() && scroll.fromEnd() < 240;
+      if (!pinFrame) pinFrame = requestAnimationFrame(pin);
+      if (!scroll.isRestoring()) notePlace();
+    },
   });
-  const settle = (target, hold = false) => settler.settle(target, hold);
-  const stopSettling = () => settler.cancel();
-  // Active at a settled width; disabled during width rewraps/settles so closing a side-chat split never yanks upward,
-  // while still compensating late-loading images or diagrams above the viewport when sitting at the bottom.
-  const sight = holdSight(scroller, column, () => { lastTop = scroller.scrollTop; }, () => !restoreFor && !settling && scroller.clientWidth === placedWidth);
   // Another part of the page moving the view (find's jump to a match) is the person's navigation, as T3's `navigate`.
-  view.navigate = () => { stopSettling(); stick.letGo(); };
+  view.navigate = () => { scroll.navigate(); };
   function toEnd() {
-    stopSettling();
     cancelPages();
-    stick.take();
-    goingUp = false;
     toBottom.hidden = true;
     if (browsing || hasLater()) {
       // A deliberate return to live must not pin the previous page as a rolled-off tail.
       drawn = null;
       browsing = null;
       winAnchorKey = null;
+      scroll.take();
       render({ full: true });
     }
-    settle(endOffset);
+    scroll.toEnd();
   }
-  bindScrollNav(scroller, stopSettling, {
-    keyTarget: document,
-    onWheel: (event, nav) => {
-      nav();
-      // A collapsed turn or a page containing only bookkeeping can be shorter than the viewport.
-      // A wheel at that edge must still make progress even when the browser fires no scroll event.
-      if (event.deltaY < 0 && scroller.scrollTop <= 1) { goingUp = true; loadEarlier(); }
-      if (event.deltaY > 0 && fromEnd() <= 1) { goingUp = false; loadLater(); }
-    },
-    onKey: (event, nav) => { if (scroller.contains(event.target) || event.target === document.body) nav(); },
-  });
   // Restore scroll position on open (or open at the latest message for new / end-positioned chats), anchored by top
   // visible message id, pixel offset, and wrapped text line (`placeIn`) so resizes and incoming text stay stable.
   // Loads earlier pages automatically if the saved message lies above the currently loaded page.
   function placeNow() {
-    const held = atEnd() ? null : anchor();
+    const held = scroll.isFollowing() && !hasLater() ? null : anchor();
     return held ? { ...placeIn(held.node, scroller.getBoundingClientRect().top), id: held.id, seq: Number(held.node.dataset.seq) || undefined } : 'end';
   }
   async function placeAsLeft(chatId) {
@@ -4795,7 +4754,7 @@ export function mount(poly) {
     if (!id) {
       if (hasLater()) { toEnd(); return; }
     } else if (!target()) {
-      const loading = settle(null, true);
+      const loading = scroll.restore(null);
       const found = await revealAt(chatId, { id: id.startsWith('record:') ? null : id.replace(/^message-/, ''), seq: saved.seq }, () => loading.cancelled);
       if (loading.cancelled || shownChat !== chatId) return;
       if (found && traceView?.isShown()) traceView.ensureSeqVisible(saved.seq, found.id);
@@ -4806,8 +4765,8 @@ export function mount(poly) {
     const at = node => (node ? anchorScrollOffset(scroller, node, saved) : undefined);
     // The end is held by following new text (`follow`), which puts a long reply's first line at the stop line.
     const held = Boolean(target());
-    if (held) stick.leave(); else stick.take();
-    settle(held ? () => at(target()) : endOffset, true);
+    if (held) scroll.leave(); else scroll.take();
+    scroll.restore(held ? () => at(target()) : scroll.endOffset, { onEnd: () => readEarlierAtTop() });
   }
   // Fill the pinned message even while it is not shown. One another chat sent shows its sender and its words, as the
   // message itself is drawn (`messageNode`: "From <chat> (<agent>)"), never its record's header for the agent.
@@ -4839,10 +4798,15 @@ export function mount(poly) {
   // than the viewport unless the reader has already scrolled past its stop line.
   function follow(past) {
     const reply = latestReply();
-    const end = scroller.scrollHeight - scroller.clientHeight;
+    const end = scroll.endOffset();
     const stop = reply && reply.id !== past ? Math.min(end, startOf(reply)) : end;
-    scroller.scrollTop = stop;
-    if (stop < end - 1) stick.leave();
+    const stopped = stop < end - 1;
+    if (stopped) scroll.leave();
+    scroll.writeScroll(() => { scroller.scrollTop = stop; });
+    if (stopped) {
+      toBottom.hidden = !hasLater() && scroll.fromEnd() < 240;
+      notePlace();
+    }
   }
   // The latest reply's id where the reader is already past its stop line, else null; read before anything moves.
   function passed() {
@@ -4865,13 +4829,7 @@ export function mount(poly) {
     return null;
   };
   // After a drawing: the message that was at the top of the view, back where it stood. Whether it is still there.
-  function stay(held) {
-    const kept = held && anchorTarget(held);
-    const by = kept ? kept.getBoundingClientRect().top - scroller.getBoundingClientRect().top - held.offset : 0;
-    scrollOn(scroller, by);
-    lastTop = scroller.scrollTop;
-    return Boolean(kept);
-  }
+  const stay = held => scroll.stay(held, resolveAnchor);
   // Pin the active turn's prompt once its bubble has scrolled up to where the pinned copy of it stands, while >60 px of the
   // turn remains visible. A running turn's line, stuck at the view's top, then stands under it.
   let pinFrame = 0;
@@ -4965,12 +4923,12 @@ export function mount(poly) {
     if (sent) {
       cancelPages();
       browsing = null;
-    } else if (!opts?.preserveWindow && drawn && chat && !restoreFor && placedFor && !wasStale) {
-      // Keep a reader's current page when the live cursor rolls past its first row. A reader
-      // following the bottom returns to the live page as soon as new content arrives.
-      const following = winEnd >= winTotal && drawn.following && !stick.released();
+    } else if (!opts?.preserveWindow && drawn && chat && !restoreFor && placed) {
+      // Freeze the reader's current page whenever `!following` and the live tail rolls past its first row (even after a
+      // hidden-tab stale render). A reader following the bottom returns to the live page as soon as new content arrives.
+      const following = winEnd >= winTotal && drawn.following && scroll.isFollowing();
       if (following && hasNewer()) { browsing = null; winAnchorKey = null; }
-      else if (!following && !browsing && drawn.records.length && tailRecords[0]?.seq !== drawn.records[0].seq) browsing = drawn;
+      else if (!scroll.isFollowing() && !browsing && drawn.records.length && tailRecords[0]?.seq !== drawn.records[0].seq) browsing = drawn;
     }
     drawn = { ...currentPage(), following: !hasNewer() };
     const records = chat ? drawn.records : [];
@@ -4986,7 +4944,7 @@ export function mount(poly) {
     // Incremental live-turn fast path: when only the active streaming turn changed (live text/steps or newly appended
     // non-user records belonging solely to `live.id`), patch only that turn in place instead of rebuilding the whole log.
     if (!full && !keepAnchor && !preserveWindow && !opts?.kept && !wasStale && project && chat && chatId === shownChat
-        && !restoreFor && !off && !failed && placedFor > 0 && live && wasRunning && lastLiveTurnId === live.id
+        && !restoreFor && !off && !failed && placed && live && wasRunning && lastLiveTurnId === live.id
         && !browsing && !hasLater() && tSig === lastTailSig && cachedRecLen > 0 && records.length >= cachedRecLen
         && records[0]?.seq === firstSeq && records[cachedRecLen - 1]?.seq === cachedLastSeq) {
       const liveEntry = winEntries.at(-1);
@@ -5001,8 +4959,7 @@ export function mount(poly) {
       const current = liveEntry && !liveEntry.loose && liveEntry.id === live.id;
       const liveNode = current && !inTrace ? turns.blocks().get(live.id)?.node : null;
       if (current && simpleAppend && (inTrace || (liveNode && log.contains(liveNode)))) {
-        sight.keep();
-        const nearEnd = !(inTrace && traceView.hasSelectionBar?.()) && atEnd();
+        const nearEnd = !(inTrace && traceView.hasSelectionBar?.()) && scroll.isFollowing() && !hasLater();
         const top = scroller.scrollTop;
         const held = !nearEnd ? anchor() : null;
         const past = nearEnd ? passed() : null;
@@ -5019,8 +4976,8 @@ export function mount(poly) {
         composer.update();
         background.update();
         brief.update();
-        if (settling) { /* settle places it at its next frame */ }
-        else if (nearEnd) { follow(past); lastTop = scroller.scrollTop; }
+        if (scroll.isRestoring()) { /* restore places it at its next frame */ }
+        else if (nearEnd) { follow(past); }
         else {
           stay(held);
           if (inTrace && traceView.hasSelectionBar?.()) {
@@ -5028,9 +4985,9 @@ export function mount(poly) {
             traceView.syncSelectionBar?.();
           }
         }
-        sight.read();
-        placedFor = scroller.clientHeight;
-        toBottom.hidden = fromEnd() < 240;
+        scroll.syncMetrics();
+        placed = scroller.clientHeight > 0;
+        toBottom.hidden = scroll.fromEnd() < 240;
         if (!turns.ticking()) tick();
         if (find.isOpen()) find.refresh();
         if (!pinFrame) pinFrame = requestAnimationFrame(pin);
@@ -5056,16 +5013,17 @@ export function mount(poly) {
     }
     // Prepend the remote machine's colour dot (`connectionMark`) whenever the disconnected title updates.
     if (off && !awayTitle.querySelector('[data-connection-color]')) awayTitle.prepend(connectionMark(off.id));
-    sight.keep();
-    const nearEnd = !keepAnchor && !selectionHeld() && atEnd();
+    const followingNow = scroll.isFollowing();
+    const nearEnd = !keepAnchor && !selectionHeld() && followingNow && !hasLater();
     const top = scroller.scrollTop;
     const height = scroller.scrollHeight;
     const held = !nearEnd && !restoreFor ? anchor() : null;
+    const visibleTurnId = held?.turnId || held?.node?.closest?.('section.turn')?.dataset.turn || held?.node?.closest?.('.trace-card')?.dataset.turn || null;
     // Whether a following reader is already past the latest reply's stop line, read before anything moves.
     const past = nearEnd && !restoreFor ? passed() : null;
     const shownLive = hasNewer() ? null : live;
     const entries = entriesOf(records, shownLive);
-    reconcileWindow(entries, { nearEnd, sent, preserveWindow });
+    reconcileWindow(entries, { nearEnd, following: followingNow, sent, preserveWindow, visibleTurnId });
     const slice = entries.slice(winStart, winEnd);
     const lastTurn = hasNewer() ? null : entries.findLast(entry => !entry.loose) || null;
     const used = new Set();
@@ -5080,6 +5038,9 @@ export function mount(poly) {
       if (traceView?.isShown()) { traceView.show(false); traceView.resetForChat(); }
       log.hidden = false;
       messageRail.setTraceMode(false);
+    }
+    if (!showingTrace && !nearEnd && !restoreFor && placed) {
+      preserveCompletingFolds(log, scroller, scroll, turns, held, shownLive?.id || null);
     }
     const kids = showingTrace ? [] : slice.map(entry => {
       collectEntrySeqs(entry, usedSeqs);
@@ -5161,39 +5122,38 @@ export function mount(poly) {
       placeAsLeft(chatId);
     } else if (restoreFor && restoreFor === chatId) {
       // Wait for records to arrive before following so the saved scroll position restores accurately.
-      stopSettling();
-    } else if (!placedFor && scroller.clientHeight && shownChat && records.length && !settling?.hold) {
+      scroll.cancelRestore();
+    } else if (!placed && scroller.clientHeight && shownChat && records.length && !scroll.isRestoring()) {
       // Coming back from a `display: none` pane or hidden tab before the scroller's ResizeObserver runs.
       placeAsLeft(shownChat);
     } else if (sent) toEnd();
     else if (nearEnd && (opts?.kept || opts?.replace)) {
-      goingUp = false;
       toBottom.hidden = true;
       if (shownChat) left = { chat: shownChat, place: 'end' };
-      settle(endOffset, true);
+      scroll.take();
+      scroll.restore(scroll.endOffset, { onEnd: () => readEarlierAtTop() });
     }
-    else if (settling) { /* the settle places it, at its next frame */ }
-    else if (nearEnd) { follow(past); lastTop = scroller.scrollTop; }
+    else if (scroll.isRestoring()) { /* restore places it at its next frame */ }
+    else if (nearEnd) { follow(past); }
     else if (held) {
-      if (!stay(held) && first !== null && firstSeq !== null && first < firstSeq) scroller.scrollTop = top + (scroller.scrollHeight - height);
-      lastTop = scroller.scrollTop;
+      if (!stay(held) && first !== null && firstSeq !== null && first < firstSeq) {
+        scroll.writeScroll(() => { scroller.scrollTop = top + (scroller.scrollHeight - height); });
+      }
       if (showingTrace && traceView.hasSelectionBar?.()) {
         if (scroller.scrollTop !== top) traceView.noteProgrammaticScroll?.(scroller);
         traceView.syncSelectionBar?.();
       }
     } else if (first !== null && firstSeq !== null && first < firstSeq) {
-      scroller.scrollTop = top + (scroller.scrollHeight - height);
-      lastTop = scroller.scrollTop;
+      scroll.writeScroll(() => { scroller.scrollTop = top + (scroller.scrollHeight - height); });
     }
-    sight.read();
-    placedFor = scroller.clientHeight;
-    if (!placedWidth && scroller.clientWidth) placedWidth = scroller.clientWidth;
+    scroll.syncMetrics();
+    placed = scroller.clientHeight > 0;
     firstSeq = first;
     cachedRecLen = records.length;
     cachedLastSeq = records.at(-1)?.seq ?? 0;
     lastLiveTurnId = live?.id ?? null;
     lastTailSig = tailSignature(chat, own, currentSending);
-    toBottom.hidden = Boolean(off || loadingChat) || (!hasLater() && fromEnd() < 240);
+    toBottom.hidden = Boolean(off || loadingChat) || (!hasLater() && scroll.fromEnd() < 240);
     if (wasRunning && !live && chat && !opts?.kept) {
       view.announce(chat.last?.status === 'completed' ? `${view.agentName(chat.last.agent)} finished its response.` : 'The turn stopped. You can continue this chat.');
     }
@@ -5226,7 +5186,7 @@ export function mount(poly) {
   }
   // `ahead`: read before the reader is at the edge, and only where the far end this lets go of is not in sight.
   async function movePage(older, automatic = false, ahead = false) {
-    if (reading || settling || restoreFor || !view.chat() || !poly.tabs.isShown('chat')) return;
+    if (reading || scroll.isRestoring() || restoreFor || !view.chat() || !poly.tabs.isShown('chat')) return;
     if (automatic && traceView?.isShown() && traceView.filtered()) return;
     if (older ? winStart > 0 : winEnd < winTotal) {
       if (!ahead || lastInSight() < Math.max(0, winStart - WINDOW_CHUNK) + WINDOW_MAX) grow(older, winTotal);
@@ -5344,7 +5304,7 @@ export function mount(poly) {
       if (reading === mine) reading = null;
     }
   }
-  const nearTop = () => !settling && !reading && scroller.clientHeight > 0 && scroller.scrollTop < 120;
+  const nearTop = () => !scroll.isRestoring() && !reading && scroller.clientHeight > 0 && scroller.scrollTop < 120;
   // Whether the first turn drawn is four views above the reader or nearer, what a hard flick passes while a page is read and
   // drawn (0.2 s). Read only at the top, a flick reached it before the page was there and stopped as at a wall; and a page
   // can cut that turn in two, whose files and steps then change as its earlier half comes: not where they are in sight.
@@ -5355,7 +5315,7 @@ export function mount(poly) {
     if (topFrame) return;
     topFrame = requestAnimationFrame(() => {
       topFrame = 0;
-      if (nearTop() && readable() && (goingUp || !hasLater())) movePage(true, true);
+      if (nearTop() && readable() && (scroll.isGoingUp() || shortView())) movePage(true, true);
     });
   }
   let bottomFrame = 0;
@@ -5363,7 +5323,7 @@ export function mount(poly) {
     if (bottomFrame) return;
     bottomFrame = requestAnimationFrame(() => {
       bottomFrame = 0;
-      if (!goingUp && !settling && !restoreFor && scroller.clientHeight > 0 && hasLater() && fromEnd() < Math.max(240, scroller.clientHeight * 0.5)) {
+      if (!scroll.isGoingUp() && !scroll.isRestoring() && !restoreFor && scroller.clientHeight > 0 && hasLater() && scroll.fromEnd() < Math.max(240, scroller.clientHeight * 0.5)) {
         movePage(false, true);
       }
     });
@@ -5418,7 +5378,7 @@ export function mount(poly) {
       else seq = await (direction < 0 ? scan(chatId, -1, end, high, test, cancelled) : scan(chatId, 1, 0, low, test, cancelled));
     }
     if (!seq || cancelled() || chatId !== poly.state.chatId) return null;
-    stopSettling();
+    scroll.cancelRestore();
     const target = await revealAt(chatId, { seq }, cancelled);
     if (target && traceView?.isShown()) traceView.ensureSeqVisible(seq, target.id);
     return target ? seq : null;
@@ -5459,7 +5419,7 @@ export function mount(poly) {
     // Jumping to a specific message (e.g. from Search) brings the Chat tab to front even when another tab was remembered.
     poly.tabs.front('chat');
     restoreFor = null;
-    stopSettling();
+    scroll.navigate();
     const entry = await revealAt(chatId, { seq });
     if (poly.state.chatId !== chatId || !entry) return false;
     // Opened on its element too: a turn whose records have not changed is not drawn again (`drawTurn`'s signature).
@@ -5481,8 +5441,7 @@ export function mount(poly) {
     // In Trace View, never fall back to `turns.nodes()` inside hidden `log`.
     const node = inTrace ? traceHost.querySelector(`[data-seq="${seq}"]`) : turns.nodes().get(seq);
     if (!node || !(inTrace ? traceHost : log).contains(node)) return false;
-    stopSettling();
-    stick.letGo();
+    scroll.navigate();
     clearRevealed();
     if (node.classList.contains('step')) node.querySelector('.step-line[aria-expanded="false"]')?.click();
     const words = node.querySelector('.message-text') || node;
@@ -5493,8 +5452,10 @@ export function mount(poly) {
       // The match in the middle of the view, as a find puts the match in hand.
       const box = match.getBoundingClientRect();
       const area = scroller.getBoundingClientRect();
-      scroller.scrollTop += box.top + box.height / 2 - (area.top + area.height / 2);
-    } else node.scrollIntoView({ block: 'center', behavior: 'instant' });
+      scroll.writeScroll(() => { scroller.scrollTop += box.top + box.height / 2 - (area.top + area.height / 2); });
+    } else {
+      scroll.writeScroll(() => { node.scrollIntoView({ block: 'center', behavior: 'instant' }); });
+    }
     if (typeof Highlight === 'function' && CSS.highlights) {
       const range = match || document.createRange();
       if (!match) range.selectNodeContents(words);
@@ -5517,79 +5478,18 @@ export function mount(poly) {
     if (left) poly.store.set(`scroll:${left.chat}`, left.place);
     left = null;
   }
-  // The reader's place, read now and kept shortly after, at a scroll or at a move of the page's own settle. Not while a
-  // chat is put back where it was left (`restoreFor`, a holding settle), nor at a width the observer below has not seen
-  // yet: that scroll is the browser's, clamping a text the new width made shorter, and the place is the one read before
-  // it (`placedWidth`, below).
+  // The reader's place, read now and kept shortly after, at a scroll or a programmatic move. Not while restoring.
   function notePlace() {
     clearTimeout(saving);
-    if (restoreFor || settling?.hold || !shownChat || !view.chat() || !scroller.clientHeight || scroller.clientWidth !== placedWidth) return;
+    if (restoreFor || scroll.isRestoring() || !shownChat || !view.chat() || !scroller.clientHeight) return;
     left = { chat: shownChat, place: placeNow() };
     saving = setTimeout(keepPlace, 300);
   }
-  scroller.addEventListener('scroll', () => {
-    const moved = scroller.scrollTop !== lastTop;
-    if (moved) goingUp = stick.released() && scroller.scrollTop < lastTop && fromEnd() > 1;
-    lastTop = scroller.scrollTop;
-    toBottom.hidden = !hasLater() && fromEnd() < 240;
-    // A move up tries again a place whose read failed (`failedBefore`); a scroll of the page's own, following new text
-    // down, does not.
-    if (goingUp) failedBefore = null;
-    if (moved && goingUp && readable()) { if (nearTop()) loadEarlier(); else if (nearFirst()) movePage(true, false, true); }
-    if (moved && !goingUp && hasLater() && fromEnd() < Math.max(240, scroller.clientHeight * 0.5)) readLaterAtBottom();
-    if (!pinFrame) pinFrame = requestAnimationFrame(pin);
-    notePlace();
-  }, { passive: true });
-  // Keep scroll position stable across viewport resizes (composer growth, banners, window/pane resize, Maximize/Restore,
-  // side-chat split open/close, and `.tab-body.behind` `display: none` hide/show):
-  // - When hidden (`clientHeight === 0`), flush any pending scroll save and mark `placedFor = 0`.
-  // - When width changes (rewrap) or coming back from hidden, restore the saved place (`'end'` or top message anchor).
-  // - When height shrinks while already in the end band (`atEnd(before)`), keep following the end; never yank a reader
-  //   who expanded a fold/step or scrolled up.
-  new ResizeObserver(() => {
-    if (!scroller.clientHeight) {
-      if (placedFor) { keepPlace(); placedFor = 0; }
-      return;
-    }
-    const width = scroller.clientWidth;
-    const rewrapped = Boolean(placedFor && scroller.clientHeight && placedWidth && width && width !== placedWidth);
-    if (width) placedWidth = width;
-    if (rewrapped) {
-      placedFor = scroller.clientHeight;
-      if (!restoreFor && shownChat && !settling?.hold) { keepPlace(); placeAsLeft(shownChat); }
-      return;
-    }
-    if (scroller.clientHeight === placedFor) return;
-    if (!placedFor) {
-      placedFor = scroller.clientHeight;
-      // Not while a restore is reading earlier pages: a second would cancel it and open the chat at its end.
-      if (!restoreFor && shownChat && !settling?.hold) placeAsLeft(shownChat);
-      return;
-    }
-    const shorter = scroller.clientHeight < placedFor;
-    const before = fromEnd() + scroller.clientHeight - placedFor;
-    placedFor = scroller.clientHeight;
-    if (shorter && atEnd(before) && !goingUp && !selectionHeld()) follow(passed());
-  }).observe(scroller);
-  // The observer above is called when the box inside the padding changes, the text's width; the scroll handler's guard
-  // compares the whole width. The rail's room (`createRail`, `rail-room`) is padding, and a pane widened by as much in the
-  // frame it comes on changes the whole width and not that box: the guard then read no place again, and the next change
-  // of height took the reader back to the last one read. This observer of the whole box, made after the one above and so
-  // called after it, takes that width.
-  new ResizeObserver(() => { if (scroller.clientWidth) placedWidth = scroller.clientWidth; }).observe(scroller, { box: 'border-box' });
-  // The chat's tab moved to another pane (core.js `putScrollsBack`, once it is laid out there): reparenting resets
-  // `scrollTop` to 0, so restore the saved place (`'end'` or top message anchor).
-  scroller.addEventListener('tab-moved', () => {
-    if (restoreFor || !shownChat) return;
-    keepPlace();
-    placeAsLeft(shownChat);
-  });
 
   // Another chat or project on screen: what was drawn for the last one goes, and the new one opens where it was left.
   function route() {
     keepPlace();
-    stopSettling();
-    stick.take();
+    scroll.take();
     shownChat = poly.state.chatId;
     restoreFor = shownChat;
     cancelPages();
@@ -5603,7 +5503,6 @@ export function mount(poly) {
     firstSeq = null;
     failedBefore = null;
     wasRunning = false;
-    goingUp = false;
     winStart = 0;
     winEnd = 0;
     winTotal = 0;
@@ -5763,7 +5662,7 @@ export function mount(poly) {
   poly.commands.register('model.pick', { title: 'Select Model', key: '⌃⇧M', run: () => (here() ? composer.picker.open() : false) });
   poly.composer = {
     insert: (...args) => composer.insert(...args),
-    submit: () => composer.submit(),
+    submit: (...args) => composer.submit(...args),
     fill: text => composer.fill(text),
     put: message => composer.put(message),
     comment: note => composer.comment(note),
@@ -5771,6 +5670,7 @@ export function mount(poly) {
     take: moving => composer.take(moving),
     holds: chatId => composer.holds(chatId),
     exportDraft: () => composer.exportDraft(),
+    exportStart: () => composer.exportStart(),
     clearDraft: draft => composer.clearDraft(draft),
     setCompareFooter: node => composer.setCompareFooter(node),
     setBroadcastHandler: handler => composer.setBroadcastHandler(handler),
@@ -5800,12 +5700,12 @@ export function mount(poly) {
     const shown = poly.tabs.isShown('chat');
     if (wasShown && !shown) {
       keepPlace();
-      placedFor = 0;
+      placed = false;
     } else if (!wasShown && shown) {
       composer.resize?.();
       if (renderStale) render({ full: true });
-      else if (!placedFor && scroller.clientHeight && shownChat && (poly.state.records || []).length && !restoreFor && !settling?.hold) {
-        placedFor = scroller.clientHeight;
+      else if (!placed && scroller.clientHeight && shownChat && (poly.state.records || []).length && !restoreFor && !scroll.isRestoring()) {
+        placed = true;
         placeAsLeft(shownChat);
       }
       messageRail.place();

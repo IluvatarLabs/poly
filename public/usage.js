@@ -459,10 +459,11 @@ function syncAutoRefresh() {
   }
   if (!autoTimer) autoTimer = setInterval(() => refreshStale(), AUTO_CHECK_MS);
 }
-// Lightweight 60s local redraw tick while visible so countdowns (`resetCountdown`) stay current without polling CLIs.
+// Lightweight 60s local redraw tick while visible, for what changes only by the clock: countdowns (`resetCountdown`), and
+// sub-agents archived by age (`final-frame/agents.js`, `lower.js`).
 const tickListeners = new Set();
 let tickTimer = 0;
-function syncCountdownTimer() {
+function syncMinuteTimer() {
   const active = !document.hidden && tickListeners.size > 0;
   if (!active) {
     if (tickTimer) { clearInterval(tickTimer); tickTimer = 0; }
@@ -470,10 +471,10 @@ function syncCountdownTimer() {
   }
   if (!tickTimer) tickTimer = setInterval(() => { for (const fn of tickListeners) fn(); }, 60_000);
 }
-function onCountdownTick(fn) {
+export function onMinute(fn) {
   tickListeners.add(fn);
-  syncCountdownTimer();
-  return () => { tickListeners.delete(fn); syncCountdownTimer(); };
+  syncMinuteTimer();
+  return () => { tickListeners.delete(fn); syncMinuteTimer(); };
 }
 // Until the engine has listed the agents, nothing is said of them (not "No agents installed").
 let agentsListed = false;
@@ -495,7 +496,7 @@ window.addEventListener('focus', () => { refreshStale(FOCUS_STALE_MS); syncAutoR
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) { retryFailuresFor(null, false); refreshStale(FOCUS_STALE_MS); }
   syncAutoRefresh();
-  syncCountdownTimer();
+  syncMinuteTimer();
 });
 syncAutoRefresh();
 // Read by Settings and the model menu.
@@ -670,9 +671,20 @@ let detailPop = null;
 let detailState = null;
 let detailUntick = null;
 let drawnDetail = null;
-let dismissedKey = null;
-let dismissedTimer = 0;
+let detailOverlayCleanup = null;
+let detailBoundAnchor = null;
 const detailOpen = () => Boolean(detailPop?.matches(':popover-open'));
+function bindDetailOverlay(anchor) {
+  if (!detailPop || !detailOpen()) return;
+  if (detailBoundAnchor === anchor && detailOverlayCleanup) return;
+  detailOverlayCleanup?.();
+  detailBoundAnchor = anchor || null;
+  detailOverlayCleanup = poly.ui.bindOverlay(detailPop, anchor, {
+    onReposition: placeDetail,
+    onClose: () => { if (detailOpen()) detailPop.hidePopover(); },
+    closeOnScroll: false,
+  });
+}
 function machineNameOf(connection) {
   if (!connection) return 'This Mac';
   const status = (poly.state.connections || []).find(item => item.id === connection);
@@ -870,33 +882,20 @@ function drawDetail() {
     if (target) target.focus({ preventScroll: true });
     else if (active === detailPop) detailPop.focus({ preventScroll: true });
   }
+  bindDetailOverlay(liveDetailAnchor());
   placeDetail();
-}
-function clearDismissed() {
-  dismissedKey = null;
-  if (dismissedTimer) { clearTimeout(dismissedTimer); dismissedTimer = 0; }
 }
 function ensureDetailPop() {
   if (detailPop) return detailPop;
   detailPop = el('div', { class: 'picker-popover usage-popover usage-detail-popover', popover: 'auto', role: 'dialog' });
   detailPop.tabIndex = -1;
   document.body.append(detailPop);
-  // Track capture-phase pointerdown on the open popover's own trigger so clicking it closes cleanly instead of
-  // light-dismissing on pointerdown and immediately reopening on click (mirroring `sidebar.js` `suppressFilterOpen`).
-  document.addEventListener('pointerdown', event => {
-    if (!detailOpen() || !detailState) return;
-    const anchorEl = liveDetailAnchor();
-    if (!anchorEl || !(event.target instanceof Node) || !anchorEl.contains(event.target)) return;
-    clearDismissed();
-    dismissedKey = { anchor: anchorEl, agent: detailState.agent, connection: detailState.connection || null };
-  }, true);
-  document.addEventListener('pointerup', () => {
-    if (dismissedKey && !dismissedTimer) dismissedTimer = setTimeout(clearDismissed, 0);
-  }, true);
-  document.addEventListener('pointercancel', clearDismissed, true);
   detailPop.addEventListener('toggle', () => {
     if (detailOpen()) return;
     if (detailUntick) { detailUntick(); detailUntick = null; }
+    detailOverlayCleanup?.();
+    detailOverlayCleanup = null;
+    detailBoundAnchor = null;
     drawnDetail = null;
     const anchorEl = liveDetailAnchor();
     anchorEl?.setAttribute('aria-expanded', 'false');
@@ -905,22 +904,17 @@ function ensureDetailPop() {
   });
   for (const type of ['usage', 'agents', 'connection', 'lists', 'chat']) poly.on(type, drawDetail);
   poly.on('route', () => { if (detailOpen() && detailState?.placement === 'above') detailPop.hidePopover(); });
-  window.addEventListener('resize', placeDetail);
   return detailPop;
 }
 export function openDetail({ agent, connection = null, anchor = null, placement = 'side', sessionSpend = null } = {}) {
   if (!agent) return false;
   const pop = ensureDetailPop();
-  if (dismissedKey) {
-    const same = dismissedKey.anchor === anchor
-      || (placement === 'side' && dismissedKey.agent === agent && dismissedKey.connection === (connection || null));
-    clearDismissed();
-    if (same) return true;
-  }
   if (detailOpen() && detailState && detailState.agent === agent && (detailState.connection || null) === (connection || null) && detailState.anchor === anchor) {
+    poly.ui.wasToggleDismissed(anchor);
     pop.hidePopover();
     return true;
   }
+  if (poly.ui.wasToggleDismissed(anchor)) return true;
   if (detailState) {
     liveDetailAnchor()?.setAttribute('aria-expanded', 'false');
   }
@@ -928,7 +922,8 @@ export function openDetail({ agent, connection = null, anchor = null, placement 
   detailState = { agent, connection: connection || null, anchor, placement, sessionSpend };
   anchor?.setAttribute('aria-expanded', 'true');
   if (!detailOpen()) pop.showPopover();
-  if (!detailUntick) detailUntick = onCountdownTick(drawDetail);
+  bindDetailOverlay(liveDetailAnchor());
+  if (!detailUntick) detailUntick = onMinute(drawDetail);
   demandReadings({ refresh: true });
   drawDetail();
   pop.focus({ preventScroll: true });
@@ -966,9 +961,11 @@ function drawGroups(container, groups, { folded, onFold }) {
   const markup = scratch.innerHTML;
   if (drawn.get(container) === markup) return;
   drawn.set(container, markup);
+  const prevScroll = container.scrollTop;
   const buttons = () => [...container.querySelectorAll('button')];
   const focused = buttons().indexOf(document.activeElement);
   container.replaceChildren(...scratch.childNodes);
+  if (prevScroll > 0) container.scrollTop = prevScroll;
   if (focused >= 0) buttons()[Math.min(focused, buttons().length - 1)]?.focus({ preventScroll: true });
 }
 
@@ -1034,7 +1031,7 @@ export function mountSection(host) {
     if (open) drawGroups(body, groups, { folded, onFold });
   }
   for (const type of ['usage', 'agents', 'connection', 'index', 'settings', 'route', 'chat', 'layout', 'lists']) poly.on(type, draw);
-  onCountdownTick(draw);
+  onMinute(draw);
   draw();
   return { draw };
 }

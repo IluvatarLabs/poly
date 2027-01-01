@@ -1,4 +1,4 @@
-import { plural, poly, shell } from './core.js';
+import { plural, poly, rememberHostSettings, shell } from './core.js';
 import { actLabel, connectionLabel, machineState } from './final-sidebar/shared.js';
 import { askAbout, forceRestartHost, machineAddItems } from './projects.js';
 
@@ -97,16 +97,36 @@ export async function runningOn(status) {
 // Update now, on a host that would take this Mac's Poly only once nothing runs there (`upgradePending`): what stops is said first.
 export async function updateHost(status, { fail = shell.fail } = {}) {
   const { id, name } = status;
-  const known = poly.raw(`/api/running?connection=${enc(id)}`, { signal: AbortSignal.timeout(3_000) }).then(answer => answer.json()).then(running => (running.away ? Promise.reject(new Error('No answer.')) : running)).then(running => {
+  let initialResume = poly.state.settings?.resumeOnRestart !== false;
+  let chosenResume = null;
+  const known = Promise.all([
+    poly.raw(`/api/running?connection=${enc(id)}`, { signal: AbortSignal.timeout(3_000) }).then(answer => answer.json()),
+    poly.raw(`/api/settings?connection=${enc(id)}`, { signal: AbortSignal.timeout(3_000) }).then(answer => (answer.ok ? answer.json() : null)).catch(() => null),
+  ]).then(([running, hostSettings]) => {
+    if (running.away) throw new Error('No answer.');
     // Every shell of a chat's there, busy or not, ends with the engine; one from before `liveTerminals` tells of its busy ones.
     const terminals = running.liveTerminals ?? running.terminals;
     const stops = [running.chats && plural(running.chats, 'running chat', 'running chats'), running.background && plural(running.background, 'chat with background work', 'chats with background work'),
       terminals && plural(terminals, 'terminal', 'terminals')].filter(Boolean);
-    return { words: stops.length ? `This stops ${stops.join(', ').replace(/, ([^,]*)$/, ' and $1')} on ${name}. Conversations stay.` : `Nothing is running on ${name}.` };
-  }, () => ({ words: `Poly isn't answering on ${name}. Updating it stops every agent and terminal there. Conversations stay.` }));
-  if (!(await askAbout(null, { title: `Update Poly on ${name}?`, confirm: 'Update now', body: 'Checking what is running…', known }))) return;
+    // Missing `resumable` means the remote runs an older build without restart-resume; show no checkbox there.
+    const resumable = poly.prompts?.enabled?.('continue') === false ? 0 : (Number(running.resumable) || 0);
+    initialResume = (hostSettings?.resumeOnRestart ?? poly.state.settings?.resumeOnRestart) !== false;
+    return {
+      words: stops.length ? `This stops ${stops.join(', ').replace(/, ([^,]*)$/, ' and $1')} on ${name}. Conversations stay.` : `Nothing is running on ${name}.`,
+      ...(resumable > 0 ? { checkbox: { label: 'Resume chats when Poly restarts', checked: initialResume } } : {}),
+    };
+  }).catch(() => ({ words: `Poly isn't answering on ${name}. Updating it stops every agent and terminal there. Conversations stay.` }));
+  if (!(await askAbout(null, { title: `Update Poly on ${name}?`, confirm: 'Update now', body: 'Checking what is running…', known, onCheck: checked => { chosenResume = checked; } }))) return;
   const resume = shell.holdReads(1_000);
   try {
+    if (chosenResume !== null && chosenResume !== initialResume) {
+      const shared = poly.state.settings?.resumeOnRestart !== false;
+      const saved = await poly.post(`/api/settings?connection=${enc(id)}`, {
+        resumeOnRestart: chosenResume,
+        ...(chosenResume === shared ? { _clearOverride: 'resumeOnRestart' } : { _markOverride: true }),
+      });
+      rememberHostSettings(id, saved);
+    }
     const { restarted } = await poly.post(`/api/connections/${enc(id)}/restart`, { update: true });
     if (!restarted) throw new Error(`Poly on ${name} did not update. Try again.`);
     toast(`Poly updated on ${name}`);

@@ -2,6 +2,7 @@
 // Strictly inert on desktop Mac `Poly.app` and desktop browsers. Uses `poly.get`/`poly.post` only (never raw `fetch`).
 import { poly, shell } from './core.js';
 import { age, agentMark, agentName } from './projects.js';
+import { placeOf } from './sidebar.js';
 
 const { el, icon, menu, toast } = poly.ui;
 const enc = encodeURIComponent;
@@ -12,9 +13,11 @@ const INITIAL_HAS_CHAT_PARAM = Boolean(new URLSearchParams(location.search).get(
 const WAITING_META = {
   approval: { label: 'Approval', sub: 'Needs approval', glyph: 'shield' },
   question: { label: 'Question', sub: 'Question waiting', glyph: 'question' },
-  limit: { label: 'Limit', sub: 'Usage limit', glyph: 'warning' },
-  setup: { label: 'Setup', sub: 'Setup waiting', glyph: 'warning' },
+  limit: { label: 'Limited', sub: 'Usage limit', glyph: 'warning' },
+  setup: { label: 'Setup failed', sub: 'Setup failed', glyph: 'warning' },
 };
+// The list's headings, in the desktop's Activity order (`sidebar.js`), and what is in none of them.
+const SECTIONS = [['needs', 'Needs you'], ['problems', 'Problems'], ['unread', 'Unread'], ['running', 'Working'], ['recent', 'Recent']];
 
 const TOUCH_KEYS = [
   { label: 'Esc', seq: '\x1b', aria: 'Escape' },
@@ -31,16 +34,11 @@ function isTailscaleHost() {
 function waitingMetaFor(chat) {
   if (chat?.waitingFor && WAITING_META[chat.waitingFor]) return WAITING_META[chat.waitingFor];
   if (chat?.terminalWaiting) return { label: 'Terminal', sub: 'Terminal waiting', glyph: 'terminal' };
+  if (chat?.state === 'stuck') return { label: 'Stuck', sub: 'Stuck', glyph: 'clock' };
+  if (chat?.state === 'failed') return chat.last === 'limit' ? WAITING_META.limit : { label: 'Failed', sub: 'Failed', glyph: 'failed', tone: 'danger' };
   return null;
 }
-
-function isNeedsYou(chat) {
-  return Boolean(chat?.waitingFor || chat?.terminalWaiting);
-}
-
-function isRunningChat(chat) {
-  return chat?.status === 'running' || (chat?.subagents || 0) > 0;
-}
+const waitedFrom = chat => chat?.waitingSince || chat?.silentSince || chat?.updatedAt;
 
 function formatSyncAge(ms) {
   if (!ms) return '';
@@ -471,13 +469,14 @@ export function mount() {
       for (const chat of project.chats || []) {
         if (!chat || chat.archived) continue;
         if (chat.empty && !chat.worktree && chat.id !== poly.state.chatId) continue;
+        const { kind, of } = placeOf(chat, unreadIds);
         rows.push({
           chat,
           project,
           projectName: chat.projectName || projName,
           branch: chat.checkout?.branch || chat.checkout?.commit || '',
-          needsYou: isNeedsYou(chat),
-          running: isRunningChat(chat),
+          kind: kind || 'recent',
+          of,
           unread: unreadIds.has(chat.id),
         });
       }
@@ -492,7 +491,7 @@ export function mount() {
       item.projectName,
       item.branch,
       agentName(item.chat.agent),
-      waitingMetaFor(item.chat)?.label,
+      waitingMetaFor(item.of)?.label,
     ].filter(Boolean).join(' ').toLowerCase();
     return q.toLowerCase().split(/\s+/).every(word => hay.includes(word));
   }
@@ -504,8 +503,8 @@ export function mount() {
   }
 
   function sortByWaitingAsc(a, b) {
-    const ta = Date.parse(a.chat.waitingSince || a.chat.updatedAt || '') || 0;
-    const tb = Date.parse(b.chat.waitingSince || b.chat.updatedAt || '') || 0;
+    const ta = Date.parse(waitedFrom(a.of) || '') || 0;
+    const tb = Date.parse(waitedFrom(b.of) || '') || 0;
     return ta - tb;
   }
 
@@ -524,20 +523,20 @@ export function mount() {
   }
 
   function renderWaitingCard(item) {
-    const { chat, projectName, branch, unread } = item;
-    const meta = waitingMetaFor(chat) || WAITING_META.approval;
-    const waitAge = age(chat.waitingSince || chat.updatedAt);
+    const { chat, of, projectName, branch } = item;
+    const meta = waitingMetaFor(of) || WAITING_META.approval;
+    const waitAge = age(waitedFrom(of));
 
     const card = el('button', {
       type: 'button',
       class: 'mi-card mi-card-waiting',
+      ...(meta.tone ? { 'data-tone': meta.tone } : {}),
       dataset: { chat: chat.id },
       onclick: () => openInboxChat(chat.id),
     },
       el('div', { class: 'mi-card-top' },
         agentMark(chat.agent),
         el('span', { class: 'mi-card-title' }, chat.title || 'Untitled chat'),
-        unread ? el('span', { class: 'mi-unread-dot', 'aria-label': 'Unread' }) : null,
         icon('chevron-right')),
       el('div', { class: 'mi-card-meta' },
         el('span', { class: 'mi-wait-status' },
@@ -549,11 +548,12 @@ export function mount() {
   }
 
   function renderRecentRow(item) {
-    const { chat, projectName, branch, running, unread } = item;
-    const rowAge = age(chat.updatedAt || chat.createdAt);
+    const { chat, kind, projectName, branch, unread } = item;
+    const running = kind === 'running';
+    const rowAge = age((running && chat.since) || chat.updatedAt || chat.createdAt);
 
     const trail = el('span', { class: 'mi-row-trail' },
-      running ? el('span', { class: 'spinner mi-row-spinner', 'aria-hidden': 'true' }) : null,
+      running ? el('span', { class: 'spinner mi-row-spinner', role: 'img', 'aria-label': 'Working' }) : null,
       !running && unread ? el('span', { class: 'mi-unread-dot', 'aria-label': 'Unread' }) : null,
       rowAge ? el('span', { class: 'mi-row-age' }, rowAge) : null);
 
@@ -568,11 +568,10 @@ export function mount() {
         el('div', { class: 'mi-row-top' },
           el('span', { class: 'mi-row-title' }, chat.title || 'Untitled chat'),
           trail),
-        (projectName || branch || running)
+        (projectName || branch)
           ? el('div', { class: 'mi-row-sub' },
             projectName ? el('span', { class: 'mi-proj-badge' }, projectName) : null,
-            branch ? el('span', { class: 'mi-branch' }, icon('branch'), el('span', { class: 'mi-branch-name' }, branch)) : null,
-            running ? el('span', { class: 'mi-running-text' }, 'Running') : null)
+            branch ? el('span', { class: 'mi-branch' }, icon('branch'), el('span', { class: 'mi-branch-name' }, branch)) : null)
           : null));
   }
 
@@ -761,8 +760,8 @@ export function mount() {
       return;
     }
 
-    const totalNeeds = all.filter(item => item.needsYou).length;
-    const totalRunning = all.filter(item => item.running).length;
+    const totalNeeds = all.filter(item => item.kind === 'needs').length;
+    const totalRunning = all.filter(item => item.kind === 'running').length;
 
     inboxFilters.hidden = false;
     const filterChip = (id, label, count = null, tone = '') => el('button', {
@@ -778,33 +777,22 @@ export function mount() {
     inboxFilters.replaceChildren(
       filterChip('all', 'All'),
       filterChip('needs', 'Needs you', totalNeeds, 'warn'),
-      filterChip('running', 'Running', totalRunning, 'accent'),
+      filterChip('running', 'Working', totalRunning),
     );
 
     const searched = searchQuery ? all.filter(item => matchesSearch(item, searchQuery)) : all;
-    const waitingItems = searched.filter(item => item.needsYou).sort(sortByWaitingAsc);
-    const recentItems = (filter === 'running'
-      ? searched.filter(item => item.running)
-      : searched.filter(item => !item.needsYou)).sort(sortByTimeDesc);
-
     const sections = [];
-    if ((filter === 'all' || filter === 'needs') && waitingItems.length > 0) {
+    for (const [kind, words] of SECTIONS) {
+      if (filter !== 'all' && filter !== kind) continue;
+      const items = searched.filter(item => item.kind === kind).sort(kind === 'needs' ? sortByWaitingAsc : sortByTimeDesc);
+      if (!items.length) continue;
+      const cards = kind === 'needs' || kind === 'problems';
       sections.push(
         el('section', { class: 'mi-section' },
-          el('div', { class: 'mi-section-head mi-section-head-warn' },
-            el('span', { class: 'mi-section-title' }, icon('warning'), el('span', null, 'Needs you')),
-            el('span', { class: 'mi-section-count' }, `${waitingItems.length} waiting`)),
-          el('div', { class: 'mi-cards' }, ...waitingItems.map(renderWaitingCard))),
-      );
-    }
-
-    if ((filter === 'all' || filter === 'running') && recentItems.length > 0) {
-      sections.push(
-        el('section', { class: 'mi-section' },
-          el('div', { class: 'mi-section-head' },
-            el('span', { class: 'mi-section-title' }, filter === 'running' ? 'Running' : 'Active & Recent'),
-            el('span', { class: 'mi-section-count' }, `${recentItems.length} ${recentItems.length === 1 ? 'chat' : 'chats'}`)),
-          el('div', { class: 'mi-group' }, ...recentItems.map(renderRecentRow))),
+          el('div', { class: `mi-section-head${cards ? ' mi-section-head-warn' : ''}` },
+            el('span', { class: 'mi-section-title' }, cards ? icon('warning') : null, el('span', null, words)),
+            el('span', { class: 'mi-section-count' }, kind === 'needs' ? `${items.length} waiting` : `${items.length} ${items.length === 1 ? 'chat' : 'chats'}`)),
+          el('div', { class: cards ? 'mi-cards' : 'mi-group' }, ...items.map(cards ? renderWaitingCard : renderRecentRow))),
       );
     }
 
@@ -816,7 +804,7 @@ export function mount() {
           : filter === 'needs'
             ? 'No chats need you right now'
             : filter === 'running'
-              ? 'No chats are running right now'
+              ? 'No chats are working right now'
               : 'No chats yet';
       sections.push(el('p', { class: 'mi-empty-filter' }, msg));
     }
@@ -859,18 +847,17 @@ export function mount() {
     chatMarkHost.replaceChildren(agent ? agentMark(agent) : icon('chat'));
     chatTitleNode.textContent = title;
 
-    const waitMeta = waitingMetaFor(summary);
-    const running = Boolean(live?.status === 'running' || summary?.status === 'running');
+    const waitMeta = summary?.state === 'failed' && !unreadIds.has(summary.id) ? null : waitingMetaFor(summary);
+    const running = Boolean(live?.status === 'running' || summary?.state === 'working' || summary?.since);
     const projName = summary?.projectName || (poly.state.project && !poly.state.project.standalone ? poly.state.project.name : '');
 
     chatSubNode.dataset.tone = '';
     if (waitMeta) {
-      const waitAge = age(summary?.waitingSince || summary?.updatedAt);
-      chatSubNode.dataset.tone = 'warn';
+      const waitAge = age(waitedFrom(summary));
+      chatSubNode.dataset.tone = waitMeta.tone || 'warn';
       chatSubNode.replaceChildren(waitAge ? `${waitMeta.sub} · ${waitAge}` : waitMeta.sub);
     } else if (running) {
       const runAge = age(summary?.since || summary?.updatedAt);
-      chatSubNode.dataset.tone = 'work';
       chatSubNode.replaceChildren(
         el('span', { class: 'spinner mc-sub-spinner', 'aria-hidden': 'true' }),
         el('span', null, runAge && runAge !== 'now' ? `Working · ${runAge}` : 'Working'),

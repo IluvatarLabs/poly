@@ -152,10 +152,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
   let loadError = null;
   let microphones = null;
   let ticket = 0;
-  let pendingRedraw = false;
-  let pointerDownInVoice = false;
-  let pointerReleaseTimer = 0;
-  let pointerTracking = false;
 
   let localAdvancedOpen = false;
   let cleanupAdvancedOpen = false;
@@ -177,73 +173,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
   let testError = '';
   let testLevelNode = null;
   let testPreviewNode = null;
-
-  function hasFocusedTextInput() {
-    const active = document.activeElement;
-    if (!active) return false;
-    const tag = active.tagName;
-    if (tag !== 'INPUT' && tag !== 'TEXTAREA') return false;
-    if (tag === 'INPUT') {
-      const type = String(active.type || 'text').toLowerCase();
-      if (type === 'checkbox' || type === 'radio' || type === 'button' || type === 'submit') return false;
-    }
-    return Boolean(active.closest?.('.settings-group[data-page="voice"]'));
-  }
-
-  function redraw({ force = false } = {}) {
-    if (!force && (hasFocusedTextInput() || pointerDownInVoice)) {
-      pendingRedraw = true;
-      return;
-    }
-    pendingRedraw = false;
-    draw();
-  }
-
-  function flushPendingRedraw() {
-    queueMicrotask(() => {
-      if (pendingRedraw && !pointerDownInVoice && !hasFocusedTextInput()) redraw();
-    });
-  }
-
-  function clearPointerDown() {
-    clearTimeout(pointerReleaseTimer);
-    pointerReleaseTimer = 0;
-    if (!pointerDownInVoice) return;
-    pointerDownInVoice = false;
-    // Defer past the click event that fires right after pointerup so Save/Add/Link clicks complete before redraw.
-    setTimeout(() => {
-      if (pendingRedraw && !pointerDownInVoice && !hasFocusedTextInput()) redraw();
-    }, 0);
-  }
-
-  function onVoicePointerDown(event) {
-    const target = event.target instanceof Element ? event.target : null;
-    if (!target?.closest?.('.settings-group[data-page="voice"]')) return;
-    pointerDownInVoice = true;
-    clearTimeout(pointerReleaseTimer);
-    pointerReleaseTimer = setTimeout(clearPointerDown, 1500);
-  }
-
-  function startPointerTracking() {
-    if (pointerTracking) return;
-    pointerTracking = true;
-    document.addEventListener('pointerdown', onVoicePointerDown, true);
-    window.addEventListener('pointerup', clearPointerDown, true);
-    window.addEventListener('pointercancel', clearPointerDown, true);
-    window.addEventListener('blur', clearPointerDown);
-  }
-
-  function stopPointerTracking() {
-    if (!pointerTracking) return;
-    pointerTracking = false;
-    clearTimeout(pointerReleaseTimer);
-    pointerReleaseTimer = 0;
-    pointerDownInVoice = false;
-    document.removeEventListener('pointerdown', onVoicePointerDown, true);
-    window.removeEventListener('pointerup', clearPointerDown, true);
-    window.removeEventListener('pointercancel', clearPointerDown, true);
-    window.removeEventListener('blur', clearPointerDown);
-  }
 
   function onTestEscape(event) {
     if (event.key !== 'Escape' || event.repeat || event.isComposing) return;
@@ -290,8 +219,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
 
   function onLeave(closing = false) {
     stopTestQuietly();
-    stopPointerTracking();
-    pendingRedraw = false;
     if (closing) {
       ++ticket;
       status = null;
@@ -305,7 +232,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
   }
 
   async function read() {
-    if (isVisible()) startPointerTracking();
     const current = ++ticket;
     try {
       const [nextStatus, nextMics] = await Promise.all([
@@ -323,7 +249,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       if (current !== ticket) return;
       loadError = error?.message || 'Voice settings could not be read.';
     }
-    redraw();
+    draw();
   }
 
   function onEvent(event) {
@@ -369,7 +295,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
           return;
         }
       }
-      if (isVisible()) redraw();
+      if (isVisible()) draw();
       return;
     }
     if (event.kind === 'status' && isVisible()) {
@@ -383,11 +309,11 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       const next = await poly.post('/api/speech/settings', patch);
       if (status && next && typeof next === 'object') status = { ...status, settings: next };
       else await read();
-      redraw({ force });
+      draw({ force });
       return true;
     } catch (error) {
       const errMsg = error?.message || String(error);
-      redraw({ force });
+      draw({ force });
       rowOf(rowId)?.showError(errMsg);
       return false;
     }
@@ -400,7 +326,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       if (status && res?.keys) status = { ...status, keys: res.keys };
       if (inputNode) inputNode.value = '';
       tell(key ? 'API key saved' : 'API key removed');
-      redraw({ force: true });
+      draw({ force: true });
     } catch (error) {
       rowOf(rowId)?.showError(error?.message || String(error));
     }
@@ -414,7 +340,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         ...(status.activeDownloads || []).filter(d => d.modelId !== model.id),
         { modelId: model.id, state: 'downloading', downloadedBytes: 0, totalBytes: model.size || 0 },
       ];
-      redraw();
+      draw();
     }
     try {
       await poly.post('/api/speech/models/download', { modelId: model.id });
@@ -432,7 +358,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
   async function runModelAction(endpoint, body, modelId, successMessage) {
     if (modelId) busyModels.add(modelId);
     rowOf('voice-local-models')?.showError('');
-    redraw();
+    draw();
     let errMsg = '';
     try {
       await poly.post(endpoint, body);
@@ -443,7 +369,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       errMsg = error?.message || String(error);
     } finally {
       if (modelId) busyModels.delete(modelId);
-      redraw();
+      draw();
       if (errMsg) rowOf('voice-local-models')?.showError(errMsg);
     }
   }
@@ -460,7 +386,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       linkPathDraft = '';
       await read();
       tell('Model linked');
-      redraw({ force: true });
+      draw({ force: true });
     } catch (error) {
       rowOf('voice-local-link')?.showError(error?.message || String(error));
     }
@@ -483,7 +409,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     testLevels = [];
     testState = 'starting';
     syncTestEscape();
-    redraw({ force: true });
+    draw({ force: true });
     try {
       const media = await import('../media.js');
       if (gen !== testGen) return;
@@ -493,7 +419,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
           testState = next;
           syncTestEscape();
           if (next !== 'recording') testLevels = [];
-          redraw({ force: true });
+          draw({ force: true });
         },
         onLevel: rms => {
           if (gen !== testGen) return;
@@ -507,7 +433,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
             testPreviewNode.textContent = testPreview;
             testPreviewNode.hidden = !testPreview;
           } else if (testPreview) {
-            redraw({ force: true });
+            draw({ force: true });
           }
         },
         onRegisterSkip: fn => {
@@ -526,7 +452,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       if (!ctrl) {
         testState = 'idle';
         syncTestEscape();
-        redraw({ force: true });
+        draw({ force: true });
         return;
       }
       testController = ctrl;
@@ -538,7 +464,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       testState = 'idle';
       syncTestEscape();
       testError = error?.message || String(error);
-      redraw({ force: true });
+      draw({ force: true });
     }
   }
 
@@ -561,14 +487,14 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         syncTestEscape();
         testLevels = [];
         testPreview = '';
-        redraw({ force: true });
+        draw({ force: true });
       }
     }
   }
 
   function cancelTest() {
     stopTestQuietly();
-    redraw({ force: true });
+    draw({ force: true });
   }
 
   // ---- Helper builders for text/key inputs ---------------------------------------------------------------------------
@@ -591,7 +517,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         });
         const commit = () => {
           const next = input.value.trim();
-          if (next === (value || '')) { flushPendingRedraw(); return; }
+          if (next === (value || '')) return;
           void onCommit(next);
         };
         input.addEventListener('blur', commit);
@@ -628,7 +554,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         input.addEventListener('keydown', event => {
           if (event.key === 'Enter') { event.preventDefault(); submit(); }
         });
-        input.addEventListener('blur', flushPendingRedraw);
         return [
           input,
           button('Save', submit),
@@ -640,7 +565,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
 
   // ---- Main sections renderer ----------------------------------------------------------------------------------------
   function buildSections() {
-    if (isVisible()) startPointerTracking();
     const s = status.settings;
     const keys = status.keys || {};
     const models = Array.isArray(status.models) ? status.models : [];
@@ -704,7 +628,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       controls: () => [
         select(SHORTCUT_MODES, currentMode, value => {
           prefer('media-dictation-mode', value);
-          redraw();
+          draw();
         }, 'Shortcut behavior'),
         button('Change shortcut…', () => poly.settings.open('keys', 'key:media.dictation')),
       ],
@@ -954,7 +878,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
           input.addEventListener('keydown', event => {
             if (event.key === 'Enter') { event.preventDefault(); void linkModel(input.value); }
           });
-          input.addEventListener('blur', flushPendingRedraw);
           const browseBtn = poly.app.native ? button('Browse…', async () => {
             try {
               const paths = await poly.app.pickFiles();
@@ -1055,8 +978,6 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         });
         termInput.addEventListener('input', () => { dictTermDraft = termInput.value; });
         aliasesInput.addEventListener('input', () => { dictAliasesDraft = aliasesInput.value; });
-        termInput.addEventListener('blur', flushPendingRedraw);
-        aliasesInput.addEventListener('blur', flushPendingRedraw);
 
         const addEntry = () => {
           const term = termInput.value.trim();
@@ -1233,7 +1154,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
           }, cleanup.instructions || '');
           textarea.addEventListener('blur', () => {
             const next = textarea.value.trim();
-            if (next === (cleanup.instructions || '').trim()) { flushPendingRedraw(); return; }
+            if (next === (cleanup.instructions || '').trim()) return;
             void patchSettings('voice-cleanup-advanced', { cleanup: { instructions: next } });
           });
 

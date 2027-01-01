@@ -130,6 +130,7 @@ export function mountPinsChip(view, { chat, place, changed = null, jump = null, 
   let list = null;
   let openFor = null;
   let drawnKey = '';
+  let disposeOverlay = null;
   // Unpinned here, until the chat's state says so too.
   const gone = new Set();
   let refocus = null;
@@ -210,18 +211,23 @@ export function mountPinsChip(view, { chat, place, changed = null, jump = null, 
     if (pop.parentNode !== home) home.append(pop);
     openFor = f.c.id;
     drawnKey = '';
-    pop.showPopover();
+    if (!pop.matches(':popover-open')) pop.showPopover();
     chip.setAttribute('aria-expanded', 'true');
-    document.addEventListener('keydown', onKey, true);
+    disposeOverlay?.();
+    disposeOverlay = poly.ui.bindOverlay(pop, chip, {
+      onReposition: () => position(null),
+      onClose: () => close(false),
+      onEscape: () => close(true),
+      closeOnScroll: false,
+    });
     document.addEventListener('pointerdown', onOutside, true);
-    window.addEventListener('resize', onResize);
     drawList(f, true);
     (firstShown() || pop).focus({ preventScroll: true });
   }
   function close(back) {
-    document.removeEventListener('keydown', onKey, true);
+    disposeOverlay?.();
+    disposeOverlay = null;
     document.removeEventListener('pointerdown', onOutside, true);
-    window.removeEventListener('resize', onResize);
     openFor = null;
     refocus = null;
     chip?.setAttribute('aria-expanded', 'false');
@@ -229,22 +235,12 @@ export function mountPinsChip(view, { chat, place, changed = null, jump = null, 
     pop.hidePopover();
     if (back && chip.isConnected) chip.focus({ preventScroll: true });
   }
-  // Its Esc is its own: never the page's, which denies an approval or stops a turn.
-  function onKey(event) {
-    // Taken out of the page with its tab while open: let go, and leave the key to the page.
-    if (!isOpen()) { close(false); return; }
-    if (event.key !== 'Escape' || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing || event.defaultPrevented) return;
-    event.preventDefault();
-    event.stopPropagation();
-    close(true);
-  }
   // A press outside closes it; the toasts' Undo keeps it open, to show the pin back.
   function onOutside(event) {
     const at = event.target;
     if (isOpen() && (pop.contains(at) || chip.contains(at) || at?.closest?.('#toasts'))) return;
     close(false);
   }
-  function onResize() { if (isOpen()) position(null); }
 
   function firstShown() {
     const top = list ? list.getBoundingClientRect().top : 0;
@@ -334,38 +330,19 @@ export function mountPinsChip(view, { chat, place, changed = null, jump = null, 
     item.append(body, unpin);
     return item;
   }
-  // Above the chip, at its left, inside the window. A list that scrolls is cut to whole rows: it ends on a row's edge, and
-  // it opens on the first row the next switch leaves out (`at`: 'open'; a number keeps the reader's place; null only
-  // moves it).
+  // Above the chip, at its left, inside the window. Flexbox sizes `.pins-list` cleanly within `maxHeight` so the
+  // "Open Brief" footer never clips on window resize; opening scrolls the first out-of-budget pin into view.
   function position(at) {
-    const anchor = chip.getBoundingClientRect();
-    const room = Math.max(160, Math.min(480, Math.round(anchor.top - 16)));
-    pop.style.maxHeight = `${room}px`;
-    if (at !== null && list) cut(room, at);
-    pop.style.left = `${Math.round(Math.max(8, Math.min(window.innerWidth - pop.offsetWidth - 8, anchor.left)))}px`;
-    pop.style.top = `${Math.round(Math.max(8, anchor.top - pop.offsetHeight - 6))}px`;
-  }
-  function cut(room, at) {
-    list.style.flex = '';
-    list.style.height = '';
-    const rows = [...list.children];
-    const rest = pop.offsetHeight - list.offsetHeight;
-    const edges = list.offsetHeight - list.clientHeight;
-    const space = room - rest - edges;
-    const base = list.getBoundingClientRect().top + list.clientTop - list.scrollTop;
-    const tops = rows.map(item => item.getBoundingClientRect().top - base);
-    const bottoms = rows.map((item, n) => tops[n] + item.offsetHeight);
-    const pad = 4;
-    if (!rows.length || bottoms[bottoms.length - 1] + pad <= space) { list.scrollTop = 0; return; }
-    const fits = (i, k) => bottoms[k] - tops[i] + 2 * pad <= space;
-    const flagged = rows.findIndex(item => item.classList.contains('is-out'));
-    let i = at === 'open' ? Math.max(0, flagged) : Math.max(0, tops.findIndex((top, n) => bottoms[n] > at + pad));
-    let k = i;
-    while (k + 1 < rows.length && fits(i, k + 1)) k++;
-    while (i > 0 && fits(i - 1, k)) i--;
-    list.style.flex = 'none';
-    list.style.height = `${Math.max(bottoms[k] - tops[i] + 2 * pad, 0) + edges}px`;
-    list.scrollTop = Math.max(0, tops[i] - pad);
+    poly.ui.place(pop, chip, { prefer: 'above', gap: 6, maxHeight: 480 });
+    if (list) {
+      if (at === 'open') {
+        const firstOut = list.querySelector('.pins-row.is-out');
+        if (firstOut) firstOut.scrollIntoView({ block: 'start' });
+        else list.scrollTop = 0;
+      } else if (typeof at === 'number') {
+        list.scrollTop = at;
+      }
+    }
   }
 
   return {

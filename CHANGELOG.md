@@ -3,6 +3,28 @@
 All notable changes to Poly are documented in this file.
 Poly follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [0.3.31] - 2027-01-01
+
+- Dictation now starts capturing immediately without clipping your first words, with a faster push-to-talk hold threshold.
+- Scrolled-up main chats and side chats stay still when new messages stream in, turns finish and collapse, long histories roll over, approval cards arrive, or the message box changes height.
+- Menus, pickers, and popovers close cleanly on a second click, stay clear of triggers and screen edges, and no longer clip off short panes or drop clicks while loading.
+- Live updates and window focus changes no longer jump the sidebar, drop clicks, lose keyboard focus, collapse expanded diffs or file pages, wipe Markdown/JSON view state, or erase unsaved text in Settings.
+- Split diffs keep both panes visible on wide lines, narrow Settings windows wrap cleanly, Find bars handle `Esc` everywhere, `⌘K` preserves selection across searches, and clicking a tab focuses its content.
+- Mac window appearance now follows Poly's Dark/Light setting (including translucent sidebar vibrancy), relaunching preserves maximized and edge-aligned window frames, browser tabs keep focus for Find, and contrast and focus outlines meet accessibility standards across all 88 themes.
+- Every chat now shows one clear state (**Needs you**, **Failed**, **Stuck**, **Working**, or idle) consistently in the sidebar, status bar, menu bar, and on your phone, with a blue dot beside the time for unread replies.
+- **Activity** groups chats under Needs you, Problems, Unread, and Working; **Stuck** marks a chat silent for 15 minutes.
+- Mac alerts now cover approvals, questions, failures, stuck chats, finished chats, and Claude's own messages, with a new Settings › Notifications page, Dock badge count for chats needing you, away-only phone alerts, a one-time notice when macOS alerts are off, and fewer small corner toasts.
+- Dictation with **Auto-send after dictation** enabled now sends automatically even if you switched tabs, panes, or sessions before transcription finishes, without a redundant "Dictation added" notice.
+- Narrow composers no longer overflow while recording dictation.
+- Rearranging, opening, or closing tabs in a scrolled tab strip preserves the strip's scroll position.
+- Switching sessions or reloading restores any number of split panes, tab layouts, and custom widths.
+- Chats can message each other without a cap by default (**Settings › Agents › Stop chats messaging each other** sets a limit), and finished sub-agents move to **Archived** after 24 hours or when their chat is archived.
+- Multi-selected sidebar rows and rounded cards render cleanly without curved left accent stripes.
+- Force-stopped worker chats stay stopped, and worker completion notices survive crashes and rate limits.
+- Quitting or updating Poly while chats are working asks whether to resume them on reopen (on by default, synced with **Settings › General** and **Update now…** for SSH hosts), and chats cut by a crash or while waiting on you show a one-click **Resume** strip in the sidebar.
+
 ## [0.3.30] - 2026-12-30
 
 - **Update now…** no longer says nothing is running on a host it can't reach, and no longer reports a failure when the host has already updated.

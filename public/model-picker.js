@@ -368,6 +368,9 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   status.setAttribute('role', 'status');
   const list = make('div', 'picker-list');
   list.setAttribute('role', 'listbox');
+  const listId = `picker-list-${Math.random().toString(36).slice(2, 8)}`;
+  list.id = listId;
+  search.setAttribute('aria-controls', listId);
   const custom = make('div', 'picker-custom');
   const customId = make('input', 'picker-custom-id');
   Object.assign(customId, { maxLength: 200, placeholder: 'Model ID' });
@@ -1055,7 +1058,10 @@ export function createPicker(view, composer, { heading = null, project: inProjec
 
   // ---- The menu ---------------------------------------------------------------------------------------------------------
   const anchorOf = () => purpose?.anchor || trigger;
+  let disposeOverlay = null;
   function close() {
+    disposeOverlay?.();
+    disposeOverlay = null;
     if (isOpen()) popup.hidePopover();
   }
   // Stabilize popover height across agent rail tabs (matching T3 Code's `ModelPickerContent.tsx`): size to at least the
@@ -1130,7 +1136,10 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const rows = navigable();
     highlighted = rows.length ? (index + rows.length) % rows.length : -1;
     rows.forEach((row, at) => row.classList.toggle('active', at === highlighted));
-    if (scroll) rows[highlighted]?.scrollIntoView?.({ block: 'nearest' });
+    const activeRow = highlighted >= 0 ? rows[highlighted] : null;
+    if (activeRow?.id) search.setAttribute('aria-activedescendant', activeRow.id);
+    else search.removeAttribute('aria-activedescendant');
+    if (scroll) activeRow?.scrollIntoView?.({ block: 'nearest' });
   }
   // What of the chat a drawn menu shows: whether a turn runs (another agent's rows are off meanwhile) and how the last
   // ended (a model at its limit).
@@ -1374,7 +1383,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     // The page's rows as freshly drawn (their ids and highlight are set again below), then only what differs replaced.
     for (const row of list.children) { row.removeAttribute('id'); row.classList.remove('active'); }
     keepSame(list, kids);
-    navigable().forEach((row, index) => { row.id = `picker-row-${index}`; });
+    navigable().forEach((row, index) => { row.id = `${listId}-row-${index}`; });
     // A search typed or cleared: its results from their top, the row ⏎ takes in view; the list kept where it was otherwise.
     const searched = query !== drawnQuery;
     drawnQuery = query;
@@ -1414,14 +1423,17 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     if (index >= 0 && index !== highlighted) highlight(index, false);
   });
   function show(anchor = trigger, options = {}) {
+    const dismissed = poly.ui.wasToggleDismissed(anchor);
     if (isOpen()) {
       const same = anchorOf() === anchor;
       close();
       if (same) return;
+    } else if (dismissed) {
+      return;
     }
     if (inProject && !poly.state.project) return;
     // No agent installed (`view.noAgent`) or chat selection still loading (`unsettled`): do not open a stale menu.
-    if (view.noAgent?.() || composer.unsettled?.()) return;
+    if (!popup.isConnected || view.noAgent?.() || composer.unsettled?.()) return;
     purpose = anchor === trigger ? null : { ...options, anchor };
     openKey = purpose ? null : compareKey();
     scope = inProject ? poly.state.project.id : null;
@@ -1439,7 +1451,15 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     if (claudeKinds.get(view.connection() || '') === null) claudeKinds.delete(view.connection() || '');
     opening = true;
     try {
-      popup.showPopover();
+      if (!isOpen()) popup.showPopover();
+      disposeOverlay?.();
+      disposeOverlay = poly.ui.bindOverlay(popup, anchor, {
+        onReposition: position,
+        onClose: close,
+        onEscape: () => { close(); composer.focus(); },
+        closeOnScroll: true,
+        closeOnFocusOut: true,
+      });
       anchor.setAttribute('aria-expanded', 'true');
       pointerAt = null;
       preload(true);
@@ -1450,7 +1470,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     draw();
     const current = navigable().findIndex(row => row.getAttribute('aria-selected') === 'true');
     highlight(current >= 0 ? current : 0);
-    search.focus();
+    search.focus({ preventScroll: true });
   }
   trigger.addEventListener('click', () => show(trigger));
   search.addEventListener('input', () => {
@@ -1474,9 +1494,12 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // Restore focus to the trigger control when the popover closes.
   popup.addEventListener('toggle', () => {
     if (isOpen()) return;
+    disposeOverlay?.();
+    disposeOverlay = null;
+    search.removeAttribute('aria-activedescendant');
     const anchor = anchorOf();
     anchor.setAttribute('aria-expanded', 'false');
-    if (popup.contains(document.activeElement) || document.activeElement === document.body) anchor.focus();
+    if (popup.contains(document.activeElement) || document.activeElement === document.body) anchor.focus({ preventScroll: true });
     purpose = null;
     // Closed (Esc, a click away, the chat changing) with fewer than two ticks: the switch goes off, the box on its own pick,
     // as VS Code keeps no comparison short of two; two or three stay, as T3 Code's picks apply as made.
@@ -1485,15 +1508,6 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const state = key ? compares.get(key) : null;
     if (state?.on && state.ticks.length < 2) endCompare(key);
   });
-  // Like core.js's menu, listen on the document: draw() can remove the focused row.
-  function onEscape(event) {
-    if (event.key !== 'Escape' || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.defaultPrevented || event.isComposing || !isOpen()) return;
-    event.preventDefault();
-    close();
-    composer.focus();
-  }
-  document.addEventListener('keydown', onEscape, true);
-  window.addEventListener('resize', position);
 
   // Render the model trigger ("Claude · Haiku 5.5", collapsing model name on narrow widths) and effort control beside it.
   function update() {
@@ -1632,8 +1646,6 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     offProvider();
     watchers.delete(watch);
     fronts.delete(front);
-    document.removeEventListener('keydown', onEscape, true);
-    window.removeEventListener('resize', position);
     popup.remove();
   }
 

@@ -45,13 +45,33 @@ function copyFor(kind, agent, project) {
       };
     case 'setup':
       return {
-        title: project ? `Setup · ${project}` : 'Poly · Setup waiting',
+        title: project ? `Setup failed · ${project}` : 'Poly · Setup failed',
         body: 'Worktree setup needs attention.',
       };
     case 'done':
       return {
-        title: project ? `Turn finished · ${project}` : 'Poly · Turn finished',
+        title: project ? `Finished · ${project}` : 'Poly · Finished',
         body: `${agent || 'Your agent'} finished responding.`,
+      };
+    case 'failed':
+      return {
+        title: project ? `Failed · ${project}` : 'Poly · Failed',
+        body: `${who} ended with an error.`,
+      };
+    case 'stuck':
+      return {
+        title: project ? `Stuck · ${project}` : 'Poly · Stuck',
+        body: `${who} has stopped responding.`,
+      };
+    case 'terminal':
+      return {
+        title: project ? `Terminal · ${project}` : 'Poly · Terminal waiting',
+        body: `${who} is waiting in its terminal.`,
+      };
+    case 'message':
+      return {
+        title: project ? `Message · ${project}` : 'Poly · Message',
+        body: `${who} sent you a message.`,
       };
     case 'test':
       return {

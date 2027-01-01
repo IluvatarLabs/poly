@@ -2,7 +2,7 @@
 import { HARNESS_KEYS, poly, readSettingsForHost, rememberHostSettings, settingsForHost, shell, withHarnessSettings } from '../core.js';
 import { setMenuKeysCapturing, sendMenuKeys } from '../keys.js';
 import { THEMES, resolveTheme, button, prefer, mac, macNative, splitChoices, splitOpens } from '../settings.js';
-import { SOUNDS, notificationRefusal, notificationStatus, openNotificationSettings, sound as chosenSound, taskNative, test as testNotification } from '../notify.js';
+import { SOUNDS, notificationRefusal, notifications, notificationStatus, openNotificationSettings, sound as chosenSound, taskNative, test as testNotification } from '../notify.js';
 import { agentMark } from '../projects.js';
 import { autoSaveOn } from '../files.js';
 import { connectionMark, connectionLabel, machineState } from '../final-sidebar/shared.js';
@@ -19,7 +19,7 @@ import { createVoiceSettings } from './voice.js';
 import { createCuaSettings } from '../final-machines/cua-settings.js';
 
 const { el, icon } = poly.ui;
-// 11 settings pages grouped by area, with ALIASES preserving retired/merged page IDs.
+// 12 settings pages grouped by area, with ALIASES preserving retired/merged page IDs.
 const PAGES = [
   ['agents', 'Agents', 'AI Capabilities'],
   ['providers', 'Providers', 'AI Capabilities'],
@@ -27,6 +27,7 @@ const PAGES = [
   ['voice', 'Voice', 'Set Up'],
   ['extensions', 'Extensions', 'Set Up'],
   ['appearance', 'Appearance', 'Interface'],
+  ['notifications', 'Notifications', 'Interface'],
   ['keys', 'Keyboard Shortcuts', 'Interface'],
   ['git', 'Git & Worktrees', 'Workflows'],
   ['terminal', 'Terminal', 'Workflows'],
@@ -43,7 +44,6 @@ const ALIASES = {
   customize: 'extensions',
   prompts: 'extensions',
   skills: 'extensions',
-  notifications: 'appearance',
   shortcuts: 'keys',
   'keyboard-shortcuts': 'keys',
   keybindings: 'keys',
@@ -274,22 +274,24 @@ const cutPath = path => {
 };
 function notificationSoundRow() {
   if (!poly.app.native) return null;
-  return { id: 'notify-sound', title: 'Notification sound', keywords: 'notifications sound custom classic test', controls: () => {
-    const chosen = chosenSound();
+  return { id: 'notify-sound', title: 'Sound', keywords: 'notifications sound custom classic test', controls: () => {
     const custom = poly.store.get('notify-custom-sound', '');
-    const options = SOUNDS.map(value => [value, value === 'default' ? 'Default' : value === 'none' ? 'None' : value]);
-    if (custom) options.push([custom, 'Custom sound']);
-    return [select(options, chosen, value => prefer('notify-sound', value), 'Notification sound'),
-      button('Choose custom sound…', async () => {
-        try {
-          const value = await taskNative('chooseSound');
-          if (value) { poly.store.set('notify-custom-sound', value); prefer('notify-sound', value); draw('appearance'); }
-        } catch (error) { rowOf('notify-sound')?.showError(error.message || String(error)); }
-      }), button('Test', () => { rowOf('notify-sound')?.showError(''); testNotification().catch(error => rowOf('notify-sound')?.showError(error.message || String(error))); })];
+    const options = [...SOUNDS.map(value => [value, value === 'default' ? 'Default' : value === 'none' ? 'None' : value]),
+      ...(custom ? [[custom, 'Custom sound']] : []), ['choose', 'Choose custom sound…']];
+    const failed = error => rowOf('notify-sound')?.showError(error.message || String(error));
+    const choose = async () => {
+      try {
+        const value = await taskNative('chooseSound');
+        if (value) { poly.store.set('notify-custom-sound', value); prefer('notify-sound', value); }
+      } catch (error) { failed(error); }
+      draw('notifications');
+    };
+    return [select(options, chosenSound(), value => (value === 'choose' ? choose() : prefer('notify-sound', value)), 'Sound'),
+      button('Test', () => { rowOf('notify-sound')?.showError(''); testNotification().catch(failed); })];
   } };
 }
 function notificationPermissionRow() {
-  return { id: 'notification-permission', title: 'System notifications', keywords: 'notifications off system settings permission', controls: () => {
+  return { id: 'notification-permission', title: poly.app.native ? 'Mac alerts' : 'Browser alerts', keywords: 'notifications off system settings permission', controls: () => {
     const state = el('span', { class: 'setting-hint' });
     const action = button(poly.app.native ? 'Open System Settings' : 'Allow…', async () => {
       try {
@@ -303,7 +305,8 @@ function notificationPermissionRow() {
         const status = await notificationStatus();
         // A notification refused since (kept by `deliver`, never shown as a pop-up) is said here, in the system's words.
         const refused = notificationRefusal();
-        state.textContent = status === 'denied' ? (poly.app.native ? 'Notifications are off. Turn them on in System Settings.' : 'Notifications are off. Allow this site in your browser’s notification settings.')
+        state.classList.toggle('warn', status === 'denied');
+        state.textContent = status === 'denied' ? (poly.app.native ? 'Off' : 'Notifications are off. Allow this site in your browser’s notification settings.')
           : refused ? `The last notification was not shown: ${refused.words}`
           : status === 'granted' ? 'Allowed' : status === 'default' ? 'Not allowed yet' : 'Unknown';
         action.hidden = poly.app.native ? status === 'granted' && !refused : status !== 'default';
@@ -315,30 +318,23 @@ function notificationPermissionRow() {
     // the Settings drawn until the window's next focus.
     const listening = new AbortController();
     addEventListener('focus', () => { if (state.isConnected) void read(); else listening.abort(); }, { signal: listening.signal });
-    disposers.get('appearance')?.push(() => listening.abort());
+    disposers.get('notifications')?.push(() => listening.abort());
     return [state, action];
   } };
 }
-function waitNotificationRows() {
-  return [['permissions', 'Permission notifications'], ['questions', 'Question notifications']].map(([kind, title]) => ({
-    id: `notify-${kind}`, title, keywords: 'notifications approval question permission waiting',
-    controls: () => toggle(poly.store.get(`notify-${kind}`, poly.store.get('notify-waits', true)) !== false,
-      title, checked => prefer(`notify-${kind}`, checked)),
-  }));
-}
-
 // Saves a patch of the engine's settings. `saveEngine` does it from a row: on a refusal the row says why and its
 // control is drawn again from what the engine holds. While a save is pending the page does not close, so that a
 // refused save's error is seen.
 // Harness choices always go to the primary engine. Other shared settings still allow per-machine overrides.
 const SHARED_SETTINGS_KEYS = new Set([
-  'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'upstreamRefresh', 'forcePush', 'deleteAgentHistory',
+  'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'upstreamRefresh', 'forcePush', 'deleteAgentHistory', 'resumeOnRestart',
 ]);
 const SHARED_BOOLEAN_DEFAULTS = new Set(['upstreamRefresh', 'forcePush', 'deleteAgentHistory']);
 function sharedPayloadFor(key) {
   if (poly.state.settings && Object.hasOwn(poly.state.settings, key) && poly.state.settings[key] !== undefined) {
     return { [key]: poly.state.settings[key] };
   }
+  if (key === 'resumeOnRestart') return { resumeOnRestart: true };
   if (SHARED_BOOLEAN_DEFAULTS.has(key)) return { [key]: false };
   return {};
 }
@@ -759,9 +755,20 @@ function general() {
     id: 'keep-awake', title: 'Keep Mac awake while agents work', keywords: 'keep awake sleep caffeinate mac',
     controls: () => toggle(settings.keepAwake, 'Keep Mac awake while agents work', checked => saveEngine(rowOf('keep-awake'), { keepAwake: checked })),
   } : null;
+  const continueOn = poly.prompts?.enabled?.('continue') !== false;
+  const resumeRestart = settings ? {
+    id: 'resume-on-restart', sharedKey: 'resumeOnRestart', title: 'Resume chats after restart',
+    tip: continueOn ? 'Automatically continue chats that were running when Poly quits or updates; never after a crash. You can also change this when quitting.' : 'Turn on Continue in Settings › Extensions › Prompts to resume chats automatically',
+    keywords: 'resume continue restart update quit sessions auto',
+    controls: () => {
+      const node = toggle((settings.resumeOnRestart !== false) && continueOn, 'Resume chats after restart', checked => saveEngine(rowOf('resume-on-restart'), { resumeOnRestart: checked }));
+      if (!continueOn) node.disabled = true;
+      return node;
+    },
+  } : null;
   // Chat and window behaviour, then files & storage.
   if (settingsHost && !settings) return [{ rows: [], note: unreadable('general') }];
-  return [{ rows: [send, followUp, sidePlacement, splitOpensRow, plain, output, fullViewRow(), awake].filter(Boolean), note: settings ? null : unreadable('general') },
+  return [{ rows: [send, followUp, sidePlacement, splitOpensRow, plain, output, fullViewRow(), awake, resumeRestart].filter(Boolean), note: settings ? null : unreadable('general') },
     { rows: [opener, fileViewers, autoSave, largeFile, ...downloadRows(), projectlessFolderRow(), storageRow()].filter(Boolean) }];
 }
 
@@ -1516,6 +1523,14 @@ function agents() {
     controls: () => menuSelect([['ask', 'Offer to switch'], ['switch', 'Switch automatically'], ['stop', 'Stop']], settings.atLimit,
       value => saveEngine(rowOf('at-limit'), { atLimit: value }), 'At a usage limit'),
   };
+  // Chats that message each other (Message other chats, below) go on until this many messages with none from the person.
+  const chatLimit = Number(settings.chatMessageLimit) || 0;
+  const between = {
+    id: 'chat-message-limit', title: 'Stop chats messaging each other', sharedKey: 'chatMessageLimit', tip: 'Counted since you last wrote to them',
+    keywords: 'chat chats message messages limit loop chain a2a agent to agent infinite unlimited never stop',
+    controls: () => menuSelect([['0', 'Never'], ...[...new Set([25, 50, 100, 250, ...(chatLimit ? [chatLimit] : [])])].sort((a, b) => a - b).map(count => [String(count), `After ${count} messages`])],
+      String(chatLimit), value => saveEngine(rowOf('chat-message-limit'), { chatMessageLimit: Number(value) }), 'Stop chats messaging each other'),
+  };
   const switching = [switchDefaults, limit];
   if (ordering) {
     // The agents in the order, as the person put them, each with its place and its arrows; then the others that could take
@@ -1646,7 +1661,7 @@ function agents() {
     id: 'add-agent', title: 'Add an agent…', sharedKey: 'agents', tip: 'Another Agent Client Protocol agent, by its command', keywords: 'agent acp add custom harness command install',
     controls: () => button('Add…', () => addAgent()),
   };
-  return [{ heading: 'New chats start with', rows: [start, ...natives] }, { rows: [...switching, ...composeAgentRows(all).rows, historyRow(settings)] },
+  return [{ heading: 'New chats start with', rows: [start, ...natives] }, { rows: [...switching, between, ...composeAgentRows(all).rows, historyRow(settings)] },
     ...groups, ...offered, { rows: [add] }];
 }
 
@@ -2900,13 +2915,11 @@ function appearance() {
     }, 'Mark agents by'),
   };
   const [colors, ...rest] = appearanceRows();
-  const notifSections = notifications();
   return [
     { heading: 'Theme & Display', rows: [theme, light, dark, contrast, colors, marks, chatStyle, chatWidth, jumpRail, diffMarkerPreference(), ...rest.filter(row => row.section !== 'fonts')] },
     ...(isRemoteClient() ? [] : [{ heading: 'Sidebar', className: 'settings-sidebar-section', rows: sidebarRows() }]),
     { heading: 'Fonts', rows: rest.filter(row => row.section === 'fonts').concat([font, size]) },
     ...(isRemoteClient() ? [] : [{ heading: 'CSS snippets', className: 'settings-snippets-section', rows: [snippetsRow()] }]),
-    ...(isRemoteClient() ? [] : notifSections.map(part => ({ ...part, heading: 'Notifications', className: 'settings-notifications-section' }))),
   ];
 }
 
@@ -2979,15 +2992,21 @@ function terminal() {
 }
 
 // ---- Notifications ---------------------------------------------------------------------------------------------------
-function notifications() {
-  const turns = {
-    id: 'notify-turns', title: 'When a turn ends', keywords: 'notifications notify turn end finished done',
+// What is told, on this Mac and a paired phone alike (`Settings.notifications`), and how it sounds here.
+function notificationsPage() {
+  const save = (row, patch) => saveEngine(rowOf(row), { notifications: { ...notifications(), ...patch } });
+  const finished = {
+    id: 'notify-finished', title: 'Chat finishes', keywords: 'notifications notify turn end finished done',
     controls: () => select([['never', 'Never'], ['background', 'When Poly is not in front'], ['always', 'Always']],
-      poly.store.get('notify-turns', 'background'), value => poly.store.set('notify-turns', value), 'When a turn ends'),
+      notifications().finished, value => save('notify-finished', { finished: value }), 'Chat finishes'),
   };
+  const kinds = [['approvals', 'Chat needs approval', 'permission waiting limit setup'], ['questions', 'Chat asks a question', 'waiting input'],
+    ['problems', 'Chat fails or gets stuck', 'failed error stuck silent problem']].map(([kind, title, keywords]) => ({
+    id: `notify-${kind}`, title, keywords: `notifications ${keywords}`,
+    controls: () => toggle(notifications()[kind], title, checked => save(`notify-${kind}`, { [kind]: checked })),
+  }));
   // In the Mac app only: browser notifications do not take a sound.
-  const sound = notificationSoundRow();
-  return [{ rows: [notificationPermissionRow(), turns, ...waitNotificationRows(), sound].filter(Boolean) }];
+  return [{ rows: [notificationPermissionRow(), finished, ...kinds, notificationSoundRow()].filter(Boolean) }];
 }
 
 // ---- Keyboard shortcuts ----------------------------------------------------------------------------------------------
@@ -3819,7 +3838,8 @@ function fontControl({ value, placeholder, label, mono, onChange }) {
   }, icon('chevron-down'));
   let openTicket = 0;
   trigger.addEventListener('click', async () => {
-    if (activeFontPicker?.anchor === trigger) { closeFontPicker(true); return; }
+    if (activeFontPicker?.anchor === trigger) { poly.ui.wasToggleDismissed(trigger); closeFontPicker(true); return; }
+    if (poly.ui.wasToggleDismissed(trigger)) return;
     closeFontPicker(false);
     const ticket = ++openTicket;
     const families = await loadInstalledFonts(mono);
@@ -3836,22 +3856,13 @@ function openFontPicker(anchor, { families, current, placeholder, mono, onPick }
   const list = el('div', { class: 'settings-font-menu-list', role: 'listbox' });
   pop.append(el('div', { class: 'settings-font-menu-head' }, search), list);
   let closed = false;
-  const onOutside = event => {
-    if (pop.contains(event.target) || anchor.contains(event.target)) return;
-    close(false);
-  };
-  const onDismiss = event => {
-    if (event.key !== 'Escape') return;
-    event.preventDefault();
-    event.stopPropagation();
-    close(true);
-  };
+  let unbindOverlay = null;
   const close = (restoreFocus = false) => {
     if (closed) return;
     closed = true;
     if (activeFontPicker?.pop === pop) activeFontPicker = null;
-    document.removeEventListener('pointerdown', onOutside, true);
-    document.removeEventListener('keydown', onDismiss, true);
+    unbindOverlay?.();
+    unbindOverlay = null;
     anchor.setAttribute('aria-expanded', 'false');
     if (pop.matches(':popover-open')) pop.hidePopover();
     pop.remove();
@@ -3868,6 +3879,7 @@ function openFontPicker(anchor, { families, current, placeholder, mono, onPick }
     return el('button', { type: 'button', class: 'menu-item', role: 'option', 'aria-selected': String(active), onclick: () => pick(value) }, check, el('span', { class: 'menu-label' }, labelNode));
   };
   const defaultLabel = `${placeholder} (default)`;
+  const position = () => poly.ui.place(pop, anchor, { scrollEl: list });
   const render = () => {
     const q = search.value.trim().toLowerCase();
     const matched = q ? families.filter(name => name.toLowerCase().includes(q)) : families;
@@ -3877,7 +3889,7 @@ function openFontPicker(anchor, { families, current, placeholder, mono, onPick }
     if (!nodes.length) list.replaceChildren(el('p', { class: 'settings-snippets-empty settings-font-menu-empty' }, 'No matching fonts'));
     else list.replaceChildren(...nodes);
   };
-  search.addEventListener('input', render);
+  search.addEventListener('input', () => { render(); position(); });
   pop.addEventListener('keydown', event => {
     const buttons = [...list.querySelectorAll('.menu-item')];
     if (event.key === 'ArrowDown') {
@@ -3900,9 +3912,14 @@ function openFontPicker(anchor, { families, current, placeholder, mono, onPick }
   render();
   document.body.append(pop);
   pop.showPopover();
-  poly.ui.place(pop, anchor);
-  document.addEventListener('pointerdown', onOutside, true);
-  document.addEventListener('keydown', onDismiss, true);
+  position();
+  unbindOverlay = poly.ui.bindOverlay(pop, anchor, {
+    onClose: () => close(false),
+    onEscape: () => close(true),
+    onReposition: position,
+    closeOnScroll: true,
+    closeOnOutside: true,
+  });
   search.focus({ preventScroll: true });
 }
 // Obsidian-style CSS snippets manager: lists `.css` files in `<dataDir>/snippets/`, toggles each live, reloads without restart.
@@ -5202,6 +5219,9 @@ const writePrompt = async (id, text) => {
 };
 async function switchPrompt(id, on) {
   poly.prompts.set(id, { off: !on });
+  if (id === 'continue') {
+    void saveSettings({ continueEnabled: on }).catch(shell.fail);
+  }
   let failure = null;
   try { await writePrompt(id, on ? poly.prompts.get(id).text : null); }
   catch (error) {
@@ -5252,7 +5272,7 @@ async function editPrompt(id) {
 
 // ---- Remote Access & Voice -------------------------------------------------------------------------------------------
 const remoteAccess = createRemoteAccess({
-  draw: () => draw('remote-access'),
+  draw: options => draw('remote-access', options),
   tell,
   rowOf,
   toggle,
@@ -5262,7 +5282,7 @@ const remoteAccess = createRemoteAccess({
 });
 
 const voiceSettings = createVoiceSettings({
-  draw: () => draw('voice'),
+  draw: options => draw('voice', options),
   tell,
   rowOf,
   toggle,
@@ -5277,6 +5297,7 @@ const DRAW = {
   agents,
   providers: providersPage,
   appearance,
+  notifications: notificationsPage,
   keys: keysPage,
   git: gitPage,
   terminal,
@@ -5307,16 +5328,32 @@ function sectionNode(part) {
 }
 // A page drawn again keeps the focus on the same row's control.
 // A page drawn again as its own reads land would take a press under way with it (WebKit drops the click of a button
-// replaced mid-press), or the model menu that press opened: it waits for the click, and for that menu to close.
+// replaced mid-press), the model menu that press opened, or an unsaved text field currently being edited: defer until
+// the click finishes, the popover closes, or focus leaves the editable input.
 let pressing = 0;
 const held = new Set();
-const busy = () => pressing || content?.querySelector('.picker-popover:popover-open');
+function isEditableControl(node) {
+  if (!(node instanceof HTMLElement)) return false;
+  if (node.isContentEditable) return true;
+  if (node.tagName === 'TEXTAREA') return !node.readOnly && !node.disabled;
+  if (node.tagName !== 'INPUT') return false;
+  const type = String(node.type || 'text').toLowerCase();
+  return !['checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'color', 'file'].includes(type)
+    && !node.readOnly && !node.disabled;
+}
+const busy = (name = null) => {
+  if (pressing || content?.querySelector('.picker-popover:popover-open')) return true;
+  const active = document.activeElement;
+  if (!isEditableControl(active)) return false;
+  const scope = name ? sections.get(name) : content;
+  return Boolean(scope?.contains(active));
+};
 // What a row was told while a drawing waited (`showError`): told again to the row drawn.
 const said = new Map();
 function settle() {
-  if (busy()) return;
+  if (!held.size) return;
   const words = [...said];
-  for (const name of [...held]) draw(name);
+  for (const name of [...held]) if (!busy(name)) draw(name);
   for (const [id, told] of words) rowOf(id)?.showError(...told);
 }
 function release() {
@@ -5328,16 +5365,28 @@ window.addEventListener('pointerdown', event => { if (content?.contains(event.ta
 // The click's own handler draws at once; what waited is drawn after it.
 window.addEventListener('click', () => { clearTimeout(pressing); pressing = 0; setTimeout(release); }, true);
 for (const type of ['pointerup', 'pointercancel']) window.addEventListener(type, () => setTimeout(release), true);
+window.addEventListener('blur', () => setTimeout(release));
+window.addEventListener('focusout', event => { if (content?.contains(event.target)) setTimeout(settle); }, true);
 window.addEventListener('toggle', () => setTimeout(settle), true);
-function draw(name) {
+function draw(name, { force = false } = {}) {
   if (!page || !DRAW[name]) return;
-  if (sections.has(name) && busy()) { held.add(name); return; }
+  if (!force && sections.has(name) && busy(name)) { held.add(name); return; }
   held.delete(name);
   if (!held.size) said.clear();
   if (isRemoteClient() && !REMOTE_CLIENT_PAGES.has(name)) return;
   closeFontPicker(false);
   const old = sections.get(name);
-  const focused = old?.contains(document.activeElement) ? document.activeElement.closest('.setting')?.dataset.row : null;
+  let focusMeta = null;
+  const active = document.activeElement;
+  if (old?.contains(active)) {
+    const setting = active.closest('.setting');
+    const rowId = setting?.dataset.row || null;
+    if (setting && rowId) {
+      const controls = [...setting.querySelectorAll(CONTROLS)];
+      const idx = controls.indexOf(active);
+      focusMeta = { rowId, idx: idx >= 0 ? idx : 0 };
+    }
+  }
   for (const dispose of disposers.get(name) || []) dispose();
   disposers.set(name, []);
   if (name === 'agents') runsOnNodes.clear();
@@ -5362,7 +5411,11 @@ function draw(name) {
       pendingVoiceRow = null;
     }
   }
-  if (focused) node.querySelector(`.setting[data-row="${CSS.escape(focused)}"]`)?.querySelector('select, input, button')?.focus({ preventScroll: true });
+  if (focusMeta) {
+    const targetRow = node.querySelector(`.setting[data-row="${CSS.escape(focusMeta.rowId)}"]`);
+    const controls = targetRow ? [...targetRow.querySelectorAll(CONTROLS)] : [];
+    (controls[Math.min(focusMeta.idx, controls.length - 1)] || controls[0])?.focus({ preventScroll: true });
+  }
 }
 // Settings search: matches every row across all pages whose indexed text contains all typed terms.
 let switchingExtensionSearch = false;
@@ -5510,8 +5563,7 @@ function show(rawName, rawRow = null) {
     pendingVoiceRow = String(id);
   } else if (!row) {
     // Scroll cleanly to merged sub-section when navigated via legacy alias.
-    const anchorSelector = requested === 'notifications' ? '.settings-notifications-section'
-      : requested === 'sidebar' ? '.settings-sidebar-section'
+    const anchorSelector = requested === 'sidebar' ? '.settings-sidebar-section'
       : requested === 'worktrees' ? '.setting[data-row="worktree-root"]'
       : requested === 'sitrep' ? '.setting[data-row="sitrep-on"]'
       : requested === 'scheduled' ? '#settings-scheduled'
@@ -5712,7 +5764,13 @@ DRAW.general = () => [
 ];
 poly.on('media-ready', () => { if (viewingVoice) void voiceSettings.read(); else draw('voice'); });
 poly.on('speech', event => voiceSettings.onEvent(event));
-poly.on('settings', () => { draw('general'); draw('agents'); draw('git'); if (!capturing) draw('appearance'); });
+poly.on('settings', () => {
+  for (const key of hostSettings.keys()) {
+    const fresh = settingsForHost(key);
+    if (fresh) hostSettings.set(key, fresh);
+  }
+  draw('general'); draw('agents'); draw('git'); draw('notifications'); if (!capturing) draw('appearance');
+});
 // The agents read again (each SSE `ready`, a machine connecting) and the same as before: nothing drawn from them changed,
 // so the pages are not drawn again; drawn again, the page would take a press under way with it (WebKit drops its click).
 let agentsSeen = '';
@@ -5746,7 +5804,7 @@ poly.on('cua', event => {
   if (page && pageName === 'general') draw('general');
 });
 poly.on('keys', () => { if (!capturing) draw('keys'); });
-poly.on('notification-outcome', () => draw('appearance'));
+poly.on('notification-outcome', () => draw('notifications'));
 poly.on('prefs', ({ key } = {}) => {
   if (capturing) return;
   if (key === 'send-shortcut') draw('keys');

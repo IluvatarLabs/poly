@@ -12,7 +12,10 @@ const mainTarget = {
     const input = document.querySelector('.tab-chat:not(.chat-away) .composer-input:not(:disabled)');
     return Boolean(poly.state.project && actions && input && !actions.closest('[hidden], [inert]') && poly.tabs.isShown('chat'));
   },
-  origin: () => ({ kind: 'main', target: mainTarget, actions: mainTarget.actions(), chat: poly.state.chatId, project: poly.state.project?.id, composer: poly.composer }),
+  origin: () => ({
+    kind: 'main', target: mainTarget, actions: mainTarget.actions(), chat: poly.state.chatId, project: poly.state.project?.id, composer: poly.composer,
+    start: !poly.state.chatId ? poly.composer?.exportStart?.() || null : null,
+  }),
   same: source => source.kind === 'main' && source.chat === poly.state.chatId && source.project === poly.state.project?.id && source.composer === poly.composer,
   insert: text => poly.composer.insert(text),
   submit: () => Boolean(poly.composer?.submit?.()),
@@ -79,16 +82,16 @@ export function resolveDictationTarget() {
   if (mainTarget.available()) return mainTarget;
   return [...sessionTargets].find(target => target.available()) || null;
 }
-export function registerDictationTarget({ actions, root, input, insert, submit = null }) {
+export function registerDictationTarget({ actions, root, input, insert, submit = null, chat = null }) {
   const target = {
     actions: () => actions,
     input: () => input,
     containsFocus: () => Boolean((root?.closest?.('.agent-session') || root || actions.closest('.agent-session') || actions.closest('.composer-place'))?.contains(document.activeElement)),
     available: () => Boolean(actions.isConnected && input.isConnected && !input.disabled && !actions.closest('[hidden], [inert]') && actions.getClientRects().length > 0),
-    origin: () => ({ kind: 'session', target }),
+    origin: () => ({ kind: 'session', target, ...(chat ? { chat: chat() || null } : {}) }),
     same: source => source.kind === 'session' && source.target === target,
     live: () => sessionTargets.has(target),
-    insert: text => insert(text),
+    insert: (text, focused = true) => insert(text, false, focused),
     submit: () => Boolean(submit?.()),
   };
   sessionTargets.add(target);
@@ -98,6 +101,10 @@ export function registerDictationTarget({ actions, root, input, insert, submit =
   return () => {
     sessionTargets.delete(target);
     for (const node of actions.querySelectorAll('.media-dictate, .media-level, .media-preview-live, .media-cleaning')) node.remove();
+    const box = actions.closest('.composer-bar')?.parentElement;
+    if (box?.classList.contains('composer-box')) {
+      for (const node of box.querySelectorAll(':scope > .media-preview-live')) node.remove();
+    }
     if (recordingTarget === target) {
       if (dictation === 'starting' || dictation === 'recording') execute('finish', 'long-press');
       else if (dictation === 'cleaning') skipCleanupFn?.();
@@ -253,11 +260,19 @@ function syncTarget(target, key, actions = target.actions()) {
       bar.style.height = `${level === undefined ? 2 : barHeight(level)}px`;
     });
 
-    let previewNode = actions.querySelector('.media-preview-live');
+    const bar = actions.closest('.composer-bar');
+    const previewBox = bar?.parentElement?.classList.contains('composer-box') ? bar.parentElement : null;
+    let previewNode = previewBox
+      ? previewBox.querySelector(':scope > .media-preview-live')
+      : actions.querySelector('.media-preview-live');
+    if (previewBox) {
+      for (const stale of actions.querySelectorAll('.media-preview-live')) stale.remove();
+    }
     if (recording && preview) {
       if (!previewNode) {
         previewNode = el('span', { class: 'media-preview-live', 'aria-live': 'polite' });
-        (meter || control).before(previewNode);
+        if (previewBox) bar.before(previewNode);
+        else (meter || control).before(previewNode);
       }
       if (previewNode.textContent !== preview) {
         previewNode.textContent = preview;
@@ -293,11 +308,27 @@ function sync() {
   for (const target of sessionTargets) syncTarget(target, key);
 }
 
+function prewarmNative() {
+  if (!native() || !capabilities.dictation || dictation !== 'idle') return;
+  native().postMessage({ action: 'prewarm', microphone: String(poly.store.get('media-microphone', '')) }).catch(() => {});
+}
+
+function schedulePreload() {
+  if (!capabilities.dictation) return;
+  const run = () => {
+    if (!capabilities.dictation) return;
+    void implementation().catch(() => {});
+    prewarmNative();
+  };
+  if (typeof window.requestIdleCallback === 'function') window.requestIdleCallback(run, { timeout: 1500 });
+  else setTimeout(run, 800);
+}
+
 export function mount() {
   if (mounted) return;
   mounted = true;
-  // The app declares microphone/speech usage in Info.plist. This metadata read requests no permissions; capture and
-  // recording start only on user action in the lazy-loaded implementation.
+  // The app declares microphone/speech usage in Info.plist. This metadata read requests no permissions; idle prewarm
+  // only configures a stopped capture session when access is already granted, and recording starts only on user action.
   if (native()) {
     ready = native().postMessage({ action: 'capabilities' }).then(value => {
       capabilities = {
@@ -307,12 +338,14 @@ export function mount() {
       registerDictation();
       sync();
       refreshMicName();
+      schedulePreload();
       shell.emit('media-ready');
     }).catch(error => { toast(error.message, { error: true }); throw error; });
   } else {
     capabilities = { dictation: Boolean(navigator.mediaDevices?.getUserMedia), appleSpeech: false };
     registerDictation();
     sync();
+    schedulePreload();
   }
   ready.catch(() => {});
   // The shortcut held down is one press: its repeats would each run the command again and end the recording just begun.
@@ -329,6 +362,11 @@ export function mount() {
     const command = poly.commands.list().find(item => item.id === 'media.dictation');
     if (shell.parseKey(command?.key).some(key => !key.hold && (key.code ? key.code === event.code : key.key === event.key))) execute('finish');
   });
-  poly.on('prefs', ({ key } = {}) => { if (key === 'media-microphone') refreshMicName(); });
+  poly.on('prefs', ({ key } = {}) => {
+    if (key === 'media-microphone') {
+      refreshMicName();
+      prewarmNative();
+    }
+  });
   for (const event of ['route', 'chat', 'tabs', 'layout', 'connection']) poly.on(event, () => queueMicrotask(sync));
 }

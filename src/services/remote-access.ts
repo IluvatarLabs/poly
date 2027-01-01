@@ -12,6 +12,7 @@ import { findCommand } from '../binaries.ts';
 import { isExecutableFile } from '../platform/index.ts';
 import {
   PolyError,
+  type AlertKind,
   type ChatSummary,
   type Engine,
   type EngineEvent,
@@ -28,8 +29,8 @@ import {
 import { readJson, writeJson } from '../log.ts';
 import type { PolyHttpServer, RemoteClaimPending, RemoteClaimPollResult } from '../../server/http-server.ts';
 import type { Body } from '../../server/routes.ts';
-import type { SummarySnapshot } from './unread-service.ts';
-import { WebPushService, type PushKind, type PushSubscriptionInput } from './web-push.ts';
+import { isAway } from './chat-state.ts';
+import { WebPushService, type PushSubscriptionInput } from './web-push.ts';
 
 const DEFAULT_SETTINGS: RemoteAccessSettings = {
   enabled: false,
@@ -187,7 +188,14 @@ export interface RemoteAccessHost {
   onAwake: () => void;
   onDisconnect: (deviceId?: string) => void;
   waitingCount: () => number;
+  /** A chat as its last summary said, whether it is unread, and who looks at it now. */
+  chat: (id: string) => ChatSummary | undefined;
+  unread: (id: string) => boolean;
+  viewing: (id: string) => { local: boolean; devices: Set<string> };
 }
+
+/** How often a held alert asks whether the person has left the Mac. */
+const LEFT_MS = 30_000;
 
 function hostDisplayName(): string {
   const clean = os.hostname().replace(/\.local$/i, '').trim();
@@ -336,6 +344,9 @@ export class RemoteAccessService {
   private desiredEnabled = false;
   private desiredTailscale = false;
   private closed = false;
+  /** What needs the person and came while they were at the Mac, by chat, and the timer that looks whether they have left (`left`). */
+  private readonly held = new Map<string, AlertKind>();
+  private leaving?: NodeJS.Timeout;
 
   constructor(host: RemoteAccessHost) {
     this.host = host;
@@ -1543,49 +1554,55 @@ export class RemoteAccessService {
     return { sent: res.sent, failed: res.failed, results: res.results };
   }
 
-  notifySummary(
-    prev: SummarySnapshot | undefined,
-    next: ChatSummary,
-    viewingDevices: (chatId: string) => { local: boolean; devices: Set<string> },
-  ): void {
+  /**
+   * Tells the paired phones what the Mac's page is told (`EngineEvent` `alert`) while the person is away from the Mac. What
+   * needs them and comes while they are there is held, and goes once they leave with it still open; a finish is not.
+   */
+  alerted(kind: AlertKind, chatId: string): void {
     if (!this.pushActive) return;
-    const send = (kind: PushKind, excludeDeviceIds?: ReadonlySet<string>) => {
-      const payload = {
-        chat: next.id,
-        kind,
-        ...(kind !== 'done' && next.waitingRequestId ? { req: next.waitingRequestId } : {}),
-        ...(next.agent ? { agent: next.agent } : {}),
-        ...(next.projectName ? { project: next.projectName } : {}),
-      };
-      void this.webPush.sendNotification(payload, excludeDeviceIds?.size ? { excludeDeviceIds } : undefined).then(
-        res => {
-          if (!this.closed && res.pruned > 0) this.host.emit({ type: 'remote-access' });
-        },
-        error => {
-          console.error('Poly push notification failed:', error instanceof Error ? error.message : String(error));
-        },
-      );
-    };
-    const waitingChanged = Boolean(
-      next.waitingFor && (
-        next.waitingFor !== (prev?.waitingFor ?? null)
-        || (next.waitingRequestId && next.waitingRequestId !== (prev?.waitingRequestId ?? null))
-      ),
+    void isAway().then(away => {
+      const chat = this.host.chat(chatId);
+      if (this.closed || !chat) return;
+      if (away ?? !this.host.viewing(chatId).local) this.push(kind, chat);
+      else if (kind !== 'finished' && kind !== 'message') {
+        this.held.set(chatId, kind);
+        this.leaving ??= setInterval(() => { void this.left(); }, LEFT_MS).unref();
+      }
+    });
+  }
+
+  /** What is held and no longer open is let go; the rest goes once the person has left. */
+  private async left(): Promise<void> {
+    const away = await isAway();
+    for (const [id, kind] of this.held) {
+      const chat = this.host.chat(id);
+      const open = chat && !chat.archived && (kind === 'failed' ? chat.state === 'failed' && this.host.unread(id)
+        : chat.state === (kind === 'stuck' ? 'stuck' : 'needs-you'));
+      if (open && !away) continue;
+      this.held.delete(id);
+      if (open && this.pushActive) this.push(kind, chat);
+    }
+    if (this.held.size) return;
+    clearInterval(this.leaving);
+    this.leaving = undefined;
+  }
+
+  private push(kind: AlertKind, chat: ChatSummary): void {
+    const devices = this.host.viewing(chat.id).devices;
+    void this.webPush.sendNotification({
+      chat: chat.id, kind: kind === 'finished' ? 'done' : kind,
+      ...(chat.waitingFor === kind && chat.waitingRequestId ? { req: chat.waitingRequestId } : {}),
+      ...(chat.agent ? { agent: chat.agent } : {}),
+      ...(chat.projectName ? { project: chat.projectName } : {}),
+    }, devices.size ? { excludeDeviceIds: devices } : undefined).then(
+      res => { if (!this.closed && res.pruned > 0) this.host.emit({ type: 'remote-access' }); },
+      error => { console.error('Poly push notification failed:', error instanceof Error ? error.message : String(error)); },
     );
-    if (waitingChanged && next.waitingFor) {
-      const viewers = viewingDevices(next.id);
-      if (viewers.local) return;
-      send(next.waitingFor, viewers.devices);
-      return;
-    }
-    if (prev?.status === 'running' && next.status !== 'running' && !next.waitingFor && !next.archived) {
-      const viewers = viewingDevices(next.id);
-      if (!viewers.local && viewers.devices.size === 0) send('done');
-    }
   }
 
   async close(): Promise<void> {
     this.closed = true;
+    clearInterval(this.leaving);
     this.desiredEnabled = false;
     this.desiredTailscale = false;
     this.lifecycleGen += 1;

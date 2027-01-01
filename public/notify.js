@@ -1,5 +1,5 @@
-// Notifications when a turn finishes or an approval/question begins waiting in a background chat. Heavy helpers live in
-// `final-tasks/notify.js`, loaded on first use.
+// The Mac's notifications of what the engine says a chat has to tell, their Settings, and the Dock's badge. Heavy helpers
+// live in `final-tasks/notify.js`, loaded on first use.
 import { poly, readRemoteSession, shell } from './core.js';
 
 let later;
@@ -24,7 +24,45 @@ export function keepNotificationOutcome(words) {
 }
 export const test = (...args) => load().then(module => module.test(...args));
 
-const WORDS = { completed: 'Finished', failed: 'Failed', limit: 'Reached a usage limit', cut: 'Interrupted' };
+// What the person is told of (Settings › Notifications), one choice for this Mac and a paired phone, kept by the engine
+// (`Settings.notifications`), which lets through only what is on.
+export const notifications = () => ({ finished: 'background', approvals: true, questions: true, problems: true, ...poly.state.settings?.notifications });
+// The choices this page kept before the engine did, given to it once.
+function moveChoices() {
+  if (!poly.state.settings) return;
+  const old = Object.fromEntries(['notify-turns', 'notify-waits', 'notify-permissions', 'notify-questions'].map(key => [key, poly.store.get(key, null)]));
+  if (Object.values(old).every(value => value === null)) return;
+  const waits = old['notify-waits'] !== false;
+  const chosen = { ...notifications(), finished: old['notify-turns'] || 'background', approvals: old['notify-permissions'] ?? waits, questions: old['notify-questions'] ?? waits };
+  const forget = () => { for (const key of Object.keys(old)) poly.store.set(key, undefined); };
+  if (poly.state.settings.notifications) forget();
+  else poly.post('/api/settings', { notifications: chosen }).then(settings => { poly.state.settings = settings; forget(); }).catch(() => {});
+}
+
+// macOS does not let Poly show an alert: said over the chats (`sidebar.js`) until it is dismissed or allowed, and read
+// again as the window comes back, from System Settings.
+let permission = null;
+export const alertsOff = () => permission === 'denied' && !poly.store.get('alerts-off-dismissed', false);
+export function dismissAlertsOff() { poly.store.set('alerts-off-dismissed', true); shell.emit('alerts-off'); }
+async function readPermission() {
+  const next = await notificationStatus().catch(() => permission);
+  if (next === permission) return;
+  permission = next;
+  shell.emit('alerts-off');
+}
+
+// The Dock icon's badge: how many chats need the person, as Activity's.
+let badged = 0;
+export function badge(count) {
+  if (count === badged) return;
+  badged = count;
+  window.webkit?.messageHandlers?.notify?.postMessage({ action: 'badge', count }).catch(() => {});
+}
+
+const WORDS = {
+  approval: 'Needs your approval', question: 'Has a question', setup: 'Setup failed', limit: 'Reached a usage limit',
+  stuck: 'Stuck', failed: 'Failed', finished: 'Finished', message: 'Message from Claude',
+};
 const TERMINAL_WAIT_KINDS = {
   permission: 'Asking for permission',
   question: 'Asking a question',
@@ -51,9 +89,6 @@ const TERMINAL_AGENT_NAMES = {
   cline: 'Cline',
   'pi-acp': 'Pi', pi: 'Pi',
 };
-const terminalWaitKey = wait => (wait && typeof wait === 'object'
-  ? JSON.stringify([wait.id ?? '', wait.kind ?? '', wait.app ?? '', wait.detail ?? ''])
-  : '');
 function terminalAgentName(app) {
   if (!app || typeof app !== 'string') return '';
   const key = app.trim().toLowerCase();
@@ -65,11 +100,15 @@ function terminalWaitWords(wait) {
   const agent = terminalAgentName(wait?.app);
   const ask = TERMINAL_WAIT_KINDS[wait?.kind] || 'Needs input';
   const lead = agent ? `${agent} in terminal — ${ask}` : `Terminal — ${ask}`;
-  const detail = typeof wait?.detail === 'string' ? wait.detail.trim() : '';
-  return detail ? `${lead}: ${detail}` : lead;
+  return lead;
 }
 const inFront = () => document.visibilityState === 'visible' && document.hasFocus();
-const onScreen = id => poly.onScreen(id) && inFront();
+const sideOf = id => poly.state.projects.flatMap(project => project.sides || []).find(side => side.id === id);
+export function onScreen(id) {
+  if (!inFront() || shell.chatsCovered()) return false;
+  const side = sideOf(id);
+  return poly.onScreen(id) || Boolean(side && poly.tabs?.isShown?.(`side:${side.sideParent}:${id}`));
+}
 
 // A scheduled run's notice needs the runs read from the start, whether Scheduled was opened or not.
 let scheduleReading = null;
@@ -91,7 +130,7 @@ export const sound = () => {
 };
 
 const post = (...args) => load().then(module => module.post(...args)).catch(shell.fail);
-let terminalWaitEpoch = 0;
+let alerts = 0;
 
 // Withdraw delivered notifications for a chat (all, only agent waits when `scope === 'wait'`, or only terminal waits
 // when `scope === 'terminal-wait'`).
@@ -118,38 +157,26 @@ function onDesktop(run) {
     if (!session.remote) run();
   }).catch(shell.fail);
 }
+// What is no longer so leaves the Mac's notifications: a wait that is over, a chat that goes on after it said nothing.
 function onSummary(summary, previous) {
   if (!previous) return;
   if (summary.archived) {
-    if (previous.waitingFor || previous.terminalWaiting || previous.status === 'running') withdraw(summary.id);
+    if (previous.state !== 'idle') withdraw(summary.id);
     return;
   }
-  // Clear agent wait and terminal wait banners independently as each resolves.
   if (previous.waitingFor && !summary.waitingFor) withdraw(summary.id, 'wait');
   if (previous.terminalWaiting && !summary.terminalWaiting) withdraw(summary.id, 'terminal-wait');
-  // Notify on finished turns unless the user explicitly stopped them.
-  if (!summary.scheduledRun && previous.status === 'running' && summary.status !== 'running' && WORDS[summary.last]) {
-    const when = poly.store.get('notify-turns', 'background');
-    if ((when === 'always' && !onScreen(summary.id)) || (when === 'background' && !inFront())) {
-      post(summary, WORDS[summary.last], { kind: 'turn' });
-    }
-  }
-  // An approval, a question or a limit's choice that has started to wait (or gained another pending ask).
-  const preference = summary.waitingFor === 'question' ? 'notify-questions' : 'notify-permissions';
-  const waitChanged = summary.waitingFor && (summary.waitingFor !== previous.waitingFor || (summary.waiting || 0) > (previous.waiting || 0));
-  if (waitChanged && poly.store.get(preference, poly.store.get('notify-waits', true)) !== false && !onScreen(summary.id)) {
-    post(summary, summary.waitingFor === 'approval' ? 'Awaiting approval' : 'Needs input', { kind: 'wait', waitingFor: summary.waitingFor });
-  }
-  // A live terminal agent waiting on the user (OSC 7501 `blocked` or `error`).
-  const termWait = summary.terminalWaiting;
-  const termWaitChanged = Boolean(termWait) && terminalWaitKey(termWait) !== terminalWaitKey(previous.terminalWaiting);
-  if (termWaitChanged && !onScreen(summary.id)) {
-    const termPref = termWait?.kind === 'question' || termWait?.kind === 'auth' ? 'notify-questions' : 'notify-permissions';
-    if (poly.store.get(termPref, poly.store.get('notify-waits', true)) !== false) {
-      terminalWaitEpoch += 1;
-      post(summary, terminalWaitWords(termWait), { kind: 'terminal-wait', claimNonce: terminalWaitEpoch });
-    }
-  }
+  if (previous.state === 'stuck' && summary.state === 'working') withdraw(summary.id);
+}
+// The engine says when a chat has something to tell (`EngineEvent` `alert`), by its state and the person's choices; the
+// page shows it, but for a chat they are looking at, and a finished one while Poly is in front (`notifications().finished`).
+function onAlert({ chat: id, kind, text }) {
+  const summary = shell.chatSummary(id) || sideOf(id);
+  if (!summary || onScreen(id) || (kind === 'finished' && notifications().finished === 'background' && inFront())) return;
+  const words = kind === 'terminal' ? terminalWaitWords(summary.terminalWaiting)
+    : kind === 'failed' && summary.last === 'limit' ? WORDS.limit : kind === 'finished' && summary.last === 'cut' ? 'Interrupted' : WORDS[kind];
+  alerts += 1;
+  post(summary, words, { kind, text, claimNonce: alerts });
 }
 
 let macLoad = null;
@@ -157,6 +184,12 @@ const loadMac = () => (macLoad ||= import('./final-mac/mac.js').catch(error => {
 
 export function mount() {
   poly.on('summary', (summary, previous) => onDesktop(() => onSummary(summary, previous)));
+  poly.on('alert', data => onDesktop(() => onAlert(data)));
+  poly.on('settings', () => onDesktop(moveChoices));
+  if (poly.app.native) {
+    void readPermission();
+    window.addEventListener('focus', () => { void readPermission(); });
+  }
   poly.on('route', withdrawVisible);
   window.addEventListener('focus', withdrawVisible);
   document.addEventListener('visibilitychange', () => {

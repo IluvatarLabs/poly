@@ -23,7 +23,7 @@ import {
   type CompareSendResult, type ConnectionStatus,
   type ConversationNavigation, type CreateChatOptions,
   type CuaControlInput, type CuaFrame, type CuaLiveStatus, type DurableApproval, type EditInput, type EndedSubagent, type Engine,
-  type CodexMemories, type CodexMemoriesInput, type EngineEvent, type FolderListing, type FolderTrust, type FollowUp, type FollowUpInput, type GitContents,
+  type AlertKind, type CodexMemories, type CodexMemoriesInput, type EngineEvent, type FolderListing, type FolderTrust, type FollowUp, type FollowUpInput, type GitContents,
   type GitPatch, type GitPatchSource, type GithubRepository, type HandoffInput, type HistoryAgent, type HistoryList, type HistoryListParams, type HistorySession, type HookInventory,
   type HookTrust, type HostAgent, type HunkInput, type ImportSources, type KeyAction, type KeyGroupRows, type AgentKeysView, type LimitState, type LogRecord, type MailboxDeliverResult, type MailboxSenderMeta, type McpServer,
   type NativeConfigAction, type NativeConfigResult, type OpenEngine, type PendingRequest, type PlanUsage, type Plugin,
@@ -75,10 +75,11 @@ import { FollowUpService } from './services/followup-service.ts';
 import { GitReviewService } from './services/git-review-service.ts';
 import { HistoryService } from './services/history-service.ts';
 import { imageAt, readGeneratedImage } from './services/image-files.ts';
-import { MailboxCoordinator, type MailboxChat, type MailboxMessage } from './services/mailbox-service.ts';
+import { MailboxCoordinator, type MailboxChat, type MailboxMessage, type MailboxTurnOutcome } from './services/mailbox-service.ts';
+import { RestartResumeService } from './services/restart-resume-service.ts';
 import {
   agentRecordFilter, asked, carriedRecord, checkSelection, claudeServerName, codexProviderGone, copyFollowUp, decide, derive, followUpsOf, givenMode,
-  sentIds, storedFollowUp, gone, hidden, inPlace, keptRecord, lastOf, providerKey, providerKeys, providerOf, sameSelection, refuses, scopeMatches, sessionFor, shellOf, shown,
+  sentIds, storedFollowUp, gone, hidden, inPlace, keptRecord, endOf, lastOf, providerKey, providerKeys, providerOf, sameSelection, refuses, scopeMatches, sessionFor, shellOf, shown,
   settledTurn, splitTurnPatch, stateOf, titleOf, untold, wasSanitized, type Choice, type Derived, type Reach, type TurnInfo,
 } from './services/log-derive.ts';
 import { sanitizeStepLine, sanitizeStepOutput, streamFilteredLog } from './final-conversation/step-sanitize.ts';
@@ -94,7 +95,8 @@ import { RewindService } from './services/rewind-service.ts';
 import { ScheduleService } from './services/schedule-service.ts';
 import { SettingsService } from './services/settings-service.ts';
 import { SubagentService } from './services/subagent-service.ts';
-import { UnreadService, type SummarySnapshot } from './services/unread-service.ts';
+import { askKind, chatState, endKind, isBusy, wanted } from './services/chat-state.ts';
+import { UnreadService } from './services/unread-service.ts';
 import { WorktreeService } from './services/worktree-service.ts';
 import { SpeechService } from './speech/service.ts';
 
@@ -113,13 +115,11 @@ const IDLE_MS: Record<string, number> = { claude: 65 * 60_000, codex: 30 * 60_00
  * `provider-acp` `ACP_STOP_CONFIRM_TIMEOUT_MS`: 10 s each). Stop itself never ends a process: neither CLI does at Esc.
  */
 const STUCK_MS = 10_000;
-/**
- * Non-destructive output-silence suspicion threshold for `factoryWorker === true` turns (default 15 minutes; overridable
- * via `POLY_FACTORY_STALL_MS` >= 5000 ms for testing). Alerts the parent lead once without killing the worker so quiet
- * working jobs are never falsely terminated. Never applies to normal user chats or workers waiting on user input.
- */
-function factoryStallMs(): number {
-  const raw = Number(process.env.POLY_FACTORY_STALL_MS);
+/** How long a chat that was at work has to stay at rest before it is told of (`settle`): an agent woken by its own work starts within it. */
+const SETTLE_MS = 5_000;
+/** How long a turn may say nothing before its chat is stuck (`watchSilence`): 15 minutes, or `POLY_SILENCE_MS` (5 s or more) for a try. */
+function silenceMs(): number {
+  const raw = Number(process.env.POLY_SILENCE_MS);
   return Number.isFinite(raw) && raw >= 5_000 ? Math.floor(raw) : 15 * 60_000;
 }
 /** How long a send waits on a read of the reading child (`ReaderPool.readWithin`): a large session's record takes seconds. */
@@ -176,7 +176,9 @@ class PolyEngine implements Engine {
   private readonly cuaStream: CuaStreamService;
   private readonly unreadService: UnreadService | null = null;
   private readonly remoteAccess: RemoteAccessService | null = null;
-  private readonly lastSummaries = new Map<string, SummarySnapshot>();
+  private readonly lastSummaries = new Map<string, ChatSummary>();
+  /** The chats that have just come to rest, each until it has stayed so for `SETTLE_MS`. */
+  private readonly settling = new Map<string, { seen: boolean; timer: NodeJS.Timeout }>();
   private readonly remoteWaiting = new Set<string>();
   private readonly entries = new Map<string, ChatEntry>();
   private readonly procs = new Set<Proc>();
@@ -214,7 +216,8 @@ class PolyEngine implements Engine {
   private readonly polledOnly = new WeakSet<ChatEntry>();
   // Chats whose Trace View asked for its facts in this run: their index is rebuilt with them (`ChatIndex` `trace`).
   private readonly traced = new WeakSet<ChatEntry>();
-  private readonly restartCutWorkers: { chatId: string; turnId: string }[] = [];
+  private readonly restartWorkerOutcomes: { chatId: string; turnId: string; status: MailboxTurnOutcome; error: string | null }[] = [];
+  private readonly restartResume: RestartResumeService;
   private readonly stopState = new Map<string, { epoch: number; at: number }>();
   private awakeGuard: AwakeGuard | null = null;
   private pendingIndex = false;
@@ -449,6 +452,7 @@ class PolyEngine implements Engine {
     this.mailbox = new MailboxCoordinator({
       root,
       remote,
+      messageLimit: () => this.current.chatMessageLimit ?? 0,
       entries: this.entries,
       procs: this.procs,
       remotes: () => this.remotes,
@@ -459,6 +463,8 @@ class PolyEngine implements Engine {
       cwd: entry => this.cwd(entry),
       ownFolder: entry => this.ownFolder(entry),
       title: entry => this.title(entry),
+      summary: entry => this.summary(entry),
+      working: entry => this.workOf(entry) !== null,
       name: agent => this.name(agent),
       known: agent => this.known(agent),
       agents: () => this.settingsService.agents(),
@@ -539,6 +545,24 @@ class PolyEngine implements Engine {
     this.unheard = onAcpFacts((agent, facts) => this.settingsService.sawFacts(agent, facts));
     this.readerPool.onFacts = (agent, facts) => this.settingsService.sawFacts(agent, facts);
 
+    this.restartResume = new RestartResumeService({
+      root,
+      entries: this.entries,
+      isClosed: () => this.closed,
+      holds: entry => this.holds(entry),
+      requestsCount: entry => this.requests(entry).length,
+      resumeOnRestart: () => this.current.continueEnabled !== false && this.current.resumeOnRestart !== false,
+      resumeChat: async chatId => {
+        const entry = this.entries.get(chatId);
+        const agent = entry?.agent ?? null;
+        const prompt = polyPrompts().find(item => item.id === 'continue');
+        const edited = prompt && prompt.on && prompt.text !== prompt.defaultText && agent !== 'claude' && agent !== 'codex' ? prompt.text : undefined;
+        await this.deliver(chatId, { continue: true, ...(edited ? { text: edited } : {}) }, {});
+      },
+      touched: entry => this.touched(entry),
+      notice: (entry, text) => this.notice(entry, text),
+    });
+
     for (const name of fs.readdirSync(this.chatsDir)) {
       if (!name.endsWith('.jsonl')) continue;
       try { this.open(name); } catch (error) {
@@ -610,11 +634,7 @@ class PolyEngine implements Engine {
     // normal user chats or explicitly stopped chats (`followUpsPausedReason === 'interrupted'` is never auto-resumed).
     queueMicrotask(() => {
       if (this.closed) return;
-      for (const { chatId, turnId } of this.restartCutWorkers.splice(0)) {
-        this.mailbox.markPendingCut(chatId, turnId, POLY_STOPPED.message);
-      }
-      // Flush spawned.json to disk BEFORE delivering pending outcomes or draining worker queues.
-      void this.mailbox.flushSpawned().then(err => {
+      void this.mailbox.recoverWorkerOutcomes(this.restartWorkerOutcomes.splice(0)).then(err => {
         if (this.closed) return;
         if (err) {
           console.error('Poly could not flush spawned worker recovery state; holding restart-paused worker queues:', err.message);
@@ -635,6 +655,7 @@ class PolyEngine implements Engine {
           }
         }
       });
+      void this.restartResume.autoResumePlanned();
     });
     // Computer use left on: its helper again, as the engine starts (`CuaStreamService.follow`), read from the three CLIs'
     // MCP settings files alone (`cua.ts` `enabled`), so a launch with it off starts no Codex app-server and checks no Chrome.
@@ -650,12 +671,8 @@ class PolyEngine implements Engine {
     }
     if (this.remote === null) {
       for (const entry of this.entries.values()) {
-        const waitingFor = entry.setup?.held?.failed ? 'setup' : entry.limited ? 'limit' : null;
-        this.lastSummaries.set(entry.id, {
-          status: 'idle',
-          waitingFor,
-          waitingRequestId: null,
-        });
+        // Only what tells an old wait from a new one: the chat's first change puts its whole summary here.
+        this.lastSummaries.set(entry.id, { status: 'idle', state: 'idle', ...this.waitsOf(entry, entry.limited) } as ChatSummary);
       }
       this.unreadService = new UnreadService(root, event => this.emit(event));
       this.remoteAccess = new RemoteAccessService({
@@ -665,6 +682,9 @@ class PolyEngine implements Engine {
         onAwake: () => this.awake(),
         onDisconnect: id => this.unreadService?.disconnectRemote(id),
         waitingCount: () => this.waitingCount(),
+        chat: id => this.lastSummaries.get(id),
+        unread: id => this.unreadService!.has(id),
+        viewing: id => this.unreadService!.viewingDevices(id),
       });
       queueMicrotask(() => { this.remoteAccess?.startIfEnabled(); });
     }
@@ -720,7 +740,7 @@ class PolyEngine implements Engine {
     // A crash during the first record leaves nothing to read.
     if (!head.chat) return;
     // `folder`: the chat's folder by its newest hand-off (a `checkout` record, or a meta naming it via `metaRecord`).
-    const tail: { last?: LogRecord; active?: string; meta?: Of<'meta'>; metaAt?: number; end?: Of<'turn-end'>; turns: Of<'turn'>[]; folder?: { worktree: Worktree | null; project?: string }; plan?: Of<'step'>; taken: Set<string> } = { turns: [], taken: new Set() };
+    const tail: { last?: LogRecord; active?: string; meta?: Of<'meta'>; metaAt?: number; end?: Of<'turn-end'>; denied?: string; turns: Of<'turn'>[]; folder?: { worktree: Worktree | null; project?: string }; plan?: Of<'step'>; taken: Set<string>; shellPrompt?: boolean; nonShellWork?: boolean } = { turns: [], taken: new Set() };
     let size = 0;
     let lastBytes = 0;
     // A Continue begun by a provider's next key (the turn just after its `continued` line, `keyRefused`) carries on the
@@ -741,6 +761,19 @@ class PolyEngine implements Engine {
         if (!tail.folder) tail.folder = { worktree: record.worktree ?? null, ...(record.moved && record.project ? { project: record.project } : {}) };
         else if (tail.folder.project === undefined && record.moved && record.project) tail.folder.project = record.project;
       }
+      if (type === 'message' && !tail.turns.length) {
+        if (line.includes('"shell":true') || line.includes('"assistant"')) {
+          const record = parseLine(file, line);
+          if (record.type === 'message') {
+            if (record.role === 'user' && record.shell === true) tail.shellPrompt = true;
+            if (record.role === 'assistant') tail.nonShellWork = true;
+          }
+        }
+      }
+      if (type === 'step' && !tail.turns.length && !tail.nonShellWork) {
+        const record = parseLine(file, line);
+        if (record.type === 'step' && (record.input as { user?: boolean } | null)?.user !== true) tail.nonShellWork = true;
+      }
       if (type === 'message' && !tail.meta && line.includes('"followUp"')) {
         const record = parseLine(file, line);
         if (record.type === 'message' && record.followUp) tail.taken.add(record.followUp);
@@ -753,6 +786,8 @@ class PolyEngine implements Engine {
         }
       } else if (type === 'turn-end' && !tail.turns.length && !tail.end) {
         tail.end = parseLine(file, line) as Of<'turn-end'>;
+      } else if (type === 'answer' && !tail.turns.length && !tail.denied && line.includes('"choice":"deny"')) {
+        tail.denied = (parseLine(file, line) as Of<'answer'>).turn;
       } else if (type === 'step' && !tail.turns.length && !tail.plan && line.includes('"plan"')) {
         const record = parseLine(file, line);
         if (record.type === 'step' && record.kind === 'plan' && !record.sub) tail.plan = record;
@@ -818,7 +853,7 @@ class PolyEngine implements Engine {
         ...(meta?.compare !== undefined ? { compare: normalizeCompareMeta(meta.compare) } : {}),
         // No process lives at start, so no Remote Control does either.
       },
-      lastTurn: lastTurn?.turn ?? null, end: ended ? { status: ended.status, category: ended.error?.category ?? null } : null,
+      lastTurn: lastTurn?.turn ?? null, end: ended ? endOf(ended, tail.denied) : null,
       planProgress,
       agent: lastTurn?.agent ?? null, chain: [...new Set([...tail.turns].reverse().map(turn => turn.agent))],
       // A review at its limit offers no takeover (`atLimit`).
@@ -837,9 +872,14 @@ class PolyEngine implements Engine {
       });
       if (stoppedThisTurn) entry.end = { status: 'interrupted', category: null };
     }
+    this.restartResume.noteOpened(entry, { lastTurn, ended, stoppedThisTurn, shellOnly: Boolean(tail.shellPrompt && !tail.nonShellWork) });
     const restartCut = Boolean(lastTurn && !stoppedThisTurn && (!ended || (ended.status === 'interrupted' && ended.error?.category === 'restart')));
-    if (restartCut && entry.meta.factoryWorker === true && !entry.meta.archived) {
-      this.restartCutWorkers.push({ chatId: entry.id, turnId: lastTurn!.turn });
+    const recoverStatus: MailboxTurnOutcome | null = restartCut ? 'cut'
+      : ended?.status === 'completed' ? 'completed'
+      : ended?.status === 'failed' ? (ended.error?.category === 'limit' ? 'limit' : 'failed')
+      : null;
+    if (recoverStatus && entry.meta.factoryWorker === true && !entry.meta.archived) {
+      this.restartWorkerOutcomes.push({ chatId: entry.id, turnId: lastTurn!.turn, status: recoverStatus, error: restartCut ? POLY_STOPPED.message : (ended?.error?.message ?? null) });
     }
     // A queue found running on startup (its first follow-up not failed) waited for a turn's end or a start that Poly's stopping
     // or a crash cut short: it waits for the user's Resume, marked as paused after restart (never "because you interrupted"),
@@ -865,31 +905,63 @@ class PolyEngine implements Engine {
     for (const listener of [...this.listeners]) {
       try { listener(event); } catch (error) { console.error('A Poly listener failed:', error); }
     }
-    if (event.type === 'summary' && this.remote === null) {
-      this.observeSummaryEvent(event.summary);
-    }
+    if (this.remote !== null) return;
+    if (event.type === 'summary') this.observeSummaryEvent(event.summary);
+    else if (event.type === 'alert') this.remoteAccess?.alerted(event.kind, event.chat);
   }
 
   private observeSummaryEvent(next: ChatSummary): void {
-    // The sidebar tracks side chats through their last subagent, excluding History session previews.
+    // A preview of a session in History is no chat to tell of.
     if (next.sideParent?.startsWith('session:')) return;
-    if (next.sideParent && next.subagents > 0 && next.status !== 'running') next = { ...next, status: 'running' };
     if (!this.entries.has(next.id)) {
       if (!next.archived && next.waitingFor !== null) this.remoteWaiting.add(next.id);
       else this.remoteWaiting.delete(next.id);
     }
     const prev = this.lastSummaries.get(next.id);
-    this.lastSummaries.set(next.id, {
-      status: next.status,
-      waitingFor: next.waitingFor,
-      waitingRequestId: next.waitingRequestId ?? null,
-    });
-    this.unreadService?.observeSummary(prev, next);
-    this.remoteAccess?.notifySummary(
-      prev,
-      next,
-      chatId => this.unreadService?.viewingDevices(chatId) ?? { local: false, devices: new Set<string>() },
-    );
+    this.lastSummaries.set(next.id, next);
+    if (next.archived) this.unreadService?.forget(next.id);
+    const kind = askKind(prev, next);
+    if (kind) this.alert(next.id, kind);
+    if (next.archived || isBusy(next)) {
+      clearTimeout(this.settling.get(next.id)?.timer);
+      this.settling.delete(next.id);
+    } else if (isBusy(prev)) this.settle(next.id);
+  }
+
+  /**
+   * A chat has come to rest. It is told of, and marked unread, only once it has stayed so for a moment: a queued message, a
+   * sub-agent's or another chat's answer begins the next turn at once, and that chat has not finished.
+   */
+  private settle(id: string): void {
+    const seen = this.unreadService?.isLookedAt(id) ?? false;
+    clearTimeout(this.settling.get(id)?.timer);
+    this.settling.set(id, { seen, timer: setTimeout(() => {
+      const chat = this.rested(id);
+      if (!chat) return;
+      // The Mac's page shows a scheduled run's own notice (`final-tasks/notify.js` `scheduled`); a chat seen to end needs
+      // none there, but the person may have left it on the screen.
+      const run = chat.scheduledRun && this.scheduleService.tells(chat.scheduledRun);
+      const kind = run ? (chat.last === 'failed' || chat.last === 'limit' ? 'failed' : 'finished') : endKind(chat);
+      if (!kind) return;
+      if (!run && !seen) this.alert(id, kind);
+      else if (run || wanted(kind, chat, this.current)) this.remoteAccess?.alerted(kind, id);
+    }, SETTLE_MS).unref() });
+  }
+
+  /** The chat that was settling, marked unread where no one saw it end; none where the person stopped it. */
+  private rested(id: string): ChatSummary | null {
+    const seen = this.settling.get(id)?.seen;
+    clearTimeout(this.settling.get(id)?.timer);
+    this.settling.delete(id);
+    const chat = this.lastSummaries.get(id);
+    if (!chat || chat.archived || chat.last === 'stopped') return null;
+    if (!seen) this.unreadService?.ended(id);
+    return chat;
+  }
+
+  /** Tells the person of a chat, by their settings: the Mac's page shows it, and a paired phone gets it while they are away. */
+  private alert(chat: string, kind: AlertKind, text?: string): void {
+    if (this.remote !== null || wanted(kind, this.lastSummaries.get(chat), this.current)) this.emit({ type: 'alert', chat, kind, ...(text ? { text } : {}) });
   }
 
   /** What changed goes out once per step: each chat's `chat`, its `summary` where its row changed, and `index`. */
@@ -929,6 +1001,11 @@ class PolyEngine implements Engine {
     if (parent) {
       this.pendingChats.add(parent);
       this.pendingSummaries.add(parent);
+    }
+    // The chat that waits on this one's answer works for as long as this one does (`workOf`), and so does one that waits on it.
+    for (let id = live ? null : this.mailbox.reportsTo(entry.id); id; id = this.mailbox.reportsTo(id)) {
+      const asker = this.entries.get(id);
+      if (asker) this.pendingSummaries.add(asker);
     }
     if (live) {
       entry.liveTimer ??= setTimeout(() => {
@@ -1142,6 +1219,11 @@ class PolyEngine implements Engine {
     this.track(entry, record);
     const kept = keptRecord(record);
     this.loading.get(entry)?.appended.push(kept);
+    // Claude's own message to the person: its CLI sends it to a phone only over Remote Control, unless its `/config` has it off.
+    if (record.type === 'step' && record.title === 'PushNotification' && record.status === 'ok' && !/disabled in \/config/.test(String(record.output))) {
+      const text = (record.input as { message?: unknown } | null)?.message;
+      if (typeof text === 'string' && text.trim()) this.alert(entry.id, 'message', text.trim().slice(0, 500));
+    }
     // A Claude session a turn of the chat reports takes the name the person gave the chat or Poly set (`nameSessions`);
     // a side chat's "<parent> (side chat)" stands until its own first message names it (`sidePlaceholder`): no name.
     if (record.type === 'session' && record.agent === 'claude') {
@@ -1249,8 +1331,9 @@ class PolyEngine implements Engine {
       }
       entry.limited = false;
     }
+    if (record.type === 'answer' && record.choice === 'deny') entry.denied = record.turn;
     if (record.type === 'turn-end' && record.turn === entry.lastTurn) {
-      entry.end = { status: record.status, category: record.error?.category ?? null };
+      entry.end = endOf(record, entry.denied);
       entry.limited = record.status === 'failed' && record.error?.category === 'limit';
       if (record.status === 'completed') entry.planProgress = null;
     }
@@ -2172,7 +2255,7 @@ class PolyEngine implements Engine {
 
   /** A chat stopped at a limit waits for the user while its offer to switch agents does. */
   private limitOffer(entry: ChatEntry): boolean {
-    if (entry.run || !entry.limited || entry.keying || this.current.atLimit === 'stop') return false;
+    if (entry.run || !entry.limited || entry.keying || entry.switching || this.current.atLimit === 'stop') return false;
     const warm = this.warmIndex(entry);
     if (warm) {
       const value = this.takeover(derive(warm.facts), entry.chain) !== null;
@@ -2199,6 +2282,18 @@ class PolyEngine implements Engine {
     return offer ? 'limit' : null;
   }
 
+  /** What the chat waits for, how many wait, and the first of them. */
+  private waitsOf(entry: ChatEntry, offer: boolean): Pick<ChatSummary, 'waiting' | 'waitingFor' | 'waitingRequestId' | 'waitingSince'> {
+    const waitingFor = this.waitingForOf(entry, offer);
+    const requests = this.requests(entry).sort((a, b) => a.at.localeCompare(b.at));
+    const first = (waitingFor === 'approval' ? requests.find(request => request.kind !== 'question') : requests[0])?.id;
+    return {
+      // A turn held by its setup script waits for the user, as an approval does, once the script did not end with 0.
+      waiting: requests.length + (entry.setup?.held?.failed === true ? 1 : 0) + (offer ? 1 : 0), waitingFor,
+      ...(first ? { waitingRequestId: first } : {}), ...(requests[0]?.at ? { waitingSince: requests[0].at } : {}),
+    };
+  }
+
   private waitingCount(): number {
     let count = 0;
     for (const entry of this.entries.values()) {
@@ -2211,14 +2306,32 @@ class PolyEngine implements Engine {
     return count;
   }
 
+  /**
+   * The work that keeps a chat Working, and since when: its turn, or what will wake its agent, which is a sub-agent, a
+   * monitor or a workflow, a command Claude began for the person's last message (it is told when one ends; Codex is not),
+   * and a chat it started and waits on. A command begun before that, or still running once the chat has rested as long as
+   * a silent turn may (`silenceMs`), is one left running, such as a dev server, and only listed.
+   */
+  private workOf(entry: ChatEntry, work = this.tasks(entry).filter(running)): { since: string } | null {
+    if (entry.run) return { since: entry.run.turn.live.startedAt };
+    const fresh = Date.now() - (entry.restedAt ?? 0) < silenceMs();
+    const owed = work.filter(task => task.kind !== 'command' || (fresh && task.agent === 'claude' && (task.startedAt ?? '') >= (entry.askedAt ?? '')));
+    const awaited = this.mailbox.awaited(entry.id);
+    if (!owed.length && !awaited.length) return null;
+    return { since: [...owed.map(task => task.startedAt), ...awaited.map(chat => this.workOf(chat)?.since)].filter(Boolean).sort()[0] ?? entry.updatedAt };
+  }
+
   private summary(entry: ChatEntry): ChatSummary {
     const offer = this.limitOffer(entry);
-    const waitingFor = this.waitingForOf(entry, offer);
-    const requests = this.requests(entry).sort((a, b) => a.at.localeCompare(b.at));
-    const waitingRequestId = (waitingFor === 'approval' ? requests.find(request => request.kind !== 'question') : requests[0])?.id;
-    const waitingSince = requests[0]?.at;
+    const waits = this.waitsOf(entry, offer);
     const projectName = this.projectNameOf(entry);
     const work = this.tasks(entry).filter(running);
+    const working = this.workOf(entry, work);
+    const since = working?.since;
+    const terminalWaiting = this.terminals?.waitingFor(entry.id) ?? null;
+    const last = entry.run ? null : lastOf(entry.end);
+    const subagents = work.filter(task => task.kind === 'agent').length;
+    const state = chatState({ waitingFor: waits.waitingFor, terminalWaiting, last }, working !== null, entry.run?.silent);
     const mainAgent = entry.run?.agent ?? entry.agent;
     const crossSubs = work
       .filter(task => task.kind === 'agent' && task.agent && task.agent !== mainAgent)
@@ -2229,8 +2342,6 @@ class PolyEngine implements Engine {
         title: task.title || 'Sub-agent',
         state: task.state === 'waiting' ? 'waiting' as const : 'running' as const,
       }));
-    // A turn held by its setup script waits for the user, as an approval does, once the script did not end with 0.
-    const setup = entry.setup?.held?.failed === true;
     const shells = this.shellsOf(entry.id);
     const forkedFrom = this.forkedFromOf(entry);
     const sideParent = entry.meta.sideParent;
@@ -2241,16 +2352,16 @@ class PolyEngine implements Engine {
       ...(sideParent ? { sideParent, ...(parentEntry ? { sideParentTitle: this.title(parentEntry) } : {}) } : {}),
       // The chat's log path, absolute, on this machine, which an `@` mention of the chat inserts.
       log: entry.file,
-      background: work.length, subagents: work.filter(task => task.kind === 'agent').length,
+      background: work.length, subagents, state,
+      ...(state === 'stuck' ? { silentSince: new Date(entry.run!.lastActivityAt!).toISOString() } : {}),
+      ...([...this.procs].some(proc => proc.chat === entry.id && !proc.exiting && (proc.scheduled ?? 0) > 0) ? { wakes: true as const } : {}),
+      ...(this.mailbox.reportsTo(entry.id) ? { reports: true as const } : {}),
       ...(crossSubs.length ? { liveSubagents: crossSubs } : {}),
       createdAt: entry.createdAt, updatedAt: entry.updatedAt, status: entry.run ? 'running' : 'idle', agent: entry.agent,
-      waiting: requests.length + (setup ? 1 : 0) + (offer ? 1 : 0),
-      waitingFor,
-      ...(waitingRequestId ? { waitingRequestId } : {}),
+      ...waits,
       ...(projectName ? { projectName } : {}),
-      ...(waitingSince ? { waitingSince } : {}),
       queued: entry.run?.queued.filter(item => !item.from).map(item => ({ ...item })) ?? [],
-      last: entry.run ? null : lastOf(entry.end),
+      last,
       empty: this.unsent(entry), tags: this.tagsOf(entry), checkout: this.worktreeService.checkout(entry),
       ...(this.scheduleService.projection(entry.id) ? { schedule: this.scheduleService.projection(entry.id) } : {}),
       ...(this.scheduleService.runForTurn(entry.id, entry.lastTurn) ? { scheduledRun: this.scheduleService.runForTurn(entry.id, entry.lastTurn) } : {}),
@@ -2261,7 +2372,8 @@ class PolyEngine implements Engine {
       pr: prOf(this.cwd(entry), this.gitReviewService.prLink(entry.id)),
       // Optional summary fields (terminal count, turn start time, fork source, task progress, terminal wait): included only when non-empty.
       ...(shells ? { terminals: shells } : {}),
-      ...(entry.run ? { since: entry.run.turn.live.startedAt } : {}),
+      ...(since ? { since } : {}),
+      ...(this.restartResume.isCut(entry.id) ? { restartCut: true as const } : {}),
       ...(forkedFrom ? { forkedFrom } : {}),
       ...(entry.meta.compare ? { compare: entry.meta.compare } : {}),
       ...(entry.meta.remote ? { remote: { on: entry.meta.remote.on, url: entry.meta.remote.url, state: entry.meta.remote.state } } : {}),
@@ -2269,10 +2381,7 @@ class PolyEngine implements Engine {
         const progress = entry.run ? planProgressOf(entry.run.turn.live.plan) : (entry.planProgress ?? null);
         return progress ? { planProgress: progress } : {};
       })(),
-      ...(() => {
-        const wait = this.terminals?.waitingFor(entry.id) ?? null;
-        return wait ? { terminalWaiting: wait } : {};
-      })(),
+      ...(terminalWaiting ? { terminalWaiting } : {}),
       // Single check for work still running, used by Archive and Delete confirmation prompts.
       ...(this.chatWork(entry) ? { holdsWork: true } : {}),
     };
@@ -2598,6 +2707,7 @@ class PolyEngine implements Engine {
     }
     // The person's rename reaches the CLI's own session too, as its own rename does (`nameSessions`); the chat answers at once.
     if (change.title) void this.nameSessions(entry, change.title.text);
+    if (change.archived === true) this.restartResume.clear(entry.id);
     if (change.archived !== undefined) this.index();
     return this.summary(entry);
   }
@@ -2641,6 +2751,7 @@ class PolyEngine implements Engine {
     if (sessions.length) this.append(entry, { type: 'sessions-deleted' });
     // Call mailbox.forget before removing the entry so factory-worker lineage is retained for delete/Undo.
     this.mailbox.forget(chatId);
+    this.restartResume.clear(chatId);
     this.entries.delete(chatId);
     this.pages.delete(entry);
     this.polledOnly.delete(entry);
@@ -2994,6 +3105,11 @@ class PolyEngine implements Engine {
   /** The chat logs that could not be read at start. */
   unreadableChats(): { file: string; error: string }[] {
     return this.unreadable.map(item => ({ ...item }));
+  }
+
+  /** Clears the restart-interrupted marker for the given chats (or all currently marked chats) and updates clients. */
+  dismissRestartCut(chatIds?: string[]): number {
+    return this.restartResume.dismiss(chatIds);
   }
 
   /**
@@ -4444,9 +4560,12 @@ class PolyEngine implements Engine {
         ...(goalTurn ? { nativeGoal: goalArg === 'resume' ? {} : { objective: goalArg as string } } : {}),
         ...(clearContext ? { clearContext: true } : {}),
       }, workspace, own?.record, resume, prepared);
-      // The chain this turn's messages to other chats carry on (`MailboxService`, `CHAIN_LIMIT`): another chat's message's
+      // The chain this turn's messages to other chats carry on (`MailboxService`, `Settings.chatMessageLimit`): another chat's message's
       // place in its chain; none for the person's own, a queued one of theirs, a schedule's, or a Continue.
       this.mailbox.began(chatId, how.from && !continuing ? this.mailbox.hopFor(requestId) : 0);
+      if (continuing && entry.meta.followUpsPaused && entry.meta.followUpsPausedReason === 'restart') {
+        this.setMeta(entry, { followUpsPaused: false, followUpsPausedReason: undefined });
+      }
       how.taken?.();
       return { turn, duplicate: false, steered: false };
     }
@@ -4779,6 +4898,7 @@ class PolyEngine implements Engine {
     const onMaker = selection.agent === 'codex' ? codexModel(selection.model) : null;
     const makerList = onMaker?.provider && fs.existsSync(makerListFile(onMaker.provider)) ? makerListFile(onMaker.provider) : null;
     // A new session counts from nothing; a resumed one from its last counters, unknown where they were not reported.
+    if (!how.from) entry.askedAt = new Date().toISOString();
     const run = this.accept(entry, {
       cause: how.cause, session: choice.session, why: choice.why, brief: choice.brief, requestId: how.requestId, ...selection,
       ranOn,
@@ -4790,6 +4910,7 @@ class PolyEngine implements Engine {
       ...(checkpoint ? { checkpoint } : {}),
       ...(how.clearContext ? { clearContext: true as const } : {}),
     }, choice.session === 'new' ? null : state.totals ?? unknownUsage());
+    if (how.shell !== undefined) run.shell = true;
     const notices: string[] = [];
     // A side chat whose main chat is gone (left unreadable at start, or deleted while it stayed): a new session of it cannot
     // be given that chat's conversation (`sideBefore`), which is said, not left out unsaid. A resumed one holds it already.
@@ -4890,8 +5011,9 @@ class PolyEngine implements Engine {
       trees: body.cause === 'agent' ? this.turnStart(entry, id) : Promise.resolve([]),
     };
     entry.run = run;
+    this.restartResume.clear(entry.id);
     this.awake();
-    if (entry.meta.factoryWorker === true) this.armFactoryStallWatchdog(entry, run);
+    this.watchSilence(entry, run);
     return run;
   }
 
@@ -5491,6 +5613,7 @@ class PolyEngine implements Engine {
           return;
         case 'scheduled':
           proc.scheduled = message.count;
+          this.touched(entry);
           return;
         case 'mode':
           if (proc.mode === null && givenMode(proc.selection) === null) proc.own ??= message.mode;
@@ -5656,7 +5779,14 @@ class PolyEngine implements Engine {
       }
       const run = proc.run;
       if (!run || run.finished) return;
-      run.lastActivityAt = Date.now();
+      // Claude Code's word every 30 s that a tool still runs (`heartbeat`) is no output: a hung command sends it too.
+      if (!(message.type === 'event' && message.event.type === 'tool_progress' && message.event.heartbeat === true)) {
+        run.lastActivityAt = Date.now();
+        if (run.silent) {
+          run.silent = undefined;
+          this.touched(entry);
+        }
+      }
       switch (message.type) {
         case 'event':
           if (this.keepConversationImage(entry, run.id, message.event)) return;
@@ -6200,58 +6330,55 @@ class PolyEngine implements Engine {
         ? `Worker chat ${child.id} is now on turn ${run.id} (not ${expectedTurn}); not stopped.`
         : `Worker chat ${child.id} is already idle (turn ${expectedTurn} ended).`;
     }
-    if (run) {
-      run.forceStopOnStuck = true;
-      if (run.ending && run.turn.live.stopping?.stuck) {
-        if (run.proc) void this.endNow(run.proc);
-        else this.finish(child, run, { over: false, exit: null, signal: 'SIGKILL' });
-        await this.flushChat(child.id);
-        return `Force-stopped stuck factory worker chat ${child.id}.`;
-      }
-    }
+    if (run) run.forceStopOnStuck = true;
+    const stuck = Boolean(run?.ending && run.turn.live.stopping?.stuck);
     try {
       this.stopInternal(child.id, true);
     } catch (error) {
-      if (error instanceof PolyError && error.code === 'idle') {
-        return `Worker chat ${child.id} is already idle.`;
-      }
+      if (error instanceof PolyError && error.code === 'idle') return `Worker chat ${child.id} is already idle.`;
       throw error;
     }
+    if (stuck && !run!.finished) {
+      await this.flushChat(child.id);
+      if (!run!.finished) {
+        if (run!.proc) void this.endNow(run!.proc);
+        else this.finish(child, run!, { over: false, exit: null, signal: 'SIGKILL' });
+      }
+    }
     await this.flushChat(child.id);
-    return `Stopped factory worker chat ${child.id}.`;
+    return `${stuck ? 'Force-stopped stuck' : 'Stopped'} factory worker chat ${child.id}.`;
   }
 
   /**
-   * Non-destructive silence suspicion alert for `factoryWorker === true` turns (Paperclip active-run-watchdog pattern):
-   * NEVER kills a silent turn by timer alone (a quiet job may be making real progress). Alerts the parent lead once per
-   * turn to inspect via `read_chat`/workspace and judge whether to let it continue or call `stop_chat`.
+   * Watches a running turn for silence, once a minute: `silenceMs` without a word from its CLI marks the chat stuck until
+   * the next one (`chatState`). The time a request waits for the person does not count, nor a setup script, nor a
+   * sub-agent at work, nor the Mac's sleep, which the watch finds by its own lateness. It never ends a turn: a quiet job may be making real progress. A factory worker's
+   * lead is told once per turn, to look into it and let it go on or call `stop_chat`.
    */
-  private armFactoryStallWatchdog(entry: ChatEntry, run: Run): void {
-    if (this.closed || run.finished || run.ending || entry.meta.factoryWorker !== true) return;
-    const stallMs = factoryStallMs();
-    if (run.lastActivityAt === undefined) run.lastActivityAt = Date.now();
+  private watchSilence(entry: ChatEntry, run: Run): void {
+    const limit = silenceMs();
+    const every = Math.min(60_000, limit / 3);
+    let last = run.lastActivityAt = Date.now();
     const check = (): void => {
-      if (this.closed || run.finished || run.ending || !this.holds(entry) || run.userStopped || run.stallNotified) return;
-      if (this.requests(entry).length > 0 || entry.setup?.held?.failed === true) {
-        run.lastActivityAt = Date.now();
-        run.stallTimer = setTimeout(check, stallMs).unref();
-        return;
-      }
-      const elapsed = Date.now() - (run.lastActivityAt ?? 0);
-      if (elapsed < stallMs) {
-        run.stallTimer = setTimeout(check, Math.max(500, stallMs - elapsed)).unref();
-        return;
-      }
-      run.stallNotified = true;
-      void this.mailbox.notifyWorkerSuspectedStall(entry, run, Math.round(elapsed / 1000)).then(delivered => {
-        if (!delivered && !this.closed && !run.finished && !run.ending && !run.userStopped && this.holds(entry)) {
-          run.stallNotified = false;
-          run.stallTimer = setTimeout(check, Math.min(stallMs, 30_000)).unref();
+      if (this.closed || run.finished || run.ending || !this.holds(entry) || run.userStopped) return;
+      const now = Date.now();
+      if (this.requests(entry).length > 0 || entry.setup?.held || this.tasks(entry).some(task => running(task) && task.kind === 'agent')) run.lastActivityAt = now;
+      else if (now - last > 2 * every) run.lastActivityAt = Math.min(now, run.lastActivityAt! + now - last - every);
+      last = now;
+      const quiet = now - run.lastActivityAt!;
+      if (quiet >= limit) {
+        if (!run.silent) {
+          run.silent = true;
+          this.touched(entry);
         }
-      });
+        if (entry.meta.factoryWorker === true && !run.stallNotified) {
+          run.stallNotified = true;
+          void this.mailbox.notifyWorkerSuspectedStall(entry, run, Math.round(quiet / 1000)).then(delivered => { if (!delivered) run.stallNotified = false; });
+        }
+      }
+      run.stallTimer = setTimeout(check, every).unref();
     };
-    clearTimeout(run.stallTimer);
-    run.stallTimer = setTimeout(check, stallMs).unref();
+    run.stallTimer = setTimeout(check, every).unref();
   }
 
   /**
@@ -6607,6 +6734,7 @@ class PolyEngine implements Engine {
       console.error(`Poly could not write the end of turn ${run.id} of chat ${entry.id}:`, (error as Error).message);
     }
     if (entry.run === run) entry.run = null;
+    entry.restedAt = Date.now();
     // A turn whose send the person cancelled (`cancelSend`): withdrawn after its end, whose anchor its session's taking back
     // needs (`derive`, `withdrawTurn`).
     if (run.withdrawn) this.append(entry, { type: 'rewind', turn: run.id });
@@ -6654,6 +6782,7 @@ class PolyEngine implements Engine {
     }
     this.awake();
     this.touched(entry);
+    if (this.tasks(entry).some(running)) setTimeout(() => { if (!this.closed && this.holds(entry)) this.touched(entry); }, silenceMs() + 100).unref();
     // A turn's end reads the folder's branch's pull request again where the branch has an upstream (`readAfterTurn`,
     // the user's own `git` and `gh` reading, no model request), so that pushed work shows on the chat's row (`onReading`).
     if (!this.closed && this.holds(entry)) {
@@ -6698,9 +6827,11 @@ class PolyEngine implements Engine {
 
   /** When an automatic switch or recovery ends without starting a turn, hold any queued follow-ups paused. */
   private pauseFollowUpsIfUnstarted(entry: ChatEntry): void {
-    if (!this.closed && this.holds(entry) && !entry.run && entry.meta.followUps.length && !entry.meta.followUpsPaused) {
+    if (this.closed || !this.holds(entry) || entry.run) return;
+    if (entry.meta.followUps.length && !entry.meta.followUpsPaused) {
       this.setMeta(entry, { followUpsPaused: true, followUpsPausedReason: 'interrupted' });
     }
+    this.touched(entry); // Its limit's offer stands again.
   }
 
   /** Replays the last turn's own message (or its Continue) in a new session of the same agent, once. */
@@ -6939,7 +7070,7 @@ class PolyEngine implements Engine {
    * listed projects: chats running a turn or about to begin one (a queued message, a switch at a limit or to a provider's
    * next key), others with work left running, and busy shells.
    */
-  running(): { chats: number; background: number; terminals: number } {
+  running(): { chats: number; background: number; terminals: number; resumable: number } {
     // A CLI session opened as an agent session (`openSession`) counts wherever its folder is, though no
     // project lists it, so that Quit asks before it stops that tab's turn.
     const chats = [...this.entries.values()].filter(entry => this.projectService.listedEntry(entry) || ofSession(entry));
@@ -6950,12 +7081,18 @@ class PolyEngine implements Engine {
       // wake-ups and loops, a side chat's turn, Remote Control on.
       background: chats.filter(entry => !turn(entry) && this.chatWork(entry, false)).length,
       terminals: this.terminals.busy(),
+      resumable: this.current.continueEnabled === false ? 0 : chats.filter(entry => this.restartResume.isResumable(entry)).length,
     };
   }
 
   /** Stops every running turn, ends every process, shell, Git and `gh`, and waits until each one has gone. */
   async close(): Promise<void> {
+    // A chat whose turn is over, still Working on what quitting now ends, has finished too.
+    for (const [id, chat] of this.lastSummaries) {
+      if (this.settling.has(id) || (isBusy(chat) && this.entries.get(id)?.run === null)) this.rested(id);
+    }
     this.closed = true;
+    this.restartResume.captureShutdown(this.entries.values());
     this.unheard();
     const settings = this.settingsService.close();
     this.cuaStream.close();

@@ -23,7 +23,7 @@
 
 /* ---- The list's place ------------------------------------------------------------------------------------------ */
 #sidebar .side-body { display: flex; flex-direction: column; flex: 1 1 0; min-height: calc(120px + var(--row) + var(--space-3)); container: sidebar / inline-size; }
-#sidebar .project-list { --nest: var(--space-6); overflow-anchor: none; }
+#sidebar .project-list { --nest: var(--space-6); }
 @container sidebar (width < 245px) {
   #sidebar .project-list { --nest: var(--space-4); }
 }
@@ -127,6 +127,10 @@
 }
 #sidebar .view-choice:hover { color: var(--fg); }
 #sidebar .view-choice[aria-checked="true"] { background: var(--bg-raised); color: var(--fg-strong); font-weight: var(--weight-medium); box-shadow: var(--shadow-sm); }
+@container sidebar (width < 245px) {
+  #sidebar .view-switch { margin-inline: var(--space-1); gap: 1px; padding: 1px; }
+  #sidebar .view-choice { padding: 0 1px; letter-spacing: -0.02em; }
+}
 /* Keep the sort label untruncated beside the three header tools (Activity, Filter, Add) at the 275 px default
    sidebar width using 8 px horizontal padding and 2 px tool gaps. */
 #sidebar .list-head > .projects-heading { margin-top: var(--space-1); padding: 0 var(--space-2); font-size: var(--text-sm); font-weight: var(--weight-medium); }
@@ -140,14 +144,12 @@
 #sidebar .view-sort:hover, #sidebar .view-sort[aria-expanded="true"] { background: var(--hover); }
 #sidebar .view-sort .icon { flex: none; width: 12px; height: 12px; color: var(--fg-muted); }
 #sidebar .view-sort-words { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-/* Activity: the count of active chats at its corner, matching Filter's badge, in the link colour while chats are
-   working or unread and the warning colour while one needs user input. */
+/* Activity: how many chats need you, at its corner, matching Filter's badge. */
 #sidebar .activity-button { position: relative; }
 #sidebar .activity-count {
-  position: absolute; top: -3px; right: -3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--link); color: var(--on-primary);
-  font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 16px; text-align: center; font-variant-numeric: tabular-nums; pointer-events: none;
+  position: absolute; top: -2px; right: 0; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 8px; background: var(--warn); color: var(--on-primary);
+  font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 15px; text-align: center; font-variant-numeric: tabular-nums; pointer-events: none;
 }
-#sidebar .activity-count[data-tone="warn"] { background: var(--warn); }
 /* Filter, with the count of filters on at its corner (Orca's `SidebarFilter.tsx`). */
 #sidebar .filter-button { position: relative; }
 /* The filter field above the list (T3 Code's sidebar search field): a quiet well on the view switch's ground, with the
@@ -165,8 +167,8 @@
 #sidebar .filter-box .icon-btn { flex: none; width: 22px; height: 22px; }
 #sidebar .filter-box .icon-btn .icon { width: 12px; height: 12px; }
 #sidebar .filter-count {
-  position: absolute; top: -3px; right: -3px; min-width: 16px; height: 16px; padding: 0 4px; border-radius: 8px; background: var(--primary); color: var(--on-primary);
-  font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 16px; text-align: center; font-variant-numeric: tabular-nums;
+  position: absolute; top: -2px; right: 0; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 8px; background: var(--primary); color: var(--on-primary);
+  font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 15px; text-align: center; font-variant-numeric: tabular-nums; pointer-events: none;
 }
 /* Tag strip — Compact (default): strictly 1 row (28 px) with `+N ⌄` overflow; Full (`.tag-bar-full`): wraps across
    rows so every tag is visible at once. */
@@ -250,16 +252,10 @@
 #sidebar .side-empty-clear { height: 26px; padding: 0 var(--space-3); font-size: var(--text-sm); }
 
 /* ---- A chat's row: agent logo, title, marks, and state or age at its end ------------------------------------------- */
-/* The mark slot holds the agent's logo with the unread dot at its corner. */
 #sidebar .chat-mark .icon-terminal { width: 14px; height: 14px; color: var(--fg-muted); }
-#sidebar .chat-mark.unread .unread-dot { position: absolute; top: -2px; right: -3px; width: 8px; height: 8px; box-shadow: 0 0 0 2px var(--bg-sunken); }
 #sidebar .chat-row:hover { --mark-ground: color-mix(in srgb, var(--fg) 6%, var(--bg-sunken)); }
 #sidebar .chat-row.selected { --mark-ground: var(--row-selected); }
-#sidebar .chat-row.multi-selected { --mark-ground: var(--active); }
-#sidebar .chat-row:hover .chat-mark.unread .unread-dot { box-shadow: 0 0 0 2px color-mix(in srgb, var(--fg) 6%, var(--bg-sunken)); }
-#sidebar .chat-row.selected .chat-mark.unread .unread-dot { box-shadow: 0 0 0 2px var(--row-selected); }
-#sidebar .chat-row.multi-selected .chat-mark.unread .unread-dot { box-shadow: 0 0 0 2px var(--active); }
-#sidebar .chat-mark.unread:not(:has(.agent-mark, .icon, .tag-pie)) .unread-dot { position: static; box-shadow: none; }
+#sidebar .chat-row.multi-selected { --mark-ground: color-mix(in srgb, var(--accent) 16%, var(--bg-sunken)); }
 #sidebar .chat-row.unread .chat-title { color: var(--fg-strong); font-weight: var(--weight-medium); }
 #sidebar .chat-pin { display: inline-grid; place-items: center; flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
 #sidebar .chat-pin .icon { width: 12px; height: 12px; }
@@ -270,6 +266,14 @@
 /* A chat whose log could not be read, shown above the projects with a warning-coloured mark. */
 #sidebar .unreadable-chats { margin-bottom: var(--space-2); }
 #sidebar .unreadable-row .chat-mark { color: var(--warn); }
+/* Compact dismissible strip for chats stopped by this engine's most recent restart (`final-sidebar/restart-resume.js`). */
+#sidebar .restart-banner {
+  display: flex; align-items: center; gap: var(--space-1); margin: var(--space-2) var(--space-1) var(--space-1); padding: var(--space-1) var(--space-1) var(--space-1) var(--space-2);
+  border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface-raised); color: var(--fg);
+}
+#sidebar .restart-banner-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--text-sm); color: var(--fg); }
+#sidebar .restart-banner-action { flex: none; height: 24px; padding: 0 var(--space-2); font-size: var(--text-sm); }
+#sidebar .restart-banner-dismiss { flex: none; width: 24px; height: 24px; color: var(--fg-muted); }
 /* What stands between the title and the end takes the remaining space so the end stays stable on hover and row tools
    never cover the age. */
 /* A chat row's line 1 is one box (`.chat-main`) that never wraps: its title gives way first, never its end. */
@@ -285,12 +289,11 @@
 /* The row's hover tools stand at its right edge after its end: on hover a state's words give way to its icon, so the
    title keeps its room and the age stays whole. */
 #sidebar .side-row:is(:hover, :focus-visible, :has(:focus-visible), :has([aria-expanded="true"])) :not(.chat-place) + .row-end .chat-state > :not(.icon, .spinner) { display: none; }
-/* State at the row's end in its semantic colour (icon + text, never a pill): working with elapsed time in link colour,
-   waiting on the user in warning colour, failure in danger colour. */
+/* State at the row's end (icon + text, never a pill), coloured only where the chat wants the person: waiting or stuck in
+   the warning colour, failure in the danger colour, an unread reply as the dot by its age; working stays quiet. */
 :is(#sidebar, .palette, .history-full) .chat-state { display: inline-flex; align-items: center; gap: var(--space-1); flex: none; color: var(--fg-muted); font-size: var(--text-xs); font-weight: var(--weight-medium); line-height: 16px; white-space: nowrap; }
 :is(#sidebar, .palette, .history-full) .chat-state .icon { width: 12px; height: 12px; }
 :is(#sidebar, .palette, .history-full) .chat-state .spinner { width: 10px; height: 10px; }
-:is(#sidebar, .palette, .history-full) .chat-state[data-tone="work"] { color: var(--link); }
 :is(#sidebar, .palette, .history-full) .chat-state[data-tone="warn"] { color: var(--warn); }
 :is(#sidebar, .palette, .history-full) .chat-state[data-tone="danger"] { color: var(--danger); }
 /* A state said in words (a wait, a failure) at the secondary size, as the Codex app's "Needs input" (13 px); a running
@@ -299,6 +302,8 @@
 :is(#sidebar, .palette, .history-full) .state-time { font-variant-numeric: tabular-nums; font-weight: var(--weight); }
 /* Ages use `--fg-muted`, meeting 4.5:1 contrast on default, hovered, and selected rows. */
 :is(#sidebar, .history-full) .age { color: var(--fg-muted); }
+:is(#sidebar, .palette) .row-unread { display: inline-flex; align-items: center; gap: 6px; }
+:is(#sidebar, .palette) .row-unread :is(.age, .palette-age) { color: var(--fg-strong); }
 
 /* ---- Rows: tags, second line, and remote machine indicators ------------------------------------------------------- */
 /* Rounded-square tag swatches across all 8 tag colours (reserving circles strictly for live status dots). */
@@ -423,7 +428,7 @@
 /* A folded folder's dot or state stays at the row's right end, past the machine, as on a folder of this Mac. */
 #sidebar .project-machine ~ .row-end:not(:empty) { order: 3; }
 /* With the tools shown in a narrow sidebar the machine's name gives way too (134 px: the row's icon, tools, dot and gaps). */
-#sidebar .project-row:is(:hover, :focus-visible, :has(:focus-visible), :has([aria-expanded="true"])) > .project-machine { max-width: min(50%, 100% - 134px); }
+#sidebar .project-row:is(:hover, :focus-visible, :has(:focus-visible), :has([aria-expanded="true"])) .project-machine { max-width: min(50%, 100% - 134px); }
 #sidebar .project-machine {
   display: inline-flex; align-items: center; gap: var(--space-1); flex: none; max-width: 50%; height: 22px; padding: 0 var(--space-1); border: 0; border-radius: var(--radius-md);
   background: transparent; color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; white-space: nowrap;
@@ -639,11 +644,12 @@
    Its disclosure chevron sits after the word (shown on hover, focus, or whenever folded), with no hover row background.
    Shows its count and highest-priority waiting state only while folded, and its ⋯ action on hover. Uses its own class
    rather than `.project-row` so drag-and-drop and project ordering do not treat it as a project. */
-#sidebar .pinned-heading {
+#sidebar :is(.pinned-heading, .activity-heading) {
   gap: var(--space-1); color: var(--fg-muted); font-size: var(--text-base); font-weight: var(--weight-bold); line-height: 20px;
   cursor: default; user-select: none; -webkit-user-select: none;
 }
-#sidebar .pinned-heading:hover { background: transparent; }
+#sidebar :is(.pinned-heading, .activity-heading):hover { background: transparent; }
+#sidebar .chat-row + .activity-heading { margin-top: var(--space-2); }
 #sidebar .pinned-heading-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #sidebar .pinned-fold { display: grid; place-items: center; flex: none; width: 14px; height: 14px; opacity: 0; transition: opacity var(--basic) ease, transform var(--basic) ease; }
 #sidebar .pinned-fold .icon { width: 14px; height: 14px; }
@@ -849,9 +855,10 @@
 /* The selection's bar in the sort row's own box (`sidebar.js` `render`): the row's controls give way while chats are
    selected, its height and margins stay, so the list never moves for it. */
 #sidebar .projects-heading.selecting > :not(.sidebar-selection) { display: none; }
-.sidebar-selection { display: flex; gap: var(--space-1); align-items: center; flex: 1; align-self: stretch; min-width: 0; padding: 0 var(--space-2); background: var(--bg); color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight); }
-.chat-row.multi-selected { box-shadow: inset 2px 0 var(--accent); background: var(--active); }
-.chat-row.multi-selected .row-tools { opacity: 1; }
+.sidebar-selection { display: flex; gap: var(--space-1); align-items: center; flex: 1; align-self: stretch; min-width: 0; padding: 0 var(--space-2); background: transparent; color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight); }
+#sidebar .chat-row.multi-selected { background: var(--mark-ground); box-shadow: none; color: var(--fg-strong); }
+#sidebar .chat-row.multi-selected:has(+ .chat-row.multi-selected) { border-bottom-left-radius: 0; border-bottom-right-radius: 0; }
+#sidebar .chat-row.multi-selected + .chat-row.multi-selected { border-top-left-radius: 0; border-top-right-radius: 0; }
 
 /* ---- The Fork dialog: context choice, the reply to start from, and model control ----------------------------------- */
 .fork-dialog .fork-modes { display: grid; gap: 2px; }

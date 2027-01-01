@@ -143,8 +143,8 @@
     transition: border-color var(--basic) ease, opacity var(--basic) ease, background var(--basic) ease;
   }
   & .trace-card.is-live { border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)); }
-  & .trace-card.is-failed { border-left: 3px solid var(--danger); }
-  & .trace-card.is-switched:not(.is-failed) { border-left: 3px solid var(--accent); }
+  & .trace-card.is-failed { border-color: color-mix(in srgb, var(--danger) 55%, var(--border-strong)); }
+  & .trace-card.is-switched:not(.is-failed) { border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong)); }
   /* Unrelated cards fade while something is followed, yet every word stays readable (>= 4.5:1). Lowering opacity alone
      drops secondary text below that floor, so a faded card recedes into the page ground (`--bg`), maps its colours to
      the theme's secondary ink (which `check:tokens` holds at 7:1 or more on every theme), and softens to .85, keeping

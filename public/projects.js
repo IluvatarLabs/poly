@@ -408,12 +408,11 @@ async function openChatWorktreeMenu(anchor, chatId, project) {
     if (Array.isArray(answer)) trees = answer;
   } catch { /* fall back to Choose folder */ }
   const current = bareRoot(chat.checkout?.folder || '');
-  const switchTo = async (folder, label) => {
+  const switchTo = async folder => {
     const summary = await shell.moveChatFolder(chatId, folder);
     if (!summary) return;
     shell.applySummary(summary);
     shell.emit('trees-changed', { projectId: project.id, chatId });
-    toast(`Switched to ${label}`);
   };
   const items = [];
   if (trees.length) {
@@ -422,7 +421,7 @@ async function openChatWorktreeMenu(anchor, chatId, project) {
       const name = tree.primary ? 'Local (Primary)' : (tree.name || baseName(tree.top));
       const detail = treeDetail(tree, name, trees);
       const active = bareRoot(tree.top) === current;
-      items.push({ label: name, detail, title: tree.top, checked: active, run: () => { if (!active) switchTo(tree.top, name).catch(shell.fail); } });
+      items.push({ label: name, detail, title: tree.top, checked: active, run: () => { if (!active) switchTo(tree.top).catch(shell.fail); } });
     }
     items.push('-');
   }
@@ -441,7 +440,7 @@ async function openChatWorktreeMenu(anchor, chatId, project) {
       run: async () => {
         const chosen = await chooseChatFolder(chatId, current, project.connection || null);
         if (!chosen || bareRoot(chosen) === current) return;
-        await switchTo(chosen, baseName(chosen));
+        await switchTo(chosen);
       },
     },
   );
@@ -674,18 +673,23 @@ export async function withOwnTask(chats) {
 // list while the dialog is open (e.g. deleted/archived elsewhere) so a stale prompt can never apply to another chat.
 // `known`: what it asks is still being found out: it can be confirmed once `{ words }` come, not where `cannot` is set.
 let asking = null;
-export async function askAbout(chatId, { title, body, confirm, danger = false, known = null }) {
+export async function askAbout(chatId, { title, body, confirm, danger = false, known = null, onCheck = null }) {
   if (asking) return false;
   const listed = () => listedNow(chatId);
   const was = listed();
   let offs = [];
+  let checkInput = null;
   const said = el('p', { class: 'dialog-body' }, body);
   asking = shell.dialog({ title, body: said, submit: confirm, danger, focusCancel: danger,
     onOpen: (node, finish) => {
       const go = node.querySelector('[type="submit"]');
       go.disabled = Boolean(known);
-      known?.catch(error => ({ words: error.message, cannot: true })).then(({ words, cannot }) => {
+      known?.catch(error => ({ words: error.message, cannot: true })).then(({ words, cannot, checkbox }) => {
         said.textContent = words;
+        if (checkbox && !cannot && !checkInput) {
+          checkInput = el('input', { type: 'checkbox', checked: Boolean(checkbox.checked) });
+          said.after(el('label', { class: 'dialog-check' }, checkInput, checkbox.label));
+        }
         go.hidden = Boolean(cannot);
         go.disabled = false;
         if (!node.querySelector('form').contains(document.activeElement)) (cannot ? go.previousElementSibling : go).focus();
@@ -693,7 +697,11 @@ export async function askAbout(chatId, { title, body, confirm, danger = false, k
       const check = () => { if (was && !listed()) finish(null); };
       offs = [poly.on('index', check), poly.on('summary', check)];
     } });
-  try { return Boolean(await asking); } finally { asking = null; for (const off of offs) off(); }
+  try {
+    const confirmed = Boolean(await asking);
+    if (confirmed && onCheck && checkInput) onCheck(checkInput.checked);
+    return confirmed;
+  } finally { asking = null; for (const off of offs) off(); }
 }
 const quoted = chatId => `“${titleOf(chatId) || 'New chat'}”`;
 // Archive confirmation copy naming the chat: warns when active work will stop, when an owned scheduled task will be

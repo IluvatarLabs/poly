@@ -85,8 +85,8 @@
   & .link-btn { height: auto; padding: 0; border: 0; background: none; color: var(--link); font-size: var(--text-sm); }
 
   /* ---- The column and the log ---- */
-  /* The page keeps the text in sight in place itself (`conversation.js` `holdSight`); two doing it moved it twice. */
-  & .chat-scroll { --pin-bar: calc(var(--reading-line) + 32px); flex: 1; min-height: 0; overflow-y: auto; overflow-x: clip; overflow-anchor: none; scroll-padding-top: var(--pin-bar); padding: 16px 24px 24px; scrollbar-gutter: stable both-edges; }
+  /* Native scroll anchoring stays enabled alongside `final-conversation/scroll.js`. */
+  & .chat-scroll { --pin-bar: calc(var(--reading-line) + 32px); flex: 1; min-height: 0; overflow-y: auto; overflow-x: clip; scroll-padding-top: var(--pin-bar); padding: 16px 24px 24px; scrollbar-gutter: stable both-edges; }
   /* Page Down and Space leave the pinned message's height in sight; a message jumped to that begins its turn has none over it. */
   & .chat-scroll .message { scroll-margin-top: calc(-1 * var(--pin-bar)); }
   /* Room for the message rail (`createRail`, `rail-room`): the text 44 px from the pane's edge on both sides, where the column would otherwise come nearer (Full width, a narrow window). */
@@ -343,8 +343,8 @@
   & .step-output-all { font-family: inherit; }
   /* Expanded reasoning/thought step rendered as body prose under the step verb rather than monospace tool output. */
   & .step-output.step-thought { padding: 0 0 0 20px; background: none; font-family: inherit; white-space: normal; overflow-wrap: break-word; }
-  & .diff-row.added { background: color-mix(in srgb, var(--success) 20%, transparent); }
-  & .diff-row.removed { background: color-mix(in srgb, var(--danger) 20%, transparent); }
+  & .diff-row.added { background: var(--diff-add-bg); }
+  & .diff-row.removed { background: var(--diff-del-bg); }
   & .diff-row.folded { color: var(--fg-muted); }
   & .count-added { color: var(--success); font-size: var(--text-xs); }
   & .count-removed { color: var(--danger); font-size: var(--text-xs); }
@@ -427,11 +427,12 @@
   /* Standalone Continue chooser when continuing on the same agent is unavailable: full pill button with label and chevron. */
   & .continue .split > .continue-choose.alone { gap: var(--space-1); margin-left: 0; padding: 0 var(--space-2) 0 var(--space-3); border-radius: var(--radius-button); }
   & .running-time { font-variant-numeric: tabular-nums; }
+  & :is(.running-words, .running-time).warn { color: var(--warn); }
 
   /* ---- Approval and question cards ---- */
   & .cards { display: flex; flex-direction: column; gap: 12px; }
   & .cards:empty { display: none; }
-  & .cards-shift-notice { padding: 6px 12px; border: 1px solid var(--border-strong); border-left: 3px solid var(--warn); border-radius: var(--radius-md); background: var(--surface-raised, var(--bg-raised)); color: var(--fg); font-size: var(--text-sm); line-height: 20px; }
+  & .cards-shift-notice { padding: 6px 12px; border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border)); border-radius: var(--radius-md); background: color-mix(in srgb, var(--warn) 8%, var(--surface-raised, var(--bg-raised))); color: var(--fg); font-size: var(--text-sm); line-height: 20px; }
   & .cards > .card:focus-visible { outline: none; }
   & .cards > .card { display: flex; flex-direction: column; gap: 8px; padding: 16px; border-color: var(--border-strong); background: var(--surface-raised, var(--bg-raised)); color: var(--fg); container-type: inline-size; }
   & .card-head { display: flex; align-items: center; gap: 8px; }
@@ -624,7 +625,8 @@
      from the box's inner edge, its stroke starts with the text's. */
   & .composer-controls > .icon-btn:first-child .icon { width: 18px; height: 18px; }
   & .composer-controls > * { flex: none; }
-  & .composer-actions { display: flex; align-items: center; gap: 4px; flex: none; }
+  & .composer-actions { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; max-width: 100%; }
+  & .composer-actions > * { flex: none; }
   & .composer-selectors { display: contents; }
   & :is(.picker-trigger, .composer-chip) { display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 8px; border: 0; border-radius: var(--radius-lg); background: none; font-size: var(--text-sm); color: var(--fg-muted); white-space: nowrap; }
   & :is(.picker-trigger, .composer-chip):hover:enabled { background: var(--hover); color: var(--fg); }
@@ -652,8 +654,9 @@
   & .media-dictate[data-state="recording"] .icon { fill: currentColor; stroke: none; }
   & .media-dictate[aria-busy="true"] { opacity: .6; }
   /* Input level while dictating, left of the stop square, newest bar at the right (`final-media/controls.js`). */
-  & .media-level { display: inline-flex; align-items: center; gap: 2px; height: 16px; margin-inline-end: 4px; color: var(--fg-muted); }
-  & .media-level > i { width: 2px; height: 2px; border-radius: 1px; background: currentColor; transition: height 80ms linear; }
+  & .media-level { display: inline-flex; align-items: center; justify-content: flex-end; gap: 2px; flex: 0 1 auto; min-width: 0; overflow: hidden; height: 16px; margin-inline-end: 4px; color: var(--fg-muted); }
+  & .media-level > i { flex: none; width: 2px; height: 2px; border-radius: 1px; background: currentColor; transition: height 80ms linear; }
+  & .composer-bar:is(.squeeze, .wrap) .media-level > i:nth-child(-n+10) { display: none; }
   &.model-control:not(.picker-popover) { display: inline-flex; align-items: center; gap: 4px; }
   & .where-word { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* As the row is short of room (`composer.js` `fitBar`): words give way, the model's name never (it is cut last). */
@@ -709,7 +712,7 @@
   & .round-btn:hover:enabled { background: var(--primary-hover); }
   & .round-btn:disabled { background: var(--chip-bg); color: var(--fg-muted); opacity: 1; }
   & .round-btn[data-mode="stop"] .icon { fill: currentColor; stroke: none; }
-  & .mention-list { position: absolute; left: 8px; right: 8px; bottom: calc(100% + 4px); z-index: 4; max-height: 240px; overflow-y: auto; padding: 4px; border: 1px solid var(--border-strong); border-radius: var(--radius-xl); background: var(--bg-raised); box-shadow: var(--shadow-lg); }
+  & .mention-list { position: fixed; inset: auto; margin: 0; max-height: 240px; overflow-y: auto; overscroll-behavior: contain; padding: 4px; border: 1px solid var(--border-strong); border-radius: var(--radius-xl); background: var(--bg-raised); color: var(--fg); box-shadow: var(--shadow-lg); }
   & .mention-row { display: flex; align-items: center; gap: 8px; width: 100%; height: 28px; padding: 0 8px; border: 0; border-radius: var(--radius-lg); background: none; color: var(--fg); font-size: var(--text-sm); text-align: left; }
   & :is(.mention-row.active, .mention-row:hover:enabled) { background: var(--list-active); }
   & .mention-folder { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); font-size: var(--text-sm); }
@@ -756,7 +759,8 @@
   & .picker-body > .picker-list { flex: 1 1 auto; min-height: 0; }
   & .picker-rail { display: flex; flex-direction: column; gap: 4px; width: 44px; padding: 4px; overflow-y: auto; border-right: 1px solid var(--border); background: color-mix(in srgb, var(--fg) 4%, transparent); }
   & .picker-rail-agent { position: relative; display: grid; place-items: center; width: 100%; aspect-ratio: 1; padding: 0; border: 0; border-radius: var(--radius-md); background: none; color: var(--fg); }
-  & .picker-rail-agent:is(:hover, :focus-visible) { background: var(--hover); outline: none; }
+  & .picker-rail-agent:hover { background: var(--hover); }
+  & .picker-rail-agent:focus-visible { background: var(--active); outline: 2px solid var(--focus); outline-offset: -2px; }
   & .picker-rail-agent[aria-pressed="true"] { background: var(--list-active); }
   /* The chosen agent's mark inside the rail, at its button's right edge, as T3 draws it (`right-1` within the rail). */
   & .picker-rail-agent[aria-pressed="true"]::after { content: ''; position: absolute; right: 0; top: 50%; width: 3px; height: 20px; translate: 0 -50%; border-radius: 9999px; background: var(--primary); }
@@ -826,7 +830,7 @@
   & .brief-pins { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
   & .brief-pins-count { font-size: var(--text-xs); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
   & .brief-pins-list { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
-  & .brief-pin-item { display: flex; align-items: flex-start; gap: 4px; padding: 6px 4px 6px 8px; border: 1px solid var(--border); border-left: 2px solid var(--accent); border-radius: var(--radius-md); background: var(--surface-raised); }
+  & .brief-pin-item { display: flex; align-items: flex-start; gap: 4px; padding: 6px 4px 6px 8px; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface-raised); }
   & .brief-pin-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; padding: 0; border: 0; background: none; color: var(--fg); text-align: left; cursor: pointer; }
   & .brief-pin-body:hover .brief-pin-quote { color: var(--fg-strong); }
   & .brief-pin-badge { font-size: var(--text-xs); color: var(--fg-muted); font-variant-numeric: tabular-nums; }
@@ -1029,17 +1033,18 @@
 :where(.conversation, .composer-place) {
   --shell: #fd5db1;
   & .composer-box.shell-mode, & .composer-box.shell-mode:focus-within { border-color: var(--shell); box-shadow: 0 0 0 1px var(--shell), var(--shadow-sm); }
-  & .prompt-search { display: flex; flex-direction: column; max-height: 300px; padding: 0; overflow: hidden; }
+  & .prompt-search { max-height: 300px; padding: 0; overflow: hidden; }
+  & .prompt-search:popover-open { display: flex; flex-direction: column; }
   & .prompt-search-head { flex: none; display: flex; align-items: center; gap: var(--space-2); height: 40px; padding: 0 var(--space-1) 0 var(--space-3); border-bottom: 1px solid var(--border); }
   & .prompt-search-field { flex: 1; min-width: 0; height: 28px; padding: 0; border: 0; outline: none; background: none; color: var(--fg); font: inherit; font-size: var(--text-sm); }
   & .prompt-search-field::placeholder { color: var(--fg-muted); }
   & .prompt-search-scope { flex: none; height: 28px; padding: 0 var(--space-2); border: 0; border-radius: var(--radius-lg); background: var(--chip-bg); color: var(--fg); font: inherit; font-size: var(--text-sm); }
   & .prompt-search-scope:hover { background: var(--hover); }
-  & .prompt-search-rows { min-height: 0; overflow-y: auto; padding: var(--space-1); }
+  & .prompt-search-rows { min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-1); }
   & .prompt-search-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   & .prompt-search-chat { flex: 0 1 auto; max-width: 40%; font-size: var(--text-sm); text-align: end; }
 }
-:root[data-theme="light"] :where(.conversation, .composer-place) { --shell: #ff0087; }
+:root[data-theme="light"] :where(.conversation, .composer-place) { --shell: #b0005d; }
 
 /* Click-to-preview draft image dialog (`composer.js` `drawAttachments`), mounted directly on `document.body`. */
 .attachment-preview { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); min-height: 0; }

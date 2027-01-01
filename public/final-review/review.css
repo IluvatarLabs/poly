@@ -1,5 +1,6 @@
 .wb-diff-lines[data-wrap="true"] { min-width:0; }
 .wb-diff-lines[data-wrap="true"] .wb-diff-text { white-space:pre-wrap; overflow-wrap:anywhere; }
+.wb-diff-lines[data-layout="split"], .wb-diff-lines:has(.review-split-row) { min-width:0; width:100%; }
 .review-split-row { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
 .review-split-row > .wb-diff-line { grid-template-columns:24px 48px 20px minmax(0,1fr); min-width:0; overflow:auto; }
 .review-old > .wb-diff-number:nth-child(3), .review-new > .wb-diff-number:nth-child(2) { display:none; }

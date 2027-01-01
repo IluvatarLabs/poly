@@ -133,6 +133,21 @@
       }
     }
   }
+  let lastNativeAppearance = '';
+  function syncNativeAppearance() {
+    if (document.readyState === 'loading') return;
+    const translucent = stored('poly:translucent-sidebar') === true;
+    const choice = root.dataset.themeChoice || choiceOf(read(KEY));
+    const theme = root.dataset.theme || (choice === 'system' ? (system.matches ? 'dark' : 'light') : choice);
+    const key = `${translucent}:${choice}:${theme}`;
+    if (key === lastNativeAppearance) return;
+    lastNativeAppearance = key;
+    window.webkit?.messageHandlers?.appearance?.postMessage({ translucent, choice, theme }).catch(error => {
+      lastNativeAppearance = '';
+      root.dataset.translucentSidebar = 'false';
+      fail(error.message);
+    });
+  }
   function paint(value) {
     const choice = choiceOf(value);
     const mode = choice === 'system' ? (system.matches ? 'dark' : 'light') : choice;
@@ -147,6 +162,7 @@
       set('theme', mode);
       set('palette', palette);
       customColors(mode);
+      syncNativeAppearance();
     });
   }
   // Parse a CSS colour (`#rgb`/`#rrggbb`, `rgb(...)`, `color(srgb ...)`, `color(display-p3 ...)`) to sRGB in [0, 1].
@@ -296,10 +312,7 @@
     contrast();
     const translucent = stored('poly:translucent-sidebar') === true;
     root.dataset.translucentSidebar = String(translucent);
-    if (document.readyState !== 'loading') window.webkit?.messageHandlers?.appearance?.postMessage({ translucent }).catch(error => {
-      root.dataset.translucentSidebar = 'false';
-      fail(error.message);
-    });
+    syncNativeAppearance();
     // One-time migration from 0.3.18 `sidebar-agent-icon` toggle into unified `agent-marks`.
     if (read('poly:sidebar-agent-icon') !== null) {
       if (stored('poly:sidebar-agent-icon') === false) write('poly:agent-marks', JSON.stringify('none'));

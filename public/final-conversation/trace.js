@@ -6,6 +6,7 @@
 
 import { effortWord } from '../model-picker.js';
 import { MAX_PINS, PIN, PIN_BYTES, pinWithToast, unpinWithUndo } from '../final-compose/pins.js';
+import { createChatScroll } from './scroll.js';
 
 if (!document.getElementById('conversation-trace-style')) {
   const sheet = Object.assign(document.createElement('link'), {
@@ -485,6 +486,28 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
   const liveStream = make('div', 'trace-live-stream markdown');
   livePanel.append(liveHead, liveStream);
 
+  // Shared scroll controller & selection-preserving deferral for the Live Reasoning Monitor stream.
+  const liveScroll = createChatScroll(liveStream, { endBand: 24 });
+  let liveStreamDeferred = null;
+  let liveStreamSelListener = null;
+  const hasSelectionInLiveStream = () => {
+    const sel = window.getSelection?.();
+    if (!sel || sel.isCollapsed) return false;
+    return Boolean((sel.anchorNode && liveStream.contains(sel.anchorNode))
+      || (sel.focusNode && liveStream.contains(sel.focusNode))
+      || sel.containsNode?.(liveStream, true));
+  };
+  const detachLiveStreamSel = () => {
+    if (!liveStreamSelListener) return;
+    document.removeEventListener('selectionchange', liveStreamSelListener);
+    liveStreamSelListener = null;
+  };
+  const resetLiveStreamState = () => {
+    liveScroll.take();
+    liveStreamDeferred = null;
+    detachLiveStreamSel();
+  };
+
   root.append(bar, cardsHost, livePanel);
 
   // ---- Pinning, Trace View's alone: text selected in a card ----------------------------------------------------------
@@ -962,7 +985,8 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     const card = await onRevealTurn?.(targetTurn);
     if (card && card.isConnected && currentFocus?.locked && currentFocus.id === focusId && lockCurrent === targetTurn) {
       applyCausal(currentFocus);
-      card.scrollIntoView({ block: 'start', behavior: document.documentElement.hasAttribute('data-reduce-motion') ? 'instant' : 'smooth' });
+      const write = view.writeScroll || (fn => fn());
+      write(() => { card.scrollIntoView({ block: 'start', behavior: 'instant' }); });
     }
     return true;
   }
@@ -1089,7 +1113,8 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     if (beforeTop !== null && anchor.isConnected) {
       const dy = anchor.getBoundingClientRect().top - beforeTop;
       if (Math.abs(dy) >= 0.5) {
-        scroller.scrollTop += dy;
+        const write = view.writeScroll || (fn => fn());
+        write(() => { scroller.scrollTop += dy; });
         noteProgrammaticScroll(scroller);
       }
     }
@@ -1616,6 +1641,17 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     liveTimer = setTimeout(tickLiveClock, 1000);
   }
 
+  function applyLiveStream(mode, payload, streamSig) {
+    lastLiveStreamSig = streamSig;
+    const prevTop = liveStream.scrollTop;
+    liveScroll.writeScroll(() => {
+      liveStream.replaceChildren();
+      if (mode === 'md') view.markdown(liveStream, payload, true);
+      else liveStream.append(make('p', 'trace-live-stream-empty', payload));
+      liveStream.scrollTop = liveScroll.isFollowing() ? liveScroll.endOffset() : prevTop;
+    });
+  }
+
   function updateLivePanel(chat, live, entries) {
     const active = Boolean(live && chat?.status === 'running');
     livePanel.hidden = !active;
@@ -1623,9 +1659,11 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
       lastLiveTurnId = null;
       lastLiveStartedAt = null;
       lastLiveStreamSig = '';
+      resetLiveStreamState();
       clearTimeout(liveTimer);
       return;
     }
+    if (lastLiveTurnId !== live.id) resetLiveStreamState();
     lastLiveTurnId = live.id;
     lastLiveStartedAt = live.startedAt || null;
     const name = view.agentName(live.agent);
@@ -1666,12 +1704,26 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
 
     const streamSig = `${mode}:${payload}`;
     if (streamSig === lastLiveStreamSig) return;
-    lastLiveStreamSig = streamSig;
-    const wasAtBottom = liveStream.scrollHeight - liveStream.scrollTop - liveStream.clientHeight < 28;
-    liveStream.replaceChildren();
-    if (mode === 'md') view.markdown(liveStream, payload, true);
-    else liveStream.append(make('p', 'trace-live-stream-empty', payload));
-    if (wasAtBottom) liveStream.scrollTop = liveStream.scrollHeight;
+    if (hasSelectionInLiveStream()) {
+      liveStreamDeferred = { mode, payload, streamSig };
+      if (!liveStreamSelListener) {
+        liveStreamSelListener = () => {
+          if (!liveStream.isConnected || livePanel.hidden) { liveStreamDeferred = null; detachLiveStreamSel(); return; }
+          if (hasSelectionInLiveStream()) return;
+          detachLiveStreamSel();
+          if (liveStreamDeferred) {
+            const next = liveStreamDeferred;
+            liveStreamDeferred = null;
+            applyLiveStream(next.mode, next.payload, next.streamSig);
+          }
+        };
+        document.addEventListener('selectionchange', liveStreamSelListener);
+      }
+      return;
+    }
+    liveStreamDeferred = null;
+    detachLiveStreamSel();
+    applyLiveStream(mode, payload, streamSig);
   }
 
   function liveCardSignature(turn, live) {
@@ -1931,6 +1983,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     stepOutputs.clear();
     clearTimeout(liveTimer);
     liveTimer = 0;
+    resetLiveStreamState();
     livePanel.hidden = true;
     liveStream.replaceChildren();
     drawFilters();
@@ -1941,7 +1994,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     if (on && root.hidden) drawKeyTitles();
     const was = !root.hidden;
     root.hidden = !on;
-    if (!on) { clearTimeout(liveTimer); hideSelectionBar(); }
+    if (!on) { clearTimeout(liveTimer); hideSelectionBar(); detachLiveStreamSel(); liveStreamDeferred = null; }
     else tickLiveClock();
     // Leaving Trace View takes its pinned excerpts' paint with it.
     if (was !== on) syncPinHighlights();

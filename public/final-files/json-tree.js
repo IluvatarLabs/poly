@@ -255,9 +255,9 @@ function filterJsonTree(parsed, rawQuery, { maxVisits = 60000, maxMatches = 2000
 
 /**
  * Renders the collapsible JSON/JSONL tree inside `host`.
- * Returns `{ summary, dispose }`.
+ * Returns `{ summary, snapshot, dispose }`.
  */
-export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
+export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError, initialState = null }) {
   const parsed = parseJsonSource(raw, { jsonl });
   if (!parsed.ok) {
     const notice = el('div', 'wb-placeholder');
@@ -266,7 +266,7 @@ export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
       btn('View source', 'btn', () => onSource()),
     );
     host.replaceChildren(notice);
-    return { summary: null, dispose: () => {} };
+    return { summary: null, snapshot: () => initialState, dispose: () => {} };
   }
   if (parsed.kind === 'jsonl' && !parsed.records.length) {
     const notice = el('div', 'wb-placeholder');
@@ -275,11 +275,12 @@ export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
       btn('View source', 'btn', () => onSource()),
     );
     host.replaceChildren(notice);
-    return { summary: parsed.summary, dispose: () => {} };
+    return { summary: parsed.summary, snapshot: () => initialState, dispose: () => {} };
   }
 
   let debounceTimer = null;
   let rootControllers = [];
+  const expandedPaths = new Set();
 
   const bar = el('div', 'wb-json-bar');
   const filterInput = el('input', 'input wb-json-filter');
@@ -367,9 +368,10 @@ export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
     return { el: item, isContainer: false };
   }
 
-  function renderNode({ key, isIndex = false, isJsonlLine = false, lineNumber = null, value, segments, filter = null, initialExpand = false, autoExpandBudget = null }) {
+  function renderNode({ key, isIndex = false, isJsonlLine = false, lineNumber = null, value, segments, filter = null, initialExpand = false, autoExpandBudget = null, savedExpanded = null }) {
     const item = el('div', 'wb-json-node');
     item.setAttribute('role', 'treeitem');
+    const pathKey = formatJsonPath(segments);
     const container = isContainer(value);
     const totalCount = container ? containerLength(value) : 0;
     const hasChildren = container && (filter?.children ? filter.children.length > 0 : totalCount > 0);
@@ -452,8 +454,11 @@ export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
         for (let i = rendered; i < end; i += 1) {
           const entry = entries[i];
           const childSegs = [...segments, entry.key];
-          const shouldExpand = Boolean(entry.filter?.children?.length && autoExpandBudget && autoExpandBudget.left > 0);
-          if (shouldExpand) autoExpandBudget.left -= 1;
+          const childPath = formatJsonPath(childSegs);
+          const fromSaved = Boolean(savedExpanded && savedExpanded.has(childPath));
+          const fromFilter = Boolean(entry.filter?.children?.length && autoExpandBudget && autoExpandBudget.left > 0);
+          const shouldExpand = fromSaved || fromFilter;
+          if (!fromSaved && fromFilter) autoExpandBudget.left -= 1;
           const ctrl = renderNode({
             key: entry.key,
             isIndex: entry.isIndex,
@@ -462,6 +467,7 @@ export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
             filter: entry.filter,
             initialExpand: shouldExpand,
             autoExpandBudget,
+            savedExpanded,
           });
           childControllers.push(ctrl);
           frag.append(ctrl.el);
@@ -479,6 +485,8 @@ export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
     function setExpanded(next) {
       if (!hasChildren) return;
       expanded = next;
+      if (expanded) expandedPaths.add(pathKey);
+      else expandedPaths.delete(pathKey);
       item.setAttribute('aria-expanded', String(expanded));
       toggleBtn.setAttribute('aria-expanded', String(expanded));
       if (previewEl) previewEl.hidden = expanded;
@@ -508,8 +516,9 @@ export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
     collapseBtn.disabled = !hasExpandable;
   }
 
-  function renderTree(filterResult = null) {
+  function renderTree(filterResult = null, savedExpanded = null) {
     rootControllers = [];
+    expandedPaths.clear();
     const frag = document.createDocumentFragment();
     const autoExpandBudget = filterResult ? { left: MAX_EXPAND } : null;
 
@@ -525,8 +534,9 @@ export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
         value: parsed.value,
         segments: [],
         filter: rootFilter,
-        initialExpand: true,
+        initialExpand: savedExpanded ? savedExpanded.has('.') : true,
         autoExpandBudget,
+        savedExpanded,
       });
       rootControllers.push(rootCtrl);
       frag.append(rootCtrl.el);
@@ -556,8 +566,11 @@ export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
         if (!record.ok) {
           ctrl = renderErrorNode(record, Boolean(filter?.matchSelf));
         } else {
-          const shouldExpand = Boolean(filter?.children?.length && autoExpandBudget && autoExpandBudget.left > 0);
-          if (shouldExpand) autoExpandBudget.left -= 1;
+          const linePath = formatJsonPath([record.index]);
+          const fromSaved = Boolean(savedExpanded && savedExpanded.has(linePath));
+          const fromFilter = Boolean(filter?.children?.length && autoExpandBudget && autoExpandBudget.left > 0);
+          const shouldExpand = fromSaved || fromFilter;
+          if (!fromSaved && fromFilter) autoExpandBudget.left -= 1;
           ctrl = renderNode({
             key: record.index,
             isIndex: true,
@@ -568,6 +581,7 @@ export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
             filter,
             initialExpand: shouldExpand,
             autoExpandBudget,
+            savedExpanded,
           });
         }
         rootControllers.push(ctrl);
@@ -610,12 +624,12 @@ export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
     }
   }
 
-  function applyFilter() {
+  function applyFilter(savedExpanded = null) {
     const q = filterInput.value.trim();
     if (!q) {
       matchCount.hidden = true;
       matchCount.textContent = '';
-      renderTree(null);
+      renderTree(null, savedExpanded);
       return;
     }
     const result = filterJsonTree(parsed, q);
@@ -626,12 +640,12 @@ export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
       const count = `${result.matches.toLocaleString()}${result.capped ? '+' : ''}`;
       matchCount.textContent = `${count} ${result.matches === 1 && !result.capped ? 'match' : 'matches'}`;
     }
-    renderTree(result);
+    renderTree(result, savedExpanded);
   }
 
   filterInput.addEventListener('input', () => {
     clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(applyFilter, FILTER_DEBOUNCE_MS);
+    debounceTimer = setTimeout(() => applyFilter(), FILTER_DEBOUNCE_MS);
   });
   filterInput.addEventListener('keydown', event => {
     if (event.key === 'Escape' && filterInput.value) {
@@ -643,10 +657,31 @@ export function renderJsonTree(host, raw, { jsonl, onSource, toast, onError }) {
     }
   });
 
-  renderTree(null);
+  const savedExpanded = Array.isArray(initialState?.expandedPaths) ? new Set(initialState.expandedPaths) : null;
+  if (typeof initialState?.filter === 'string' && initialState.filter) {
+    filterInput.value = initialState.filter;
+    applyFilter(savedExpanded);
+  } else {
+    renderTree(null, savedExpanded);
+  }
+  if (initialState?.scrollTop > 0) treeEl.scrollTop = initialState.scrollTop;
+  if (initialState?.filterFocused) {
+    filterInput.focus({ preventScroll: true });
+    if (typeof initialState.filterStart === 'number' && typeof initialState.filterEnd === 'number') {
+      try { filterInput.setSelectionRange(initialState.filterStart, initialState.filterEnd); } catch {}
+    }
+  }
 
   return {
     summary: parsed.summary,
+    snapshot: () => ({
+      filter: filterInput.value,
+      expandedPaths: [...expandedPaths],
+      scrollTop: treeEl.scrollTop,
+      filterFocused: document.activeElement === filterInput,
+      filterStart: filterInput.selectionStart,
+      filterEnd: filterInput.selectionEnd,
+    }),
     dispose: () => clearTimeout(debounceTimer),
   };
 }

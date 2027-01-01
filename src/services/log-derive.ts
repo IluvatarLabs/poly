@@ -50,6 +50,16 @@ export const sameSelection = (a: Selection, b: Selection): boolean =>
 export const givenMode = (selection: Selection): string | null => (selection.agent === 'antigravity'
   ? antigravityMode({ mode: selection.access, approvalPolicy: selection.approval, plan: selection.plan === true }) : givenClaudeMode(selection));
 
+/**
+ * How a chat's last turn ended. One its agent gave up by itself failed (Codex, once its own reviewer has refused it three
+ * times); one the person ended did not, by Stop (`Turn.end`'s words) or by denying what it asked (`denied`: Codex's `cancel`).
+ */
+export function endOf(end: Of<'turn-end'>, denied?: string): { status: string; category: string | null } {
+  const category = end.error?.category ?? null;
+  const gaveUp = category === 'interrupted' && end.error?.message !== 'Stopped by the user.' && denied !== end.turn;
+  return { status: gaveUp ? 'failed' : end.status, category };
+}
+
 export function lastOf(end: { status: string; category: string | null } | null): ChatSummary['last'] {
   if (!end) return null;
   if (end.status === 'completed') return 'completed';

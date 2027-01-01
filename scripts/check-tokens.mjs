@@ -5,9 +5,11 @@
  *  1. Each theme's tokens, as written (an alpha composited over the ground it is read against):
  *     - text: --fg and --fg-strong >= 4.5:1, and secondary text (--fg-muted, --fg-faint) >= 7:1, against --bg,
  *       --sidebar and --surface-raised; secondary text >= 4.5:1 on a selected row (--list-active); --link, --success,
- *       --warn and --danger >= 4.5:1; --accent >= 2.6:1 against --bg (preventing faint selection-color accents);
- *       every theme's --syntax-* code colours >= 4.5:1 against --code-bg; each offered agent's --agent-* colour
- *       square >= 3:1 against --bg, --sidebar and --surface-raised, with Increase contrast too, no two within 0.08 in OKLab;
+ *       --warn, --danger, --on-accent on --accent, --on-primary on --warn, and .btn-danger default/hover >= 4.5:1;
+ *       --focus >= 3:1 against --bg, --sidebar, --surface-raised and --list-active; --accent >= 2.6:1 against --bg
+ *       (preventing faint selection-color accents); no hardcoded #1a1a1a on --warn badges; every theme's --syntax-*
+ *       code colours >= 4.5:1 against --code-bg; each offered agent's --agent-* colour square >= 3:1 against --bg,
+ *       --sidebar and --surface-raised, with Increase contrast too, no two within 0.08 in OKLab;
  *     - lines, against --bg, --sidebar and --surface-raised: by default --border >= 1.15:1, --border-strong and
  *       --input-border >= 1.4:1, keeping dividers subtle without disappearing: 1.15 matches classic dark-theme hairlines
  *       (VS Code Dark Modern's #2B2B2B is 1.16 on its editor), and 1.4 matches VS Code's input edges (Dark Modern 1.49,
@@ -100,6 +102,7 @@ function resolveVar(name, tokens, depth = 0) {
 function resolveColor(value, tokens, depth = 0) {
   if (!value || depth > 12) return null;
   const v = value.trim();
+  if (v.toLowerCase() === 'transparent') return '#00000000';
   if (parseHexColor(v)) return v;
   const variable = /^var\(\s*(--[a-z0-9-]+)(?:\s*,\s*([^)]+))?\s*\)$/i.exec(v);
   if (variable) return resolveColor(tokens[variable[1]] ?? variable[2] ?? null, tokens, depth + 1);
@@ -125,6 +128,12 @@ function resolveColor(value, tokens, depth = 0) {
     const [ca, cb] = [parseHexColor(resolveColor(a.color, tokens, depth + 1)), parseHexColor(resolveColor(b.color, tokens, depth + 1))];
     if (!ca || !cb) return null;
     const total = shareA + shareB;
+    if (ca.a === 0 || cb.a === 0) {
+      const solid = ca.a === 0 ? cb : ca;
+      const share = ca.a === 0 ? shareB : shareA;
+      const alpha = (solid.a * share) / total;
+      return `#${[solid.r, solid.g, solid.b].map(c => Math.round(c).toString(16).padStart(2, '0')).join('')}${Math.round(alpha * 255).toString(16).padStart(2, '0')}`;
+    }
     const out = ['r', 'g', 'b', 'a'].map(key => (ca[key] * shareA + cb[key] * shareB) / total);
     return `#${out.slice(0, 3).map(c => Math.round(c).toString(16).padStart(2, '0')).join('')}${out[3] < 1 ? Math.round(out[3] * 255).toString(16).padStart(2, '0') : ''}`;
   }
@@ -375,8 +384,11 @@ const CONTRAST_CHECKS = [
   ['--fg-muted', '--list-active', 4.5],
   ['--fg-faint', '--list-active', 4.5],
   ['--link', '--bg', 4.5],
+  ['--on-accent', '--accent', 4.5],
+  ...['--bg', '--sidebar', '--surface-raised', '--list-active'].map(ground => ['--focus', ground, 3]),
+  ['--on-primary', '--warn', 4.5],
   // Guard against broken selection-background hexes (`1.15–2.34:1`) returning in `--accent`, while keeping intentional
-  // brand accents (`pierre-light-vibrant` 2.62:1, `everforest-light` 2.69:1, `codex-light` 2.86:1).
+  // brand accents (`pierre-light-vibrant` 2.62:1).
   ['--accent', '--bg', 2.6],
   ['--success', '--bg', 4.5],
   ['--success', '--surface-raised', 4.5],
@@ -409,6 +421,58 @@ for (const [label, maps, checks] of [['contrast', themeMaps, CONTRAST_CHECKS], [
         `[${label}] ${id}: ${fgToken} (${fgVal}) on ${bgToken} (${bgVal}) = ${ratio.toFixed(2)}:1 (min ${minRatio}:1)`,
       );
     }
+  }
+}
+
+// Verify `.btn-danger` default and hover effective contrast (>= 4.5:1 across all 88 themes on `--bg`,
+// `--surface-raised` and `--overlay-bg`) and reject hardcoded `#1a1a1a` on `--warn` badges.
+const btnDangerRule = styleBlocks.find(b => b.selector.split(',').some(s => s.trim() === '.btn-danger'));
+const btnDangerHoverRule = styleBlocks.find(b => b.selector.split(',').some(s => s.trim() === '.btn-danger:hover:enabled'));
+if (!btnDangerRule?.props.background || !btnDangerRule?.props.color) {
+  errors.push('[btn-danger] public/styles.css: missing .btn-danger background/color rule');
+} else if (!btnDangerHoverRule?.props.background) {
+  errors.push('[btn-danger] public/styles.css: missing .btn-danger:hover:enabled background rule');
+} else {
+  const states = [
+    ['default', btnDangerRule.props.color, btnDangerRule.props.background],
+    ['hover', btnDangerHoverRule.props.color ?? btnDangerRule.props.color, btnDangerHoverRule.props.background],
+  ];
+  for (const id of EXPECTED_THEMES) {
+    const tokens = themeMaps.get(id);
+    if (!tokens) continue;
+    for (const [state, fgExpr, bgExpr] of states) {
+      const fgHex = resolveColor(fgExpr, tokens);
+      const bgHex = resolveColor(bgExpr, tokens);
+      const fgParsed = parseHexColor(fgHex);
+      const bgParsed = parseHexColor(bgHex);
+      if (!fgParsed || !bgParsed) {
+        errors.push(`[btn-danger] ${id} (${state}): could not resolve color=${fgExpr} (${fgHex}) on background=${bgExpr} (${bgHex})`);
+        continue;
+      }
+      for (const surface of ['--bg', '--surface-raised', '--overlay-bg']) {
+        const under = parseHexColor(resolveColor(`var(${surface})`, tokens));
+        if (!under) continue;
+        const effectiveBg = compositeOver(bgParsed, under);
+        const effectiveFg = compositeOver(fgParsed, effectiveBg);
+        const l1 = relativeLuminance(effectiveFg);
+        const l2 = relativeLuminance(effectiveBg);
+        const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        checkedPairs += 1;
+        if (ratio < 4.5) {
+          errors.push(`[btn-danger] ${id} (${state} on ${surface}): ${fgExpr} on ${bgExpr} = ${ratio.toFixed(2)}:1 (min 4.5:1)`);
+        }
+      }
+    }
+  }
+}
+
+const frameBlocks = parseBlocks(readFileSync(join(PUBLIC_DIR, 'final-frame', 'frame.css'), 'utf8'));
+for (const block of frameBlocks) {
+  const bg = block.props.background || block.props['background-color'] || '';
+  if (!/var\(\s*--warn(?:ing)?\s*\)/.test(bg)) continue;
+  const fg = (block.props.color || '').trim();
+  if (/^#1a1a1a$/i.test(fg) || parseHexColor(fg)) {
+    errors.push(`[warn-badge] public/final-frame/frame.css (${block.selector}): hardcoded color "${fg}" on ${bg}; use a theme token such as var(--on-primary)`);
   }
 }
 

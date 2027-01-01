@@ -164,11 +164,12 @@ extension AppDelegate {
         let prefix = "chat:\(chat):"
         let turnId = "chat:\(chat):turn"
         let terminalWaitId = "chat:\(chat):terminal-wait"
+        let notWaits = [turnId, terminalWaitId, "chat:\(chat):message"]
         switch scope {
         case "terminal-wait":
             notificationClaims.removeValue(forKey: terminalWaitId)
         case "wait":
-            for key in notificationClaims.keys where key.hasPrefix(prefix) && key != turnId && key != terminalWaitId {
+            for key in notificationClaims.keys where key.hasPrefix(prefix) && !notWaits.contains(key) {
                 notificationClaims.removeValue(forKey: key)
             }
             notificationClaims.removeValue(forKey: "chat:\(chat):wait")

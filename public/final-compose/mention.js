@@ -3,7 +3,7 @@
 import { baseName } from '../core.js';
 import { bare } from '../composer.js';
 
-export function mentionParts({ view, textBeforeCaret, selection, poly, mention, closeMention, drawMention, missing, mentionList, make, input, enc, commandsFor, commandsKey, button, chooseMention, subagentMentions, picker, appCommands }) {
+export function mentionParts({ view, textBeforeCaret, selection, poly, mention, closeMention, drawMention, missing, make, enc, commandsFor, commandsKey, button, subagentMentions, picker, appCommands }) {
   // ---- Unified caret completion list: @ mentions, / commands, $ skills, # / ! issue & PR references ---------------
   // @: project files from the engine's filtered file search. Files in the chat's own folder insert as relative paths;
   // files in other project folders insert as absolute paths and show their folder name. Matches in the chat's own folder
@@ -42,7 +42,7 @@ export function mentionParts({ view, textBeforeCaret, selection, poly, mention, 
     if (kind === 'reference') { mention.sigil = ref[2]; readReferences(); drawMention(); return; }
     if (kind !== 'at') { readCommands(); drawMention(); return; }
     // A chat whose worktree is missing lists no files: show its status message in the list without querying the engine.
-    if (missing()) { mention.items = []; mentionList.replaceChildren(make('p', 'mention-note', missing().words)); mentionList.hidden = false; input.removeAttribute('aria-activedescendant'); return; }
+    if (missing()) { drawMention(); return; }
     readFiles();
     if (selection().agent === 'codex') { readCommands(); readPlugins(); }
     readServers();
@@ -164,16 +164,12 @@ export function mentionParts({ view, textBeforeCaret, selection, poly, mention, 
   }
   const noteRow = text => make('p', 'mention-note', text);
   const headingRow = text => { const node = make('p', 'mention-heading', text); node.setAttribute('role', 'presentation'); return node; };
-  // One row of the list: an option, lit while active, chosen by a click that leaves the focus in the box; a disabled one
-  // is drawn and not chosen.
-  function optionRow(entry, index, parts, disabled = false) {
-    const active = !disabled && index === mention.active;
-    const row = button(`mention-row${active ? ' active' : ''}`, '', () => chooseMention(entry));
+  // One row of the list: stateless markup so `keepSame` in `composer.js` keeps unchanged DOM nodes across async updates;
+  // active state, `id`, `data-index`, `mousedown` focus preservation, and delegated clicks are applied by `composer.js`.
+  function optionRow(_entry, _index, parts, disabled = false) {
+    const row = button('mention-row', '');
     row.setAttribute('role', 'option');
-    row.setAttribute('aria-selected', String(active));
     if (disabled) row.disabled = true;
-    else row.id = `${mentionList.id}-${index}`;
-    row.addEventListener('mousedown', event => event.preventDefault());
     row.append(...parts);
     return row;
   }
@@ -221,6 +217,7 @@ export function mentionParts({ view, textBeforeCaret, selection, poly, mention, 
     return [...begins, ...holds].map(command => ({ kind: 'skill', name: `$${command.name}`, text: `$${command.name}`, description: command.description || '' }));
   }
   function atRows() {
+    if (missing()) { mention.items = []; return [noteRow(missing().words)]; }
     const query = mention.query;
     const servers = (mention.servers || []).filter(name => !query || name.toLowerCase().includes(query)).map(name => ({ kind: 'mcp', name, text: name }));
     const plugins = selection().agent === 'codex' ? (mention.plugins || []).filter(plugin => !query || plugin.name.toLowerCase().includes(query))

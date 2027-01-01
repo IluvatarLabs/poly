@@ -115,6 +115,8 @@ export interface McpStatus { name: string; status: string }
  */
 export type AgentCommand = Omit<Command, 'disabled'>;
 export interface ProviderEvent { tool_use_result?: unknown }
+/** Claude Code's `tool_progress` sent every 30 s while a tool runs, whether it says anything or not. */
+export interface ProviderEvent { heartbeat?: boolean }
 /** Who sent a `relay.remote-message` that is not the user's (`LogRecord`'s `from`). */
 export interface ProviderEvent { from?: { name: string; text: string } }
 export interface ProviderEvent { displayOnly?: true; hook?: import('./contract.ts').ConversationHook; generated?: { id: string; path?: string; data?: string } }

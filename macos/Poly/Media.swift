@@ -12,6 +12,7 @@ import IOKit
 final class Media {
     private let captureQueue = DispatchQueue(label: "dev.poly.Poly.media.capture")
     private let sampleQueue = DispatchQueue(label: "dev.poly.Poly.media.samples", qos: .userInitiated)
+    private let sessionPool = CapturePool()
     private var captureHandle: CaptureHandle?
     private var recording: MediaRecording?
     private var startingRecording = false
@@ -27,6 +28,9 @@ final class Media {
         switch action {
         case "capabilities":
             return ["audio": true, "dictation": true, "appleSpeech": await MediaTranscription.available]
+        case "prewarm":
+            prewarm(device: fields["microphone"] as? String)
+            return [:] as [String: String]
         case "record":
             let started = try await startRecording(
                 device: fields["microphone"] as? String,
@@ -48,7 +52,8 @@ final class Media {
             ]
             if let notice = recording.takeNotice() { payload["notice"] = notice }
             return payload
-        case "stopAudio": return try await stopAudio()
+        case "stopAudio":
+            return try await stopAudio(drainTrailing: fields["drainTrailing"] as? Bool ?? true)
         case "retryAudio": return ["wavPath": try lastRecording().path]
         case "appleTranscribe":
             return try await appleTranscribe(
@@ -74,6 +79,18 @@ final class Media {
         for waiter in waiters { waiter.resume() }
     }
 
+    /// Pre-configures a stopped AVCaptureSession on `captureQueue` only when microphone access is already granted.
+    /// Never prompts for permission and never calls `startRunning()`, so macOS's mic indicator stays off while idle.
+    func prewarm(device: String?) {
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return }
+        guard !startingRecording, !stoppingRecording, captureHandle == nil, recording == nil else { return }
+        let pool = sessionPool
+        let chosen = device?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        captureQueue.async {
+            pool.prewarm(deviceUID: chosen.isEmpty ? nil : chosen)
+        }
+    }
+
     func startRecording(device: String?, streamChunks: Bool = false) async throws -> (
         streaming: Bool, notice: String?
     ) {
@@ -89,25 +106,29 @@ final class Media {
             notifyIfIdle()
         }
 
-        guard await AVCaptureDevice.requestAccess(for: .audio) else {
-            throw Self.failure("Allow microphone access for Poly in System Settings.")
+        if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
+            guard await AVCaptureDevice.requestAccess(for: .audio) else {
+                throw Self.failure("Allow microphone access for Poly in System Settings.")
+            }
+            guard gen == sessionGeneration else { throw Self.failure("Dictation was cancelled.") }
+            // Recheck after the system permission prompt: a second window, request, or retry may have started meanwhile.
+            guard !stoppingRecording, captureHandle == nil, recording == nil else {
+                throw Self.failure("A recording is already active.")
+            }
+            guard !transcription.isActive else { throw Self.failure("A transcription is already running.") }
         }
-        guard gen == sessionGeneration else { throw Self.failure("Dictation was cancelled.") }
-        // Recheck after the system permission prompt: a second window, request, or retry may have started meanwhile.
-        guard !stoppingRecording, captureHandle == nil, recording == nil else {
-            throw Self.failure("A recording is already active.")
-        }
-        guard !transcription.isActive else { throw Self.failure("A transcription is already running.") }
 
         let queue = captureQueue
         let samples = sampleQueue
+        let pool = sessionPool
         let started: (handle: CaptureHandle, capture: MediaRecording, notice: String?) =
             try await withCheckedThrowingContinuation { continuation in
                 queue.async {
                     do {
                         continuation.resume(
                             returning: try CaptureHandle.start(
-                                deviceUID: device, streamChunks: streamChunks, captureQueue: queue, sampleQueue: samples
+                                deviceUID: device, streamChunks: streamChunks, captureQueue: queue,
+                                sampleQueue: samples, pool: pool
                             ))
                     } catch {
                         continuation.resume(throwing: error)
@@ -116,7 +137,7 @@ final class Media {
             }
 
         if gen != sessionGeneration {
-            await started.handle.stop(drainSamples: true)
+            await started.handle.stop(drainSamples: true, keepWarm: false)
             started.capture.discard()
             throw Self.failure("Dictation was cancelled.")
         }
@@ -126,7 +147,7 @@ final class Media {
         return (started.capture.streamingActive, started.notice)
     }
 
-    func stopAudio() async throws -> [String: Any] {
+    func stopAudio(drainTrailing: Bool = true) async throws -> [String: Any] {
         guard !stoppingRecording else { throw Self.failure("Recording is already stopping.") }
         stoppingRecording = true
         defer {
@@ -138,9 +159,9 @@ final class Media {
         let capture = recording
         captureHandle = nil
         recording = nil
-        if let handle { await handle.stop(drainSamples: true) }
+        if let handle { await handle.stop(drainSamples: true, keepWarm: true) }
         guard let capture else { throw Self.failure("No recording is active.") }
-        let captured = try capture.finish()
+        let captured = try capture.finish(drainTrailing: drainTrailing)
         var payload: [String: Any] = [
             "wavPath": captured.url.path,
             "durationMs": captured.durationMs,
@@ -183,12 +204,26 @@ final class Media {
 
     /// Cancels any active transcription or in-progress recording synchronously (for WebView dismantle/reload).
     /// Never deletes a finished recording, so post-error cleanup (`finally`) preserves the cached clip.
-    func cancel() { detachActive()?.stopAsync() }
+    func cancel() {
+        let handle = detachActive()
+        let pool = sessionPool
+        captureQueue.async {
+            handle?.stopOnCaptureQueue(drainSamples: false, keepWarm: false)
+            pool.clear()
+        }
+    }
 
     /// Cancels any active transcription or in-progress recording and waits for teardown (including any in-flight start
     /// or stop) to finish so an immediate follow-up `record` never collides.
     func cancelAndWait() async {
-        if let handle = detachActive() { await handle.stop(drainSamples: true) }
+        if let handle = detachActive() { await handle.stop(drainSamples: true, keepWarm: false) }
+        let pool = sessionPool
+        await withCheckedContinuation { continuation in
+            captureQueue.async {
+                pool.clear()
+                continuation.resume()
+            }
+        }
         while startingRecording || stoppingRecording {
             await withCheckedContinuation { continuation in
                 idleWaiters.append(continuation)
@@ -205,6 +240,83 @@ final class Media {
     }
 }
 
+/// Holds a stopped, pre-configured `AVCaptureSession` for non-Bluetooth microphones on `captureQueue` so subsequent
+/// recordings skip `DiscoverySession` and graph setup (~25 ms to first PCM sample vs ~400 ms cold). Never calls
+/// `startRunning()` while idle, keeping macOS's microphone indicator off.
+private final class WarmSession {
+    let session: AVCaptureSession
+    let input: AVCaptureDeviceInput
+    let output: AVCaptureAudioDataOutput
+    let deviceUID: String
+
+    init(
+        session: AVCaptureSession,
+        input: AVCaptureDeviceInput,
+        output: AVCaptureAudioDataOutput,
+        deviceUID: String
+    ) {
+        self.session = session
+        self.input = input
+        self.output = output
+        self.deviceUID = deviceUID
+    }
+
+    func teardown() {
+        if session.isRunning { session.stopRunning() }
+        output.setSampleBufferDelegate(nil, queue: nil)
+        session.beginConfiguration()
+        for existing in session.inputs { session.removeInput(existing) }
+        for existing in session.outputs { session.removeOutput(existing) }
+        session.commitConfiguration()
+    }
+}
+
+/// Owned exclusively by `captureQueue`.
+private final class CapturePool: @unchecked Sendable {
+    private var warm: WarmSession?
+    private var active = false
+
+    func markActive(_ isActive: Bool) { active = isActive }
+
+    func take(matching deviceUID: String) -> WarmSession? {
+        guard let current = warm else { return nil }
+        warm = nil
+        if current.deviceUID == deviceUID, current.input.device.isConnected {
+            return current
+        }
+        current.teardown()
+        return nil
+    }
+
+    func store(_ candidate: WarmSession) {
+        if let previous = warm, previous !== candidate { previous.teardown() }
+        warm = candidate
+    }
+
+    func clear() {
+        warm?.teardown()
+        warm = nil
+    }
+
+    func prewarm(deviceUID: String?) {
+        guard !active else { return }
+        guard let device = CaptureHandle.fastInputs(first: deviceUID).first,
+            !CaptureHandle.shouldSkipWarmCache(device)
+        else {
+            clear()
+            return
+        }
+        if let current = warm, current.deviceUID == device.uniqueID, current.input.device.isConnected {
+            return
+        }
+        clear()
+        guard let built = try? CaptureHandle.buildWarmSession(device: device) else { return }
+        warm = built
+    }
+
+    deinit { warm?.teardown() }
+}
+
 /// Owns a single `AVCaptureSession` lifecycle on `captureQueue` so session setup, Bluetooth HFP/SCO negotiation, and
 /// teardown never block `@MainActor`.
 private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
@@ -214,8 +326,10 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
     private let capture: MediaRecording
     private let captureQueue: DispatchQueue
     private let sampleQueue: DispatchQueue
+    private let pool: CapturePool
     private var runtimeErrorObserver: NSObjectProtocol?
     private var stopped = false
+    private var reusable = true
 
     private init(
         session: AVCaptureSession,
@@ -223,7 +337,8 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
         output: AVCaptureAudioDataOutput,
         capture: MediaRecording,
         captureQueue: DispatchQueue,
-        sampleQueue: DispatchQueue
+        sampleQueue: DispatchQueue,
+        pool: CapturePool
     ) {
         self.session = session
         self.input = input
@@ -231,6 +346,7 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
         self.capture = capture
         self.captureQueue = captureQueue
         self.sampleQueue = sampleQueue
+        self.pool = pool
         super.init()
     }
 
@@ -248,10 +364,42 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
         return state?.takeRetainedValue() as? Bool ?? false
     }
 
-    /// Connected audio inputs in the order to try: `first` (the chosen microphone), the system default, the built-in
-    /// microphone (macOS's own pick when the default goes, and the default may lag an unplug), then the rest of
-    /// `Media.microphones()`'s list, another app's virtual ones last. With the lid closed, none built in.
-    private static func inputs(first: String?, excluding gone: String? = nil) -> [AVCaptureDevice] {
+    /// Bluetooth and remote wireless transports (AirPlay, Continuity Camera/Mic) can switch audio profiles or wake a
+    /// nearby device when held open, so never keep a stopped session cached on them.
+    static func shouldSkipWarmCache(_ device: AVCaptureDevice) -> Bool {
+        let skipped: Set<Int32> = [
+            Int32(bitPattern: kAudioDeviceTransportTypeBluetooth),
+            Int32(bitPattern: kAudioDeviceTransportTypeBluetoothLE),
+            Int32(bitPattern: kAudioDeviceTransportTypeAirPlay),
+            Int32(bitPattern: kAudioDeviceTransportTypeContinuityCaptureWired),
+            Int32(bitPattern: kAudioDeviceTransportTypeContinuityCaptureWireless),
+        ]
+        return skipped.contains(device.transportType)
+    }
+
+    private static func filterUsable(_ devices: [AVCaptureDevice?], excluding gone: Set<String> = [])
+        -> [AVCaptureDevice]
+    {
+        let builtIn = Int32(bitPattern: kAudioDeviceTransportTypeBuiltIn)
+        let closed = lidClosed
+        var seen = gone
+        return devices.compactMap { $0 }.filter {
+            $0.isConnected && $0.hasMediaType(.audio) && !(closed && $0.transportType == builtIn)
+                && seen.insert($0.uniqueID).inserted
+        }
+    }
+
+    /// Fast path avoiding the ~220 ms `DiscoverySession` enumeration when the chosen or system-default mic is available.
+    static func fastInputs(
+        first: String?, defaultDevice: AVCaptureDevice? = AVCaptureDevice.default(for: .audio),
+        excluding gone: Set<String> = []
+    ) -> [AVCaptureDevice] {
+        filterUsable([first.flatMap { AVCaptureDevice(uniqueID: $0) }, defaultDevice], excluding: gone)
+    }
+
+    /// Full connected audio input fallback order: `first` (chosen), system default, built-in (none with lid closed),
+    /// external inputs, then virtual inputs last.
+    private static func discoveredInputs(first: String?, excluding gone: Set<String> = []) -> [AVCaptureDevice] {
         let listed = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.microphone, .external], mediaType: .audio, position: .unspecified
         ).devices
@@ -262,33 +410,78 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
             + listed.filter { $0.transportType == builtIn }
             + listed.filter { $0.transportType != builtIn && $0.transportType != virtual }
             + listed.filter { $0.transportType == virtual }
-        let closed = lidClosed
-        var seen: Set<String> = gone.map { [$0] } ?? []
-        return ordered.compactMap { $0 }.filter {
-            $0.isConnected && $0.hasMediaType(.audio) && !(closed && $0.transportType == builtIn)
-                && seen.insert($0.uniqueID).inserted
+        return filterUsable(ordered, excluding: gone)
+    }
+
+    static func buildWarmSession(device: AVCaptureDevice) throws -> WarmSession {
+        let session = AVCaptureSession()
+        session.beginConfiguration()
+        let input: AVCaptureDeviceInput
+        do {
+            input = try AVCaptureDeviceInput(device: device)
+        } catch {
+            session.commitConfiguration()
+            throw Media.failure("Could not open microphone “\(device.localizedName)” (\(error.localizedDescription)).")
         }
+        let output = AVCaptureAudioDataOutput()
+        output.audioSettings = MediaRecording.pcmSettings
+        guard session.canAddInput(input), session.canAddOutput(output) else {
+            session.commitConfiguration()
+            throw Media.failure("Could not configure microphone “\(device.localizedName)”.")
+        }
+        session.addInput(input)
+        session.addOutput(output)
+        session.commitConfiguration()
+        return WarmSession(session: session, input: input, output: output, deviceUID: device.uniqueID)
     }
 
     static func start(
         deviceUID: String?,
         streamChunks: Bool,
         captureQueue: DispatchQueue,
-        sampleQueue: DispatchQueue
+        sampleQueue: DispatchQueue,
+        pool: CapturePool
     ) throws -> (handle: CaptureHandle, capture: MediaRecording, notice: String?) {
         let chosen = deviceUID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let meant = chosen.isEmpty ? AVCaptureDevice.default(for: .audio)?.uniqueID : chosen
+        let first = chosen.isEmpty ? nil : chosen
+        let defaultDevice = AVCaptureDevice.default(for: .audio)
+        let meant = first ?? defaultDevice?.uniqueID
         var firstError: Error?
-        // A chosen or default microphone that is gone, or fails to open, gives way to the next connected input.
-        for device in inputs(first: chosen.isEmpty ? nil : chosen) {
+        var tried: Set<String> = []
+
+        func tryCandidate(_ device: AVCaptureDevice) -> (
+            handle: CaptureHandle, capture: MediaRecording, notice: String?
+        )? {
+            tried.insert(device.uniqueID)
+            if let warm = pool.take(matching: device.uniqueID) {
+                if let opened = try? openSession(
+                    device: device, warm: warm, streamChunks: streamChunks, captureQueue: captureQueue,
+                    sampleQueue: sampleQueue, pool: pool)
+                {
+                    let notice =
+                        device.uniqueID == meant ? nil : "Microphone unavailable — using \(device.localizedName)."
+                    return (opened.handle, opened.capture, notice)
+                }
+                // A cached session can go stale across macOS sleep/wake; retry once with a fresh session below.
+            }
             do {
                 let opened = try openSession(
-                    device: device, streamChunks: streamChunks, captureQueue: captureQueue, sampleQueue: sampleQueue)
+                    device: device, warm: nil, streamChunks: streamChunks, captureQueue: captureQueue,
+                    sampleQueue: sampleQueue, pool: pool)
                 let notice = device.uniqueID == meant ? nil : "Microphone unavailable — using \(device.localizedName)."
                 return (opened.handle, opened.capture, notice)
             } catch {
                 firstError = firstError ?? error
+                return nil
             }
+        }
+
+        // Try the chosen/default microphone directly first; only pay for DiscoverySession if that misses or fails.
+        for device in fastInputs(first: first, defaultDevice: defaultDevice) {
+            if let started = tryCandidate(device) { return started }
+        }
+        for device in discoveredInputs(first: first, excluding: tried) {
+            if let started = tryCandidate(device) { return started }
         }
         throw firstError
             ?? Media.failure(
@@ -303,6 +496,7 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
     private func recover(from error: Error) {
         captureQueue.async { [self] in
             guard !stopped else { return }
+            reusable = false
             let gone = input.device
             guard (error as? AVError)?.code == .deviceWasDisconnected || !gone.isConnected else {
                 capture.noteRuntimeError(error)
@@ -311,7 +505,7 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
             session.beginConfiguration()
             session.removeInput(input)
             var replacement: AVCaptureDevice?
-            for device in Self.inputs(first: nil, excluding: gone.uniqueID) {
+            for device in Self.discoveredInputs(first: nil, excluding: [gone.uniqueID]) {
                 guard let next = try? AVCaptureDeviceInput(device: device), session.canAddInput(next) else { continue }
                 session.addInput(next)
                 input = next
@@ -330,36 +524,27 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
 
     private static func openSession(
         device: AVCaptureDevice,
+        warm: WarmSession?,
         streamChunks: Bool,
         captureQueue: DispatchQueue,
-        sampleQueue: DispatchQueue
+        sampleQueue: DispatchQueue,
+        pool: CapturePool
     ) throws -> (handle: CaptureHandle, capture: MediaRecording) {
         let capture = try MediaRecording(streamChunks: streamChunks)
-        let session = AVCaptureSession()
-        session.beginConfiguration()
-        let input: AVCaptureDeviceInput
+        let prepared: WarmSession
         do {
-            input = try AVCaptureDeviceInput(device: device)
+            prepared = try warm ?? buildWarmSession(device: device)
         } catch {
-            session.commitConfiguration()
             capture.discard()
-            throw Media.failure("Could not open microphone “\(device.localizedName)” (\(error.localizedDescription)).")
+            throw error
         }
-        let output = AVCaptureAudioDataOutput()
-        output.audioSettings = MediaRecording.pcmSettings
+        let session = prepared.session
+        let input = prepared.input
+        let output = prepared.output
         let handle = CaptureHandle(
             session: session, input: input, output: output, capture: capture, captureQueue: captureQueue,
-            sampleQueue: sampleQueue)
+            sampleQueue: sampleQueue, pool: pool)
         output.setSampleBufferDelegate(handle, queue: sampleQueue)
-        guard session.canAddInput(input), session.canAddOutput(output) else {
-            session.commitConfiguration()
-            output.setSampleBufferDelegate(nil, queue: nil)
-            capture.discard()
-            throw Media.failure("Could not configure microphone “\(device.localizedName)”.")
-        }
-        session.addInput(input)
-        session.addOutput(output)
-        session.commitConfiguration()
 
         final class StartupState: @unchecked Sendable {
             private let lock = NSLock()
@@ -392,25 +577,26 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
             startupState.recordOrForward(err, to: handle)
         }
         handle.runtimeErrorObserver = observer
+        pool.markActive(true)
 
         session.startRunning()
 
         let running = session.isRunning
         if let initialError = startupState.finishStartup(running: running) {
-            handle.stopOnCaptureQueue(drainSamples: true)
+            handle.stopOnCaptureQueue(drainSamples: true, keepWarm: false)
             capture.discard()
             throw Media.failure(
                 "Could not start microphone “\(device.localizedName)” (\(initialError.localizedDescription)).")
         }
         guard running else {
-            handle.stopOnCaptureQueue(drainSamples: true)
+            handle.stopOnCaptureQueue(drainSamples: true, keepWarm: false)
             capture.discard()
             throw Media.failure("Microphone “\(device.localizedName)” could not start recording.")
         }
         return (handle, capture)
     }
 
-    private func stopOnCaptureQueue(drainSamples: Bool) {
+    func stopOnCaptureQueue(drainSamples: Bool, keepWarm: Bool) {
         guard !stopped else { return }
         stopped = true
         if let observer = runtimeErrorObserver {
@@ -419,23 +605,30 @@ private final class CaptureHandle: NSObject, AVCaptureAudioDataOutputSampleBuffe
         }
         if session.isRunning { session.stopRunning() }
         output.setSampleBufferDelegate(nil, queue: nil)
-        session.beginConfiguration()
-        for input in session.inputs { session.removeInput(input) }
-        for output in session.outputs { session.removeOutput(output) }
-        session.commitConfiguration()
         if drainSamples { sampleQueue.sync {} }
+        pool.markActive(false)
+        let builtIn = Int32(bitPattern: kAudioDeviceTransportTypeBuiltIn)
+        let canKeep =
+            keepWarm && reusable && input.device.isConnected && !Self.shouldSkipWarmCache(input.device)
+            && !(Self.lidClosed && input.device.transportType == builtIn)
+        if canKeep {
+            pool.store(WarmSession(session: session, input: input, output: output, deviceUID: input.device.uniqueID))
+            return
+        }
+        session.beginConfiguration()
+        for existing in session.inputs { session.removeInput(existing) }
+        for existing in session.outputs { session.removeOutput(existing) }
+        session.commitConfiguration()
     }
 
-    func stop(drainSamples: Bool) async {
+    func stop(drainSamples: Bool, keepWarm: Bool) async {
         await withCheckedContinuation { continuation in
             captureQueue.async {
-                self.stopOnCaptureQueue(drainSamples: drainSamples)
+                self.stopOnCaptureQueue(drainSamples: drainSamples, keepWarm: keepWarm)
                 continuation.resume()
             }
         }
     }
-
-    func stopAsync() { captureQueue.async { self.stopOnCaptureQueue(drainSamples: false) } }
 }
 
 // Writes 16 kHz mono 16-bit PCM directly from AVCaptureAudioDataOutput into a single overwritten WAV file (~32 KB/s)
@@ -644,7 +837,9 @@ private final class MediaRecording: @unchecked Sendable {
         return (value, data)
     }
 
-    func finish() throws -> (url: URL, durationMs: Int, warning: String?, trailingPcm16Base64: String) {
+    func finish(drainTrailing: Bool = true) throws -> (
+        url: URL, durationMs: Int, warning: String?, trailingPcm16Base64: String
+    ) {
         fileLock.lock()
         file = nil
         let recordedFrames = frames
@@ -653,7 +848,7 @@ private final class MediaRecording: @unchecked Sendable {
         fileLock.unlock()
 
         chunkLock.lock()
-        let trailingData = chunkBuffer
+        let trailingData = drainTrailing ? chunkBuffer : Data()
         chunkBuffer = Data()
         peak = 0
         chunkLock.unlock()

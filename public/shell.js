@@ -154,15 +154,12 @@ function fit() {
   // The middle's least with the sidebar given way, hidden or a drawer: the left group then stands over the top-left pane.
   const middleLeast = gave => (gave || sidebarHidden || drawer ? leastGiven : least);
   const side = sidebarHidden || full || drawer ? 0 : sidebarFull();
-  // A pane opened beside the chat closes the panel where the middle has no room for both, the sidebar as it stands or
-  // given way; only a pane opened in the chat on screen, not another chat's panes coming on screen. Full view's one
-  // pane is not a change of the panes: coming back from it opens none. Told by the panes' own least, without the room
-  // of the window's controls over them: that room changes as the panel opens or shuts (frame.css: the corner's toggle
-  // leaves the row, the grid's group takes its right padding, measured as the panel shows, core.js `watchBar`), and
-  // read as a pane opened, it shut the panel just opened wherever the panel cannot keep its least beside the panes.
+  // Opening a new pane or switching to a chat whose panes need more room closes the right panel when the middle cannot
+  // fit both (even with the sidebar yielded). Full view's one pane does not count as growth, and manually opening the
+  // right panel on the current chat leaves `panes === leastBefore.least` so the panel stays open.
   const chat = poly.state.chatId || null;
   const panes = shell.tabs.least({ unfolded: true, controls: false });
-  const grew = !full && chat === leastBefore.chat && panes > leastBefore.least;
+  const grew = !full && leastBefore.chat !== undefined && panes > leastBefore.least;
   if (!full) leastBefore = { chat, least: panes };
   if (panelSheet) {
     sidebarGave = false;
@@ -177,8 +174,8 @@ function fit() {
     panel.api.toggle();
     open = panel.api.isOpen();
   }
-  // Yield the sidebar whenever panes cannot fit beside it, avoiding width-threshold oscillation between folding a split
-  // and temporarily re-showing the sidebar.
+  // Yield the sidebar whenever panes cannot fit beside it and the right panel, avoiding width-threshold oscillation
+  // between folding a split and temporarily re-showing the sidebar.
   sidebarGave = open && side > 0 && innerWidth - side - least < keep;
   showSidebar();
   const room = innerWidth - (sidebarGave ? 0 : side);
@@ -450,7 +447,7 @@ const sideItem = (chatId, where = null) => {
     items: sides.map(side => ({
       label: side.title || 'Side chat',
       mark: side.agent ? agentMark(side.agent) : undefined,
-      detail: side.status === 'running' ? 'Working' : poly.tabs?.has?.(`side:${chatId}:${side.id}`) ? 'Open' : 'Reopen',
+      detail: { running: 'Working', waiting: 'Needs you' }[side.status] || (poly.tabs?.has?.(`side:${chatId}:${side.id}`) ? 'Open' : 'Reopen'),
       run: () => poly.background?.open?.({ ...side, kind: 'side' }),
     })),
   }] : [];

@@ -7,10 +7,10 @@ import dns from 'node:dns';
 import https from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import path from 'node:path';
-import { PolyError } from '../contract.ts';
+import { PolyError, type AlertKind } from '../contract.ts';
 import { readJson, saveJson, writeJson } from '../log.ts';
 
-export type PushKind = 'approval' | 'question' | 'limit' | 'setup' | 'done' | 'test';
+export type PushKind = Exclude<AlertKind, 'finished'> | 'done' | 'test';
 
 export interface PushPayload {
   chat: string | null;
@@ -53,7 +53,7 @@ interface StoredVapid {
   createdAt: string;
 }
 
-const VALID_KINDS = new Set<PushKind>(['approval', 'question', 'limit', 'setup', 'done', 'test']);
+const VALID_KINDS = new Set<PushKind>(['approval', 'question', 'limit', 'setup', 'terminal', 'stuck', 'failed', 'message', 'done', 'test']);
 const MAX_PAYLOAD_BYTES = 256;
 const MAX_ENDPOINT_LENGTH = 2048;
 const REQUEST_TIMEOUT_MS = 15_000;

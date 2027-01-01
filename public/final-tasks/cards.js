@@ -505,7 +505,7 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
     return {
       node: card,
       deny: () => { if (!denyButton.disabled) denyButton.click(); return true; },
-      focus: () => (request.defaultDeny ? denyButton : card).focus(),
+      focus: () => (request.defaultDeny ? denyButton : card).focus({ preventScroll: true }),
       // Whether a digit answers it (`cards.js` holds those keys for its first moment; a digit it ignores is typed on).
       digits: numbered,
     };
@@ -679,7 +679,7 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
           input.focus();
           if (type === 'radio' && !last()) show(current + 1, true);
         },
-        focus() { (all.find(input => input.checked) || inputs[0] || own)?.focus(); },
+        focus() { (all.find(input => input.checked) || inputs[0] || own)?.focus({ preventScroll: true }); },
       };
     }
     if (tabs) {
@@ -835,7 +835,7 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
     const actions = make('div', 'card-actions');
     actions.append(cancel, submit);
     card.append(error, actions);
-    return { node: card, skip: () => { cancel.click(); return true; }, focus: () => card.querySelector('input, textarea, select')?.focus() };
+    return { node: card, skip: () => { cancel.click(); return true; }, focus: () => card.querySelector('input, textarea, select')?.focus({ preventScroll: true }) };
   }
 
   // ---- Codex's "Implement this plan?" card ---------------------------------------------------------------------------
@@ -946,7 +946,7 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
       if ((event.key.length === 1 && !command) || event.isComposing || event.keyCode === 229 || event.key === 'Dead'
         || (command && !event.altKey && event.key.toLowerCase() === 'v')) view.composer?.focus?.();
     });
-    return { node: card, focus: () => card.focus(), skip: () => { no.click(); return true; }, digits: true };
+    return { node: card, focus: () => card.focus({ preventScroll: true }), skip: () => { no.click(); return true; }, digits: true };
   }
 
   // Covers both the active turn's requests and pending sub-agent requests that wait while no main turn is running (`ChatState.pending`).

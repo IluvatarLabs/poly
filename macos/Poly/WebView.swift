@@ -43,7 +43,7 @@ enum WebView {
             configuration.userContentController.addScriptMessageHandler(coordinator, contentWorld: .page, name: name)
         }
         let view = PageView(frame: .zero, configuration: configuration)
-        FinalSettingsAppearance.install(on: view)
+        coordinator.appearance.install(on: view)
         #if DEBUG
             // Safari's Web Inspector can open the page in a debug build only.
             view.isInspectable = true
@@ -58,6 +58,7 @@ enum WebView {
 
     /// The page goes: the engine stopped, and the window shows why.
     static func dismantle(_ view: PageView, coordinator: Coordinator) {
+        coordinator.appearance.reset()
         coordinator.media.cancel()
         coordinator.browser.reset()
         coordinator.bridge.detach(view)
@@ -100,6 +101,7 @@ enum WebView {
         WKDownloadDelegate
     {
         let bridge: Bridge
+        let appearance = FinalSettingsAppearance()
         private let titled: @MainActor (String) -> Void
         private var titleObservation: NSKeyValueObservation?
 
@@ -402,7 +404,8 @@ enum WebView {
         }
 
         /// Handles `notify` script messages: posting a deterministic notification (optionally with an approval category
-        /// and request ID) or withdrawing delivered notifications for a chat/identifier when a wait clears or is viewed.
+        /// and request ID), withdrawing delivered notifications for a chat/identifier when a wait clears or is viewed, or
+        /// setting the Dock icon's badge.
         private static func handleNotify(_ raw: Any) async -> (Any?, String?) {
             guard let fields = raw as? [String: Any] else { return (nil, "A notification needs fields.") }
             if fields["action"] as? String == "withdraw" {
@@ -410,12 +413,18 @@ enum WebView {
                     id: fields["id"] as? String, chat: fields["chat"] as? String, scope: fields["scope"] as? String)
                 return (nil, nil)
             }
+            if fields["action"] as? String == "badge" {
+                let count = fields["count"] as? Int ?? 0
+                NSApp.dockTile.badgeLabel = count > 0 ? String(count) : nil
+                return (nil, nil)
+            }
             guard let title = fields["title"] as? String else {
                 return (nil, "A notification needs a title.")
             }
             // The sound the page names; macOS's alert sound where it names none.
             let error = await Self.notify(
-                title, fields["body"] as? String ?? "", chat: fields["chat"] as? String,
+                title, subtitle: fields["subtitle"] as? String ?? "", fields["body"] as? String ?? "",
+                chat: fields["chat"] as? String,
                 sound: fields["sound"] as? String ?? "default", id: fields["id"] as? String,
                 requestId: fields["requestId"] as? String, category: fields["category"] as? String)
             return (nil, error)
@@ -432,6 +441,7 @@ enum WebView {
                 let prefix = "chat:\(chat):"
                 let turnId = "chat:\(chat):turn"
                 let terminalWaitId = "chat:\(chat):terminal-wait"
+                let notWaits = [turnId, terminalWaitId, "chat:\(chat):message"]
                 let delivered = await center.deliveredNotifications()
                 for note in delivered {
                     let req = note.request
@@ -439,7 +449,7 @@ enum WebView {
                     let matchesChat = noteChat == chat || req.identifier.hasPrefix(prefix)
                     guard matchesChat else { continue }
                     if scope == "terminal-wait", req.identifier != terminalWaitId { continue }
-                    if scope == "wait", req.identifier == turnId || req.identifier == terminalWaitId { continue }
+                    if scope == "wait", notWaits.contains(req.identifier) { continue }
                     ids.insert(req.identifier)
                 }
                 if scope == "terminal-wait" {
@@ -462,16 +472,17 @@ enum WebView {
         /// replace rather than stack. The page decides when, by the user's settings; macOS asks the user's permission
         /// the first time. The answer is nothing, or why macOS posted none.
         private static func notify(
-            _ title: String, _ body: String, chat: String?, sound: String, id: String?, requestId: String?,
-            category: String?
+            _ title: String, subtitle: String, _ body: String, chat: String?, sound: String, id: String?,
+            requestId: String?, category: String?
         ) async -> String? {
             let center = UNUserNotificationCenter.current()
             do {
-                guard try await center.requestAuthorization(options: [.alert, .sound]) else {
+                guard try await center.requestAuthorization(options: [.alert, .sound, .badge]) else {
                     return "Notifications are off for Poly in System Settings."
                 }
                 let content = UNMutableNotificationContent()
                 content.title = title
+                content.subtitle = subtitle
                 content.body = body
                 content.sound =
                     switch sound {

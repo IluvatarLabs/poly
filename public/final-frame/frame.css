@@ -67,7 +67,7 @@
   font-variant-numeric: tabular-nums; pointer-events: none;
 }
 .header-badge[hidden] { display: none; }
-.header-badge[data-tone="warn"] { background: var(--warn); color: #1a1a1a; }
+.header-badge[data-tone="warn"] { background: var(--warn); color: var(--on-primary); }
 .pane-row { gap: var(--space-1); container: panerow / inline-size; }
 .pane-row:not(.pane-row-last) { padding-right: var(--space-2); }
 /* Keep `+` as the strip's last child immediately after the final tab (matching VS Code's sticky add-tab button) so

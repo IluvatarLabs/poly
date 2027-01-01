@@ -26,9 +26,11 @@ import {
   chosenWord, getCliPermissions, isCliFull, isNativePermissionAgent, modeRow, onCliPermissions, ownPlanPicked, permissionItems, refreshCliPermissions,
 } from '../final-compose/permissions.js';
 import {
-  anchorInLog, anchorScrollOffset, bindScrollNav, chatViews, copySelection, createRail, createScrollSettler, createSteps, createTurns, holdSight, pageView, placeIn, sendsNow, stickToEnd, transcriptAnchor,
+  anchorInLog, anchorScrollOffset, chatViews, copySelection, createRail, createSteps, createTurns, pageView, placeIn, preserveCompletingFolds, resolveTranscriptAnchor, sendsNow, transcriptAnchor,
 } from '../conversation.js';
+import { createChatScroll } from './scroll.js';
 import { subagentName } from '../final-frame/agents.js';
+import { waitWords } from '../sidebar.js';
 import { registerDictationTarget } from '../final-media/controls.js';
 import { acpPermissionItems, confirmFull, createPicker } from '../model-picker.js';
 
@@ -169,7 +171,14 @@ async function imagesIn(view, chatId, images) {
 export async function reopenSideChat(poly, { parentId = null, sideId, agent = null, title = null }) {
   if (!sideId) return null;
   const open = [...panes.values()].find(pane => pane.id === sideId);
-  if (open && poly.tabs.has(open.tab)) { poly.tabs.front(open.tab); open.focus(); return open; }
+  if (open && poly.tabs.has(open.tab)) {
+    if (parentId && !poly.tabs.list().some(item => item.id === open.tab) && poly.state.chatId !== parentId) {
+      try { await poly.openChat(parentId, { reveal: true }); } catch { /* fall through to front */ }
+    }
+    poly.tabs.front(open.tab);
+    open.focus();
+    return open;
+  }
   if (parentId) {
     if (poly.state.chatId !== parentId) {
       try { await poly.openChat(parentId, { reveal: true }); } catch { /* fall through to standalone session tab */ }
@@ -344,87 +353,84 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   let disposed = false, generation = 0, seeking = false;
   function cancelRead() { generation++; seeking = false; loading.hidden = true; }
   let empty = null;
-  // Track scroll position the same way the main chat does (`conversation.js` `placeNow`, `placeAsLeft`): the top visible
-  // message, its offset (or inner anchor via `placeIn`), or `'end'` for a reader following the end (`stickToEnd`, made
-  // before the scroll handler below so its every scroll is read first) within 110 px of the bottom. Because hiding a
-  // background tab resets its scrollTop and re-opening starts at the top, persist the position under `placeKey()` (like
-  // `scroll:<chat>`) and restore it whenever the tab becomes visible; new tabs or tabs left at the bottom open at the end.
+  // Track scroll position with the shared chat scroll controller (`final-conversation/scroll.js`): top visible message +
+  // offset/text-line anchor (`placeIn`) or `'end'` when following. Persist under `placeKey()` so background tabs and
+  // pane moves restore cleanly.
   let place = (placeKey && view.poly.store.get(placeKey(), null)) || 'end';
-  let shown = 0;
-  let putting = false;
+  let shown = false;
   let saving = 0;
-  const fromEnd = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
-  const stick = stickToEnd(scroller, null, () => putting);
-  const atEnd = (gap = fromEnd()) => !stick.released() && !hasLater() && gap < 110;
-  let width = 0;
-  function placeNow(keepMessage = false) {
-    if (!keepMessage && atEnd()) return 'end';
-    const held = transcriptAnchor(log, scroller);
-    return held ? { ...placeIn(held.node, scroller.getBoundingClientRect().top), id: held.id, seq: Number(held.node.dataset.seq) || undefined } : 'end';
-  }
-  // Put back as the main chat puts a chat back, by the shared settle (`conversation.js` `createScrollSettler`).
-  const endOffset = () => scroller.scrollHeight - scroller.clientHeight;
+  let prevFirstSeq = null;
   const anchor = at => anchorInLog(log, at?.id);
   const target = () => {
     const node = anchor(place);
-    return node ? anchorScrollOffset(scroller, node, place) : place?.top ? 0 : endOffset();
+    return node ? anchorScrollOffset(scroller, node, place) : place?.top ? 0 : scroll.endOffset();
   };
-  let holding = false;
-  const sight = holdSight(scroller, column, () => { previousTop = scroller.scrollTop; }, () => !putting && scroller.clientWidth === width);
-  const settler = createScrollSettler(scroller, { onScroll: sight.read, onEnd: sight.read, onState: run => { putting = Boolean(run); } });
-  const settle = () => settler.settle(target);
-  function putBack() { holding = true; settle(); }
-  const navigated = () => { if (seeking) cancelRead(); holding = false; settler.cancel(); };
+  function savePlaceLater() {
+    if (!placeKey) return;
+    clearTimeout(saving);
+    saving = setTimeout(() => view.poly.store.set(placeKey(), place), 300);
+  }
+  function placeNow(keepMessage = false) {
+    if (!keepMessage && scroll.isFollowing() && !hasLater()) return 'end';
+    const held = transcriptAnchor(log, scroller);
+    return held ? { ...placeIn(held.node, scroller.getBoundingClientRect().top), id: held.id, seq: Number(held.node.dataset.seq) || undefined } : 'end';
+  }
+  function putBack() {
+    if (place === 'end') scroll.take(); else scroll.leave();
+    scroll.restore(target);
+  }
+  const navigated = () => { if (seeking) cancelRead(); scroll.navigate(); };
   // Folded work can occupy less than a screen, even in a huge turn. Wheel and page keys still move by a page
   // when WebKit cannot scroll. Loading alone must never trigger a top/bottom loop on such a page.
   function nearEdge(older) {
     if (!latest.id || disposed || !loading.hidden || !scroller.clientHeight) return;
-    if (older ? visible().more && scroller.scrollTop < 120 : hasLater() && fromEnd() < 120) void readPage(older);
+    if (older ? visible().more && scroller.scrollTop < 120 : hasLater() && scroll.fromEnd() < 120) void readPage(older);
   }
   function fill() {
-    if (disposed || !loading.hidden || !scroller.clientHeight || !visible().more || endOffset() > 1) return;
+    if (disposed || !loading.hidden || !scroller.clientHeight || !visible().more || scroll.endOffset() > 1) return;
     if (hasLater() && log.getBoundingClientRect().height) return;
     void readPage(true, null, true);
   }
-  bindScrollNav(scroller, navigated, {
-    onWheel: (event, nav) => { if (event.deltaY) { nav(); nearEdge(event.deltaY < 0); } },
-    onKey: (event, nav) => { nav(); nearEdge(['PageUp', 'Home', 'ArrowUp'].includes(event.key) || (event.key === ' ' && event.shiftKey)); },
+  const scroll = createChatScroll(scroller, {
+    hasEarlier: () => Boolean(visible().more),
+    hasLater,
+    onUserScroll: ({ goingUp }) => {
+      if (!shown || scroll.isRestoring()) return;
+      place = placeNow();
+      nearEdge(goingUp);
+      savePlaceLater();
+    },
+    onWheelEdge: event => {
+      if (seeking) cancelRead();
+      nearEdge(event.deltaY < 0);
+    },
+    onKeyEdge: (_event, isUp) => {
+      if (seeking) cancelRead();
+      nearEdge(isUp);
+    },
+    onHide: () => {
+      clearTimeout(saving);
+      if (placeKey) view.poly.store.set(placeKey(), place);
+      shown = false;
+    },
+    onRestore: ({ reason }) => {
+      if (reason === 'shown') {
+        if (!shown && log.childElementCount) { shown = true; putBack(); }
+        fill();
+        return;
+      }
+      if (shown && log.childElementCount && !scroll.isRestoring()) putBack();
+    },
+    onHeightShrinkFollowing: () => {
+      scroll.writeScroll(() => { scroller.scrollTop = scroll.endOffset(); });
+    },
+    onProgrammaticScroll: () => {
+      if (!scroll.isRestoring() && shown) {
+        place = placeNow();
+        savePlaceLater();
+      }
+    },
   });
-  // No place is read at a width the observer below has not seen yet: that scroll is the browser's, clamping a text the new
-  // width made shorter, which WebKit fires before the observer (`conversation.js`, the same).
-  let previousTop = 0;
-  scroller.addEventListener('scroll', () => {
-    const older = scroller.scrollTop < previousTop;
-    previousTop = scroller.scrollTop;
-    if (!scroller.clientHeight || !shown || putting || scroller.clientWidth !== width) return;
-    place = placeNow();
-    nearEdge(older);
-    if (!placeKey) return;
-    clearTimeout(saving);
-    saving = setTimeout(() => view.poly.store.set(placeKey(), place), 300);
-  }, { passive: true });
-  // Shown at another width than it was last (the window resized, a panel or the sidebar shown or hidden, a pane beside it
-  // resized, added or closed, Maximize and Restore), its text wraps again: it is put back where the reader was, by the
-  // place read at the last scroll before the change, as after a move (`conversation.js`, the same).
-  new ResizeObserver(() => {
-    const height = scroller.clientHeight;
-    const rewrapped = Boolean(shown && height && width && scroller.clientWidth && scroller.clientWidth !== width);
-    if (scroller.clientWidth) width = scroller.clientWidth;
-    if (height && !shown) { if (log.childElementCount) putBack(); fill(); }
-    else if (rewrapped && !settler.current()) putBack();
-    else if (height && shown && height < shown && atEnd(fromEnd() + height - shown)) scroller.scrollTop = scroller.scrollHeight;
-    shown = log.childElementCount ? height : 0;
-  }).observe(scroller);
-  // The whole width, where the rail's room took as much as the pane gained and the box above is unchanged (made after the
-  // observer above, so called after it: `conversation.js`, the same).
-  new ResizeObserver(() => { if (scroller.clientWidth) width = scroller.clientWidth; }).observe(scroller, { box: 'border-box' });
-  new ResizeObserver(() => {
-    if (shown && holding && !settler.current()) settle();
-  }).observe(log);
-  // Its tab moved to another pane (core.js `putScrollsBack`, once it is laid out there): given back at its top, and the
-  // text another height in a pane of another width, it is put back where the reader was, as when it shows again: at its
-  // end for a reader there, else the message at the top (`place`, read at the last scroll, which the move leaves).
-  scroller.addEventListener('tab-moved', () => { if (shown && log.childElementCount) putBack(); });
   // Exclusive seq cursors move in either direction. A jump reads directly around its message instead of walking
   // across the missing pages. Never let an obsolete read move a different session or pull a sender off the end.
   async function readPage(older, jump = null, automatic = false) {
@@ -503,14 +509,13 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
           : { message, text: node.querySelector('.message-text')?.textContent || node.textContent };
       });
     },
-    // A jump is the person's navigation: it stops a put-back still running, as the main chat's rail does (`stopSettling`),
-    // which would take the reader back.
+    // A jump is the person's navigation: it cancels any pending restore and releases bottom-follow.
     reveal: async id => {
       const at = { id: `message-${id}`, offset: 0 };
       cancelRead();
       if (!anchor(at)) await readPage(true, at);
       const target = anchor(at);
-      if (target) { navigated(); stick.letGo(); }
+      if (target) navigated();
       return target;
     },
   });
@@ -522,6 +527,12 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     const chat = range.importedTurn ? { ...view.chat(), importedTurn: range.importedTurn } : view.chat();
     const current = !hasLater();
     const live = current && chat?.status === 'running' ? chat.turn : null;
+    const nearEnd = !opts?.keepAnchor && shown && scroll.isFollowing() && current;
+    const top = scroller.scrollTop;
+    const height = scroller.scrollHeight;
+    const firstNow = records[0]?.seq ?? null;
+    const held = !nearEnd && shown ? transcriptAnchor(log, scroller) : null;
+    if (!nearEnd && shown) preserveCompletingFolds(log, scroller, scroll, turns, held, live?.id || null);
     const entries = turns.turnsOf(records, chat);
     if (live && !entries.some(entry => entry.id === live.id)) {
       entries.push({ id: live.id, agent: live.agent, model: live.model || null, effort: null, cause: null, at: live.startedAt, prompt: null, items: [], end: null, reported: false, files: new Map(), switched: null });
@@ -539,15 +550,29 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     if (end.settled) pending.settled?.();
     else if (current && pending.sending && !end.listed) kids.push(turns.sendingNode(pending.sending));
     if (!kids.length && empty && !range.more && current) kids.push(empty);
-    const nearEnd = !opts?.keepAnchor && place === 'end' && atEnd();
     setChildren(log, kids);
     turns.prune(new Set(entries.map(entry => entry.id)), new Set(records.map(record => record.seq)));
     log.querySelector('.last-reply')?.classList.remove('last-reply');
     if (current) [...log.querySelectorAll('.message-reply')].filter(node => !node.closest('.turn-fold, .turn-live')).at(-1)?.classList.add('last-reply');
     if (live && !turns.ticking()) turns.tick();
-    // The first drawing in sight puts the reader back where they were; after it, a reader at the end follows new text.
-    if (scroller.clientHeight && !shown && kids.length) { shown = scroller.clientHeight; putBack(); }
-    else if (nearEnd) scroller.scrollTop = scroller.scrollHeight;
+    // The first drawing in sight puts the reader back where they were; after it, follow the end only while `following`,
+    // otherwise anchor the visible message cleanly without jumping on below-viewport chunks.
+    if (scroller.clientHeight && !shown && kids.length) {
+      shown = true;
+      putBack();
+    } else if (scroll.isRestoring()) {
+      /* restore places it on its next frame */
+    } else if (nearEnd) {
+      scroll.writeScroll(() => { scroller.scrollTop = scroll.endOffset(); });
+    } else if (held) {
+      if (!scroll.stay(held, h => resolveTranscriptAnchor(log, h)) && firstNow !== null && prevFirstSeq !== null && firstNow < prevFirstSeq) {
+        scroll.writeScroll(() => { scroller.scrollTop = top + (scroller.scrollHeight - height); });
+      }
+    } else if (firstNow !== null && prevFirstSeq !== null && firstNow < prevFirstSeq) {
+      scroll.writeScroll(() => { scroller.scrollTop = top + (scroller.scrollHeight - height); });
+    }
+    scroll.syncMetrics();
+    prevFirstSeq = firstNow;
     // Refresh previews on new messages and completed turns, never just because a history page moved.
     const key = latest.indexed && latest.more ? `${latest.id}:${chat?.status}:${latest.records.findLast(row => row.type === 'message' || row.type === 'turn-end')?.seq}`
       : `${log.querySelectorAll('.message-user[id]').length}:${records.at(-1)?.seq ?? 0}`;
@@ -555,20 +580,24 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
   }
   function toEnd() {
     cancelRead();
-    navigated();
-    stick.take();
     place = 'end';
-    if (history) { history = null; render(); }
-    scroller.scrollTop = scroller.scrollHeight;
+    if (history) {
+      history = null;
+      scroll.take();
+      render();
+    }
+    scroll.toEnd();
   }
   return {
     node: section, scroller,
+    revealCard: node => scroll.revealCard(node),
+    writeScroll: fn => scroll.writeScroll(fn),
     set(next, state = null, before = []) {
       const id = state?.chat?.id;
       const opened = id && !latest.id;
-      if (id !== latest.id) { cancelRead(); history = null; turns.reset(); }
-      else if (id && place === 'end' && loading.hidden && next.at(-1)?.seq !== latest.records.at(-1)?.seq) history = null;
-      else if (id && place !== 'end' && !history && latest.records.length && latest.records[0].seq !== next[0]?.seq) history = latest;
+      if (id !== latest.id) { cancelRead(); history = null; prevFirstSeq = null; turns.reset(); }
+      else if (id && scroll.isFollowing() && loading.hidden && next.at(-1)?.seq !== latest.records.at(-1)?.seq) history = null;
+      else if (id && !scroll.isFollowing() && !history && latest.records.length && latest.records[0].seq !== next[0]?.seq) history = latest;
       latest = { id, records: next, more: state?.more, firstSeq: state?.firstSeq, indexed: state?.indexed, importedTurn: state?.chat?.importedTurn };
       prefix = before;
       render();
@@ -582,7 +611,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     dispose: () => {
       disposed = true;
       cancelRead();
-      settler.cancel();
+      scroll.dispose();
       clearTimeout(saving);
       if (placeKey) view.poly.store.set(placeKey(), place);
       turns.dispose(); rail.dispose();
@@ -599,7 +628,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
 // (`ChatState`), whose queue stands over the box as the chat's does over its own (`followUpRows`); while its turn runs
 // Return steers it or queues as Settings' "Follow-up behavior" says and Tab does the other, as in the chat's box; `waits`:
 // what is sent now waits whatever the setting (a sub-agent that runs).
-function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, onStop = null, running = () => false, session = () => null, waits = () => false, withControls = false, onlyAgent = null, inProject = true, onAgentChange = null, drawsSending = false, waiting = () => [] }) {
+function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionChat = null, onSend, onStop = null, running = () => false, session = () => null, waits = () => false, withControls = false, onlyAgent = null, inProject = true, onAgentChange = null, drawsSending = false, waiting = () => [] }) {
   const { poly, make, button, svg } = view;
   let attachments = [];
   let pending = false;
@@ -680,7 +709,9 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     permissions.setAttribute('aria-haspopup', 'menu');
     const planMode = createOnChip(view, 'plan-mode', 'list', 'Plan', 'Plan mode: turn off', () => saveSelection({ plan: false }));
     const fit = () => fitBar(bar, controls);
-    const barObserver = new ResizeObserver(fit);
+    let fitFrame = 0;
+    const scheduleFit = () => { if (!fitFrame) fitFrame = requestAnimationFrame(() => { fitFrame = 0; fit(); }); };
+    const barObserver = new ResizeObserver(scheduleFit);
     barObserver.observe(bar);
     barObserver.observe(actions);
     const offModelsFit = poly.on('models', () => { drawPerms(); requestAnimationFrame(fit); });
@@ -728,7 +759,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
       planMode.hidden = !native || !sel.plan || sel.agent !== 'codex';
       requestAnimationFrame(fit);
     };
-    destroyBarObserver = () => { barObserver.disconnect(); offModelsFit(); };
+    destroyBarObserver = () => { if (fitFrame) { cancelAnimationFrame(fitFrame); fitFrame = 0; } barObserver.disconnect(); offModelsFit(); };
     const saveSelection = async patch => {
       const prev = { ...sel, options: { ...(sel.options || {}) } };
       sel = { ...sel, ...patch };
@@ -917,8 +948,8 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     drawAction();
   }
   // At the caret (the textarea's own), or on its own line; the rich editor puts it as the chat's box does.
-  function insert(text, ownLine = false) {
-    if (rich) { rich.insert(text, ownLine); rich.focus(); return; }
+  function insert(text, ownLine = false, focused = true) {
+    if (rich) { rich.insert(text, ownLine); if (focused) rich.focus(); return; }
     const before = input.value.slice(0, input.selectionStart);
     const after = input.value.slice(input.selectionEnd);
     const lead = ownLine ? (before && !before.endsWith('\n') ? '\n' : '') : (before && !/\s$/.test(before) ? ' ' : '');
@@ -926,7 +957,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     input.value = `${before}${words}${after}`;
     const at = before.length + words.length;
     input.setSelectionRange(at, at);
-    input.focus();
+    if (focused) input.focus();
     resize();
     drawAction();
   }
@@ -1126,7 +1157,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, onSend, on
     void submit();
     return true;
   };
-  const unregisterDictation = registerDictationTarget({ actions, root: place, input, insert, submit: trySubmit });
+  const unregisterDictation = registerDictationTarget({ actions, root: place, input, insert, submit: trySubmit, chat: sessionChat });
   richMode();
   resize();
   drawAction();
@@ -1204,8 +1235,11 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   const isRealSide = Boolean(parent && !String(parent).startsWith('session:'));
   // The cards and the turns read the side chat, not the chat on screen: each over the page's own.
   const state = over(poly.state, { chatId: id, records: [], more: false, firstSeq: null, chat: null });
+  let conversation = null;
   const sideView = over(view, {
-    poly: over(poly, { state }), chat: () => chat,
+    poly: over(poly, { state }), chat: () => chat, tabId: tab,
+    reveal: node => conversation?.revealCard?.(node),
+    writeScroll: fn => (conversation ? conversation.writeScroll(fn) : fn()),
     composer: {
       send: value => send(value.text, [], null, false, null, { ...(value.plan !== undefined ? { plan: value.plan } : {}), ...(value.clearContext ? { clearContext: true } : {}) }).catch(error => composer.say(error.message)),
       setPlan: plan => poly.post(view.chatPath(id, 'select'), { plan }),
@@ -1258,7 +1292,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
     if (folder) return { icon: 'folder', label: baseNameOf(folder), folder, isRepo, project };
     return null;
   };
-  async function switchFolder(folder, label) {
+  async function switchFolder(folder) {
     if (!folder || switchingFolder || ended) return;
     const project = projectOfSide();
     switchingFolder = 'Switching…';
@@ -1270,7 +1304,6 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       shell.applySummary(updated);
       if (project?.id) shell.emit('trees-changed', { projectId: project.id, chatId: id });
       await refresh();
-      poly.ui.toast(`Switched to ${label}`);
     } catch (error) {
       poly.ui.toast(`Couldn’t switch worktree: ${error.message}`, { error: true });
     } finally {
@@ -1299,7 +1332,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       items.push(...whereTreeItems({
         trees,
         isChecked: tree => barePath(tree.top) === currentFolder,
-        onPick: (tree, _, name) => { if (barePath(tree.top) !== currentFolder) switchFolder(tree.top, name); },
+        onPick: tree => { if (barePath(tree.top) !== currentFolder) switchFolder(tree.top); },
       }), '-');
     } else if (currentFolder) {
       items.push(
@@ -1314,7 +1347,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
         try {
           const chosen = await chooseChatFolder(id, currentFolder, project.connection || null);
           if (!chosen || barePath(chosen) === currentFolder) return;
-          await switchFolder(chosen, baseNameOf(chosen));
+          await switchFolder(chosen);
         } catch (error) { view.fail(error); }
       },
     });
@@ -1444,7 +1477,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   let wasRunning = liveRunning;
   const queued = () => currentSummary()?.queued || [];
   let composer = null;
-  const conversation = sessionLog(sideView, {
+  conversation = sessionLog(sideView, {
     steps, cards, placeKey: () => `scroll:${id}`,
     waiting: () => ({
       queued: queued(), sending: composer?.sending() || null, settled: () => composer?.sent(),
@@ -1458,7 +1491,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
     drawsSending: true, waiting: queued,
     placeholder: !parent ? (agentLabelOf() ? `Message ${agentLabelOf()}` : 'Message session') : agentLabelOf() ? `Ask ${agentLabelOf()} a side question` : 'Ask a side question',
     label: parent ? 'Side chat message' : (agentLabelOf() ? `Message ${agentLabelOf()}` : 'Session message'),
-    agent: currentAgent, chatOf: () => id, running, session: () => chat,
+    agent: currentAgent, chatOf: () => id, sessionChat: isRealSide ? () => id : null, running, session: () => chat,
     withControls: true,
     onlyAgent: !parent ? currentAgent : null,
     inProject: Boolean(parent),
@@ -1570,7 +1603,8 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
       drawSessionHead();
       composer.drawAction();
       const shownTitle = freshStatus && chat?.title ? chat.title : title;
-      poly.tabs.update(tab, { busy: liveRunning, unread, agent: currentAgent, ...(shownTitle ? { title: shownTitle } : {}) });
+      const attention = summary?.state === 'needs-you' ? waitWords(summary) : '';
+      poly.tabs.update(tab, { busy: Boolean(liveRunning || summary?.state === 'working' || summary?.since) && !attention, attention, unread, agent: currentAgent, ...(shownTitle ? { title: shownTitle } : {}) });
     } catch (error) {
       // Its main chat deleted or archived took it (`closeSidesOf`): the tab goes with it.
       if (error.code !== 'not-found') throw error;
@@ -1594,14 +1628,15 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
     summaryCount += 1;
     if (pane.held) return;
     if (!poly.tabs.isShown(tab)) {
-      const busy = next.status === 'running';
+      const busy = next.status === 'running' || next.state === 'working';
+      const attention = next.state === 'needs-you' ? waitWords(next) : '';
       liveRunning = busy;
       if (!busy && wasRunning) unread = true;
       if (!busy && armed) arm(false);
       wasRunning = busy;
       if (next.title) title = next.title;
       if (next.agent) currentAgent = next.agent;
-      poly.tabs.update(tab, { busy, unread, agent: currentAgent, ...(next.title ? { title: next.title } : {}) });
+      poly.tabs.update(tab, { busy: busy && !attention, attention, unread, agent: currentAgent, ...(next.title ? { title: next.title } : {}) });
     }
     reader.owe();
   });
@@ -1764,8 +1799,11 @@ export function mountSubagent(context, host) {
   // The chat's own drawing reads this conversation, not the chat on screen.
   const state = over(poly.state, { chatId, records: [], chat: null });
   let chat = null;
+  let conversation = null;
   const subView = over(view, {
-    poly: over(poly, { state }), chat: () => chat, background: { open: () => false },
+    poly: over(poly, { state }), chat: () => chat, tabId, background: { open: () => false },
+    reveal: node => conversation?.revealCard?.(node),
+    writeScroll: fn => (conversation ? conversation.writeScroll(fn) : fn()),
     composer: { send: value => message(value.text).catch(error => composer?.say(error.message)), setPlan: plan => own && poly.post(view.chatPath(own.id, 'select'), { plan }), focus: () => composer?.focus() },
   });
   const steps = createSteps(subView);
@@ -1844,7 +1882,7 @@ export function mountSubagent(context, host) {
   const element = make('div', 'agent-session subagent-session');
   // Its head, one line: the agent's mark, its name, whose sub-agent it is and its state, then what is done to it.
   const head = make('div', 'session-head');
-  const conversation = sessionLog(subView, { steps, cards });
+  conversation = sessionLog(subView, { steps, cards });
   conversation.setEmpty(make('p', 'note', 'No messages yet'));
   let composer = null;
   const quiet = make('p', 'session-quiet');

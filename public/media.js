@@ -2,10 +2,12 @@
 // Supports local GPU/CPU engines, Apple Speech, cloud BYOK providers, custom commands,
 // streaming live preview, automatic IDE context biasing, and opt-in AI cleanup with instant Skip.
 import { poly, randomId, shell } from './core.js';
+import { keepSteer } from './final-conversation/sending.js';
 import {
   mediaCapabilities, resolveDictationTarget, setCleanupSkip, setDictationLevel, setDictationPreview,
   setDictationState, setDictationTarget, setMediaBusy, standsBeside,
 } from './final-media/controls.js';
+import { isSideChat, summaryOf } from './projects.js';
 
 const { el, toast } = poly.ui;
 const native = () => window.webkit?.messageHandlers?.media;
@@ -30,6 +32,7 @@ let activeCleanupSkip = null;
 let notifiedAppleFallback = false;
 let lastBrowserCapture = null;
 let toldMicrophone = '';
+let cachedSpeechStatus = null;
 // Recordings made, the last alone being kept for Retry.
 let takes = 0;
 
@@ -433,33 +436,27 @@ function checkFirstRunAvailability(status) {
   return { ok: false };
 }
 
-async function deliverTranscript(transcript, source, { allowAutoSend = true } = {}) {
-  const text = (transcript || '').trim();
-  if (!text) return false;
-  // Into the box while it holds that chat, else into the chat's saved draft, as T3 Code does (`useEnvironmentSpeechInput.ts`).
-  const main = source.kind === 'main';
-  const key = `draft:${source.chat || `new:${source.project}`}`;
-  if (main ? source.composer.exportDraft().key === key : source.target.live()) {
-    const [here, typing] = [targetMatches(source), document.activeElement];
-    if (main) source.composer.insert(text, false, here); else source.target.insert(text);
-    if (!here && typing?.isConnected) typing.focus();
-    if (allowAutoSend && autoSendEnabled() && !document.querySelector('dialog[open]') && targetMatches(source)) {
-      source.target.submit?.();
+const hostDisconnected = project => Boolean(project?.connection) && poly.state.connections.find(item => item.id === project.connection)?.state !== 'connected';
+const sourceTitle = source => (source?.chat ? summaryOf(source.chat)?.title || 'New chat' : 'New chat');
+const openSource = (source, chatId = null) => {
+  const id = chatId || source?.chat;
+  if (id) {
+    const summary = summaryOf(id);
+    if (summary && isSideChat(summary)) {
+      return import('./final-conversation/side.js').then(mod => mod.reopenSideChat(poly, { parentId: summary.sideParent, sideId: summary.id }));
     }
-    return true;
+    return poly.openChat(id, { reveal: true });
   }
-  const place = main && (source.chat ? shell.chatSummary(source.chat) : shell.projectById(source.project));
-  if (place) {
-    const kept = String(poly.store.get(key, '') || '');
-    poly.store.set(key, `${kept}${kept && !/\s$/.test(kept) ? ' ' : ''}${text}`);
-    toast(`Dictation added to ${source.chat ? place.title || 'New chat' : 'New chat'}`, { action: 'Open', run: () => (source.chat ? poly.openChat(source.chat, { reveal: true }) : poly.newChat(source.project, { reveal: true })).catch(shell.fail) });
-    return true;
-  }
+  if (source?.project) return poly.newChat(source.project, { reveal: true });
+  return null;
+};
+
+async function copyFallback(text, prefix = 'Chat changed while dictating') {
   try {
     await navigator.clipboard.writeText(text);
-    toast('Chat changed while dictating — copied your text to the clipboard.');
+    toast(`${prefix} — copied your text to the clipboard.`);
   } catch {
-    toast('Chat changed while dictating — click Copy to copy your text.', {
+    toast(`${prefix} — click Copy to copy your text.`, {
       error: true,
       action: 'Copy',
       run: () => navigator.clipboard.writeText(text).then(
@@ -468,6 +465,129 @@ async function deliverTranscript(transcript, source, { allowAutoSend = true } = 
       ),
     });
   }
+}
+
+async function sendAwayDictation(source, key, text) {
+  const main = source.kind === 'main';
+  const summary = source.chat ? summaryOf(source.chat) : null;
+  const project = source.chat
+    ? (summary ? shell.projectById(summary.project) : null)
+    : (main && source.project ? shell.projectById(source.project) : null);
+  const place = main ? (source.chat ? summary : project) : summary;
+  if (!place) return { handled: false };
+  const images = main && key ? poly.store.get(`${key}:images`, []) : [];
+  const unsent = main && key ? poly.store.get(`${key}:unsent`, null) : null;
+  if (summary?.archived || (main && !source.chat && project?.available === false) || hostDisconnected(project) || unsent || (Array.isArray(images) && images.length > 0)) {
+    return { handled: false };
+  }
+  const kept = main && key ? String(poly.store.get(key, '') || '') : '';
+  const extraItems = main && key ? poly.store.get(`${key}:texts`, []) : [];
+  const extraTexts = Array.isArray(extraItems) ? extraItems.filter(item => typeof item?.text === 'string').map(item => item.text) : [];
+  const mergedInput = `${kept}${kept && !/\s$/.test(kept) ? ' ' : ''}${text}`;
+  const promptText = [mergedInput, ...extraTexts].filter(Boolean).join('\n').trim();
+  let targetChatId = source.chat || null;
+  try {
+    const createdNew = !targetChatId;
+    if (createdNew) {
+      const createBody = source.start?.worktree ? { worktree: true, ...(source.start.worktreeOptions || {}) } : {};
+      const created = await poly.post(`/api/projects/${encodeURIComponent(project.id)}/chats`, createBody);
+      shell.applySummary(created);
+      targetChatId = created.id;
+    }
+    const requestId = randomId();
+    const wantsQueue = summary?.status === 'running' && poly.store.get('follow-up', 'steer') === 'queue';
+    if (wantsQueue) {
+      const queued = await poly.post(`/api/chats/${encodeURIComponent(targetChatId)}/follow-ups`, { text: promptText, requestId });
+      if (queued?.given?.message && promptText) keepSteer(poly.store, targetChatId, { id: queued.given.message, text: promptText, turn: queued.given.turn, after: 0 });
+    } else {
+      const sendBody = createdNew && source.start?.selection
+        ? { ...source.start.selection, text: promptText, requestId }
+        : { text: promptText, requestId };
+      try {
+        const result = await poly.post(`/api/chats/${encodeURIComponent(targetChatId)}/send`, sendBody);
+        if (result?.steered && result.message && promptText) keepSteer(poly.store, targetChatId, { id: result.message, text: promptText, turn: result.turn, after: 0 });
+      } catch (error) {
+        if (error?.code !== 'not-steerable') throw error;
+        const queued = await poly.post(`/api/chats/${encodeURIComponent(targetChatId)}/follow-ups`, { text: promptText, requestId: randomId() });
+        if (queued?.given?.message && promptText) keepSteer(poly.store, targetChatId, { id: queued.given.message, text: promptText, turn: queued.given.turn, after: 0 });
+      }
+    }
+    if (main && key) {
+      if (source.composer?.exportDraft?.().key === key) {
+        source.composer.clearDraft?.({ key, text: kept, items: Array.isArray(extraItems) ? extraItems : [] });
+      } else if (String(poly.store.get(key, '') || '') === kept && JSON.stringify(poly.store.get(`${key}:texts`, [])) === JSON.stringify(extraItems)) {
+        poly.store.set(key, '');
+        poly.store.set(`${key}:texts`, []);
+      }
+    }
+    return { handled: true };
+  } catch (error) {
+    if (main) {
+      const saveKey = targetChatId ? `draft:${targetChatId}` : key;
+      if (saveKey && source.composer?.exportDraft?.().key === saveKey) {
+        source.composer.insert(text, false, false);
+      } else if (saveKey) {
+        const current = String(poly.store.get(saveKey, '') || '');
+        const next = targetChatId && targetChatId !== source.chat && !current
+          ? mergedInput
+          : `${current}${current && !/\s$/.test(current) ? ' ' : ''}${text}`;
+        poly.store.set(saveKey, next);
+      }
+      toast(error?.message || 'Could not auto-send dictation.', {
+        error: true,
+        action: 'Open',
+        run: () => openSource(source, targetChatId)?.catch?.(shell.fail),
+      });
+    } else {
+      await copyFallback(text, error?.message || 'Could not auto-send dictation');
+    }
+    return { handled: true };
+  }
+}
+
+async function deliverTranscript(transcript, source, { allowAutoSend = true } = {}) {
+  const text = (transcript || '').trim();
+  if (!text) return false;
+  // Into the box while it holds that chat, else auto-send directly when `voice-auto-send` is on, or into the saved draft.
+  const main = source.kind === 'main';
+  const key = main ? `draft:${source.chat || `new:${source.project}`}` : null;
+  const shouldAutoSend = allowAutoSend && autoSendEnabled();
+  if (main ? source.composer.exportDraft().key === key : source.target.live()) {
+    const actionsEl = main ? source.actions : source.target.actions?.();
+    const visible = Boolean(actionsEl?.isConnected && !actionsEl.closest('[hidden], [inert]') && actionsEl.getClientRects().length > 0);
+    const typing = document.activeElement;
+    const inSource = main
+      ? Boolean(source.actions?.closest('.tab-chat')?.contains(typing))
+      : Boolean(source.target.containsFocus?.());
+    const elsewhereFocused = Boolean(typing && typing !== document.body && !inSource);
+    const here = targetMatches(source) && !elsewhereFocused;
+    if (main) source.composer.insert(text, false, here); else source.target.insert(text, here);
+    if (!here && typing?.isConnected && document.activeElement !== typing) typing.focus({ preventScroll: true });
+    let submitted = false;
+    if (shouldAutoSend && (!here || !document.querySelector('dialog[open]'))) {
+      submitted = Boolean(main ? source.composer.submit?.({ focus: here }) : source.target.submit?.());
+      if (!here && typing?.isConnected && document.activeElement !== typing) typing.focus({ preventScroll: true });
+    }
+    if (!submitted && !here && !visible) {
+      const title = sourceTitle(source);
+      const summary = source.chat ? summaryOf(source.chat) : null;
+      const canOpen = main ? Boolean(source.chat || source.project) : Boolean(summary && isSideChat(summary));
+      toast(`Dictation added to ${title}`, canOpen ? { action: 'Open', run: () => openSource(source)?.catch?.(shell.fail) } : undefined);
+    }
+    return true;
+  }
+  if (shouldAutoSend) {
+    const sent = await sendAwayDictation(source, key, text);
+    if (sent.handled) return true;
+  }
+  const place = main && (source.chat ? summaryOf(source.chat) : shell.projectById(source.project));
+  if (place) {
+    const kept = String(poly.store.get(key, '') || '');
+    poly.store.set(key, `${kept}${kept && !/\s$/.test(kept) ? ' ' : ''}${text}`);
+    toast(`Dictation added to ${source.chat ? place.title || 'New chat' : 'New chat'}`, { action: 'Open', run: () => openSource(source)?.catch?.(shell.fail) });
+    return true;
+  }
+  await copyFallback(text);
   return true;
 }
 
@@ -518,17 +638,66 @@ async function retryDictation(source) {
   }
 }
 
-// ---- Reusable capture session (used by both composer dictation and Settings › Voice Test dictation) ------------------
-async function startCaptureSession({ context, onState, onLevel, onPreview, onRegisterSkip }) {
-  const status = await poly.get('/api/speech/status');
-  const preflight = checkFirstRunAvailability(status);
-  if (!preflight.ok) return null;
-
+function wantsStreamingFor(status) {
   const activeModel = (status?.models || []).find(m => m.id === status?.settings?.localModelId);
-  const wantsStreaming = !isRemoteClient()
+  return !isRemoteClient()
     && status?.settings?.engine === 'local'
     && status?.settings?.streaming !== false
     && Boolean(activeModel?.installed && activeModel?.supportsStreaming);
+}
+
+function canStartImmediately(status) {
+  const settings = status?.settings;
+  if (!settings) return false;
+  const models = Array.isArray(status.models) ? status.models : [];
+  if (!native() && settings.engine === 'apple') {
+    return settings.fallback === 'local' && models.some(m => m.installed);
+  }
+  if (settings.engine !== 'local') return true;
+  if (models.some(m => m.id === settings.localModelId && m.installed)) return true;
+  return settings.fallback === 'apple' && isAppleAvailable();
+}
+
+function refreshSpeechStatus() {
+  return poly.get('/api/speech/status').then(value => {
+    cachedSpeechStatus = value;
+    return value;
+  });
+}
+
+// ---- Reusable capture session (used by both composer dictation and Settings › Voice Test dictation) ------------------
+async function startCaptureSession({ context, onState, onLevel, onPreview, onRegisterSkip }) {
+  // When cached speech status confirms dictation is configured, open the native mic immediately in parallel with
+  // refreshing /api/speech/status so engine IPC never delays the first spoken words.
+  const optimisticNative = Boolean(native() && canStartImmediately(cachedSpeechStatus));
+  const optimisticStream = optimisticNative ? wantsStreamingFor(cachedSpeechStatus) : false;
+  const statusPromise = refreshSpeechStatus();
+  const recPromise = optimisticNative
+    ? callNative('record', { microphone: microphoneId(), streamChunks: optimisticStream })
+    : null;
+  // Prevent unhandledrejection if native record rejects before statusPromise resolves.
+  recPromise?.catch(() => {});
+
+  let status;
+  try {
+    status = await statusPromise;
+  } catch (error) {
+    if (recPromise) {
+      await Promise.allSettled([callNative('cancel'), recPromise]);
+    }
+    throw error;
+  }
+  const preflight = checkFirstRunAvailability(status);
+  if (!preflight.ok) {
+    if (recPromise) {
+      await Promise.allSettled([callNative('cancel'), recPromise]);
+    }
+    return null;
+  }
+
+  // If native capture started optimistically without chunk buffering before settings flipped streaming on, finish
+  // this recording via the lossless full WAV batch path; cachedSpeechStatus is now updated for the next recording.
+  const wantsStreaming = wantsStreamingFor(status) && (!recPromise || optimisticStream);
 
   const take = ++takes;
   let sessionId = null;
@@ -600,10 +769,10 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
 
   try {
     if (native()) {
-      const recRes = await callNative('record', {
+      const recRes = await (recPromise || callNative('record', {
         microphone: microphoneId(),
         streamChunks: wantsStreaming,
-      });
+      }));
       // Which other microphone it uses is told once, not at each recording.
       if (recRes?.notice && recRes.notice !== toldMicrophone) toast(recRes.notice);
       toldMicrophone = recRes?.notice || '';
@@ -661,7 +830,7 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
       let capture;
       try {
         if (native()) {
-          const stopPromise = callNative('stopAudio');
+          const stopPromise = callNative('stopAudio', { drainTrailing: wantsStreaming });
           stopPromise.catch(() => {});
           await inFlightPoll.catch(() => {});
           capture = await stopPromise;
@@ -980,7 +1149,7 @@ async function run(action, requestedTarget = null) {
 export function perform(action, arg) {
   const mode = modePref();
   switch (action) {
-    // A long-press (`hold:`) binding already waited 350 ms, so start immediately and stop on release.
+    // A long-press (`hold:`) binding already waited its hold threshold, so start immediately and stop on release.
     case 'dictation':
       if (arg === 'long-press') return toggleDictation();
       return mode === 'toggle' ? toggleDictation() : press(mode);
@@ -998,6 +1167,10 @@ export function perform(action, arg) {
 export function mount() {
   if (mounted) return;
   mounted = true;
+  void refreshSpeechStatus().catch(() => {});
+  poly.on('speech', event => {
+    if (!event || event.kind === 'status') void refreshSpeechStatus().catch(() => {});
+  });
   window.addEventListener('blur', () => { if (held) release(); });
   document.addEventListener('keydown', event => {
     if (event.repeat) return;

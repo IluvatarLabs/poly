@@ -1,4 +1,4 @@
-// Poly's macOS menu bar item: a monochrome template P glyph with live Needs You / Running / Computer Use indicators
+// Poly's macOS menu bar item: a monochrome template P glyph with live Needs You / Working / Computer Use indicators
 // and a dynamic native NSMenu rebuilt on open from the engine's live event stream (zero polling, zero extra ports).
 import AppKit
 
@@ -16,6 +16,27 @@ final class MenuBar: NSObject, NSMenuDelegate {
         var app: String?
     }
 
+    /// Where a chat is listed and counted, the most urgent first, as the sidebar's Activity (`sidebar.js` `KINDS`).
+    private enum Group: Int, CaseIterable, Comparable {
+        case needsYou, problems, working
+
+        var title: String {
+            switch self {
+            case .needsYou: "Needs You"
+            case .problems: "Problems"
+            case .working: "Working"
+            }
+        }
+        func count(_ chats: Int) -> String {
+            switch self {
+            case .needsYou: chats == 1 ? "1 needs you" : "\(chats) need you"
+            case .problems: chats == 1 ? "1 problem" : "\(chats) problems"
+            case .working: "\(chats) working"
+            }
+        }
+        static func < (one: Group, other: Group) -> Bool { one.rawValue < other.rawValue }
+    }
+
     private struct ChatPayload: Decodable {
         var id: String
         var project: String
@@ -23,23 +44,35 @@ final class MenuBar: NSObject, NSMenuDelegate {
         var pinned: Bool?
         var archived: Bool?
         var empty: Bool?
-        var subagents: Int?
-        var status: String?
+        var state: String?
+        var last: String?
         var agent: String?
-        var waiting: Int?
         var waitingFor: String?
+        var waitingSince: String?
+        var since: String?
         var terminalWaiting: TerminalWaitingPayload?
         var updatedAt: String
         var sideParent: String?
 
-        var isRunning: Bool { status == "running" || (subagents ?? 0) > 0 }
-        var isWaiting: Bool { (waiting ?? 0) > 0 || terminalWaiting != nil }
-        /// Shown among the recent chats even where it is a side chat or has nothing in it.
-        var stands: Bool { pinned == true || isRunning || isWaiting }
+        /// None while idle. A failed chat opened since is as if it had not.
+        func group(unread: Set<String>) -> Group? {
+            switch state {
+            case "needs-you": .needsYou
+            case "failed": unread.contains(id) ? .problems : since == nil ? nil : .working
+            case "stuck": .problems
+            case "working": .working
+            default: nil
+            }
+        }
+        var waitsFrom: String { waitingSince ?? updatedAt }
     }
 
     private struct SummaryEvent: Decodable {
         var summary: ChatPayload
+    }
+
+    private struct UnreadPayload: Decodable {
+        var ids: [String]
     }
 
     private struct CuaEvent: Decodable {
@@ -60,6 +93,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     private var projects: [String: (name: String, standalone: Bool)] = [:]
     private var chats: [String: ChatPayload] = [:]
+    private var unread: Set<String> = []
     private var loaded = false
     private var refreshGeneration = 0
     private var cuaActive = false
@@ -133,6 +167,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
                 chats[payload.id] = payload
             }
             updateButton()
+        case "unread":
+            guard let ids = try? JSONDecoder().decode(UnreadPayload.self, from: Data(event.data.utf8)).ids else {
+                return
+            }
+            unread = Set(ids)
+            updateButton()
         case "cua":
             guard let status = try? JSONDecoder().decode(CuaEvent.self, from: Data(event.data.utf8)).status else {
                 return
@@ -159,7 +199,9 @@ final class MenuBar: NSObject, NSMenuDelegate {
             }
             guard let reply = await self.engine.request(method: "GET", path: "/api/projects", within: .seconds(10)),
                 reply.status == 200,
-                let list = try? JSONDecoder().decode([ProjectPayload].self, from: reply.body)
+                let list = try? JSONDecoder().decode([ProjectPayload].self, from: reply.body),
+                let marks = await self.engine.request(method: "GET", path: "/api/unread", within: .seconds(10)),
+                let unread = try? JSONDecoder().decode(UnreadPayload.self, from: marks.body)
             else { return }
             guard self.refreshGeneration == generation, !Task.isCancelled else { return }
             var nextProjects: [String: (name: String, standalone: Bool)] = [:]
@@ -173,6 +215,7 @@ final class MenuBar: NSObject, NSMenuDelegate {
             }
             self.projects = nextProjects
             self.chats = nextChats
+            self.unread = Set(unread.ids)
             self.loaded = true
             self.updateButton()
         }
@@ -195,56 +238,43 @@ final class MenuBar: NSObject, NSMenuDelegate {
 
     // MARK: Status Item Appearance
 
-    /// Groups side chats under their parent chat so MenuBar counts match the sidebar and status bar (each parent counts
-    /// at most once, waiting takes priority over running; orphan side chats whose parent is absent still surface).
-    private func rolledUpGroups() -> (waiting: [ChatPayload], running: [ChatPayload]) {
-        var sidesByParent: [String: [ChatPayload]] = [:]
-        var roots: [ChatPayload] = []
+    /// The chats that need the person (the longest wait first), have a problem, and work: each once with its side chats,
+    /// by the first group any of them is in, as the sidebar and the status bar count them. A side chat whose parent is
+    /// not here stands for itself.
+    private func groups() -> [Group: [ChatPayload]] {
+        var families: [String: [ChatPayload]] = [:]
         for chat in chats.values {
-            if let parent = chat.sideParent, chats[parent] != nil {
-                sidesByParent[parent, default: []].append(chat)
-            } else {
-                roots.append(chat)
-            }
+            let root = chat.sideParent.flatMap { chats[$0] == nil ? nil : $0 } ?? chat.id
+            families[root, default: []].append(chat)
         }
-        var waiting: [ChatPayload] = []
-        var running: [ChatPayload] = []
-        for root in roots {
-            let sides = sidesByParent[root.id] ?? []
-            let waitingSides = sides.filter(\.isWaiting).sorted { $0.updatedAt > $1.updatedAt }
-            if root.isWaiting {
-                var entry = root
-                if let latest = waitingSides.first, latest.updatedAt > entry.updatedAt {
-                    entry.updatedAt = latest.updatedAt
-                }
-                waiting.append(entry)
-            } else if let topSide = waitingSides.first {
-                waiting.append(topSide)
-            } else if root.isRunning || sides.contains(where: \.isRunning) {
-                var entry = root
-                if let latest = sides.filter(\.isRunning).max(by: { $0.updatedAt < $1.updatedAt }),
-                    latest.updatedAt > entry.updatedAt
-                {
-                    entry.updatedAt = latest.updatedAt
-                }
-                running.append(entry)
-            }
+        var found: [Group: [ChatPayload]] = [:]
+        for (root, family) in families {
+            let placed = family.compactMap { chat in chat.group(unread: unread).map { ($0, chat) } }
+            guard let first = placed.map(\.0).min() else { continue }
+            let these = placed.filter { $0.0 == first }.map(\.1)
+            let newest = these.max { $0.updatedAt < $1.updatedAt }
+            let own = these.first { $0.id == root }
+            let shown = first == .needsYou ? these.min { $0.waitsFrom < $1.waitsFrom } : own ?? newest
+            if let shown { found[first, default: []].append(shown) }
         }
-        waiting.sort { $0.updatedAt > $1.updatedAt }
-        running.sort { $0.updatedAt > $1.updatedAt }
-        return (waiting, running)
+        found[.needsYou]?.sort { $0.waitsFrom < $1.waitsFrom }
+        found[.problems]?.sort { $0.updatedAt > $1.updatedAt }
+        found[.working]?.sort { $0.updatedAt > $1.updatedAt }
+        return found
     }
 
     private var recentChats: [ChatPayload] {
-        chats.values.filter { ($0.sideParent == nil && $0.empty != true) || $0.stands }
-            .sorted { $0.updatedAt > $1.updatedAt }
+        chats.values.filter {
+            ($0.sideParent == nil && $0.empty != true) || $0.pinned == true || $0.group(unread: unread) != nil
+        }
+        .sorted { $0.updatedAt > $1.updatedAt }
     }
 
     private func updateButton() {
         guard let button = statusItem.button else { return }
-        let groups = rolledUpGroups()
-        let waiting = groups.waiting.count
-        let running = groups.running.count
+        let groups = groups()
+        let waiting = groups[.needsYou]?.count ?? 0
+        let working = groups[.working]?.count ?? 0
         let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
 
         if cuaActive {
@@ -272,15 +302,12 @@ final class MenuBar: NSObject, NSMenuDelegate {
             )
             combined.append(NSAttributedString(string: " \(waiting)", attributes: [.font: font]))
             button.attributedTitle = combined
-            var parts = ["\(waiting) needs you"]
-            if running > 0 { parts.append("\(running) running") }
-            button.toolTip = "Poly — \(parts.joined(separator: ", "))"
-        } else if running > 0 {
-            button.attributedTitle = NSAttributedString(string: " \(running)", attributes: [.font: font])
-            button.toolTip = "Poly — \(running) running"
+            button.toolTip = "Poly — \(Self.counts(groups).joined(separator: ", "))"
         } else {
-            button.attributedTitle = NSAttributedString()
-            button.toolTip = "Poly"
+            button.attributedTitle =
+                working > 0
+                ? NSAttributedString(string: " \(working)", attributes: [.font: font]) : NSAttributedString()
+            button.toolTip = (["Poly"] + Self.counts(groups)).joined(separator: " — ")
         }
     }
 
@@ -294,16 +321,14 @@ final class MenuBar: NSObject, NSMenuDelegate {
             refreshCua()
         }
 
-        let groups = rolledUpGroups()
-        let waiting = groups.waiting
-        let running = groups.running
-        let activeIds = Set(waiting.map(\.id)).union(running.map(\.id))
+        let groups = groups()
+        let activeIds = Set(groups.values.joined().map(\.id))
         let recent = recentChats
         let otherRecent = recent.filter { !activeIds.contains($0.id) }
 
         // Status header
         let summaryItem = NSMenuItem(
-            title: statusLine(waiting: waiting.count, running: running.count), action: nil, keyEquivalent: "")
+            title: statusLine(groups), action: nil, keyEquivalent: "")
         summaryItem.isEnabled = false
         menu.addItem(summaryItem)
 
@@ -317,38 +342,18 @@ final class MenuBar: NSObject, NSMenuDelegate {
             menu.addItem(stopCua)
         }
 
-        // Needs You chats (highest priority)
-        if !waiting.isEmpty {
+        for group in Group.allCases {
+            guard let chats = groups[group] else { continue }
             menu.addItem(.separator())
-            menu.addItem(.sectionHeader(title: "Needs You"))
-            for chat in waiting.prefix(6) {
-                menu.addItem(makeChatItem(chat, detail: waitingDetail(for: chat)))
-            }
-            if waiting.count > 6 {
-                let more = NSMenuItem(
-                    title: "+\(waiting.count - 6) more waiting…", action: #selector(openApp), keyEquivalent: "")
-                more.target = self
-                menu.addItem(more)
-            }
-        }
-
-        // Running chats
-        if !running.isEmpty {
-            menu.addItem(.separator())
-            menu.addItem(.sectionHeader(title: "Running"))
-            for chat in running.prefix(6) {
-                menu.addItem(makeChatItem(chat, detail: agentLabel(chat.agent)))
-            }
-            if running.count > 6 {
-                let more = NSMenuItem(
-                    title: "+\(running.count - 6) more running…", action: #selector(openApp), keyEquivalent: "")
-                more.target = self
-                menu.addItem(more)
+            menu.addItem(.sectionHeader(title: group.title))
+            for chat in chats.prefix(6) { menu.addItem(makeChatItem(chat, detail: detail(of: chat, in: group))) }
+            if chats.count > 6 {
+                menu.addItem(makeActionItem(title: "+\(chats.count - 6) more…", action: #selector(openApp)))
             }
         }
 
         // Recent chats: inline when idle, compact submenu of non-active recents when busy
-        if waiting.isEmpty && running.isEmpty {
+        if groups.isEmpty {
             if !recent.isEmpty {
                 menu.addItem(.separator())
                 menu.addItem(.sectionHeader(title: "Recent"))
@@ -393,15 +398,18 @@ final class MenuBar: NSObject, NSMenuDelegate {
         menu.addItem(makeActionItem(title: "Quit Poly", action: #selector(quitApp)))
     }
 
-    private func statusLine(waiting: Int, running: Int) -> String {
+    private static func counts(_ groups: [Group: [ChatPayload]]) -> [String] {
+        Group.allCases.compactMap { group in groups[group].map { group.count($0.count) } }
+    }
+
+    private func statusLine(_ groups: [Group: [ChatPayload]]) -> String {
         switch engine.state {
         case .starting: return "Poly · Starting…"
         case .failed: return "Poly · Not running"
         case .ready:
             var parts: [String] = []
             if cuaActive { parts.append(cuaPaused ? "Computer Use paused" : "Computer Use active") }
-            if waiting > 0 { parts.append("\(waiting) needs you") }
-            if running > 0 { parts.append("\(running) running") }
+            parts += Self.counts(groups)
             return parts.isEmpty ? "Poly · Idle" : parts.joined(separator: " · ")
         }
     }
@@ -427,34 +435,28 @@ final class MenuBar: NSObject, NSMenuDelegate {
         return item
     }
 
-    private func waitingDetail(for chat: ChatPayload) -> String {
-        if (chat.waiting ?? 0) > 0 || chat.waitingFor != nil {
-            return waitingReason(chat.waitingFor)
-        }
-        if let term = chat.terminalWaiting {
-            let reason: String =
-                switch term.kind {
+    /// What the chat's row in the sidebar says (`sidebar.js` `stateNode`); the agent of a working one.
+    private func detail(of chat: ChatPayload, in group: Group) -> String? {
+        switch group {
+        case .working: return agentLabel(chat.agent)
+        case .problems: return chat.state == "stuck" ? "Stuck" : chat.last == "limit" ? "Limited" : "Failed"
+        case .needsYou:
+            switch chat.waitingFor {
+            case "approval": return "Approval"
+            case "question": return "Question"
+            case "limit": return "Limited"
+            case "setup": return "Setup failed"
+            default: break
+            }
+            let reason =
+                switch chat.terminalWaiting?.kind {
                 case "permission": "Needs approval"
                 case "question": "Question"
                 case "auth": "Sign-in required"
                 case "error": "Terminal error"
                 default: "Needs input"
                 }
-            if let app = agentLabel(term.app) {
-                return "\(app) in terminal — \(reason)"
-            }
-            return "Terminal — \(reason)"
-        }
-        return waitingReason(nil)
-    }
-
-    private func waitingReason(_ reason: String?) -> String {
-        switch reason {
-        case "approval": "Needs approval"
-        case "question": "Question"
-        case "limit": "Usage limit"
-        case "setup": "Setup failed"
-        default: "Needs you"
+            return "\(agentLabel(chat.terminalWaiting?.app).map { "\($0) in terminal" } ?? "Terminal") — \(reason)"
         }
     }
 

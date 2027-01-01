@@ -31,6 +31,9 @@ const ownerFirst = command => Number(command.key === command.defaultKey);
 const TYPED_ZOOM = { 'tab.zoom-in': 1, 'tab.zoom-out': -1, 'tab.zoom-reset': 0, 'doc.zoom-in': 1, 'doc.zoom-out': -1, 'doc.zoom-reset': 0 };
 const typedZoom = command => Object.hasOwn(TYPED_ZOOM, command.id) && command.key === command.defaultKey;
 const LONG_PRESS_MS = 350;
+// Push-to-talk dictation uses a shorter hold threshold (long enough for normal modifier chords, short enough not to
+// clip the first spoken words).
+const DICTATION_HOLD_MS = 180;
 let activeHold = null;
 
 function cancelHold(finishDictation = false) {
@@ -109,6 +112,7 @@ function onKey(event) {
       if (!(plain && event.target?.closest?.(EDITABLE))) {
         if (!parsed.modifierOnly) event.preventDefault();
         const entry = { command, parsed, code: event.code, fired: false, timer: 0 };
+        const holdMs = command.id === 'media.dictation' ? DICTATION_HOLD_MS : LONG_PRESS_MS;
         entry.timer = window.setTimeout(() => {
           if (activeHold !== entry) return;
           entry.timer = 0;
@@ -118,7 +122,7 @@ function onKey(event) {
             if (command.id === 'media.dictation') poly.commands.run(command.id, 'long-press');
             else poly.commands.run(command.id);
           } catch (error) { shell.fail(error); }
-        }, LONG_PRESS_MS);
+        }, holdMs);
         activeHold = entry;
         return;
       }

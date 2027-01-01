@@ -26,7 +26,7 @@ export const DEFAULT_SETTINGS: Settings = {
   order: ['claude', 'codex'], atLimit: 'ask', keepAwake: false, agents: [],
   start: { agent: 'claude', model: null, effort: null }, programs: {}, hidden: [], hiddenModels: {}, tags: [], connections: [],
   autoDeleteWorktrees: true, worktreesToKeep: 15, largeFileMb: 100, agentDefaults: {}, worktreeRoot: '',
-  upstreamRefresh: false, forcePush: false, deleteAgentHistory: false,
+  upstreamRefresh: false, forcePush: false, deleteAgentHistory: false, resumeOnRestart: true, continueEnabled: true, chatMessageLimit: 0,
 };
 
 export const IMAGE_TYPES: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
@@ -133,14 +133,17 @@ export interface Run {
   sendNext?: string;
   /** The provider's key it runs on, by id, where Poly keeps that provider's keys: its process's (`Proc.key`). */
   key?: TurnKey;
+  /** True while this turn is a user `!` shell command (no agent ran; never auto-resumed or offered Resume). */
+  shell?: true;
   /** Stopped explicitly via `stopRun` (including during `keyRetry`'s cancel window), so `keyRefused` will not rotate or continue. */
   userStopped?: boolean;
   /** True when stopped solely by the spawning parent lead's `stop_chat` (cleared if the user also presses Stop). */
   stoppedByParent?: boolean;
   /** From Stop until the turn ends: marks the Stop unanswered once `STUCK_MS` pass, when Force restart is offered (`engine.ts` `cancel`). */
   stuck?: NodeJS.Timeout;
-  /** Last CLI activity timestamp (ms) and non-destructive silence-alert timer for factory workers (`factoryWorker === true`). */
+  /** Last CLI activity timestamp (ms), the timer that watches for silence, and whether it has lasted too long (`engine.ts` `watchSilence`). */
   lastActivityAt?: number;
+  silent?: true;
   stallTimer?: NodeJS.Timeout;
   stallNotified?: boolean;
   /** Set when parent lead explicitly invokes `stop_chat` on its hung factory worker so an unresponsive process is retired after `STUCK_MS`. */
@@ -235,6 +238,8 @@ export interface ChatEntry {
   meta: Meta;
   lastTurn: string | null;
   end: { status: string; category: string | null } | null;
+  /** The last turn in which the person denied what the agent asked. */
+  denied?: string;
   planProgress?: import('../contract.ts').PlanProgress | null;
   agent: Agent | null;
   chain: Agent[];
@@ -250,6 +255,9 @@ export interface ChatEntry {
   carry?: boolean;
   ownRead?: { key: string; read: OwnRecord };
   run: Run | null;
+  /** When the person last began a turn here, and when the last turn ended, in this run (`engine.ts` `workOf`). */
+  askedAt?: string;
+  restedAt?: number;
   /** By request id. `refused`: its CLI said it will not run it (`untaken`). */
   steers: Map<string, { turn: string; text: string; message: string; refused?: true }>;
   commands: Map<Agent, AgentCommand[]>;

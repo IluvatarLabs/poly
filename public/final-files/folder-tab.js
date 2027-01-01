@@ -221,7 +221,7 @@ export function createFolderTab({
   const termBtn = iconButton('terminal', canOpenTerminal ? 'Open terminal here' : 'Terminal unavailable for another host', () => openTerminal(currentPath));
   termBtn.disabled = !canOpenTerminal;
 
-  const refreshBtn = iconButton('refresh', 'Refresh', () => load(0));
+  const refreshBtn = iconButton('refresh', 'Refresh', () => load(0, { keepState: true }));
 
   const moreBtn = iconButton('more', 'More actions', event => openMoreMenu(event.currentTarget));
   moreBtn.setAttribute('aria-haspopup', 'menu');
@@ -1206,13 +1206,15 @@ export function createFolderTab({
   }
 
   // ---- Data loading & navigation --------------------------------------------------------------------------------------
-  async function load(offset = 0) {
+  async function load(offset = 0, { keepState = false } = {}) {
     const ask = ++ticket;
     loading = true;
     loadError = null;
     let fellBack = false;
     let added = null;
-    if (offset === 0) {
+    const preserve = offset === 0 && keepState && entries.length > 0;
+    const targetCount = preserve ? entries.length : 0;
+    if (offset === 0 && !preserve) {
       entries = [];
       totalCount = 0;
       sortCapped = false;
@@ -1224,19 +1226,26 @@ export function createFolderTab({
       renderBody();
     } else {
       refreshBtn.setAttribute('aria-busy', 'true');
-      syncMoreButton();
+      if (offset > 0) syncMoreButton();
     }
     try {
-      const params = {
+      const baseParams = {
         ...apiParamsFor(currentPath),
-        offset: offset || undefined,
         sort: prefs.sort,
         order: prefs.order,
         foldersFirst: prefs.foldersFirst ? '1' : '0',
         hidden: prefs.showDotfiles ? '1' : '0',
         q: serverQuery || undefined,
       };
-      const page = await poly.get(kit.api('/api/files', params, currentScope()));
+      const mapEntries = list => list.map(item => ({
+        name: item.name,
+        kind: item.kind,
+        absPath: /^~?\//.test(item.path) ? trimPath(item.path) : joinAbs(currentPath, item.name),
+        isLink: Boolean(item.link),
+        size: item.size ?? null,
+        mtime: item.mtime ?? null,
+      }));
+      let page = await poly.get(kit.api('/api/files', { ...baseParams, offset: offset || undefined }, currentScope()));
       if (destroyed || ask !== ticket) return;
       if (offset === 0 && typeof page.folder === 'string' && page.folder.trim()) {
         const resolved = trimPath(page.folder);
@@ -1245,17 +1254,29 @@ export function createFolderTab({
           onNavigate(currentPath);
         }
       }
-      const mapped = page.entries.map(item => ({
-        name: item.name,
-        kind: item.kind,
-        absPath: /^~?\//.test(item.path) ? trimPath(item.path) : joinAbs(currentPath, item.name),
-        isLink: Boolean(item.link),
-        size: item.size ?? null,
-        mtime: item.mtime ?? null,
-      }));
+      let mapped = mapEntries(page.entries);
+      if (preserve) {
+        let next = page.nextOffset ?? null;
+        let curOffset = 0;
+        while (next !== null && mapped.length < targetCount && next > curOffset) {
+          curOffset = next;
+          page = await poly.get(kit.api('/api/files', { ...baseParams, offset: curOffset }, currentScope()));
+          if (destroyed || ask !== ticket) return;
+          if (!page.entries.length) { next = null; break; }
+          mapped = mapped.concat(mapEntries(page.entries));
+          next = page.nextOffset ?? null;
+        }
+      }
       if (offset === 0) {
         entries = mapped;
-        if (!serverQuery) activeMode = pickAutoMode();
+        if (preserve) {
+          const valid = new Set(entries.map(item => item.absPath));
+          for (const selected of [...selectedPaths]) if (!valid.has(selected)) selectedPaths.delete(selected);
+          if (anchorPath && !valid.has(anchorPath)) anchorPath = null;
+          if (focusPath && !valid.has(focusPath)) focusPath = null;
+        } else if (!serverQuery) {
+          activeMode = pickAutoMode();
+        }
       } else {
         entries = entries.concat(mapped);
         added = mapped;
@@ -1295,8 +1316,11 @@ export function createFolderTab({
           syncMoreButton();
           renderFooter();
         } else {
+          const savedScroll = preserve ? body.scrollTop : 0;
           renderBody();
-          if (focusPath) scrollItemIntoView(focusPath);
+          refreshBtn.setAttribute('aria-busy', 'false');
+          if (preserve) body.scrollTop = savedScroll;
+          else if (focusPath) scrollItemIntoView(focusPath);
         }
       }
     }
@@ -1304,7 +1328,7 @@ export function createFolderTab({
 
   function go(nextPath, { pushHistory = true, keepForward = false } = {}) {
     const clean = trimPath(nextPath);
-    if (!clean || clean === currentPath) { load(0); return; }
+    if (!clean || clean === currentPath) { load(0, { keepState: true }); return; }
     if (isRemoteSession()) {
       const targetRoot = confinementRoot(clean);
       if (!targetRoot || (clean !== targetRoot && !clean.startsWith(`${targetRoot}/`))) return;
@@ -1332,7 +1356,7 @@ export function createFolderTab({
   return {
     el,
     path: () => currentPath,
-    refresh: () => load(0),
+    refresh: () => load(0, { keepState: true }),
     navigate: nextPath => go(nextPath),
     zoom,
     reapplyZoom: () => { if (zoomPct !== 100) applyZoom(); },

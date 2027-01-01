@@ -1108,9 +1108,19 @@ export function files(poly, kit, seen) {
     const shown = [...asked.keys()].filter(at => at === listKey(null, '') || tree.open.has(at));
     const run = rereading = Promise.all(shown.map(async at => {
       const folder = at.slice(0, at.indexOf('\n')) || null, path = at.slice(at.indexOf('\n') + 1);
+      const targetCount = asked.get(at)?.entries?.length || 0;
       try {
-        const page = await poly.get(kit.api('/api/files', { path, folder: folder || undefined }));
-        return [at, { entries: page.entries, next: page.nextOffset, error: null, loading: false, promise: null }];
+        const all = [];
+        let offset = 0;
+        let next = null;
+        for (;;) {
+          const page = await poly.get(kit.api('/api/files', { path, offset: offset || undefined, folder: folder || undefined }));
+          all.push(...page.entries);
+          next = page.nextOffset ?? null;
+          if (next === null || all.length >= targetCount || !page.entries.length || next <= offset) break;
+          offset = next;
+        }
+        return [at, { entries: all, next, error: null, loading: false, promise: null }];
       } catch (error) { return [at, { entries: [], next: null, error: error.message, loading: false, promise: null }]; }
     }));
     busy();
@@ -2368,6 +2378,8 @@ export function files(poly, kit, seen) {
   }
   function drawJson(doc) {
     if (!doc.editor || doc.view !== 'preview') return;
+    const savedState = doc.jsonSnapshot?.() || doc.jsonState || null;
+    doc.jsonState = savedState;
     doc.jsonCleanup?.();
     doc.jsonCleanup = null;
     if (!doc.jsonWrap) {
@@ -2378,6 +2390,7 @@ export function files(poly, kit, seen) {
     const byteSize = raw.length > JSON_MAX_BYTES ? raw.length : new TextEncoder().encode(raw).length;
     if (byteSize > JSON_MAX_BYTES) {
       doc.jsonMeta = null;
+      doc.jsonSnapshot = null;
       const notice = make('div', 'wb-placeholder');
       notice.append(
         make('p', 'wb-placeholder-words', 'This file is too large for Tree view.'),
@@ -2391,6 +2404,7 @@ export function files(poly, kit, seen) {
     const stamp = (doc.jsonRenderSeq = (doc.jsonRenderSeq || 0) + 1);
     void loadJsonTree().then(({ renderJsonTree }) => {
       if (doc.jsonRenderSeq !== stamp || !doc.editor || doc.view !== 'preview' || !doc.jsonWrap?.isConnected) return;
+      const initialState = doc.jsonSnapshot?.() || doc.jsonState || savedState;
       doc.jsonCleanup?.();
       doc.jsonCleanup = null;
       const currentRaw = doc.editor.text();
@@ -2399,8 +2413,11 @@ export function files(poly, kit, seen) {
         onSource: () => showView(doc, 'source'),
         toast: msg => poly.ui.toast(msg),
         onError: shell.fail,
+        initialState,
       });
       doc.jsonMeta = result.summary ? { summary: result.summary } : null;
+      doc.jsonSnapshot = result.snapshot || null;
+      doc.jsonState = null;
       doc.jsonCleanup = result.dispose;
       facts(doc);
     }).catch(error => {
@@ -2485,6 +2502,8 @@ export function files(poly, kit, seen) {
       doc.body.classList.toggle('wb-previewing', next === 'preview');
       if (next === 'preview') drawJson(doc);
       else {
+        doc.jsonState = doc.jsonSnapshot?.() || doc.jsonState || null;
+        doc.jsonSnapshot = null;
         doc.jsonCleanup?.();
         doc.jsonCleanup = null;
         doc.jsonWrap?.replaceChildren();
@@ -2543,6 +2562,7 @@ export function files(poly, kit, seen) {
     const shown = doc.view;
     if (shown !== 'split' && shown !== 'preview') return;
     const text = doc.editor.text();
+    const stamp = (doc.previewSeq = (doc.previewSeq || 0) + 1);
     if (!doc.preview) {
       doc.preview = make('div', 'wb-fill item-tab wb-markdown');
       doc.preview.tabIndex = -1;
@@ -2554,20 +2574,52 @@ export function files(poly, kit, seen) {
       });
     }
     if (!doc.preview.isConnected) doc.body.append(doc.preview);
+    const hadPage = Boolean(doc.page && doc.page.isConnected && doc.preview.contains(doc.page));
     const page = make('div', 'markdown');
     try {
       const { renderMarkdown } = await markdownRenderer();
       // A newer drawing, or another view shown meanwhile, has the last word.
-      if (doc.view !== shown || doc.editor?.text() !== text) return;
+      if (doc.previewSeq !== stamp || doc.view !== shown || doc.editor?.text() !== text) return;
       // The file's own page: its headings at their levels and a document's sizes (`files.css`), not a reply's.
       page.append(renderMarkdown(text, { ...markdownOptions(doc), document: true }));
     } catch (error) {
       page.replaceChildren(line(`The preview could not load: ${error?.message || error}`));
     }
-    doc.page = page;
-    doc.preview.replaceChildren(...(doc.find ? [doc.find.bar] : []), page);
-    doc.find?.refresh();
-    if (at > 1) whenLined(page, () => { if (doc.view === 'preview' && doc.page === page) showPreviewLine(doc, at); });
+    const isPending = () => {
+      const only = page.querySelector('.md-preview > .markdown > span:only-child');
+      return Boolean(only && !only.className && only.childElementCount === 0);
+    };
+    const commit = () => {
+      if (doc.previewSeq !== stamp || doc.view !== shown || !doc.preview?.isConnected) return;
+      const savedTop = hadPage ? doc.preview.scrollTop : 0;
+      const savedLine = at > 1 ? at : (hadPage && savedTop > 0 ? previewLineAt(doc) : null);
+      doc.page = page;
+      doc.preview.replaceChildren(...(doc.find ? [doc.find.bar] : []), page);
+      doc.find?.refresh();
+      if (at > 1) {
+        whenLined(page, () => { if (doc.previewSeq === stamp && doc.view === shown && doc.page === page) showPreviewLine(doc, at); });
+      } else if (hadPage && savedTop > 0) {
+        doc.preview.scrollTop = savedTop;
+        if (savedLine && doc.preview.scrollTop === 0) showPreviewLine(doc, savedLine);
+      }
+    };
+    // Keep the previous rendered page mounted while `deferMarkdown` loads Marked, math, Mermaid, or front matter so
+    // `doc.preview` never collapses to 0 height and clamps `scrollTop` to 0 mid-edit.
+    if (hadPage && isPending()) {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        watch.disconnect();
+        clearTimeout(timer);
+        commit();
+      };
+      const watch = new MutationObserver(() => { if (!isPending()) finish(); });
+      watch.observe(page, { childList: true, subtree: true });
+      const timer = setTimeout(finish, 5000);
+      return;
+    }
+    commit();
   }
   // Runs once the page's blocks carry their lines: Marked, math or front matter may draw them a moment later
   // (`conversation.js` `deferMarkdown`).
@@ -2856,11 +2908,18 @@ export function files(poly, kit, seen) {
   // Conflict bar and tab warning icon when edits cannot save cleanly: offers Compare, Reload, or Save anyway, plus a
   // notice when an agent is currently working in the same folder.
   function showBar(doc) {
-    if (poly.tabs.has(doc.id)) poly.tabs.update(doc.id, { warning: doc.conflict });
+    const nextWarning = Boolean(doc.conflict);
+    if (poly.tabs.has(doc.id) && doc.tabWarning !== nextWarning) {
+      doc.tabWarning = nextWarning;
+      poly.tabs.update(doc.id, { warning: nextWarning });
+    }
     if (!doc.bar) return;
     const working = !doc.conflict && doc.edits && workingHere(doc);
     const csvBanner = !doc.conflict && !working && doc.csvNote && doc.view === 'source';
-    doc.bar.hidden = !doc.conflict && !working && !csvBanner;
+    const barState = doc.conflict ? 'conflict' : working ? 'working' : csvBanner ? `csv:${doc.csvNote}` : 'none';
+    if (doc.barState === barState) return;
+    doc.barState = barState;
+    doc.bar.hidden = barState === 'none';
     doc.bar.classList.toggle('wb-doc-bar-note', working || csvBanner);
     if (doc.conflict) {
       doc.bar.replaceChildren(

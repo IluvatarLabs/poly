@@ -1,11 +1,10 @@
 // Lazy-loaded notification helpers for `notify.js`: actionable wait notices with deterministic IDs and self-cleaning
 // withdrawal, Settings › Notifications' Test button, System Settings link, and scheduled-task completion alerts.
-// Settings › Notifications controls turn endings (`notify-turns`), approvals/questions (`notify-permissions` /
-// `notify-questions`), and in the Mac app the alert sound (`notify-sound`). The Mac app delivers via macOS
+// Settings › Notifications chooses which are told (`Settings.notifications`) and, in the Mac app, the sound (`notify-sound`). The Mac app delivers via macOS
 // notifications (`window.webkit.messageHandlers.notify`); browser mode uses the Web Notification API with tags and
 // tracked instances so cleared waits close cleanly.
 import { poly, shell } from '../core.js';
-import { sound, taskNative, keepNotificationOutcome } from '../notify.js';
+import { onScreen, sound, taskNative, keepNotificationOutcome } from '../notify.js';
 
 // Strip ASCII/C1 control characters and Unicode bidi override/isolate marks so untrusted tool/command text never
 // spoofs notification lines.
@@ -32,7 +31,7 @@ function summarizeRequest(request, fallback) {
   const command = typeof ask.command === 'string' ? ask.command
     : Array.isArray(ask.command) ? ask.command.join(' ')
     : typeof input?.command === 'string' ? input.command : '';
-  if (cleanText(command)) return cap(`Run: ${command}`, 160);
+  if (cleanText(command)) return cap(command, 160);
   const filePath = input?.file_path || input?.notebook_path || input?.path || '';
   if (cleanText(filePath)) {
     const tool = cleanText(ask.kind || ask.tool || ask.toolName || request.title || 'Edit');
@@ -104,7 +103,7 @@ export function clearAutoWithdraw({ chat = null, id = null, scope = null } = {})
   cancelClearTimers({ chat, id, scope });
 }
 
-function showBrowserNotification({ title, body = '', chat = null, id = null, scope = 'wait' }) {
+function showBrowserNotification({ title, subtitle = '', body = '', chat = null, id = null, scope = 'wait' }) {
   if (!('Notification' in window)) return Promise.resolve(null);
   const key = id || (chat ? `chat:${chat}:${scope}` : `note:${Date.now()}`);
   const show = () => {
@@ -113,7 +112,7 @@ function showBrowserNotification({ title, body = '', chat = null, id = null, sco
       try { existing.note.close(); } catch { /* ignore */ }
       browserNotes.delete(key);
     }
-    const note = new Notification(title, { body, tag: key });
+    const note = new Notification(title, { body: [subtitle, body].filter(Boolean).join('\n'), tag: key });
     browserNotes.set(key, { note, chat, scope });
     note.onclose = () => { if (browserNotes.get(key)?.note === note) browserNotes.delete(key); };
     note.onclick = () => {
@@ -156,6 +155,7 @@ export async function deliver(fields) {
       }
       await nativeNotify.postMessage({
         title: fields.title,
+        ...(fields.subtitle ? { subtitle: fields.subtitle } : {}),
         body: fields.body || '',
         ...(fields.chat ? { chat: fields.chat } : {}),
         ...(fields.sound ? { sound: fields.sound } : {}),
@@ -177,46 +177,37 @@ export async function deliver(fields) {
   }
 }
 
-export async function post(summary, words, options = {}) {
-  const kind = options.kind || 'wait';
-  const waitingFor = options.waitingFor || null;
-  const project = shell.projectById(summary.project);
-  const projectName = project ? cap(project.name, 64) : '';
-  const title = cap(summary.title || 'New chat', 64) || 'New chat';
-  let detail = cap(words, 160);
+// One alert: the chat's title, what happened (`words`), and what it is about: the command or question, the reply's or the
+// error's first words, how long nothing has come, or Claude's own message (`text`).
+export async function post(summary, words, { kind, text = '', claimNonce } = {}) {
+  const asks = kind === 'approval' || kind === 'question';
+  let detail = kind === 'message' ? cap(text, 240) : kind === 'terminal' ? cap(summary.terminalWaiting?.detail, 160)
+    : kind === 'stuck' ? `No output for ${Math.round((Date.now() - Date.parse(summary.silentSince)) / 60_000)} minutes` : '';
   let requestId = null;
   let category = null;
-
-  if (kind === 'wait' && (waitingFor === 'approval' || waitingFor === 'question')) {
-    const state = await poly.get(`/api/chats/${encodeURIComponent(summary.id)}?limit=1`).catch(() => null);
+  if (asks || kind === 'finished' || kind === 'failed') {
+    const state = await poly.get(`/api/chats/${encodeURIComponent(summary.id)}?limit=${asks ? 1 : 20}`).catch(() => null);
     // Abort if the user already opened the chat or the wait resolved while fetching details.
-    if (poly.onScreen(summary.id) && document.visibilityState === 'visible' && document.hasFocus()) return;
-    const latest = shell.chatSummary(summary.id);
-    if (latest && !latest.waitingFor) return;
-    const chatState = state?.chat || state;
-    const pending = [...(chatState?.turn?.requests || []), ...(chatState?.pending || [])];
-    const request = waitingFor === 'approval'
-      ? pending.findLast(item => item.kind !== 'question') || pending.at(-1)
-      : pending.findLast(item => item.kind === 'question') || pending.at(-1);
-    if (request) {
-      detail = summarizeRequest(request, detail);
-      requestId = typeof request.id === 'string' && request.id ? request.id : null;
-      if (request.kind !== 'question' && requestId) category = 'poly.approval';
+    if (onScreen(summary.id)) return;
+    if (asks) {
+      if (shell.chatSummary(summary.id)?.waitingFor === null) return;
+      const pending = [...(state?.chat?.turn?.requests || []), ...(state?.chat?.pending || [])];
+      const request = pending.findLast(item => (item.kind === 'question') === (kind === 'question')) || pending.at(-1);
+      detail = summarizeRequest(request, '');
+      requestId = typeof request?.id === 'string' && request.id ? request.id : null;
+      if (requestId && request.kind !== 'question') category = 'poly.approval';
+    } else {
+      const records = state?.records || [];
+      detail = cap(kind === 'failed' ? records.findLast(record => record.type === 'turn-end')?.error?.message
+        : records.findLast(record => record.type === 'message' && record.role === 'assistant')?.text.replace(/[*_`#>]+/g, ''), 160);
     }
   }
-
-  const id = kind === 'turn'
-    ? `chat:${summary.id}:turn`
-    : kind === 'terminal-wait'
-      ? `chat:${summary.id}:terminal-wait`
-      : requestId ? `chat:${summary.id}:${requestId}` : `chat:${summary.id}:wait`;
-  const body = cap(projectName ? `${projectName} · ${detail}` : detail, 240);
-  // macOS refuses when notifications are disabled for Poly in System Settings: `deliver` records the reason for Settings
-  // without showing a modal pop-up.
+  // A chat's rest and its message have one place each, so that a later one replaces it; a wait has its request's.
+  const place = asks || kind === 'setup' || kind === 'limit' ? requestId || 'wait' : kind === 'terminal' ? 'terminal-wait' : kind === 'message' ? 'message' : 'turn';
   await deliver({
-    title, body, chat: summary.id, sound: sound(), id, requestId, category, scope: kind,
-    ...(kind === 'turn' ? { autoClear: true } : {}),
-    ...(options.claimNonce !== undefined ? { claimNonce: options.claimNonce } : {}),
+    title: cap(summary.title || 'New chat', 64) || 'New chat', subtitle: words, body: detail, chat: summary.id, sound: sound(), id: `chat:${summary.id}:${place}`,
+    requestId, category, scope: place === 'turn' || place === 'terminal-wait' ? place : 'wait', claimNonce,
+    ...(kind === 'finished' ? { autoClear: true } : {}),
   });
 }
 

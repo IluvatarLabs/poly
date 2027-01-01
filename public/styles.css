@@ -110,6 +110,8 @@
   --warn: var(--warning);
   --warn-bg: var(--warning-bg);
   --ok: var(--success);
+  --diff-add-bg: color-mix(in srgb, var(--success) 12%, transparent);
+  --diff-del-bg: color-mix(in srgb, var(--danger) 12%, transparent);
   --active: var(--list-active);
   /* The selected row of a list of rows (`.side-row.selected`): the selected shade and no ring, but in Poly Light and
      Poly White (below, and its sheet). */
@@ -233,8 +235,8 @@
   --text-strong: #1d1a17;
   --muted: #574f46;
   --faint: #574f46;
-  --accent: #c6613f;
-  --accent-strong: #b4532f;
+  --accent: #b85432;
+  --accent-strong: #a24829;
   --on-accent: #ffffff;
   --focus: #a24a2b;
   --link: #a24a2b;
@@ -354,9 +356,9 @@
 .btn:disabled { opacity: .5; }
 .btn-primary { background: var(--primary); color: var(--on-primary); }
 .btn-primary:hover:enabled, .btn-primary:active:enabled { background: var(--primary-hover); }
-/* The danger action: the danger colour on a filled button of its own tint, no border. */
-.btn-danger { color: var(--danger); background: color-mix(in srgb, var(--danger) 16%, transparent); }
-.btn-danger:hover:enabled { background: color-mix(in srgb, var(--danger) 24%, transparent); }
+/* The danger action: solid `--danger` fill with `--on-primary` ink so default and hover meet >= 4.5:1 on every surface and theme. */
+.btn-danger { background: var(--danger); color: var(--on-primary); }
+.btn-danger:hover:enabled, .btn-danger:active:enabled { background: color-mix(in srgb, var(--danger) 88%, var(--fg-strong)); }
 /* A word that goes somewhere (opens a page, a file, a chat) is a link, one way: the link colour, underlined under the
    pointer; a word that does something in place is a button (`.btn`) or, in a toolbar, an icon button with its tooltip. */
 .link { display: inline; height: auto; padding: 0; border: 0; background: none; color: var(--link); font: inherit; text-align: inherit; cursor: pointer; }
@@ -366,6 +368,7 @@
   border: 0; border-radius: var(--radius-button); background: transparent; color: var(--fg-muted);
   transition: background var(--basic) ease, color var(--basic) ease;
 }
+.icon-btn > .icon { pointer-events: none; }
 .icon-btn:hover:enabled { background: var(--hover); color: var(--fg); }
 .icon-btn:active:enabled, .icon-btn[aria-pressed="true"] { background: var(--active); color: var(--fg); }
 /* A control that can do nothing now is dimmed, as AppKit dims a disabled toolbar item (Back with nowhere to go). */
@@ -509,8 +512,7 @@
 .status-attention > .icon { color: var(--warn); }
 .status-attention:hover > .icon { color: var(--warn); }
 .status-attention [data-tone="warn"] { color: var(--warn); }
-.status-attention [data-tone="work"] { color: var(--link); }
-.status-attention .spinner { color: var(--link); }
+.status-attention [data-tone="danger"], .status-attention > .icon-failed, .status-attention:hover > .icon-failed { color: var(--danger); }
 .status-attn-num { display: none; }
 .status-ports { flex-shrink: 0; }
 .status-more { color: var(--fg-muted); }
@@ -624,7 +626,8 @@
    × stay visible. */
 .pane-tab {
   display: flex; align-items: center; gap: var(--space-2); flex: 0 1 auto; width: max-content;
-  min-width: min(144px, calc(100% - var(--held, 0px))); max-width: min(240px, calc(100% - var(--held, 0px) - 48px));
+  min-width: min(144px, max(0px, calc(100% - var(--held, 28px) - 12px)));
+  max-width: min(240px, max(0px, calc(100% - var(--held, 28px) - 12px)));
   height: var(--control); padding: 0 var(--space-1) 0 var(--space-2); border-radius: var(--radius-md, 8px); color: var(--fg); font-size: var(--text-sm); white-space: nowrap;
   user-select: none; -webkit-user-select: none; transition: background var(--basic) ease, color var(--basic) ease;
 }
@@ -734,10 +737,8 @@
 .chat-mark { position: absolute; left: var(--space-2); top: 50%; display: grid; place-items: center; width: 16px; height: 16px; transform: translateY(-50%); color: var(--fg-muted); }
 .chat-mark .icon { width: 16px; height: 16px; }
 .chat-mark .icon-failed { color: var(--danger); }
-/* In inline chat lists (⌘K) the mark stays in flow and anchors its unread corner dot. */
+/* In inline chat lists (⌘K) the mark stays in flow. */
 .chat-mark.inline { position: relative; left: auto; top: auto; transform: none; }
-.chat-mark.inline.unread .unread-dot { position: absolute; top: -2px; right: -3px; width: 8px; height: 8px; box-shadow: 0 0 0 2px var(--mark-ground, var(--bg)); }
-.chat-mark.inline.unread:not(:has(.agent-mark, .icon, .tag-pie)) .unread-dot { position: static; box-shadow: none; }
 .unread-dot { width: 8px; height: 8px; border-radius: 9999px; background: var(--gemini); }
 .chat-title { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-row .chat-title { flex-shrink: 1; }
@@ -820,7 +821,8 @@
   display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: var(--control); padding: var(--space-1) var(--space-2);
   border: 0; border-radius: var(--radius-card); background: transparent; color: var(--fg); font-size: var(--text-sm); line-height: 18.6px; text-align: left; white-space: nowrap;
 }
-.menu-item:hover:enabled, .menu-item:focus-visible { background: var(--hover); outline: none; }
+.menu-item:hover:enabled { background: var(--hover); }
+.menu-item:focus-visible { background: var(--active); outline: 2px solid var(--focus); outline-offset: -2px; }
 .menu-item.danger { color: var(--danger); }
 .menu-check { display: grid; place-items: center; flex: none; width: 16px; }
 .menu-check .icon { width: 16px; height: 16px; }
@@ -838,6 +840,8 @@
 }
 .dialog::backdrop { background: var(--backdrop); }
 .dialog .input { width: 100%; }
+.dialog-check { display: flex; align-items: center; gap: var(--space-2); margin-top: var(--space-3); color: var(--fg); font-size: var(--text-sm); cursor: pointer; }
+.dialog-check input { flex: none; margin: 0; accent-color: var(--accent); }
 /* A text field shows its focus by its border alone, matching the composer and approval cards. */
 .input:focus-visible, .rename-field:focus-visible { outline: none; }
 .group-title { margin: var(--space-3) 0 var(--space-2); color: var(--fg-strong); font-size: var(--text-md); font-weight: var(--weight-bold); line-height: 22px; }
@@ -875,7 +879,8 @@
 .schedule-editor .dialog-actions { margin-top: var(--space-4); }
 .schedule-chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-1); min-width: 0; }
 .schedule-chip { display: inline-flex; align-items: center; gap: var(--space-1); height: 28px; max-width: 220px; padding: 0 var(--space-2); border: 0; border-radius: var(--radius-lg); background: transparent; color: var(--fg); font-size: var(--text-sm); }
-.schedule-chip:hover, .schedule-chip:focus-visible, .schedule-chip[aria-expanded="true"] { background: var(--hover); outline: none; }
+.schedule-chip:hover, .schedule-chip[aria-expanded="true"] { background: var(--hover); }
+.schedule-chip:focus-visible { background: var(--active); outline: 2px solid var(--focus); outline-offset: -2px; }
 .schedule-chip .icon { flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
 .schedule-chip-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .menu.schedule-pop { display: grid; gap: var(--space-3); min-width: 300px; max-width: 380px; padding: var(--space-3); }
@@ -933,6 +938,7 @@
 .setting-text { display: flex; flex-direction: column; flex: 1; min-width: 0; }
 .setting-name { color: var(--fg-strong); font-size: var(--text-base); font-weight: var(--weight-medium); line-height: 20px; }
 .setting-hint { color: var(--fg-muted); font-size: var(--text-sm); line-height: 18px; }
+.setting-hint.warn { color: var(--warn); }
 /* A command shown before it runs, as Settings shows one (`final-settings/pages.css`), here for a dialog drawn before
    Settings' own look has loaded: a chat's Sign in… (`conversation.js`, `signInTo`). */
 .settings-command { margin: 0 0 var(--space-2); padding: var(--space-2) var(--space-3); overflow: auto; border-radius: var(--radius); background: var(--code-bg); color: var(--fg); font: var(--code-size)/1.5 var(--mono); white-space: pre-wrap; word-break: break-all; user-select: text; -webkit-user-select: text; }
@@ -951,15 +957,14 @@
 .segmented { display: inline-flex; gap: var(--space-1); padding: 2px; border: 1px solid var(--border-strong); border-radius: var(--radius-button); }
 .segmented button { height: 28px; padding: 0 var(--space-3); border: 0; border-radius: var(--radius); background: transparent; color: var(--fg-muted); font-size: var(--text-sm); }
 .segmented button[aria-pressed="true"] { background: var(--active); color: var(--fg-strong); font-weight: var(--weight-medium); }
-/* An off switch's track is a fill of the secondary text at 30 %, Orca's (`components/ui/switch.tsx`
-   `data-[state=unchecked]:bg-muted-foreground/30`, about 1.9:1 on its card), not a line: a line token would leave it
-   as faint as a hairline. */
-.toggle { appearance: none; position: relative; flex: none; width: 32px; height: 20px; margin: 0; border-radius: 9999px; background: color-mix(in srgb, var(--fg-muted) 30%, transparent); transition: background var(--basic) ease; }
+/* An off switch's track mixes secondary text at 68 % over `--bg` with a `--border-strong` rim, and uses an
+   `--on-primary` knob so knob-vs-track and track-vs-surface both meet >= 3:1 across all 88 themes. */
+.toggle { appearance: none; position: relative; flex: none; width: 32px; height: 20px; margin: 0; border-radius: 9999px; background: color-mix(in srgb, var(--fg-muted) 68%, var(--bg)); box-shadow: inset 0 0 0 1px var(--border-strong); transition: background var(--basic) ease; }
 /* The switch keeps its drawn 32 × 20 px; its hit target is 28 px tall. */
 .toggle::before { content: ""; position: absolute; inset: -4px 0; }
-.toggle::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 9999px; background: var(--bg-raised); box-shadow: var(--shadow-sm); transition: translate var(--basic) ease; }
-.toggle:checked { background: var(--accent); }
-.toggle:checked::after { translate: 12px 0; }
+.toggle::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 9999px; background: var(--on-primary); box-shadow: var(--shadow-sm); transition: translate var(--basic) ease, background var(--basic) ease; }
+.toggle:checked { background: var(--accent); box-shadow: none; }
+.toggle:checked::after { translate: 12px 0; background: var(--on-accent); }
 .toggle:disabled { opacity: .5; }
 .order-list { display: grid; gap: var(--space-1); }
 .order-item { display: flex; align-items: center; gap: var(--space-2); min-height: 28px; font-size: var(--text-sm); }

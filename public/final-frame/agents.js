@@ -10,6 +10,7 @@
 import { keepSame } from '../core.js';
 import { agentLogo } from '../marks.js';
 import { age, agentName } from '../projects.js';
+import { onMinute } from '../usage.js';
 
 const enc = encodeURIComponent;
 const LIVE = new Set(['running', 'waiting']);
@@ -47,6 +48,11 @@ export function subagentName(task) {
 // A finished sub-agent from chat state (`EndedSubagent`) in the shape of a running item of its kind.
 export const asTask = task => (task?.kind ? task : { ...task, kind: 'agent', title: task?.title ?? task?.name ?? '', stoppable: false, output: false });
 
+// A sub-agent is archived with its chat, or a day after it finished; used again, it is running and so no longer listed as ended.
+const SUBAGENT_KEPT_MS = 24 * 60 * 60_000;
+export const subagentArchived = (chat, task) => (task.kind ?? 'agent') === 'agent'
+  && (chat?.archived === true || Date.now() - Date.parse(task.endedAt || '') >= SUBAGENT_KEPT_MS);
+
 export function agents(poly, host) {
   const { el, icon } = poly.ui;
   const root = el('div', { class: 'wb-agents' });
@@ -55,6 +61,7 @@ export function agents(poly, host) {
   root.append(head, list);
   host.append(root);
   let showDone = poly.store.get('agents-done-open', false) === true;
+  let showArchived = poly.store.get('agents-archived-open', false) === true;
   let showSessions = poly.store.get('agents-sessions-open', true) !== false;
   let showSides = poly.store.get('agents-sides-open', true) !== false;
   // SITREP's pages and traces, read when the place comes into view, another chat is on screen, or a turn ends; never on a
@@ -80,19 +87,20 @@ export function agents(poly, host) {
   const chat = () => (poly.state.chat && poly.state.chat.id === poly.state.chatId ? poly.state.chat : null);
   function items() {
     const now = chat();
-    if (!now) return { live: [], sides: [], done: [] };
+    if (!now) return { live: [], sides: [], done: [], archived: [] };
     const background = (now.background || []).map(asTask);
     const listed = new Set(background.map(task => task.id));
     const ended = (now.subagents || []).filter(task => !listed.has(task.id)).map(task => ({ ...asTask(task), state: ['failed', 'stopped'].includes(task.state) ? task.state : 'done' }));
-    // Side chats use their own `status` and agent: running or idle, never done; listed under their own heading so rows
+    // Side chats use their own `status` and agent: running, waiting or idle, never done; listed under their own heading so rows
     // do not need to repeat "Side chat".
-    const sides = (now.sides || []).map(side => ({ ...side, kind: 'side', state: side.status === 'running' ? 'running' : 'idle', startedAt: side.at }));
+    const sides = (now.sides || []).map(side => ({ ...side, kind: 'side', state: side.status, startedAt: side.at }));
     const all = [...background, ...ended];
-    return { live: all.filter(task => LIVE.has(task.state)), sides, done: all.filter(task => !LIVE.has(task.state)) };
+    const over = all.filter(task => !LIVE.has(task.state));
+    return { live: all.filter(task => LIVE.has(task.state)), sides, done: over.filter(task => !subagentArchived(now, task)), archived: over.filter(task => subagentArchived(now, task)) };
   }
   // An item as the chat's state holds it now, for a row's click: a row kept because it reads the same (`keepSame`) was
   // drawn from the item as it was then.
-  const current = task => { const { live, sides, done } = items(); return [...live, ...sides, ...done].find(item => item.kind === task.kind && item.id === task.id) || task; };
+  const current = task => { const { live, sides, done, archived } = items(); return [...live, ...sides, ...done, ...archived].find(item => item.kind === task.kind && item.id === task.id) || task; };
   const nameOf = task => String((task.kind === 'command' ? task.title : task.kind === 'agent' ? subagentName(task) : task.title || task.name) || (task.kind === 'side' ? 'Side chat' : 'Background task')).trim();
   const tasksPath = rest => `/api/chats/${enc(poly.state.chatId)}/tasks/${rest}`;
   async function stop(task) {
@@ -145,8 +153,9 @@ export function agents(poly, host) {
     // done, failed, and stopped are conveyed by the trailing icon (spinner, check, cross, stop) with the label in the
     // row tooltip.
     const word = stopped.has(task.id) ? 'Stopping…' : task.state === 'waiting' ? 'Needs you' : '';
-    const time = task.state === 'idle' ? age(task.at) : elapsed(task.startedAt, live ? Date.now() : Date.parse(task.endedAt || '') || Date.now());
-    const timeEl = time ? el('span', { class: 'wb-agent-time', dataset: ticking ? { since: task.startedAt } : task.state === 'idle' && task.at ? { ago: task.at } : {} }, time) : null;
+    const over = task.state === 'idle' ? task.at : subagentArchived(chat(), task) && !live ? task.endedAt : null;
+    const time = over ? age(over) : elapsed(task.startedAt, live ? Date.now() : Date.parse(task.endedAt || '') || Date.now());
+    const timeEl = time ? el('span', { class: 'wb-agent-time', dataset: ticking ? { since: task.startedAt } : over ? { ago: over } : {} }, time) : null;
     // Subtitle under a sub-agent: its latest tool while working, "N tool uses · N tokens" once done. Its type is not
     // repeated here: meaningful types are in the name (`subagentName`), generic ones ("self") are omitted.
     const facts = [];
@@ -305,7 +314,7 @@ export function agents(poly, host) {
   function draw() {
     // The times on screen brought up to now first, so that a row drawn again reads the same as the row on screen.
     retime();
-    const { live, sides, done } = items();
+    const { live, sides, done, archived } = items();
     const groups = together(live);
     // A group's Stop stops the group as it is when pressed (`data-group`): kept while it reads the same, its button was
     // drawn with the members of its time.
@@ -321,6 +330,10 @@ export function agents(poly, host) {
     if (done.length) {
       parts.push(fold('Done', done.length, showDone, 'agents-done-open', value => { showDone = value; }));
       if (showDone) parts.push(...done.slice().reverse().map(row));
+    }
+    if (archived.length) {
+      parts.push(fold('Archived', archived.length, showArchived, 'agents-archived-open', value => { showArchived = value; }));
+      if (showArchived) parts.push(...archived.slice().reverse().map(row));
     }
     if (!parts.length) parts.push(el('p', { class: 'wb-line' }, 'No sub-agents or background tasks'));
     parts.push(...sessionsPart());
@@ -358,7 +371,7 @@ export function agents(poly, host) {
     if (!shown || document.visibilityState !== 'visible' || !list.querySelector('.wb-agent-time[data-since]')) return;
     timer = setTimeout(updateTimes, 1000);
   }
-  const onVisibility = () => { if (document.visibilityState === 'visible' && shown) updateTimes(); else tick(); };
+  const onVisibility = () => { if (document.visibilityState === 'visible' && shown) draw(); else tick(); };
   const seen = new IntersectionObserver(entries => { shown = entries.some(entry => entry.isIntersecting); if (shown) { draw(); readSessions(); } else tick(); });
   seen.observe(root);
   // Arrows move along the rows, as Claude Code's ↑ and ↓ in its panel; Return opens (the button's own).
@@ -377,7 +390,7 @@ export function agents(poly, host) {
     const status = poly.state.chat?.status || null;
     if (shown && sessions.chatId === poly.state.chatId && sessions.status !== status) { sessions.status = status; if (status !== 'running') readSessions(); }
   }), poly.on('route', () => { stopped.clear(); draw(); if (shown) readSessions(); }), poly.on('tabs', () => { if (shown) draw(); }),
-    poly.on('trace-mode', () => { if (shown) draw(); })];
+    poly.on('trace-mode', () => { if (shown) draw(); }), onMinute(() => { if (shown) draw(); })];
   document.addEventListener('visibilitychange', onVisibility);
   draw();
   return () => {

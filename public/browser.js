@@ -172,13 +172,16 @@ function tabMenuItems(tab) {
 
 // ---- A tab ------------------------------------------------------------------------------------------------------------
 const iconButton = (name, label, run) => el('button', {
-  class: 'icon-btn', type: 'button', title: label, 'aria-label': label,
+  class: 'icon-btn', type: 'button', title: label, 'aria-label': label, dataset: { icon: name },
   onclick: event => Promise.resolve().then(() => run(event)).catch(shell.fail),
 }, poly.ui.icon(name));
 function setIcon(button, name, label) {
-  button.replaceChildren(poly.ui.icon(name));
-  button.title = label;
-  button.setAttribute('aria-label', label);
+  if (button.dataset.icon !== name) {
+    button.dataset.icon = name;
+    button.replaceChildren(poly.ui.icon(name));
+  }
+  if (button.title !== label) button.title = label;
+  if (button.getAttribute('aria-label') !== label) button.setAttribute('aria-label', label);
 }
 let sheetAdded = false;
 function sheet() {
@@ -232,9 +235,17 @@ function mount(tab, host) {
   tab.findBar = el('div', { class: 'browser-find', role: 'search', hidden: true }, tab.find, tab.findState,
     iconButton('chevron-up', 'Previous match', () => find(tab, true)), iconButton('chevron-down', 'Next match', () => find(tab)),
     iconButton('close', 'Close find', () => hideFind(tab)));
+  tab.findBar.addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    if (event.key === 'Escape' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      hideFind(tab);
+    }
+  });
   tab.find.addEventListener('keydown', event => {
+    if (event.isComposing) return;
     if (event.key === 'Enter') { event.preventDefault(); find(tab, event.shiftKey).catch(shell.fail); }
-    else if (event.key === 'Escape') { event.preventDefault(); hideFind(tab); }
   });
   // The stage the app's view is laid over; under it, a still picture of the page, kept ready for when something is drawn
   // over it (`takePicture`), and a load's failure.
@@ -350,6 +361,7 @@ function showFind(tab) {
   tab.findBar.hidden = false;
   tab.find.focus();
   tab.find.select();
+  if (tab.opened) call('focusParent', { id: tab.id }).catch(() => {});
   schedule();
 }
 function hideFind(tab) {
@@ -363,6 +375,11 @@ async function find(tab, backwards = false) {
   if (!text || !tab.opened) { tab.findState.textContent = ''; return; }
   const answer = await call('find', { id: tab.id, text, backwards });
   tab.findState.textContent = answer?.found ? '' : 'No match';
+}
+function stepFind(tab, backwards = false) {
+  const hadQuery = Boolean(tab.find?.value);
+  if (tab.findBar.hidden || !hadQuery) showFind(tab);
+  if (hadQuery) find(tab, backwards).catch(shell.fail);
 }
 
 // What failed, in Orca's words for it (`browser-load-failure.ts`): a dev server not yet running, a host not found, no
@@ -536,6 +553,8 @@ function takeFocus(tab) {
 function keyed(tab, key) {
   if (key === 'l') { tab.address?.focus(); tab.address?.select(); }
   else if (key === 'f') showFind(tab);
+  else if (key === 'find-next') stepFind(tab, false);
+  else if (key === 'find-prev') stepFind(tab, true);
   else if (key === 't') openBrowser({ beside: tab.id }).catch(shell.fail);
   else if (key === 'reopen') poly.commands.run('tab.reopen');
   else if (key === 'w') { poly.tabs.front(tab.id); tab.address?.focus(); poly.commands.run('tab.close'); }
@@ -668,9 +687,13 @@ function watch() {
   else changes.disconnect();
 }
 for (const type of ['toggle', 'close', 'transitionend']) document.addEventListener(type, schedule, true);
-document.addEventListener('pointerdown', () => { for (const tab of tabs.values()) tab.pressed = true; }, true);
+document.addEventListener('pointerdown', () => {
+  if (dragging) { dragging = false; schedule(); }
+  for (const tab of tabs.values()) tab.pressed = true;
+}, true);
 document.addEventListener('dragstart', () => { dragging = true; schedule(); }, true);
-for (const type of ['dragend', 'drop']) document.addEventListener(type, () => { dragging = false; schedule(); }, true);
+for (const type of ['dragend', 'drop']) document.addEventListener(type, () => { if (dragging) { dragging = false; schedule(); } }, true);
+window.addEventListener('blur', () => { if (dragging) { dragging = false; schedule(); } });
 window.addEventListener('resize', schedule);
 document.addEventListener('visibilitychange', () => { for (const tab of tabs.values()) pictureIn(tab, 0); });
 poly.on('layout', schedule);
@@ -831,5 +854,8 @@ poly.commands.register('browser.address', { key: '⌘L', run: () => { const tab 
 poly.commands.register('browser.reload', { key: '⌘R', run: () => { const tab = here() || inFront(); if (!tab) return false; reload(tab).catch(shell.fail); return true; } });
 poly.commands.register('browser.back', { key: '⌘[', run: () => { const tab = here(); if (!tab?.opened) return false; call('back', { id: tab.id }).catch(shell.fail); return true; } });
 poly.commands.register('browser.forward', { key: '⌘]', run: () => { const tab = here(); if (!tab?.opened) return false; call('forward', { id: tab.id }).catch(shell.fail); return true; } });
-poly.commands.register('browser.find', { key: '⌘F', run: () => { const tab = here(); if (!tab) return false; showFind(tab); return true; } });
+const findTarget = () => here() || (!document.hasFocus() ? activeBrowserTab() : null);
+poly.commands.register('browser.find', { key: '⌘F', run: () => { const tab = findTarget(); if (!tab) return false; showFind(tab); return true; } });
+poly.commands.register('browser.find-next', { key: '⌘G', run: () => { const tab = findTarget(); if (!tab) return false; stepFind(tab, false); return true; } });
+poly.commands.register('browser.find-prev', { key: '⇧⌘G', run: () => { const tab = findTarget(); if (!tab) return false; stepFind(tab, true); return true; } });
 poly.commands.register('browser.event', { run: raw => { Promise.resolve(heard(raw)).catch(shell.fail); return true; } });

@@ -117,7 +117,11 @@ export function createFind(view) {
           const chat = trace && node === view.scroller;
           const top = frame.top + node.clientTop + (chat ? root.querySelector('.trace-bar')?.offsetHeight || 0 : 0);
           const bottom = frame.top + node.clientTop + node.clientHeight - (chat ? root.querySelector('.trace-live-panel')?.offsetHeight || 0 : 0);
-          if (box.top < top || box.bottom > bottom) node.scrollTop += box.top - top - (bottom - top - box.height) / 2;
+          if (box.top < top || box.bottom > bottom) {
+            const dy = box.top - top - (bottom - top - box.height) / 2;
+            const write = node === view.scroller && view.writeScroll ? view.writeScroll : fn => fn();
+            write(() => { node.scrollTop += dy; });
+          }
         }
         if (canX) {
           const left = frame.left + node.clientLeft;
@@ -205,11 +209,18 @@ export function createFind(view) {
     if (canPaint) { CSS.highlights.delete(allName); CSS.highlights.delete(currentName); every.clear(); current.clear(); }
     if (focusComposer) view.composer.focus();
   }
+  bar.addEventListener('keydown', event => {
+    if (event.isComposing) return;
+    if (event.key === 'Escape' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      hide();
+    }
+  });
   input.addEventListener('input', () => run());
   input.addEventListener('keydown', event => {
     if (event.isComposing) return;
-    if (event.key === 'Escape') { event.preventDefault(); hide(); }
-    else if (event.key === 'Enter') { event.preventDefault(); step(event.shiftKey ? -1 : 1); }
+    if (event.key === 'Enter') { event.preventDefault(); step(event.shiftKey ? -1 : 1); }
   });
   // A redraw of the conversation detaches the old ranges, so an open search runs again, keeping its place.
   const refresh = () => { if (!bar.hidden) run(true); };

@@ -33,6 +33,9 @@ export function review(poly, kit) {
 
   const root = make('div', 'wb-changes');
   const head = make('div', 'wb-bar wb-changes-head');
+  const headItems = make('div', 'wb-head-items');
+  const refreshBtn = iconButton('refresh', 'Refresh', () => read());
+  head.append(headItems, refreshBtn);
   // Dedicated compact Sync bar for remote git actions (Pull / Push / Sync + Fetch + Create PR), separated from the
   // Commit split button.
   const syncBar = make('div', 'wb-sync-bar');
@@ -230,13 +233,28 @@ export function review(poly, kit) {
     ]);
   }
   let foldersDrawn = '';
+  let repoBtnKey = '';
   function drawRepository() {
     const repos = repositories();
     foldersDrawn = repos.map(repo => repo.path).join('\n');
-    repositoryButton.hidden = disabled() || repos.length < 2;
+    const hidden = disabled() || repos.length < 2;
     const shown = view === 'last' && allLastRepositories ? 'All repos' : repos.find(repo => repo.path === folder())?.name || kit.base(folder());
-    repositoryButton.replaceChildren(kit.icon('folder'), make('span', 'wb-name', shown), kit.icon('chevron-down'));
-    repositoryButton.title = 'Choose a folder of the project';
+    const nextKey = `${hidden ? '1' : '0'}|${shown}`;
+    repositoryButton.hidden = hidden;
+    if (nextKey !== repoBtnKey) {
+      repoBtnKey = nextKey;
+      repositoryButton.replaceChildren(kit.icon('folder'), make('span', 'wb-name', shown), kit.icon('chevron-down'));
+      repositoryButton.title = 'Choose a folder of the project';
+    }
+  }
+  // Reconcile `body` in place using `keepSame` so unchanged rows keep their DOM nodes, focus, and in-progress clicks,
+  // preserving `body.scrollTop` when refreshing the same folder/view.
+  let lastBodyScope = '';
+  let lastTurnKey = null;
+  function replaceBody(nodes, keepScroll = false) {
+    const top = keepScroll ? body.scrollTop : 0;
+    keepSame(body, nodes);
+    if (keepScroll && body.scrollTop !== top) body.scrollTop = top;
   }
   // Whether the pane as last drawn ended in Last turn's list: a chat's event (each step of a turn) then draws that list
   // alone. The rest is drawn from Git's readings, which a chat's event does not change; drawn again, its Refresh and
@@ -246,10 +264,13 @@ export function review(poly, kit) {
     lastDrawn = false;
     drawRepository();
     if (disabled()) {
-      head.replaceChildren(); syncBar.hidden = under.hidden = views.hidden = foot.hidden = true;
-      body.replaceChildren(line('Git-based diffs are disabled.'), button('Enable Git-based diffs', 'btn', () => {
+      lastBodyScope = 'disabled';
+      lastTurnKey = null;
+      head.hidden = true;
+      syncBar.hidden = under.hidden = views.hidden = foot.hidden = true;
+      replaceBody([line('Git-based diffs are disabled.'), button('Enable Git-based diffs', 'btn', () => {
         poly.store.set('review-disabled', false); shell.emit('prefs', { key: 'review-disabled' });
-      }));
+      })]);
       return;
     }
     for (const tab of views.children) {
@@ -260,8 +281,10 @@ export function review(poly, kit) {
     // With no project its line alone: no views, no Refresh, nothing to read.
     head.hidden = !scope;
     if (!scope) {
+      lastBodyScope = 'none';
+      lastTurnKey = null;
       syncBar.hidden = under.hidden = views.hidden = foot.hidden = true;
-      body.replaceChildren(line('Add a project to continue.'));
+      replaceBody([line('Add a project to continue.')]);
       return;
     }
     const kept = readings.get(scope.folder);
@@ -270,15 +293,21 @@ export function review(poly, kit) {
     wasHeld = Boolean(place);
     views.hidden = Boolean(place);
     if (place) {
-      const refresh = iconButton('refresh', 'Refresh', () => read());
-      refresh.disabled = true;
-      head.replaceChildren(make('span', 'spacer'), refresh);
+      lastBodyScope = `held:${scope.folder}`;
+      lastTurnKey = null;
+      headItems.replaceChildren();
+      refreshBtn.disabled = true;
+      refreshBtn.setAttribute('aria-busy', 'false');
       syncBar.hidden = true;
       under.hidden = true;
       foot.hidden = true;
-      body.replaceChildren(...(place.words ? [make('p', 'wb-held', place.words)] : []));
+      replaceBody(place.words ? [make('p', 'wb-held', place.words)] : []);
       return;
     }
+    const nextScope = `${scope.folder}|${view}`;
+    const keepScroll = nextScope === lastBodyScope;
+    lastBodyScope = nextScope;
+    if (view !== 'last') lastTurnKey = null;
     renderHead(repo);
     renderSyncBar(repo);
     renderUnder(repo);
@@ -287,24 +316,23 @@ export function review(poly, kit) {
     message.hidden = !repo?.totalChanges && !draft().amending;
     if (message.value !== draft().text) { message.value = draft().text; grow(); }
     drawPrimary(repo);
-    if (!kept) { body.replaceChildren(line(reading ? 'Loading…' : 'Not read yet')); return; }
-    if (kept.error) { body.replaceChildren(line(kept.error)); return; }
+    if (!kept) { lastTurnKey = null; replaceBody([line(reading ? 'Loading…' : 'Not read yet')], keepScroll); return; }
+    if (kept.error) { lastTurnKey = null; replaceBody([line(kept.error)], keepScroll); return; }
     if (!repo || !repo.available) {
-      if (repo?.error && repo.error !== 'No Git repository in this folder.') { body.replaceChildren(line(repo.error)); return; }
-      body.replaceChildren(line('Not a Git repository'), button('Create Git repository', 'btn', () => act(async () => {
+      lastTurnKey = null;
+      if (repo?.error && repo.error !== 'No Git repository in this folder.') { replaceBody([line(repo.error)], keepScroll); return; }
+      replaceBody([line('Not a Git repository'), button('Create Git repository', 'btn', () => act(async () => {
         await poly.post(kit.api('/api/git/init'), {});
         poly.ui.toast('Git repository created');
-      })));
+      }))], keepScroll);
       return;
     }
-    if (view === 'commits') renderCommits(repo);
+    if (view === 'commits') renderCommits(repo, keepScroll);
     else if (view === 'last') { lastDrawn = true; renderLastTurn(); }
-    else renderChanges(repo, kept.result);
+    else renderChanges(repo, kept.result, keepScroll);
   }
   function renderHead(repo) {
-    head.replaceChildren();
-    const items = make('div', 'wb-head-items');
-    items.append(repositoryButton);
+    const parts = [repositoryButton];
     if (repo?.available) {
       // "{n} changed +a −b" (omitting zero counts), plus upstream behind/ahead counts when non-zero. Branch display
       // lives in the composer chip, and "Open on GitHub" lives in Checks.
@@ -313,17 +341,15 @@ export function review(poly, kit) {
         const changed = make('span', 'row wb-head-count');
         changed.append(make('span', '', `${repo.totalChanges} changed`));
         if (repo.lines) changed.append(counts(repo.lines.added, repo.lines.removed));
-        items.append(changed);
+        parts.push(changed);
       }
       // None says so once, where the list stands (Uncommitted's "No changes"), not here as well.
-      if (up && (up.behind || up.ahead)) items.append(make('span', 'wb-upstream', [up.behind ? `↓${up.behind}` : '', up.ahead ? `↑${up.ahead}` : ''].filter(Boolean).join(' ')));
+      if (up && (up.behind || up.ahead)) parts.push(make('span', 'wb-upstream', [up.behind ? `↓${up.behind}` : '', up.ahead ? `↑${up.ahead}` : ''].filter(Boolean).join(' ')));
     }
-    head.append(items);
-    // Icon spins while a reading is in flight (`aria-busy`, styles.css).
-    const refresh = iconButton('refresh', 'Refresh', () => read());
-    refresh.disabled = Boolean(reading);
-    refresh.setAttribute('aria-busy', String(Boolean(reading)));
-    head.append(refresh);
+    keepSame(headItems, parts);
+    // Icon spins while a reading is in flight (`aria-busy`, styles.css); kept mounted so clicks and focus persist.
+    refreshBtn.disabled = Boolean(reading);
+    refreshBtn.setAttribute('aria-busy', String(Boolean(reading)));
   }
   function renderSyncBar(repo = currentRepo()) {
     const remoteThere = Boolean(repo?.available && (repo.upstream || repo.origin));
@@ -336,35 +362,41 @@ export function review(poly, kit) {
     let syncIcon = 'sync';
     let syncLabel = 'Sync';
     let syncTitle = 'Sync with remote';
-    let syncRun = () => remote('sync', 'Synced', true);
+    let syncAction = 'sync';
     let syncTone = '';
     if (none && repo.branch && !detached) {
       syncIcon = 'upload';
       syncLabel = 'Publish';
       syncTitle = `Push ${repo.branch} and set its upstream`;
-      syncRun = () => remote('push', 'Pushed');
+      syncAction = 'push';
       syncTone = 'active';
     } else if (up?.ahead && up?.behind) {
       syncIcon = 'sync';
       syncLabel = `Sync ↓${up.behind} ↑${up.ahead}`;
       syncTitle = `Pull ${up.behind}, push ${up.ahead}`;
-      syncRun = () => remote('sync', 'Synced', true);
+      syncAction = 'sync';
       syncTone = 'active';
     } else if (up?.behind) {
       syncIcon = 'import';
       syncLabel = `Pull ↓${up.behind}`;
       syncTitle = up.behind === 1 ? 'Pull 1 commit' : `Pull ${up.behind} commits`;
-      syncRun = () => remote('pull', 'Pulled', true);
+      syncAction = 'pull';
       syncTone = 'active';
     } else if (up?.ahead) {
       syncIcon = 'upload';
       syncLabel = `Push ↑${up.ahead}`;
       syncTitle = up.ahead === 1 ? 'Push 1 commit' : `Push ${up.ahead} commits`;
-      syncRun = () => remote('push', 'Pushed');
+      syncAction = 'push';
       syncTone = 'active';
     }
 
-    const syncBtn = button(null, `wb-sync-btn${syncTone ? ' wb-sync-active' : ''}`, syncRun);
+    const syncBtn = button(null, `wb-sync-btn${syncTone ? ' wb-sync-active' : ''}`, event => {
+      const action = event.currentTarget.dataset.action;
+      if (action === 'pull') remote('pull', 'Pulled', true);
+      else if (action === 'push') remote('push', 'Pushed');
+      else remote('sync', 'Synced', true);
+    });
+    syncBtn.dataset.action = syncAction;
     syncBtn.disabled = busy || (none && detached);
     syncBtn.title = none && detached ? 'Create a branch before pushing' : syncTitle;
     syncBtn.append(kit.icon(syncIcon), make('span', '', syncLabel));
@@ -376,31 +408,40 @@ export function review(poly, kit) {
 
     const existingPr = requests.get(folder());
     const prBtn = button(null, 'wb-sync-btn wb-sync-pr', () => {
-      if (existingPr) poly.open('browser', { url: existingPr }).catch(shell.fail);
+      const url = requests.get(folder());
+      if (url) poly.open('browser', { url }).catch(shell.fail);
       else pullRequest();
     });
+    prBtn.dataset.pr = existingPr || '';
     prBtn.disabled = busy || (!existingPr && detached);
     prBtn.title = existingPr ? 'Open pull request in browser' : detached ? 'Create a branch first' : 'Create pull request';
     prBtn.append(kit.icon('pull-request'), make('span', '', existingPr ? 'Open PR' : 'Create PR'));
 
-    const tip = words => (none ? 'Push first' : up ? words(up) : null);
-    const baseRef = chosen.get(folder()) || repo.base?.ref || null;
-    const moreBtn = iconButton('more', 'More remote actions', () => poly.ui.menu(moreBtn, [
-      { label: 'Pull', disabled: none, title: tip(({ behind }) => (behind === 1 ? 'Pull 1 commit' : `Pull ${behind} commits`)), run: () => remote('pull', 'Pulled', true) },
-      { label: none ? 'Publish branch' : 'Push', disabled: none && detached, title: tip(({ ahead }) => (ahead === 1 ? 'Push 1 commit' : `Push ${ahead} commits`)), run: () => remote('push', 'Pushed') },
-      { label: 'Sync', disabled: none, title: tip(({ behind, ahead }) => `Pull ${behind}, push ${ahead}`), run: () => remote('sync', 'Synced', true) },
-      '-',
-      { label: baseRef ? `Update from ${baseRef}` : 'Update from base', disabled: !baseRef || Boolean(repo.operation),
-        title: repo.operation ? 'Finish or abort the current merge or rebase first' : !baseRef ? 'No base branch detected' : `Fetch and merge ${baseRef} into this checkout`,
-        run: () => updateFromBase(baseRef) },
-      '-',
-      { label: 'Force push (with lease)', disabled: none, title: tip(({ name }) => `Force push with lease to ${name}`), run: () => remote('force-push', 'Force pushed') },
-    ]));
+    const moreBtn = iconButton('more', 'More remote actions', event => {
+      const liveRepo = currentRepo();
+      if (!liveRepo) return;
+      const liveUp = liveRepo.upstream;
+      const liveNone = liveUp === null;
+      const liveDetached = liveRepo.branch === 'Detached HEAD';
+      const tip = words => (liveNone ? 'Push first' : liveUp ? words(liveUp) : null);
+      const baseRef = chosen.get(folder()) || liveRepo.base?.ref || null;
+      poly.ui.menu(event.currentTarget, [
+        { label: 'Pull', disabled: liveNone, title: tip(({ behind }) => (behind === 1 ? 'Pull 1 commit' : `Pull ${behind} commits`)), run: () => remote('pull', 'Pulled', true) },
+        { label: liveNone ? 'Publish branch' : 'Push', disabled: liveNone && liveDetached, title: tip(({ ahead }) => (ahead === 1 ? 'Push 1 commit' : `Push ${ahead} commits`)), run: () => remote('push', 'Pushed') },
+        { label: 'Sync', disabled: liveNone, title: tip(({ behind, ahead }) => `Pull ${behind}, push ${ahead}`), run: () => remote('sync', 'Synced', true) },
+        '-',
+        { label: baseRef ? `Update from ${baseRef}` : 'Update from base', disabled: !baseRef || Boolean(liveRepo.operation),
+          title: liveRepo.operation ? 'Finish or abort the current merge or rebase first' : !baseRef ? 'No base branch detected' : `Fetch and merge ${baseRef} into this checkout`,
+          run: () => updateFromBase(baseRef) },
+        '-',
+        { label: 'Force push (with lease)', disabled: liveNone, title: tip(({ name }) => `Force push with lease to ${name}`), run: () => remote('force-push', 'Force pushed') },
+      ]);
+    });
     moreBtn.className = 'icon-btn wb-sync-more';
     moreBtn.disabled = busy;
     moreBtn.setAttribute('aria-haspopup', 'menu');
 
-    syncBar.replaceChildren(syncBtn, fetchBtn, make('span', 'spacer'), prBtn, moreBtn);
+    keepSame(syncBar, [syncBtn, fetchBtn, make('span', 'spacer'), prBtn, moreBtn]);
   }
   function renderUnder(repo) {
     const parts = [];
@@ -416,7 +457,10 @@ export function review(poly, kit) {
         base.append(make('span', 'wb-base-ref', `→ ${repo.base.ref}`), ...(repo.base.added || repo.base.removed ? [counts(repo.base.added, repo.base.removed)] : []));
         row.append(base);
         if (!repo.operation) {
-          const updateBtn = button('Update', 'btn btn-small', () => updateFromBase(chosen.get(folder()) || repo.base.ref));
+          const updateBtn = button('Update', 'btn btn-small', () => {
+            const liveRepo = currentRepo();
+            updateFromBase(chosen.get(folder()) || liveRepo?.base?.ref);
+          });
           updateBtn.disabled = busy;
           updateBtn.title = `Fetch and merge ${repo.base.ref} into this checkout`;
           row.append(updateBtn);
@@ -432,16 +476,16 @@ export function review(poly, kit) {
       const node = make('div', 'wb-operation');
       const words = `${kind === 'merge' ? 'Merging' : 'Rebasing'}${conflicts ? ` · ${conflicts} ${conflicts === 1 ? 'conflict' : 'conflicts'}` : ''}`;
       const next = conflicts
-        ? button('Review conflicts', 'btn btn-small btn-primary', () => reviewConflicts(repo))
-        : button('Continue', 'btn btn-small btn-primary', () => proceed(kind));
+        ? button('Review conflicts', 'btn btn-small btn-primary', () => { const liveRepo = currentRepo(); if (liveRepo) reviewConflicts(liveRepo); })
+        : button('Continue', 'btn btn-small btn-primary', () => { const liveKind = currentRepo()?.operation?.kind; if (liveKind) proceed(liveKind); });
       next.title = conflicts ? 'Open the conflicted files at their markers; mark each resolved when it is done' : `Continue the ${kind}`;
       // Keep both action buttons grouped so narrow panels wrap the group under the message instead of truncating text.
       const actions = make('span', 'wb-operation-actions');
-      actions.append(next, button('Abort', 'btn btn-small', () => abort(kind)));
+      actions.append(next, button('Abort', 'btn btn-small', () => { const liveKind = currentRepo()?.operation?.kind; if (liveKind) abort(liveKind); }));
       node.append(kit.icon('warning'), make('span', 'wb-operation-words', words), actions);
       parts.push(node);
     }
-    under.replaceChildren(...parts);
+    keepSame(under, parts);
     under.hidden = !parts.length;
   }
 
@@ -467,7 +511,7 @@ export function review(poly, kit) {
   // Uncommitted list: conflicted, staged, and unstaged files, each with hover actions (Open, Stage, Unstage, or
   // Discard), followed by changes in any secondary project folders.
   const CONFLICTED = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU']);
-  function renderChanges(repo, result) {
+  function renderChanges(repo, result, keepScroll = false) {
     const parts = [];
     if (!repo.totalChanges) parts.push(line('No changes'));
     const conflicts = repo.changes.filter(file => CONFLICTED.has(file.code));
@@ -476,7 +520,10 @@ export function review(poly, kit) {
     // Conflicted files open in the editor at their conflict markers and are marked resolved by staging (`git add`).
     if (conflicts.length) {
       parts.push(section('Conflicts', conflicts.length, [
-        iconButton('check', 'Mark all resolved', () => write('stage', conflicts.map(file => file.path))),
+        iconButton('check', 'Mark all resolved', () => {
+          const list = (currentRepo()?.changes || []).filter(file => CONFLICTED.has(file.code));
+          if (list.length) write('stage', list.map(file => file.path));
+        }),
       ]));
       for (const file of conflicts) parts.push(changeRow(file, 'U', () => openConflict(file), [
         iconButton('file', 'Open file', () => openConflict(file)),
@@ -487,15 +534,24 @@ export function review(poly, kit) {
     if (staged.length) {
       parts.push(section('Staged', staged.length, [
         iconButton('review', 'View changes', () => openDiff({ source: 'staged' })),
-        iconButton('minus', 'Unstage all', () => write('unstage', staged.map(file => file.path))),
+        iconButton('minus', 'Unstage all', () => {
+          const list = (currentRepo()?.changes || []).filter(file => !CONFLICTED.has(file.code) && !' ?'.includes(file.code[0]));
+          if (list.length) write('unstage', list.map(file => file.path));
+        }),
       ]));
       for (const file of staged) parts.push(fileRow(file, file.code[0], true));
     }
     if (unstaged.length) {
       parts.push(section('Changes', unstaged.length, [
         iconButton('review', 'View changes', () => openDiff({ source: 'unstaged' })),
-        iconButton('revert', 'Discard all changes', () => revert(unstaged)),
-        iconButton('plus', 'Stage all', () => write('stage', unstaged.map(file => file.path))),
+        iconButton('revert', 'Discard all changes', () => {
+          const list = (currentRepo()?.changes || []).filter(file => !CONFLICTED.has(file.code) && file.code[1] !== ' ');
+          if (list.length) revert(list);
+        }),
+        iconButton('plus', 'Stage all', () => {
+          const list = (currentRepo()?.changes || []).filter(file => !CONFLICTED.has(file.code) && file.code[1] !== ' ');
+          if (list.length) write('stage', list.map(file => file.path));
+        }),
       ]));
       for (const file of unstaged) parts.push(fileRow(file, file.code === '??' ? '?' : file.code[1], false));
     }
@@ -505,10 +561,12 @@ export function review(poly, kit) {
       for (const file of other.repo.changes) {
         const code = file.code === '??' ? '?' : file.code[1] !== ' ' ? file.code[1] : file.code[0];
         const staged = file.code[1] === ' ' && file.code[0] !== '?';
-        parts.push(changeRow(file, code, () => openDiff({ path: file.path, staged, folder: other.folder }), [], other.folder));
+        const row = changeRow(file, code, () => openDiff({ path: file.path, staged, folder: other.folder }), [], other.folder);
+        row.dataset.staged = staged ? '1' : '0';
+        parts.push(row);
       }
     }
-    body.replaceChildren(...parts);
+    replaceBody(parts, keepScroll);
   }
   // Secondary project folders returned by a `view` reading, paired with their absolute path (`folderId`, passed back as
   // `&folder=`).
@@ -529,6 +587,8 @@ export function review(poly, kit) {
   // label on hover), and hover actions overlaid on the right.
   function changeRow(file, code, run, controls, folder = null) {
     const node = make('div', 'wb-row wb-change');
+    node.dataset.path = file.path;
+    if (folder) node.dataset.folder = folder;
     // Right-clicking a changed file opens Files' context menu (Open, Open with, Reveal in Finder, Copy path); omitted
     // for deleted files and directories.
     if (code !== 'D' && !file.path.endsWith('/')) node.addEventListener('contextmenu', event => {
@@ -550,9 +610,11 @@ export function review(poly, kit) {
     const counted = Object.hasOwn(file, side) ? { ...file, added: file[side]?.added, removed: file[side]?.removed } : file;
     const edit = iconButton('file', 'Open file', () => kit.openFile(file.path));
     edit.disabled = code === 'D';
-    return changeRow(counted, code, () => openDiff({ path: file.path, staged }), staged
+    const row = changeRow(counted, code, () => openDiff({ path: file.path, staged }), staged
       ? [edit, iconButton('minus', 'Unstage', () => write('unstage', [file.path]))]
       : [edit, iconButton('revert', 'Discard changes', () => revert([file])), iconButton('plus', 'Stage', () => write('stage', [file.path]))]);
+    row.dataset.staged = staged ? '1' : '0';
+    return row;
   }
   function viewedControl(tab, path) {
     const key = `review-viewed.${tab.scope.key}.${tab.folder || tab.scope.folder}.${tab.source || (tab.against ? 'base' : tab.staged ? 'staged' : 'unstaged')}.${tab.ref || tab.against || ''}`;
@@ -666,23 +728,39 @@ export function review(poly, kit) {
         void readTurn(chat, lastRead, records);
       }
       if (lastRead?.key !== key || !lastRead.records) {
-        if (lastRead?.key === key && lastRead.error) body.replaceChildren(line(lastRead.error), button('Retry', 'btn', () => { lastRead = null; render(); }));
-        else body.replaceChildren(line('Loading…'));
+        const stateKey = lastRead?.key === key && lastRead.error ? `err:${lastRead.error}` : 'loading';
+        if (lastTurnKey === stateKey) return;
+        lastTurnKey = stateKey;
+        if (lastRead?.key === key && lastRead.error) replaceBody([line(lastRead.error), button('Retry', 'btn', () => { lastRead = null; lastTurnKey = null; render(); })]);
+        else replaceBody([line('Loading…')]);
         return;
       }
       records = lastRead.records;
     } else lastRead = null;
     const all = lastTurnFiles(records);
     const files = all && (allLastRepositories ? all : all.filter(file => (file.folder || home.scope()?.folder) === folder()));
-    if (!files) { body.replaceChildren(line('No turn yet')); return; }
-    if (!files.length) { body.replaceChildren(line('The last turn changed no files')); return; }
+    if (!files) {
+      if (lastTurnKey === 'none') return;
+      lastTurnKey = 'none';
+      replaceBody([line('No turn yet')]);
+      return;
+    }
+    if (!files.length) {
+      if (lastTurnKey === 'empty') return;
+      lastTurnKey = 'empty';
+      replaceBody([line('The last turn changed no files')]);
+      return;
+    }
     // All repos: each row names its repository after the file's name, as the picker names it, muted, as VS Code's
     // Source Control list puts a file's place after its name; kept whole where the file's folders are cut.
     const repos = allLastRepositories ? repositories() : [];
     const repoOf = file => (repos.length > 1 && file.folder ? repos.find(repo => trimmed(repo.path) === trimmed(file.folder)) : null);
+    const listKey = `files:${folder() || ''}|${allLastRepositories ? 1 : 0}|${repos.map(r => `${r.path}=${r.name || ''}`).join(',')}|${files.map(file => `${file.folder || ''}:${file.path}:${file.kind || ''}:${file.to || ''}:${file.turnRef || ''}:${file.added ?? ''}:${file.removed ?? ''}`).join('\n')}`;
+    if (lastTurnKey === listKey) return;
+    lastTurnKey = listKey;
     // Drawn again at each of the chat's events: the rows that read the same stay in the page, and with them a press under
     // way. What a row's click opens is in its markup (its folder, path and the turn's trees), read when it is pressed.
-    keepSame(body, files.map(file => {
+    replaceBody(files.map(file => {
       const code = file.kind === 'add' ? 'A' : file.kind === 'delete' ? 'D' : file.to ? 'R' : 'M';
       const node = make('div', 'wb-row wb-change');
       node.dataset.state = STATE[code];
@@ -699,7 +777,7 @@ export function review(poly, kit) {
       if (Number.isFinite(file.added) || Number.isFinite(file.removed)) open.append(counts(file.added, file.removed));
       node.append(open);
       return node;
-    }));
+    }), true);
   }
   async function openChangedFile(file) {
     if (disabled()) return;
@@ -722,6 +800,8 @@ export function review(poly, kit) {
   // "View branch diff" opens the full branch diff against its base.
   function commitCard(commit) {
     const card = make('div', 'wb-commit-row');
+    card.dataset.hash = commit.hash;
+    if (commit.url) card.dataset.url = commit.url;
     const hash = commit.url ? button(commit.shortHash, 'wb-hash', () => poly.open('browser', { url: commit.url }).catch(shell.fail)) : make('code', 'wb-hash', commit.shortHash);
     if (commit.url) hash.title = 'Open on GitHub';
     const subject = button(commit.subject, 'wb-commit-subject', () => openDiff({ source: 'commit', ref: commit.hash }));
@@ -729,35 +809,39 @@ export function review(poly, kit) {
     card.append(subject, make('span', 'wb-caption', `${commit.author} · ${poly.ui.time(commit.date)}`), hash);
     return card;
   }
-  function renderCommits(repo) {
+  function renderCommits(repo, keepScroll = false) {
     const base = repo.base;
     const pick = baseControl(repo);
     if (base?.files && base.commits && !base.files.length && !base.commits.length) {
       const top = make('div', 'wb-section');
       top.append(make('span', 'spacer'), pick);
-      body.replaceChildren(top, line(`No commits since ${base.ref}`));
+      replaceBody([top, line(`No commits since ${base.ref}`)], keepScroll);
       return;
     }
     if (base?.files && base.commits) {
-      const parts = [section(`Committed on ${repo.branch}`, base.files.length, [pick, ...(base.files.length ? [button('View branch diff', 'wb-link', () => openDiff({ source: 'base', ref: base.ref }))] : [])])];
+      const diffBtn = button('View branch diff', 'wb-link', () => openDiff({ source: 'base', ref: base.ref }));
+      diffBtn.dataset.ref = base.ref;
+      const parts = [section(`Committed on ${repo.branch}`, base.files.length, [pick, ...(base.files.length ? [diffBtn] : [])])];
       for (const file of base.files) {
         const code = file.code === '??' ? '?' : file.code[0];
-        parts.push(changeRow(file, code, () => openDiff({ path: file.path, against: base.ref }), []));
+        const row = changeRow(file, code, () => openDiff({ path: file.path, against: base.ref }), []);
+        row.dataset.against = base.ref;
+        parts.push(row);
       }
       parts.push(...base.commits.map(commitCard));
-      body.replaceChildren(...parts);
+      replaceBody(parts, keepScroll);
       return;
     }
     const top = make('div', 'wb-section');
     top.append(make('span', 'spacer'), pick);
-    if (!repo.commits.length) { body.replaceChildren(top, line('No commits yet')); return; }
-    body.replaceChildren(top, ...repo.commits.map(commitCard));
+    if (!repo.commits.length) { replaceBody([top, line('No commits yet')], keepScroll); return; }
+    replaceBody([top, ...repo.commits.map(commitCard)], keepScroll);
   }
   // Base branch selector for Commits: "Automatic" (engine default) or any branch from `/api/git/branches`, kept per
   // folder for the session (`chosen`).
   function baseControl(repo) {
     const ref = chosen.get(folder()) || repo.base?.ref || null;
-    const node = button(null, 'wb-branch', () => chooseBase(node));
+    const node = button(null, 'wb-branch', event => chooseBase(event.currentTarget));
     node.title = 'Select branch';
     node.setAttribute('aria-haspopup', 'menu');
     node.setAttribute('aria-label', ref ? `Base ${ref}, select branch` : 'Select branch');
@@ -1103,7 +1187,27 @@ export function review(poly, kit) {
         ? kit.api('/api/git/review-display', { ...sourceOf(tab), path: tab.path, folder: tab.folder, ignoreWhitespace: ignoreWhitespace ? 1 : undefined, words: words ? 1 : undefined }, tab.scope)
         : kit.api(tab.source ? '/api/git/patch' : '/api/git/diff', params, tab.scope));
       if (ask !== tab.asks) return;
-      tab.ignoreWhitespace = display && ignoreWhitespace;
+      const nextIgnoreWhitespace = display && ignoreWhitespace;
+      const prev = tab.result;
+      const unchanged = Boolean(prev)
+        && tab.ignoreWhitespace === nextIgnoreWhitespace
+        && prev.diff === result.diff
+        && prev.code === result.code
+        && Boolean(prev.truncated) === Boolean(result.truncated)
+        && prev.words === result.words
+        && Boolean(prev.wordsTruncated) === Boolean(result.wordsTruncated)
+        && Boolean(prev.directory) === Boolean(result.directory)
+        && prev.originalPath === result.originalPath
+        && ((prev.images || result.images) ? JSON.stringify(prev.images) === JSON.stringify(result.images) : true);
+      if (unchanged) {
+        if (tab.reveal) {
+          const reveal = tab.files.find(file => file.path === tab.reveal);
+          tab.reveal = null;
+          reveal?.section?.scrollIntoView({ block: 'start' });
+        }
+        return;
+      }
+      tab.ignoreWhitespace = nextIgnoreWhitespace;
       tab.wordHighlights = result.words && !result.wordsTruncated ? readWordHighlights(result.words, result.diff) : new Map();
       tab.expand = new Map();
       draw(tab, result);
@@ -1118,10 +1222,12 @@ export function review(poly, kit) {
   // Redraw in place preserving scroll position; if Load full files is on, fetch full file contents for each file.
   function draw(tab, result) {
     const top = tab.content.scrollTop;
+    const left = tab.content.scrollLeft;
     (tab.source ? drawPatch : drawDiff)(tab, result);
     if (result.wordsTruncated) tab.content.prepend(line('Word differences exceed the preview limit.'));
     if (tab.ignoreWhitespace) tab.content.prepend(line('Show white space to stage or revert individual hunks.'));
     tab.content.scrollTop = top;
+    tab.content.scrollLeft = left;
     const reveal = tab.reveal && tab.files.find(file => file.path === tab.reveal);
     tab.reveal = null;
     reveal?.section?.scrollIntoView({ block: 'start' });
@@ -1432,7 +1538,10 @@ export function review(poly, kit) {
     });
     if (sides && file.hunks.length) gap(newNext, sides.new.length, oldNext);
     const layout = poly.store.get('diff-layout', 'unified');
-    if (layout === 'split' || (layout === 'auto' && tab.content.clientWidth >= 700 && file.added && file.removed)) splitRows(lines);
+    if (layout === 'split' || (layout === 'auto' && tab.content.clientWidth >= 700 && file.added && file.removed)) {
+      lines.dataset.layout = 'split';
+      splitRows(lines);
+    }
     placeFindings(lines, at, findingsOf(tab, file.target), tab.folder || tab.scope.folder);
     placeComment(tab, file, lines);
     return { node: lines, shown, cut };

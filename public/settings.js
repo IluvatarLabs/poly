@@ -174,6 +174,21 @@ poly.prompts = {
     return prompt.edited ? prompt.text : (fallback || prompt.text);
   },
 };
+// Keep the engine (and connected remote hosts) aligned with the browser's Continue prompt toggle, including for users
+// who turned Continue off before `continueEnabled` existed in `settings.json`.
+let syncedContinue = false;
+function syncContinueEnabled(value) {
+  if (syncedContinue || !value || value !== poly.state.settings || poly.state.remoteClient) return;
+  syncedContinue = true;
+  const continueOn = poly.prompts.enabled('continue');
+  if ((value.continueEnabled !== false) !== continueOn) {
+    void poly.post('/api/settings', { continueEnabled: continueOn })
+      .then(saved => { if (saved && typeof saved === 'object') poly.state.settings = saved; })
+      .catch(() => { syncedContinue = false; });
+  }
+}
+poly.on('settings', syncContinueEnabled);
+if (poly.state.settings) syncContinueEnabled(poly.state.settings);
 // Toast notice when a chat's worktree is automatically cleaned up or preserved after a failed cleanup (the engine's
 // `chat` event's `notice`; the in-chat notice also stays), linking straight to the chat.
 poly.on('chat-changed', data => {

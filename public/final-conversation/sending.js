@@ -32,6 +32,19 @@ export function restoreFlightImages(store, head, images) {
   store.set(`${head.key}:images`, next.length ? next : undefined);
 }
 
+// Pending mid-turn steers kept alongside drafts (`waiting:<chatId>`) until their record arrives or their turn ends.
+export function keptSteersOf(store, chatId) {
+  const list = store.get(`waiting:${chatId}`, []);
+  return Array.isArray(list) ? list.filter(entry => typeof entry?.text === 'string' && entry.text && typeof entry.id === 'string' && entry.id) : [];
+}
+export function setKeptSteers(store, chatId, list) {
+  store.set(`waiting:${chatId}`, list.length ? list : undefined);
+}
+export function keepSteer(store, chatId, entry) {
+  if (!chatId || !entry?.id || !entry?.text) return;
+  setKeptSteers(store, chatId, [...keptSteersOf(store, chatId), entry]);
+}
+
 // Taken by a turn or by the running turn, sent or from the queue (`follow-up:<id>`), or waiting in the queue.
 export function isUnsentDelivered(unsent, records, queue = []) {
   if (!unsent?.id) return false;

@@ -602,11 +602,24 @@ function toastPlace() {
 // of pane splits, one spacing step from the right edge and lifted above the status bar whenever visible (tracked via
 // ResizeObserver) and above a message box there.
 let barSeen = null;
+const composersSeen = new Set();
 const barWatcher = new ResizeObserver(() => placeToasts());
 function placeToasts() {
   if (!toastHost) return;
   const bar = document.querySelector('.status-bar');
-  if (bar && bar !== barSeen) { barWatcher.disconnect(); barWatcher.observe(bar); barSeen = bar; }
+  if (bar !== barSeen) {
+    if (barSeen) barWatcher.unobserve(barSeen);
+    if (bar) barWatcher.observe(bar);
+    barSeen = bar;
+  }
+  if (toasts.length) {
+    const active = new Set(document.querySelectorAll('.composer'));
+    for (const node of [...composersSeen]) if (!active.has(node)) { barWatcher.unobserve(node); composersSeen.delete(node); }
+    for (const node of active) if (!composersSeen.has(node)) { barWatcher.observe(node); composersSeen.add(node); }
+  } else if (composersSeen.size) {
+    for (const node of composersSeen) barWatcher.unobserve(node);
+    composersSeen.clear();
+  }
   const above = bar && bar.offsetParent ? Math.round(bar.getBoundingClientRect().height) : 0;
   // Over a message box in that corner they stand above it: its microphone and Send are what the next click is for.
   const { left, right, height } = toastHost.getBoundingClientRect();
@@ -754,25 +767,190 @@ document.addEventListener('beforetoggle', event => {
     if (other !== event.target && other !== toastHost && other.id !== 'toasts') other.hidePopover();
   }
 }, true);
-// Below the anchor (or at the point), clamped inside the window and flipping above if needed. Exposed as `poly.ui.place`.
-function place(node, anchor) {
-  const edge = 8;
+// Room-aware anchored overlay placement: clears stale max-height before measuring, chooses below vs above by
+// available room, clamps max-height (subtracting outer chrome when `scrollEl` is a child), and re-measures so the
+// overlay never overlaps its trigger or clips outside the viewport. Exposed as `poly.ui.place`.
+function anchorRectOf(anchor, edge) {
+  if (anchor instanceof Element) return anchor.getBoundingClientRect();
+  if (anchor && typeof anchor.top === 'number' && typeof anchor.bottom === 'number'
+    && typeof anchor.left === 'number' && typeof anchor.right === 'number') return anchor;
+  const x = anchor?.clientX ?? anchor?.x ?? edge;
+  const y = anchor?.clientY ?? anchor?.y ?? edge;
+  return { left: x, right: x, top: y, bottom: y, width: 0, height: 0 };
+}
+function place(node, anchor, opts = {}) {
+  const { prefer = 'below', margin = 8, scrollEl = null, align = 'start', maxHeight = null } = opts;
+  const isBox = anchor instanceof Element
+    || (anchor && typeof anchor.top === 'number' && typeof anchor.bottom === 'number'
+      && typeof anchor.left === 'number' && typeof anchor.right === 'number');
+  const gap = opts.gap ?? (isBox ? 6 : 0);
+  const target = scrollEl || node;
+
+  target.style.removeProperty('max-height');
+  node.style.setProperty('left', '0px');
+  node.style.setProperty('top', '0px');
+  const at = anchorRectOf(anchor, margin);
+  const natural = node.getBoundingClientRect();
+  const availBelow = Math.max(0, innerHeight - at.bottom - gap - margin);
+  const availAbove = Math.max(0, at.top - gap - margin);
+  const side = prefer === 'above'
+    ? (natural.height <= availAbove || availAbove >= availBelow ? 'above' : 'below')
+    : (natural.height <= availBelow || availBelow >= availAbove ? 'below' : 'above');
+  const chosenAvail = side === 'above' ? availAbove : availBelow;
+  const chrome = scrollEl ? Math.max(0, node.offsetHeight - scrollEl.offsetHeight) : 0;
+  let maxScroll = Math.max(80, Math.floor(chosenAvail - chrome));
+  if (typeof maxHeight === 'number' && maxHeight > 0) maxScroll = Math.min(maxScroll, maxHeight);
+  target.style.setProperty('max-height', `${maxScroll}px`);
+
   const box = node.getBoundingClientRect();
-  let x;
-  let y;
-  if (anchor instanceof Element) {
-    const at = anchor.getBoundingClientRect();
-    x = at.left;
-    y = at.bottom + 4;
-    if (y + box.height > innerHeight - edge) y = Math.max(edge, at.top - 4 - box.height);
-  } else {
-    x = anchor?.clientX ?? anchor?.x ?? edge;
-    y = anchor?.clientY ?? anchor?.y ?? edge;
-    if (y + box.height > innerHeight - edge) y = Math.max(edge, y - box.height);
+  const y = side === 'above'
+    ? Math.max(margin, at.top - gap - box.height)
+    : Math.max(margin, Math.min(at.bottom + gap, innerHeight - margin - box.height));
+  const width = at.width ?? (at.right - at.left);
+  let x = align === 'end' ? at.right - box.width : align === 'center' ? at.left + (width - box.width) / 2 : at.left;
+  x = Math.max(margin, Math.min(x, innerWidth - box.width - margin));
+  node.style.setProperty('left', `${Math.round(x)}px`);
+  node.style.setProperty('top', `${Math.round(y)}px`);
+  return { side, x: Math.round(x), y: Math.round(y), maxHeight: maxScroll };
+}
+
+// Shared toggle-dismiss tracking so clicking an open overlay's trigger closes it without its `click` handler
+// immediately re-opening it. Exposed as `poly.ui.noteToggleDismissed` and `poly.ui.wasToggleDismissed`.
+let lastDismissed = null;
+function noteToggleDismissed(anchor) {
+  if (anchor instanceof Element) lastDismissed = { anchor, at: performance.now() };
+}
+function wasToggleDismissed(anchor) {
+  if (!(anchor instanceof Element) || !lastDismissed) return false;
+  const hit = lastDismissed.anchor === anchor && (performance.now() - lastDismissed.at) < 400;
+  if (hit) lastDismissed = null;
+  return hit;
+}
+document.addEventListener('pointerdown', event => {
+  if (lastDismissed && (!(event.target instanceof Node) || !lastDismissed.anchor.contains(event.target))) {
+    lastDismissed = null;
   }
-  x = Math.max(edge, Math.min(x, innerWidth - box.width - edge));
-  node.style.setProperty('left', `${x}px`);
-  node.style.setProperty('top', `${Math.max(edge, y)}px`);
+}, true);
+
+// Shared lifecycle helper for anchored popovers and menus: tracks trigger-click toggle dismissal, window resizes,
+// ancestor scroll containers, optional outside pointerdown, optional Escape, optional focusout (ignoring null
+// `relatedTarget` from WebKit scrollbar drags), and Tab.
+function bindOverlay(node, anchor, {
+  onReposition = null,
+  onClose = null,
+  onEscape = null,
+  closeOnScroll = true,
+  closeOnOutside = false,
+  closeOnFocusOut = false,
+  closeOnTab = false,
+} = {}) {
+  let disposed = false;
+  let resizing = false;
+  let resizeFrame = 0;
+  const markResizing = () => {
+    resizing = true;
+    if (resizeFrame) cancelAnimationFrame(resizeFrame);
+    resizeFrame = requestAnimationFrame(() => {
+      resizeFrame = requestAnimationFrame(() => {
+        resizeFrame = 0;
+        resizing = false;
+      });
+    });
+  };
+  const onPointerDown = event => {
+    if (disposed || !node.isConnected) return;
+    const target = event.target;
+    const insideAnchor = anchor instanceof Element && target instanceof Node && anchor.contains(target);
+    if (insideAnchor && closeOnOutside !== 'node-only') {
+      noteToggleDismissed(anchor);
+    }
+    if (!closeOnOutside) return;
+    if (target instanceof Node && (node.contains(target) || (closeOnOutside !== 'node-only' && insideAnchor))) return;
+    onClose?.();
+  };
+  const onResize = () => {
+    if (disposed || !node.isConnected) return;
+    markResizing();
+    if (onReposition) onReposition();
+    else onClose?.();
+  };
+  let ro = null;
+  if (onReposition && anchor instanceof Element && typeof ResizeObserver === 'function') {
+    const scope = anchor.closest('.pane, .sidebar, .panel, .settings-page, .main') || document.body;
+    let ready = false;
+    ro = new ResizeObserver(() => {
+      if (disposed || !node.isConnected) return;
+      if (!ready) { ready = true; return; }
+      markResizing();
+      onReposition();
+    });
+    if (scope) ro.observe(scope);
+    if (anchor.parentElement && anchor.parentElement !== scope) ro.observe(anchor.parentElement);
+  }
+  const anchorNode = anchor instanceof Node ? anchor : anchor?.target instanceof Node ? anchor.target : null;
+  const onScroll = event => {
+    if (disposed || !node.isConnected) return;
+    const target = event.target;
+    if (target instanceof Node && node.contains(target)) return;
+    // Only react to scroll containers that can actually move `anchor` (viewport/document or an ancestor of `anchor`).
+    // Ignore unrelated scrolling panes (e.g., streaming chats or terminals) so open menus and pickers stay open.
+    const affectsAnchor = target === document || target === document.documentElement || target === document.body
+      || (anchorNode !== null && target instanceof Node && target.contains(anchorNode));
+    if (!affectsAnchor) return;
+    // Ignore layout-clamp scroll events fired during a window resize when the overlay repositions on resize.
+    if (resizing && onReposition) { onReposition(); return; }
+    if (closeOnScroll) { onClose?.(); return; }
+    if (anchor instanceof Element) {
+      const rect = anchor.getBoundingClientRect();
+      if ((!rect.width && !rect.height) || rect.bottom <= 0 || rect.top >= innerHeight || rect.right <= 0 || rect.left >= innerWidth) {
+        onClose?.();
+        return;
+      }
+    }
+    onReposition?.();
+  };
+  const onFocusOut = event => {
+    if (disposed || !node.isConnected) return;
+    const next = event.relatedTarget;
+    if (next === null) return;
+    const allowAnchor = closeOnFocusOut !== 'node-only' && anchor instanceof Element && anchor.contains(next);
+    if (next instanceof Node && !node.contains(next) && !allowAnchor) {
+      onClose?.();
+    }
+  };
+  const onEscapeKey = event => {
+    if (disposed || !node.isConnected) return;
+    if (node.hasAttribute?.('popover') && !node.matches?.(':popover-open')) return;
+    if (event.key !== 'Escape' || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || event.isComposing || event.defaultPrevented) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onEscape();
+  };
+  const onKeyDown = event => {
+    if (disposed || !node.isConnected) return;
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      onClose?.();
+    }
+  };
+  document.addEventListener('pointerdown', onPointerDown, true);
+  window.addEventListener('resize', onResize);
+  document.addEventListener('scroll', onScroll, { capture: true, passive: true });
+  if (typeof onEscape === 'function') document.addEventListener('keydown', onEscapeKey, true);
+  if (closeOnFocusOut) node.addEventListener('focusout', onFocusOut);
+  if (closeOnTab) node.addEventListener('keydown', onKeyDown);
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    if (resizeFrame) { cancelAnimationFrame(resizeFrame); resizeFrame = 0; }
+    ro?.disconnect();
+    document.removeEventListener('pointerdown', onPointerDown, true);
+    window.removeEventListener('resize', onResize);
+    document.removeEventListener('scroll', onScroll, true);
+    if (typeof onEscape === 'function') document.removeEventListener('keydown', onEscapeKey, true);
+    if (closeOnFocusOut) node.removeEventListener('focusout', onFocusOut);
+    if (closeOnTab) node.removeEventListener('keydown', onKeyDown);
+  };
 }
 
 // Human-readable timestamp: time only today, otherwise date and time, omitting the current year.
@@ -949,7 +1127,9 @@ function makePanel(name, host) {
       if (strip.scrollWidth <= strip.clientWidth) break;
       if (tab.id !== active) tab.button.classList.add('is-over');
     }
-    moreTabs.classList.toggle('has-badge', shown.some(tab => tab.button.classList.contains('is-over') && !tab.badge.hidden));
+    const hasOver = shown.some(tab => tab.button.classList.contains('is-over'));
+    moreTabs.hidden = !hasOver;
+    moreTabs.classList.toggle('has-badge', hasOver && shown.some(tab => tab.button.classList.contains('is-over') && !tab.badge.hidden));
   }
   new ResizeObserver(() => fitTabs()).observe(head);
   const bodies = el('div', { class: 'panel-bodies' });
@@ -1020,22 +1200,30 @@ function makePanel(name, host) {
   // (`.tab-drop-line`); dropped, it takes that place. Only this panel's tabs are taken, by their own type.
   const DRAG_TYPE = 'application/x-poly-panel-tab';
   let dropLine = null;
-  const dropIndex = x => {
-    const row = visible().map(id => tabs.get(id)).filter(tab => !tab.button.classList.contains('is-over'));
-    const at = row.findIndex(tab => { const box = tab.button.getBoundingClientRect(); return x < box.left + box.width / 2; });
-    return at < 0 ? row.length : at;
+  let draggingButton = null;
+  const barTabs = () => visible().map(id => tabs.get(id)).filter(tab => tab && !tab.button.classList.contains('is-over'));
+  const dropAt = x => {
+    const bar = barTabs();
+    const at = bar.findIndex(tab => { const box = tab.button.getBoundingClientRect(); return x < box.left + box.width / 2; });
+    return { bar, at: at < 0 ? bar.length : at };
   };
   function showDrop(x) {
-    const row = visible().map(id => tabs.get(id)).filter(tab => !tab.button.classList.contains('is-over'));
-    if (!row.length) return;
-    const at = dropIndex(x);
-    const box = (row[Math.min(at, row.length - 1)]).button.getBoundingClientRect();
-    const left = at >= row.length ? box.right + 1 : box.left - 2;
+    const { bar, at } = dropAt(x);
+    if (!bar.length) return;
+    const box = (bar[Math.min(at, bar.length - 1)]).button.getBoundingClientRect();
+    const left = at >= bar.length ? box.right + 1 : box.left - 2;
     dropLine ||= el('div', { class: 'tab-drop-line' });
     if (!dropLine.isConnected) document.body.append(dropLine);
     Object.assign(dropLine.style, { left: `${Math.round(left)}px`, top: `${Math.round(box.top + 4)}px`, width: '2px', height: `${Math.round(box.height - 8)}px` });
   }
   const hideDrop = () => dropLine?.remove();
+  const endPanelDrag = () => {
+    document.removeEventListener('dragend', endPanelDrag, true);
+    document.removeEventListener('drop', endPanelDrag);
+    window.removeEventListener('blur', endPanelDrag);
+    if (draggingButton) { draggingButton.classList.remove('dragging'); draggingButton = null; }
+    hideDrop();
+  };
   for (const type of ['dragenter', 'dragover']) strip.addEventListener(type, event => {
     if (!event.dataTransfer?.types.includes(DRAG_TYPE)) return;
     event.preventDefault();
@@ -1045,12 +1233,16 @@ function makePanel(name, host) {
   strip.addEventListener('dragleave', event => { if (!strip.contains(event.relatedTarget)) hideDrop(); });
   strip.addEventListener('drop', event => {
     const id = event.dataTransfer?.getData(DRAG_TYPE);
-    hideDrop();
+    endPanelDrag();
     if (!id || !tabs.has(id)) return;
     event.preventDefault();
     const row = visible();
-    const into = dropIndex(event.clientX);
     const from = row.indexOf(id);
+    if (from < 0) return;
+    const { bar, at } = dropAt(event.clientX);
+    const into = at < bar.length ? row.indexOf(bar[at].id)
+      : bar.length ? row.indexOf(bar[bar.length - 1].id) + 1 : row.length;
+    if (into < 0) return;
     moveTab(id, into > from ? into - 1 : into);
   });
   // The panel of a chat without the focus (chats as tabs) keeps its tabs out of sight and leaves the panel's place, which
@@ -1155,11 +1347,16 @@ function makePanel(name, host) {
       const tab = { id, title, closable, mount, closing, tooltip, hidden: Boolean(hidden), chat, dispose: null, mounted: false, button, label, badge, body, rank, command };
       button.draggable = true;
       button.addEventListener('dragstart', event => {
+        endPanelDrag();
         event.dataTransfer.setData(DRAG_TYPE, id);
         event.dataTransfer.effectAllowed = 'move';
+        draggingButton = button;
         button.classList.add('dragging');
+        document.addEventListener('dragend', endPanelDrag, true);
+        document.addEventListener('drop', endPanelDrag);
+        window.addEventListener('blur', endPanelDrag);
       });
-      button.addEventListener('dragend', () => { button.classList.remove('dragging'); hideDrop(); });
+      button.addEventListener('dragend', endPanelDrag);
       button.addEventListener('contextmenu', event => { event.preventDefault(); tabMenu(event, id); });
       button.title = tipOf(tab);
       // Read shortcut lazily on hover since commands may register after tabs and bindings can be customized.
@@ -1182,6 +1379,7 @@ function makePanel(name, host) {
     async close(id) {
       const tab = tabs.get(id);
       if (!tab) return false;
+      if (draggingButton === tab.button) endPanelDrag();
       try { await tab.dispose?.(); } catch (error) { fail(error); }
       const at = order().indexOf(id);
       tabs.delete(id);
@@ -1213,6 +1411,7 @@ function makePanel(name, host) {
     setHidden(id, hidden) {
       const tab = tabs.get(id);
       if (!tab || tab.hidden === Boolean(hidden)) return;
+      if (hidden && draggingButton === tab.button) endPanelDrag();
       const at = order().indexOf(id);
       tab.hidden = Boolean(hidden);
       tab.button.hidden = !inRow(tab);
@@ -1287,6 +1486,7 @@ function makePanel(name, host) {
     // Away while its chat has not the focus; given the focus, it shows open or closed as `opened` says.
     setAway(value, opened = open) {
       away = value;
+      if (value) endPanelDrag();
       head.hidden = value;
       bodies.hidden = value;
       if (value) return;
@@ -2155,6 +2355,8 @@ function applySummary(summary) {
         if (!previous) previous = removed;
       }
     }
+    // An answer from a host whose Poly is older than `state` comes as it was sent; its next event says it (`remote.ts`).
+    if (!summary.state && previous) summary.state = previous.state;
     const gone = summary.archived || String(summary.sideParent || '').startsWith('session:');
     if (gone) { if (at >= 0) list.splice(at, 1); }
     else if (at >= 0) list[at] = summary;
@@ -2228,7 +2430,7 @@ async function readSettings() {
 const settingsByHost = new Map(), settingsReadsByHost = new Map();
 // A remote owns its CLI configuration and credentials. Poly's harness preferences always come from this
 // window's primary engine, including while a previous read of a remote's settings is still in flight.
-export const HARNESS_KEYS = new Set(['order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents', 'atLimit', 'bypassNeverAsks']);
+export const HARNESS_KEYS = new Set(['order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents', 'atLimit', 'bypassNeverAsks', 'continueEnabled', 'chatMessageLimit']);
 export function withHarnessSettings(host) {
   if (!host || !state.settings || host === state.settings) return host;
   const merged = { ...host };
@@ -2606,7 +2808,7 @@ function connect() {
   events.addEventListener('chat', event => { if (!live()) return; touch(); const data = parse(event); chatLevels.get(data?.chat)?.owe(); emit('chat-changed', data); });
   events.addEventListener('index', () => { if (!live()) return; touch(); indexSeq += 1; readProjects().catch(() => {}); });
   events.addEventListener('summary', event => { if (!live()) return; touch(); applySummary(parse(event)?.summary); });
-  for (const type of ['terminal', 'terminals', 'terminal-reset', 'cua', 'agent-lists', 'unread', 'remote-access', 'speech']) {
+  for (const type of ['terminal', 'terminals', 'terminal-reset', 'cua', 'agent-lists', 'unread', 'alert', 'remote-access', 'speech']) {
     events.addEventListener(type, event => {
       if (!live()) return;
       touch();
@@ -2865,26 +3067,24 @@ function removeLeaf(layout, leaf) {
   replaceNode(layout, parent, parent.a === leaf ? parent.b : parent.a);
   layout.recent = layout.recent.filter(id => id !== leaf.id);
 }
-// The least size of a pane holding a tab of `kind`: an agent session's, the chat's or a side chat's, keeps the chat's.
-function needsOf(kind) { return kind === 'agent' || kind === 'chat' ? CHAT_LEAST : LEAST_SIZE; }
-// Whether the contiguous same-axis chain holding `leaf` has room for a new pane at `side`, at minimum sizes (`needs`):
-// what a split asks before it splits (`splitLeaf`), and what a drop asks before it shows that side (`dropTargetAt`),
-// so that the mark shown is what the drop does.
-function roomBeside(leaf, side, needs = LEAST_SIZE) {
+// Whether the contiguous same-axis chain holding `leaf` has room for a new pane of tab `kind` at `side`, at minimum
+// sizes: what a split asks before it splits (`splitLeaf`), and what a drop asks before it shows that side
+// (`dropTargetAt`), so that the mark shown is what the drop does.
+function roomBeside(leaf, side, kind = 'file') {
   const layout = currentLayout();
   const dir = axisOf(side);
   const chain = sameAxisChainRoot(layout.root, leaf, dir);
   const span = chainSpan(chain, dir);
   if (span === null) return true;
-  const need = splitChainNeed(layout, leaf, side, needs);
+  const need = splitChainNeed(layout, leaf, side, kind);
   return need === null || span >= need;
 }
 // A new, empty pane at a side of `leaf`, at half its room (even distribution across its same-axis chain runs in
 // `placeTab` once the new tab is placed and any emptied source pane is removed).
-function splitLeaf(layout, leaf, side, needs = LEAST_SIZE) {
+function splitLeaf(layout, leaf, side, kind = 'file') {
   // When the pane chain lacks room for the new pane at minimum sizes, open the new tab in the current pane instead of
   // splitting (matching VS Code when a new editor group would not fit).
-  if (!roomBeside(leaf, side, needs)) return leaf;
+  if (!roomBeside(leaf, side, kind)) return leaf;
   const fresh = makeLeaf();
   const before = side === 'left' || side === 'up';
   replaceNode(layout, leaf, { dir: axisOf(side), a: before ? fresh : leaf, b: before ? leaf : fresh, fixed: before ? 'a' : 'b', share: 0.5 });
@@ -2956,8 +3156,11 @@ function readNode(node, seen) {
   if (!node || typeof node !== 'object') return null;
   if (Array.isArray(node.tabs)) {
     // Custom tab `name` and `pinned` state persisted per tab; `owner` identifies another chat opened in this tree.
+    // Side chats (`side:...`) persist alongside files/diffs/terminals (`side-tabs.<chat>`); transient outputs and
+    // sub-agent tabs are pruned on reload.
     const tabs = node.tabs.filter(entry => entry && typeof entry.id === 'string' && TAB_KINDS.has(entry.kind)
-      && entry.kind !== 'output' && entry.kind !== 'agent' && !String(entry.id).startsWith('untitled:') && !seen.has(entry.id) && seen.add(entry.id))
+      && entry.kind !== 'output' && !(entry.kind === 'agent' && !String(entry.id).startsWith('side:'))
+      && !String(entry.id).startsWith('untitled:') && !seen.has(entry.id) && seen.add(entry.id))
       .map(({ id, kind, name, pinned, owner, closed }) => ({ id, kind, ...(typeof name === 'string' && name ? { name } : {}), ...(pinned === true && kind !== 'chat' ? { pinned: true } : {}), ...(typeof owner === 'string' && owner ? { owner } : {}), ...(closed === true && id === 'chat' ? { closed: true } : {}) }));
     if (!tabs.length) return null;
     // A pane stays hidden only when hidden by the terminal toggle (`hideKind`), which ⌘J restores; any pane left hidden
@@ -3001,7 +3204,7 @@ function saveLayouts() {
     savingLayouts = false;
     const out = {};
     for (const [key, layout] of Object.entries(layouts)) {
-      const root = layout.root;
+      const root = layout.folds?.length ? unfoldAll(layout) : layout.root;
       if (root.tabs && root.tabs.length === 1 && !root.hidden && !root.tabs[0].closed) continue;
       out[key] = { root: writeNode(root), recent: layout.recent, view: layout.view, fullPane: layout.fullPane };
     }
@@ -3064,7 +3267,11 @@ function makeTabItem(record) {
     onclick: event => { event.stopPropagation(); closeByOwner(record.id); },
   }, icon('close')) : null;
   const item = el('div', { class: 'pane-tab', role: 'tab', tabIndex: -1, 'aria-selected': 'false', dataset: { tab: record.id, kind: record.kind } }, mark, pin, label, description, close);
-  item.addEventListener('click', event => { if (!event.target.closest('.pane-tab-close')) bringFront(record.id); });
+  item.addEventListener('click', event => {
+    if (event.button !== 0 || event.target.closest('.pane-tab-close') || record.renaming || event.target.closest('input')) return;
+    bringFront(record.id);
+    focusTab(record.id);
+  });
   // Double-clicking a tab title renames it inline (renaming a chat tab renames the chat); promotes preview tabs first.
   item.addEventListener('dblclick', event => {
     if (event.target.closest('.pane-tab-close')) return;
@@ -3086,12 +3293,12 @@ function makeTabItem(record) {
   item.addEventListener('dragstart', event => startTabDrag(event, record));
   item.addEventListener('dragend', () => endTabDrag(record));
   item.addEventListener('keydown', event => {
-    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); bringFront(record.id); }
+    if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); bringFront(record.id); focusTab(record.id); }
     else if ((event.key === 'ArrowLeft' || event.key === 'ArrowRight') && unmodified(event)) {
       event.preventDefault();
       const leaf = paneHolding(recordLayout(record), record.id);
       const next = leaf && stepIn(leaf, event.key === 'ArrowRight' ? 1 : -1);
-      if (next) tabRecords.get(next)?.item.focus();
+      if (next) tabRecords.get(next)?.item.focus({ preventScroll: true });
     }
   });
   record.parts = { mark, pin, label, description, close };
@@ -3133,12 +3340,22 @@ function drawItem(record) {
   const description = attention || (record.unread && !record.busy ? 'Unread response' : record.dirty ? 'Not saved' : null);
   if (description) record.item.setAttribute('aria-description', description); else record.item.removeAttribute('aria-description');
   const plain = !record.busy && !record.unread && !record.warning && !attention;
-  mark.replaceChildren(record.busy ? el('span', { class: 'spinner' }) : attention ? el('span', { class: 'attention-dot' })
-    : record.unread ? el('span', { class: 'unread-dot' }) : icon(record.warning ? 'warning' : record.id?.startsWith('folder:') ? 'folder' : TAB_MARKS[record.kind]));
-  // An agent session's logo; a terminal's where its program named its agent (OSC 7501's `app`).
-  if (plain && (record.kind === 'agent' || record.kind === 'terminal') && record.agent) {
-    const asked = record.agent;
-    logoOf(asked).then(node => { if (node && record.agent === asked && !record.busy && !record.unread && !record.warning && !record.attention) mark.replaceChildren(node); });
+  const isFolder = Boolean(record.id?.startsWith('folder:'));
+  const wantLogo = plain && (record.kind === 'agent' || record.kind === 'terminal') && record.agent ? record.agent : '';
+  const markKey = `${record.busy ? 'b' : ''}|${attention ? 'a' : ''}|${record.unread ? 'u' : ''}|${record.warning ? 'w' : ''}|${record.kind}|${isFolder ? 'f' : ''}|${wantLogo}`;
+  if (record.markKey !== markKey) {
+    record.markKey = markKey;
+    mark.replaceChildren(record.busy ? el('span', { class: 'spinner' }) : attention ? el('span', { class: 'attention-dot' })
+      : record.unread ? el('span', { class: 'unread-dot' }) : icon(record.warning ? 'warning' : isFolder ? 'folder' : TAB_MARKS[record.kind]));
+    // An agent session's logo; a terminal's where its program named its agent (OSC 7501's `app`).
+    if (wantLogo) {
+      const asked = wantLogo;
+      logoOf(asked).then(node => {
+        if (node && record.markKey === markKey && record.agent === asked && !record.busy && !record.unread && !record.warning && !record.attention) {
+          mark.replaceChildren(node);
+        }
+      });
+    }
   }
   // The tab in front renamed (a side chat named by its first message) is kept in view at its new width.
   const strip = record.item.parentElement;
@@ -3225,7 +3442,12 @@ const keepFocus = record => record.body.addEventListener('focusin', event => { r
 // Chat tab tools (e.g. CLI button from `shell.js` `makeHeader`), given the host and the tab's chat.
 let chatTools = null;
 function makeChatRecord(id = 'chat') {
-  const record = { id, kind: 'chat', title: 'New chat', tooltip: null, closable: id !== 'chat', mount: null, closing: null, tools: null, menu: null, busy: false, warning: false, chat: '*', tree: '*', mounted: true, dispose: null, frontedAt: 0 };
+  const record = { id, kind: 'chat', title: 'New chat', tooltip: null, closable: id !== 'chat', mount: null, closing: null, tools: null, menu: null, focus: null, busy: false, warning: false, chat: '*', tree: '*', mounted: true, dispose: null, frontedAt: 0 };
+  record.focus = () => {
+    const scope = scopes.find(each => each.record === record);
+    if (scope?.enabled && scope !== activeScope) focusScope(scope);
+    (scope?.composer || poly.composer)?.focus?.();
+  };
   record.tools = host => (chatTools ? chatTools(host, () => chatOfTab(record)) : null);
   record.body = el('div', { class: 'tab-body tab-chat', role: 'tabpanel', dataset: { kind: 'chat' } });
   keepFocus(record);
@@ -3351,9 +3573,9 @@ function openTab(tab) {
   drawItem(record);
   if (front) { leaf.front = record.id; leaf.hidden = false; }
   if (front && (layout.fullDefault || layout.view === 'full')) { layout.view = 'full'; layout.fullPane = leaf.id; }
-  // A terminal without a saved slot is a brand-new shell; prune any stale saved slots for exited shells (cleaning empty
-  // panes) while preserving other chats' tabs.
-  if (!kept && record.kind === 'terminal') {
+  // A newly opened terminal without a saved slot prunes stale saved slots for exited shells; background restores
+  // (`front: false`) leave sibling panes untouched while other terminals finish loading.
+  if (front && !kept && record.kind === 'terminal') {
     for (const pane of leavesOf(layout.root)) pane.tabs = pane.tabs.filter(entry => entry.kind !== 'terminal' || tabRecords.has(entry.id) || (entry.owner || null) !== owner);
     for (const pane of leavesOf(layout.root)) if (!pane.tabs.length) removeLeaf(layout, pane);
   }
@@ -3406,14 +3628,14 @@ function placeFor(layout, record, owner = null, preference = null) {
 // When opening a split beside the chat and the right panel leaves insufficient width for both panes at their minimums,
 // close the right panel to make room (accounting for any sidebar restoration width via `shell.sidebarBack`). If even
 // closing the panel is not enough, leave the panel alone and open the tab inside the existing pane (`splitLeaf`).
-function makeRoomBeside(leaf, side, needs = LEAST_SIZE) {
+function makeRoomBeside(leaf, side, kind = 'file') {
   if (axisOf(side) !== 'row') return;
   const panel = panelParts.right;
   if (!panel?.api.isOpen()) return;
   const layout = currentLayout();
   const chain = sameAxisChainRoot(layout.root, leaf, 'row');
   const span = chainSpan(chain, 'row');
-  const need = splitChainNeed(layout, leaf, side, needs);
+  const need = splitChainNeed(layout, leaf, side, kind);
   if (span === null || need === null) return;
   const width = panel.host.getBoundingClientRect().width - (shell.sidebarBack?.() || 0);
   const edges = edgesOf(chain, layout.root);
@@ -3456,7 +3678,8 @@ function bringFront(id) {
 function renameTab(id, to) {
   const record = tabRecords.get(id);
   if (!record || record.leaving || record.kind === 'chat' || typeof to !== 'string' || !to || tabRecords.has(to)) return false;
-  const leaves = leavesOf(recordLayout(record).root);
+  const layout = recordLayout(record);
+  const leaves = leavesOf(layout.root);
   if (leaves.some(leaf => holds(leaf, to))) return false;
   tabRecords.delete(id);
   tabRecords.set(to, record);
@@ -3468,6 +3691,20 @@ function renameTab(id, to) {
     const parts = paneParts.get(leaf);
     if (parts?.shownFront === id) parts.shownFront = to;
   }
+  const renamePacked = node => {
+    if (node.tabs) {
+      for (let i = 0; i < node.tabs.length; i += 1) if (node.tabs[i] === id) node.tabs[i] = to;
+      if (node.front === id) node.front = to;
+    } else {
+      renamePacked(node.a);
+      renamePacked(node.b);
+    }
+  };
+  for (const memory of layout.folds || []) {
+    if (memory.targetFront === id) memory.targetFront = to;
+    if (memory.chatFront === id) memory.chatFront = to;
+    renamePacked(memory.other);
+  }
   saveLayouts();
   return true;
 }
@@ -3475,6 +3712,7 @@ function renameTab(id, to) {
 async function closeTab(id, { forget = false } = {}) {
   const record = tabRecords.get(id);
   if (!record || record.kind === 'chat' || record.leaving) return false;
+  if (draggedTab === record) clearTabDrag();
   record.leaving = true;
   try { await record.dispose?.(); } catch (error) { fail(error); }
   disposeTools(record);
@@ -3528,7 +3766,7 @@ function refocus(leaf) {
   const layout = currentLayout();
   const front = leaf && leavesOf(layout.root).includes(leaf) && shownLeaf(leaf) ? frontOf(leaf) : null;
   const item = front && tabRecords.get(front)?.item;
-  if (item?.isConnected && item.offsetParent) item.focus();
+  if (item?.isConnected && item.offsetParent) focusTab(front);
   else returnFocus();
 }
 // The tab before or after in a pane, brought to the front; answers its id.
@@ -3566,13 +3804,13 @@ function placeTab(id, target, { entry = null, front = true, opening = false, foc
     layout.view = 'split';
     changed();
   }
-  const needs = needsOf(record?.kind ?? entry?.kind);
+  const kind = record?.kind ?? entry?.kind ?? 'file';
   let leaf = target.leaf;
   if (target.type === 'root' || target.type === 'edge') ensureFreshPaneBoxes();
   if (target.type === 'root') leaf = splitRoot(layout, target.side);
   else if (target.type === 'edge') {
-    if (target.room) makeRoomBeside(target.leaf, target.side, needs);
-    leaf = splitLeaf(layout, target.leaf, target.side, needs);
+    if (target.room) makeRoomBeside(target.leaf, target.side, kind);
+    leaf = splitLeaf(layout, target.leaf, target.side, kind);
   }
   const didSplit = target.type === 'root' || (target.type === 'edge' && leaf !== target.leaf);
   if (leaf === from && target.type !== 'row') return null;
@@ -3606,7 +3844,11 @@ function placeTab(id, target, { entry = null, front = true, opening = false, foc
   if (layout.view === 'chat' && !(leaf === chatPaneOf(layout) && frontOf(leaf) === id)) layout.view = 'split';
   if (!(front && bringFront(id))) changed();
   if (record) rememberPlace(record, leaf);
-  if (focus) record?.item.focus();
+  if (focus) record?.item.focus({ preventScroll: true });
+  if (target.type === 'row' && front && record) {
+    const strip = paneParts.get(leaf)?.strip;
+    if (strip) revealTab(strip, record.item);
+  }
   return leaf;
 }
 // Split right and Split down (a pane's Split, ⌥ for down; its ⋯ and a tab's menu; ⌘\ and ⌥⌘\): the tab in a new pane at
@@ -3992,7 +4234,23 @@ function renderPanes() {
     for (const entry of leaf.tabs) if (entry.closed) tabRecords.get(entry.id)?.body.classList.add('behind');
     const live = liveIn(leaf).map(entry => tabRecords.get(entry.id));
     const items = [...live.map(record => record.item), parts.plus];
-    if (items.length !== parts.strip.children.length || items.some((item, at) => parts.strip.children[at] !== item)) parts.strip.replaceChildren(...items);
+    const strip = parts.strip;
+    if (items.length !== strip.children.length || items.some((item, at) => strip.children[at] !== item)) {
+      // Reconcile the tab strip in place rather than `replaceChildren`, which empties the strip and resets `scrollLeft`
+      // back to the first tab whenever tabs are reordered, opened, or closed in an overflowing strip.
+      const scrollBefore = strip.scrollLeft;
+      const focused = strip.contains(document.activeElement) ? document.activeElement : null;
+      const keep = new Set(items);
+      for (const child of [...strip.children]) if (!keep.has(child)) child.remove();
+      let cursor = strip.firstChild;
+      for (const item of items) {
+        if (cursor === item) { cursor = cursor.nextSibling; continue; }
+        strip.insertBefore(item, cursor);
+      }
+      if (strip.scrollLeft !== scrollBefore) strip.scrollLeft = scrollBefore;
+      if (focused && document.activeElement !== focused && strip.contains(focused)) focused.focus({ preventScroll: true });
+      markEnds(strip);
+    }
     const front = frontOf(leaf);
     for (const record of live) {
       if (record.body.parentNode !== parts.bodies) {
@@ -4065,13 +4323,16 @@ function drawNothingOpen(host, any) {
   nothingOpen.hidden = false;
   const own = scopes.length ? ownOf(scopes[0]) : state;
   const title = own.chatId ? (own.chat?.id === own.chatId && own.chat?.title) || chatSummary(own.chatId)?.title || 'Chat' : 'New chat';
-  const action = (mark, words, key, run) => el('button', { type: 'button', class: 'panes-empty-action', onclick: run },
+  const chatWords = nothingOpen.querySelector(':scope > [data-empty-action="chat"] > .panes-empty-words');
+  if (chatWords && chatWords.textContent !== title) chatWords.textContent = title;
+  const action = (id, mark, words, key, run) => el('button', { type: 'button', class: 'panes-empty-action', dataset: { emptyAction: id }, onclick: run },
     icon(mark), el('span', { class: 'panes-empty-words' }, words), key ? el('kbd', { class: 'menu-key' }, key) : null);
-  nothingOpen.replaceChildren(
-    action('chat', title, null, () => { if (activeScope && activeScope !== scopes[0]) focusScope(scopes[0]); reopenChat(); poly.composer?.focus?.(); }),
-    action('terminal', 'New terminal', commands.keyLabel('terminal.new'), () => commands.run('terminal.new')),
-    ...(registry.has('file.new') ? [action('file-plus', 'New file', commands.keyLabel('file.new'), () => commands.run('file.new'))] : []),
-    action('file', 'Open file…', commands.keyLabel('file.find'), () => commands.run('file.find')));
+  keepSame(nothingOpen, [
+    action('chat', 'chat', title, null, () => { if (activeScope && activeScope !== scopes[0]) focusScope(scopes[0]); reopenChat(); poly.composer?.focus?.(); }),
+    action('terminal', 'terminal', 'New terminal', commands.keyLabel('terminal.new'), () => commands.run('terminal.new')),
+    ...(registry.has('file.new') ? [action('file-new', 'file-plus', 'New file', commands.keyLabel('file.new'), () => commands.run('file.new'))] : []),
+    action('file-open', 'file', 'Open file…', commands.keyLabel('file.find'), () => commands.run('file.find')),
+  ]);
 }
 // Top-row pane strips double as the draggable window title bar (`data-drag`) with fixed window control overlays
 // (`shell.js` `makeHeader`): left group (`bar.lead`) when sidebar is hidden, Run/Actions/terminal toggle (`bar.end`) at
@@ -4143,8 +4404,9 @@ function rescueFocus() {
   const active = document.activeElement;
   if (!host || !active || !host.contains(active) || !active.closest('.pane[hidden], .tab-body[hidden], .tab-body.behind')) return;
   const leaf = focusedPane();
-  const item = leaf && shownLeaf(leaf) ? tabRecords.get(frontOf(leaf))?.item : null;
-  if (item?.offsetParent) item.focus();
+  const front = leaf && shownLeaf(leaf) ? frontOf(leaf) : null;
+  const item = front ? tabRecords.get(front)?.item : null;
+  if (item?.offsetParent) focusTab(front);
   else if (!chatRecord.body.classList.contains('behind')) poly.composer?.focus?.();
   else active.blur();
 }
@@ -4190,12 +4452,12 @@ function leastAt(base, edges, row = ROW_LEAST) {
 }
 // Minimum size of the contiguous same-axis chain holding `leaf` after inserting a new pane at `side`, accounting for
 // top-row window controls (`edgesOf`, `barRoom`).
-function splitChainNeed(layout, leaf, side, needs = LEAST_SIZE) {
+function splitChainNeed(layout, leaf, side, kind = 'file') {
   const dir = axisOf(side);
   const simulated = copyTree(layout.root);
   const target = paneById({ root: simulated }, leaf.id);
   if (!target) return null;
-  const freshKind = needs === CHAT_LEAST ? 'agent' : 'file';
+  const freshKind = kind === 'chat' || kind === 'agent' ? kind : 'file';
   const freshId = '__split_probe__';
   const fresh = { id: '__split_probe_pane__', tabs: [{ id: freshId, kind: freshKind }], front: freshId, hidden: false };
   const before = side === 'left' || side === 'up';
@@ -4230,24 +4492,24 @@ function leastHeight(node) {
   const b = leastHeight(node.b);
   return node.dir === 'column' ? a + b : Math.max(a, b);
 }
-function placeNode(node, box, out) {
+function placeNode(node, box, out, root = node, dry = false) {
   if (!shownNode(node)) return;
   if (node.tabs) { out.boxes.set(node, { ...box }); return; }
   const showA = shownNode(node.a);
   const showB = shownNode(node.b);
-  if (!showA || !showB) { placeNode(showA ? node.a : node.b, box, out); return; }
+  if (!showA || !showB) { placeNode(showA ? node.a : node.b, box, out, root, dry); return; }
   const row = node.dir === 'row';
   const first = node.fixed === 'a';
   const fixed = first ? node.a : node.b;
   const flex = first ? node.b : node.a;
   const total = row ? box.w : box.h;
-  const fixedLeast = row ? leastWidth(fixed) : leastHeight(fixed);
-  const flexLeast = row ? leastWidth(flex) : leastHeight(flex);
+  const fixedLeast = row ? leastWidth(fixed, root) : leastHeight(fixed);
+  const flexLeast = row ? leastWidth(flex, root) : leastHeight(flex);
   const fits = total >= fixedLeast + flexLeast;
   // A split not laid out before (a new pane at its px size, a tree kept before shares) shows that size, held to the
   // least sizes as ever, and keeps the share it comes to: VS Code saves its views' proportions from their sizes once
   // they are laid out (`splitview.ts` `saveProportions`, after `addView`'s layout and in its constructor).
-  if (typeof node.share !== 'number' && fits && total > 0) {
+  if (!dry && typeof node.share !== 'number' && fits && total > 0) {
     node.share = Math.max(fixedLeast, Math.min(node.size, total - flexLeast)) / total;
     delete node.size;
     saveLayouts();
@@ -4256,7 +4518,8 @@ function placeNode(node, box, out) {
   // minimumSize, maximumSize)`); below that, each its share in proportion to its least. Only the person's acts change a
   // share (`paneDivider`), never a layout, so that narrowing to the least sizes and widening back brings the same split
   // (VS Code saves proportions at a sash's end, never in `layout`).
-  const size = fits ? Math.max(fixedLeast, Math.min(Math.round(node.share * total), total - flexLeast))
+  const share = typeof node.share === 'number' ? node.share : (total > 0 ? node.size / total : 0.5);
+  const size = fits ? Math.max(fixedLeast, Math.min(Math.round(share * total), total - flexLeast))
     : Math.round(total * fixedLeast / Math.max(1, fixedLeast + flexLeast));
   const start = row ? box.x : box.y;
   const at = first ? start : start + total - size;
@@ -4264,47 +4527,67 @@ function placeNode(node, box, out) {
   const flexBox = row
     ? { x: first ? start + size : start, y: box.y, w: total - size, h: box.h }
     : { x: box.x, y: first ? start + size : start, w: box.w, h: total - size };
-  placeNode(flex, flexBox, out);
-  placeNode(fixed, fixedBox, out);
+  placeNode(flex, flexBox, out, root, dry);
+  placeNode(fixed, fixedBox, out, root, dry);
   const bounds = [Math.min(fixedLeast, size), Math.max(Math.min(fixedLeast, size), total - flexLeast)];
   out.dividers.push({ node, row, line: first ? at + size : at, box, bounds, size });
 }
-// Responsive split folding: when the window narrows or shortens below the minimum combined size of split panes, fold the
-// newer pane's tabs into the chat pane (mirroring `splitLeaf`) and remember the fold in memory (`layout.folds`) so
-// widening the window back restores the user's split intact. Any manual layout change (splitting, closing, moving folded
-// tabs) cancels the automatic unfold. Folding and unfolding debounce (`foldTimer`) and re-measure so transient sidebar or
-// panel transitions do not flap; active tab focus and class placement memory stay intact.
+// Responsive split folding for arbitrary 1..N pane trees: when the viewport narrows below a split's combined minimum
+// size, fold one minimal crowded branch into its adjacent kept leaf (preserving the chat's branch whenever present) and
+// record the exact split geometry in `layout.folds` so widening or switching back restores every pane and width intact.
+// Folding never overwrites the persisted unfolded layout (`saveLayouts` writes `unfoldAll(layout)`), and switching away
+// while tabs detach never clears `layout.folds`.
 function crowdedSplit(layout, boxes) {
   const chat = chatPaneOf(layout);
-  if (!chat) return null;
-  for (let child = chat, node = parentOf(layout.root, chat); node; child = node, node = parentOf(layout.root, node)) {
-    if (!shownNode(node.a) || !shownNode(node.b)) continue;
+  let best = null;
+  const walk = (node, depth) => {
+    if (!node || node.tabs) return;
+    walk(node.a, depth + 1);
+    walk(node.b, depth + 1);
+    if (!shownNode(node.a) || !shownNode(node.b)) return;
     const seen = leavesOf(node).map(leaf => boxes.get(leaf)).filter(Boolean);
-    if (!seen.length) continue;
+    if (!seen.length) return;
     const row = node.dir === 'row';
     const start = Math.min(...seen.map(item => (row ? item.x : item.y)));
     const total = Math.max(...seen.map(item => (row ? item.x + item.w : item.y + item.h))) - start;
-    const need = row ? leastWidth(node.a) + leastWidth(node.b) : leastHeight(node.a) + leastHeight(node.b);
-    if (total > 0 && total < need) return { node, kept: child, other: node.a === child ? node.b : node.a };
-  }
-  return null;
+    const need = row ? leastWidth(node.a, layout.root) + leastWidth(node.b, layout.root) : leastHeight(node.a) + leastHeight(node.b);
+    if (!(total > 0 && total < need)) return;
+    const aHasChat = Boolean(chat && leavesOf(node.a).includes(chat));
+    const bHasChat = Boolean(chat && leavesOf(node.b).includes(chat));
+    const kept = bHasChat && !aHasChat ? node.b : node.a;
+    const other = kept === node.a ? node.b : node.a;
+    const otherLeaves = leavesOf(other).filter(shownLeaf).length;
+    if (!otherLeaves) return;
+    // Fold the smallest crowded branch first (1 leaf before multi-pane subtrees), breaking ties outermost-first so
+    // an N-pane row folds cleanly from the far end one pane at a time (N -> N-1 -> ... -> 1) regardless of tree nesting.
+    if (!best || otherLeaves < best.otherLeaves || (otherLeaves === best.otherLeaves && depth < best.depth)) {
+      best = { node, kept, other, otherLeaves, depth };
+    }
+  };
+  walk(layout.root, 0);
+  return best;
+}
+function foldTargetLeaf(kept, keptSide, chat) {
+  const visible = leavesOf(kept).filter(shownLeaf);
+  if (!visible.length) return chat && leavesOf(kept).includes(chat) ? chat : leavesOf(kept)[0] || null;
+  if (visible.length === 1) return visible[0];
+  return keptSide === 'a' ? visible.at(-1) : visible[0];
 }
 const shapeOf = node => (node.tabs ? node.id : [node.dir, shapeOf(node.a), shapeOf(node.b)]);
 const sameShape = (x, y) => JSON.stringify(x) === JSON.stringify(y);
 const packNode = node => (node.tabs ? { id: node.id, front: node.front ?? null, hidden: Boolean(node.hidden), tabs: node.tabs.map(entry => entry.id) }
   : { dir: node.dir, fixed: node.fixed, ...sizing(node), a: packNode(node.a), b: packNode(node.b) });
 const packedIds = node => (node.tabs ? node.tabs : [...packedIds(node.a), ...packedIds(node.b)]);
-// The fold `memory` undone in the tree `root`, in place: the chat's pane (by its id), the side the fold kept (the
-// chat's pane or the ancestor of its shape), the folded tabs (each still a live tab of the chat's pane), and the
-// split put back where the kept side stands. `{ root, split, chat, kept, other, entries }`, `root` the tree after;
-// null where the panes are no longer as the fold left them.
+// Undoes one fold `memory` in `root` using persisted tab slots (independent of whether detached off-screen tabs have
+// finished remounting into `tabRecords`), restoring exact split direction, fixed side, and proportional share.
 function undoFold(root, memory) {
   if (!sameShape(shapeOf(root), memory.shape)) return null;
-  const chat = leavesOf(root).find(leaf => leaf.id === memory.chat);
-  if (!chat) return null;
-  const entries = packedIds(memory.other).map(id => chat.tabs.find(entry => entry.id === id));
-  if (entries.some(entry => !entry || !isLive(entry))) return null;
-  let kept = chat;
+  const targetId = memory.target || memory.chat;
+  const target = leavesOf(root).find(leaf => leaf.id === targetId);
+  if (!target) return null;
+  const entries = packedIds(memory.other).map(id => target.tabs.find(entry => entry.id === id));
+  if (entries.some(entry => !entry)) return null;
+  let kept = target;
   while (kept && !sameShape(shapeOf(kept), memory.keptShape)) kept = parentOf(root, kept);
   if (!kept) return null;
   const unpack = node => (node.tabs ? { id: node.id, front: node.front, hidden: node.hidden, tabs: node.tabs.map(id => entries.find(entry => entry.id === id)) }
@@ -4313,17 +4596,13 @@ function undoFold(root, memory) {
   const split = { dir: memory.dir, fixed: memory.fixed, ...sizing(memory), a: memory.keptSide === 'a' ? kept : other, b: memory.keptSide === 'a' ? other : kept };
   const parent = parentOf(root, kept);
   if (parent) { if (parent.a === kept) parent.a = split; else parent.b = split; }
-  chat.tabs = chat.tabs.filter(entry => !entries.includes(entry));
-  return { root: parent ? root : split, split, chat, kept, other, entries };
+  target.tabs = target.tabs.filter(entry => !entries.includes(entry));
+  return { root: parent ? root : split, split, target, kept, other, entries };
 }
 // A copy of a tree, each pane with its own list of the same tabs, for a fold undone without touching the panes.
 const copyTree = node => (node.tabs ? { ...node, tabs: [...node.tabs] } : { ...node, a: copyTree(node.a), b: copyTree(node.b) });
-// The layout as it would be with every fold undone, the last first: the room the window keeps for the panes (shell.js
-// `fit`, by `tabs.least({ unfolded })`) is the unfolded layout's, so that a fold, made for want of that room, never
-// changes the sidebar or the panel it was made under, and the split comes back at the width it went. The tree itself
-// where nothing is folded or one pane alone shows.
-function unfoldedRoot(layout) {
-  if (!layout.folds?.length || ['chat', 'full'].includes(layout.view)) return layout.root;
+function unfoldAll(layout) {
+  if (!layout.folds?.length) return layout.root;
   let root = copyTree(layout.root);
   for (let at = layout.folds.length - 1; at >= 0; at -= 1) {
     const undone = undoFold(root, layout.folds[at]);
@@ -4332,73 +4611,109 @@ function unfoldedRoot(layout) {
   }
   return root;
 }
-// The fold to undo now, with what undoing it takes, or null: the last fold, where the panes are as the fold left them,
-// its tabs still open in the chat's pane, and the room it takes back there at their least, as the tree would stand with
-// it undone. No margin beyond that least: the window's regions leave the panes the same room folded as unfolded, or
-// less (shell.js `fit`), so that undoing a fold never makes the room that folds it again, and a margin would keep the
-// split folded until the panel was back at its full width.
-function restorable(layout, boxes) {
+function unfoldedRoot(layout) {
+  if (!layout.folds?.length || ['chat', 'full'].includes(layout.view)) return layout.root;
+  return unfoldAll(layout);
+}
+// Checks whether any live fold can unfold now without re-crowding the resulting tree. Walks down from the top of
+// `layout.folds` so a fold holding only dead, archived, or still-loading slots (0 px when unfolded) never gates live
+// folds underneath it, while still waiting untouched when no folded tab has remounted yet during a session switch.
+function restorable(layout, hostBox) {
+  if (!layout.folds?.length || !hostBox?.w || !hostBox?.h) return null;
+  let root = copyTree(layout.root);
+  for (let at = layout.folds.length - 1; at >= 0; at -= 1) {
+    const undone = undoFold(root, layout.folds[at]);
+    if (!undone) { layout.folds.splice(0, at + 1); return null; }
+    root = undone.root;
+    if (!shownNode(undone.other)) continue;
+    const probe = { boxes: new Map(), dividers: [] };
+    placeNode(root, hostBox, probe, root, true);
+    if (crowdedSplit({ ...layout, root }, probe.boxes)) return null;
+    return layout.folds.length - at;
+  }
+  return null;
+}
+function restoreOneFold(layout) {
   const memory = layout.folds?.at(-1);
-  if (!memory) return null;
-  const undone = undoFold(copyTree(layout.root), memory);
-  const chat = leavesOf(layout.root).find(leaf => leaf.id === memory.chat);
-  let kept = chat;
-  while (kept && !sameShape(shapeOf(kept), memory.keptShape)) kept = parentOf(layout.root, kept);
-  if (!undone || !chat || !kept) { layout.folds = []; return null; }
-  const seen = leavesOf(kept).map(leaf => boxes.get(leaf)).filter(Boolean);
-  if (!seen.length) return null;
-  const row = memory.dir === 'row';
-  const start = Math.min(...seen.map(item => (row ? item.x : item.y)));
-  const total = Math.max(...seen.map(item => (row ? item.x + item.w : item.y + item.h))) - start;
-  const { split, root, other, entries } = undone;
-  const need = row ? leastWidth(split.a, root) + leastWidth(split.b, root) : leastHeight(split.a) + leastHeight(split.b);
-  return total >= need ? { memory, chat, kept, other, entries } : null;
-}
-function restoreFold(layout, { memory, chat, kept, other, entries }) {
-  chat.tabs = chat.tabs.filter(entry => !entries.includes(entry));
+  if (!memory) return false;
+  const undone = undoFold(layout.root, memory);
+  if (!undone) { layout.folds = []; return false; }
+  const { root, target, other } = undone;
   for (const leaf of leavesOf(other)) if (!leaf.tabs.some(entry => entry.id === leaf.front)) leaf.front = leaf.tabs[0]?.id ?? null;
-  replaceNode(layout, kept, { dir: memory.dir, fixed: memory.fixed, ...sizing(memory), a: memory.keptSide === 'a' ? kept : other, b: memory.keptSide === 'a' ? other : kept });
-  if (chat.tabs.some(entry => entry.id === memory.chatFront)) chat.front = memory.chatFront;
-  else if (!chat.tabs.some(entry => entry.id === chat.front)) chat.front = liveIn(chat)[0]?.id ?? null;
+  const prevFront = memory.targetFront ?? memory.chatFront;
+  if (target.tabs.some(entry => entry.id === prevFront)) target.front = prevFront;
+  else if (!target.tabs.some(entry => entry.id === target.front)) target.front = liveIn(target)[0]?.id ?? null;
+  layout.root = root;
   layout.folds.pop();
-  changed();
+  return true;
 }
-// The size settled: a crowded split folds, or the last fold comes back where room has returned.
+function restoreFold(layout, count, { quiet = false } = {}) {
+  let restored = false;
+  for (let step = 0; step < count; step += 1) {
+    if (!restoreOneFold(layout)) break;
+    restored = true;
+  }
+  if (restored && !quiet) changed();
+  return restored;
+}
+// Settle all crowded splits or all restorable folds in one pass so arbitrary N-pane layouts fold/unfold cleanly without
+// stalling. Each fold removes at least one leaf and each restore pops one fold, so both loops always terminate.
 function settlePanes() {
   foldTimer = 0;
   const host = hostOfPanes();
   const layout = currentLayout();
   if (!host?.clientWidth || !host.clientHeight || ['chat', 'full'].includes(layout.view)) return;
-  const out = { boxes: new Map(), dividers: [] };
-  placeNode(layout.root, { x: 0, y: 0, w: host.clientWidth, h: host.clientHeight }, out);
-  if (crowdedSplit(layout, out.boxes)) { foldCrowded(layout, out.boxes); return; }
-  const back = restorable(layout, out.boxes);
-  if (back) restoreFold(layout, back);
+  const hostBox = { x: 0, y: 0, w: host.clientWidth, h: host.clientHeight };
+  const measure = () => {
+    const out = { boxes: new Map(), dividers: [] };
+    placeNode(layout.root, hostBox, out);
+    return out;
+  };
+  let mutated = false;
+  for (let limit = leavesOf(layout.root).length; limit > 0; limit -= 1) {
+    const out = measure();
+    if (!crowdedSplit(layout, out.boxes)) break;
+    if (!foldCrowded(layout, out.boxes, { quiet: true })) break;
+    mutated = true;
+  }
+  if (!mutated) {
+    for (let limit = layout.folds?.length || 0; limit > 0; limit -= 1) {
+      const back = restorable(layout, hostBox);
+      if (!back) break;
+      restoreFold(layout, back, { quiet: true });
+      mutated = true;
+    }
+  }
+  if (mutated) changed();
 }
-function foldCrowded(layout, boxes) {
+function foldCrowded(layout, boxes, { quiet = false } = {}) {
   const crowded = crowdedSplit(layout, boxes);
   const chat = chatPaneOf(layout);
-  if (!crowded || !chat) return;
+  if (!crowded) return false;
+  const keptSide = crowded.node.a === crowded.kept ? 'a' : 'b';
+  const target = foldTargetLeaf(crowded.kept, keptSide, chat);
+  if (!target) return false;
   // The split's share goes with it, and comes back as it was (`restoreFold`): the person's split, not the one the
   // narrow window left.
-  const memory = { chat: chat.id, chatFront: chat.front ?? null, dir: crowded.node.dir, fixed: crowded.node.fixed, ...sizing(crowded.node),
-    keptSide: crowded.node.a === crowded.kept ? 'a' : 'b', keptShape: shapeOf(crowded.kept), other: packNode(crowded.other) };
+  const memory = { target: target.id, targetFront: target.front ?? null, dir: crowded.node.dir, fixed: crowded.node.fixed, ...sizing(crowded.node),
+    keptSide, keptShape: shapeOf(crowded.kept), other: packNode(crowded.other) };
   const folded = leavesOf(crowded.other);
-  const last = byRecency(layout).find(leaf => folded.includes(leaf) || leaf === chat);
-  const front = last && last !== chat ? frontOf(last) : null;
+  const last = byRecency(layout).find(leaf => folded.includes(leaf) || leaf === target);
+  const front = last && last !== target ? frontOf(last) : null;
   for (const leaf of folded) {
     for (const entry of leaf.tabs) {
-      if (entry.pinned) chat.tabs.splice(pinnedCount(chat), 0, entry); else chat.tabs.push(entry);
+      if (entry.pinned) target.tabs.splice(pinnedCount(target), 0, entry); else target.tabs.push(entry);
     }
     leaf.tabs = [];
   }
   replaceNode(layout, crowded.node, crowded.kept);
   layout.recent = layout.recent.filter(id => !folded.some(leaf => leaf.id === id));
-  if (front) chat.front = front;
-  chat.hidden = false;
+  if (front) target.front = front;
+  target.hidden = false;
   memory.shape = shapeOf(layout.root);
   (layout.folds ||= []).push(memory);
-  changed();
+  if (!quiet) changed();
+  return true;
 }
 function placePanes() {
   const host = hostOfPanes();
@@ -4410,7 +4725,7 @@ function placePanes() {
   if (single) out.boxes.set(single, { ...box });
   else placeNode(layout.root, box, out);
   clearTimeout(foldTimer);
-  if (!single && (crowdedSplit(layout, out.boxes) || restorable(layout, out.boxes))) foldTimer = setTimeout(settlePanes, 400);
+  if (!single && (crowdedSplit(layout, out.boxes) || restorable(layout, box))) foldTimer = setTimeout(settlePanes, 400);
   paneBoxes.clear();
   placeBar(out.boxes);
   for (const leaf of leavesOf(layout.root)) {
@@ -4463,18 +4778,26 @@ function sash({ axis, label, start = () => {}, move = () => {}, end = () => {}, 
   const at = event => (axis === 'x' ? event.clientX : event.clientY);
   // Esc anywhere ends a drag: heard on the page only while one is under way, so that no divider leaves a listener behind.
   const escape = event => { if (event.key === 'Escape' && drag) { event.preventDefault(); stop(true); } };
+  const onWindowEnd = () => stop();
+  const onWindowBlur = () => stop(true);
+  const onWindowMove = () => { if (drag && !handle.isConnected) stop(true); };
   handle.addEventListener('pointerdown', event => {
     if (event.button !== 0 || event.detail > 1) return;
     event.preventDefault();
     drag = { pointer: event.pointerId, from: at(event), cover: el('div', { class: `resize-cover ${axis}` }) };
     document.body.append(drag.cover);
     document.addEventListener('keydown', escape, true);
+    window.addEventListener('pointerup', onWindowEnd);
+    window.addEventListener('pointercancel', onWindowEnd);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('pointermove', onWindowMove);
     handle.classList.add('dragging');
     handle.setPointerCapture(event.pointerId);
     start();
   });
   handle.addEventListener('pointermove', event => {
     if (!drag || event.pointerId !== drag.pointer) return;
+    if (!handle.isConnected) { stop(true); return; }
     move(at(event) - drag.from);
   });
   // Esc ends the drag where it is (`stop(true)`), as today's dividers do; `end` hears that it was Esc, so that a region
@@ -4484,6 +4807,10 @@ function sash({ axis, label, start = () => {}, move = () => {}, end = () => {}, 
     const { cover, pointer } = drag;
     drag = null;
     document.removeEventListener('keydown', escape, true);
+    window.removeEventListener('pointerup', onWindowEnd);
+    window.removeEventListener('pointercancel', onWindowEnd);
+    window.removeEventListener('blur', onWindowBlur);
+    window.removeEventListener('pointermove', onWindowMove);
     cover.remove();
     handle.classList.remove('dragging');
     if (handle.hasPointerCapture(pointer)) handle.releasePointerCapture(pointer);
@@ -4559,11 +4886,22 @@ let draggedTab = null;
 // (`openRecordOf`, `dropTargetAt`). A drag from outside the page (Finder, another app) has none and is marked as before.
 // Heard after the row's or the entry's own `dragstart` has set the data; let go of by `dragend` and by the panes' drop.
 let draggedItem = null;
+function clearTabDrag() {
+  if (draggedTab) {
+    draggedTab.item.classList.remove('dragging');
+    draggedTab = null;
+  }
+  draggedItem = null;
+  document.body.classList.remove('tab-dragging');
+  dropMark(null);
+}
 document.addEventListener('dragstart', event => {
   const type = DROPS.find(name => name !== TAB_DRAG && event.dataTransfer?.types?.includes(name));
   draggedItem = type ? { type, value: event.dataTransfer.getData(type) } : null;
 });
-document.addEventListener('dragend', () => { draggedItem = null; }, true);
+document.addEventListener('dragend', clearTabDrag, true);
+document.addEventListener('drop', clearTabDrag);
+window.addEventListener('blur', clearTabDrag);
 // The band at each edge of a pane that splits there: a fifth of the pane, at least 40 px, so that it is easy to aim at in
 // a narrow pane and leaves the middle for "move it here" in a wide one; at most half the pane.
 const bandOf = length => Math.min(length / 2, Math.max(40, length * 0.2));
@@ -4649,7 +4987,7 @@ function dropTargetAt(x, y, record = null, kind = record?.kind ?? null, fronts =
   const side = bands[0][0];
   // Where the pane chain has no room for a new pane at minimum sizes, it takes the tab instead, as the drop does
   // (`placeTab`, `splitLeaf`): the same question, so that the mark is what the drop does.
-  if (!roomBeside(leaf, side, needsOf(kind))) return into;
+  if (!roomBeside(leaf, side, kind)) return into;
   // The half the new pane takes, as VS Code's drop overlay shows it, and as the drop makes it.
   const half = { ...whole };
   if (side === 'left') half.w = body.width / 2; else if (side === 'right') { half.x = body.left + body.width / 2; half.w = body.width / 2; }
@@ -4732,7 +5070,7 @@ function watchDrops(host) {
     const shown = type === TAB_DRAG || !draggedItem || draggedItem.value === value ? target : null;
     const at = event.defaultPrevented ? null : shown || dropTargetAt(event.clientX, event.clientY, record, kindOf(type, record), fronts);
     clear();
-    draggedItem = null;
+    clearTabDrag();
     if (!at) return;
     event.preventDefault();
     if (type === TAB_DRAG) { if (record) dropTab(record, at); return; }
@@ -4779,9 +5117,8 @@ function startTabDrag(event, record) {
   document.body.classList.add('tab-dragging');
 }
 function endTabDrag(record) {
-  if (draggedTab === record) draggedTab = null;
   record.item.classList.remove('dragging');
-  document.body.classList.remove('tab-dragging');
+  clearTabDrag();
 }
 // ---- Pane keyboard actions: ⌘W, next/previous tab, ⌃` and ⌘J ---------------------------------------------------------
 const focusedPane = () => {
@@ -4877,7 +5214,7 @@ function focusTab(id) {
     place.focus({ preventScroll: true });
     if (document.activeElement === place) return;
   }
-  record.item.focus();
+  record.item.focus({ preventScroll: true });
 }
 // A tab of the asking chat: with chats beside one another, a chat's ⌃`, ⌘J and Split Terminal act on its own terminals.
 // With one chat on screen every open tab is its.
@@ -4905,7 +5242,7 @@ new MutationObserver(() => emit('theme', document.documentElement.dataset.theme)
 export const poly = {
   get, post, raw, url, state, on,
   openChat, openThread, openProject, newChat, ensureChat,
-  ui: { el, icon, toast, notice, confirm, prompt, menu, place, time, sash },
+  ui: { el, icon, toast, notice, confirm, prompt, menu, place, noteToggleDismissed, wasToggleDismissed, bindOverlay, time, sash },
   panels, commands, store,
   nonce: document.querySelector('meta[name="poly-style-nonce"]')?.getAttribute('content') || '',
   app, open,
@@ -5555,6 +5892,7 @@ function enableChatTab(id, chatId) {
 }
 // Unmount a side-by-side chat when closed or navigated away, keeping its tab slots saved and pooling its scope for reuse.
 function disableChatTab(scope) {
+  if (draggedTab === scope.record) clearTabDrag();
   scope.enabled = false;
   if (scope === activeScope) {
     const ownEntry = paneHolding(currentLayout(), 'chat')?.tabs.find(item => item.id === 'chat');
@@ -5636,6 +5974,7 @@ async function closeChatTab(record) {
 // User closes the main chat tab: keeps its closed slot in place so clicking its sidebar row, ⇧⌘T, or the empty-state
 // Chat action restores it without ending the chat.
 function closeOwnChat(record) {
+  if (draggedTab === record) clearTabDrag();
   const layout = currentLayout();
   const leaf = paneHolding(layout, 'chat');
   const entry = leaf?.tabs.find(item => item.id === 'chat');
@@ -5720,8 +6059,8 @@ async function newChatToSide(leaf, side = 'right') {
   layout.fullDefault = false;
   if (layout.view !== 'split') { layout.view = 'split'; changed(); }
   ensureFreshPaneBoxes();
-  makeRoomBeside(current, side, CHAT_LEAST);
-  if (!roomBeside(current, side, CHAT_LEAST)) {
+  makeRoomBeside(current, side, 'chat');
+  if (!roomBeside(current, side, 'chat')) {
     toast('No room for a pane beside this one');
     return false;
   }
@@ -5925,6 +6264,7 @@ export const shell = {
     return text ? { node: found, text } : null;
   };
   const placeTip = node => {
+    if (!node.isConnected || !node.getClientRects().length) { hide(false); return; }
     const rect = node.getBoundingClientRect();
     if (!rect.width && !rect.height) { hide(false); return; }
     const pad = 8;
@@ -5958,7 +6298,7 @@ export const shell = {
     take(node);
     clearTimer();
     const reveal = () => {
-      if (active !== node || !node.isConnected) { hide(false); return; }
+      if (active !== node || !node.isConnected || !node.getClientRects().length) { hide(false); return; }
       const fresh = (node.dataset.tip || node.title || tipped?.title || text || '').trim();
       if (!fresh) { hide(false); return; }
       take(node);
@@ -5990,7 +6330,10 @@ export const shell = {
   document.addEventListener('pointerdown', () => hide(false), true);
   document.addEventListener('keydown', () => hide(false), true);
   document.addEventListener('scroll', () => { if (!tip.hidden) hide(false); }, true);
+  window.addEventListener('resize', () => hide(false));
   window.addEventListener('blur', () => hide(false));
+  for (const type of ['tabs', 'layout', 'route']) on(type, () => { if (active) hide(false); });
+  for (const type of ['chat', 'index', 'summary']) on(type, () => { if (active && (!active.isConnected || !active.getClientRects().length)) hide(false); });
 })();
 
 export { start };

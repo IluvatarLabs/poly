@@ -2,10 +2,8 @@
 // Persists unread chat IDs in `<dataDir>/unread.json` (mode 0600) and broadcasts `{ type: 'unread', ids }`
 // whenever the unread set changes so Mac and paired mobile browsers stay in sync.
 import path from 'node:path';
-import { PolyError, type ChatSummary, type EngineEvent } from '../contract.ts';
+import { PolyError, type EngineEvent } from '../contract.ts';
 import { readJson, saveJson } from '../log.ts';
-
-export type SummarySnapshot = Pick<ChatSummary, 'status' | 'waitingFor' | 'waitingRequestId'>;
 
 interface ClientPresence {
   deviceId?: string;
@@ -132,11 +130,13 @@ export class UnreadService {
     return { local, devices };
   }
 
-  observeSummary(prev: SummarySnapshot | undefined, next: ChatSummary): void {
-    if (next.archived) this.forget(next.id);
-    else if (prev?.status === 'running' && next.status !== 'running' && !this.isLookedAt(next.id)) {
-      this.automatic(next.id, true);
-    }
+  /** The chat finished with no one looking at it (`engine.ts` `settle`). */
+  ended(chatId: string): void {
+    if (!this.isLookedAt(chatId)) this.automatic(chatId, true);
+  }
+
+  has(chatId: string): boolean {
+    return this.current().has(chatId);
   }
 
   setPresence(clientId: string, chatId: string | null, visible: boolean, chatIds?: string[], deviceId?: string): void {

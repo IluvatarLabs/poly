@@ -3,6 +3,7 @@
 // unsent. A sub-agent's tab is an agent session drawn as the chat is (`final-conversation/side.js` `mountSubagent`), not
 // this log view.
 
+import { keepSame } from '../core.js';
 import { fenced } from '../terminals.js';
 
 export function mountItem(context, host) {
@@ -17,6 +18,8 @@ export function mountItem(context, host) {
   let again = false;
   let last = task;
   let shown = null;
+  let outputNode = null;
+  let lastBusy = null;
   let failure = null;
   // The view keeps to the end of the output while the reader is at the end, and stays where the reader scrolled up
   // to. It is the reader's own scrolling that says which, so a tab hidden and shown again keeps it.
@@ -40,21 +43,28 @@ export function mountItem(context, host) {
   }
   const drawHead = () => {
     const now = current();
+    const running = ['running', 'waiting'].includes(now.state);
     // Its name and its state: its tab's mark already says it is a command, so no word says it again.
     const parts = [make('span', 'item-name', now.title || nameOf(now))];
     parts.push(make('span', 'item-state', STATE_WORD[now.state] || now.state));
     if (now.kind === 'command' && now.cwd) parts.at(-1).title = now.cwd;
     const tools = make('span', 'item-tools');
-    if (live() && now.stoppable) tools.append(button('btn btn-small', 'Stop', () => stopTask(now)));
-    else if (live() && now.kind === 'command') {
-      const members = active().filter(item => item.kind === 'command' && !item.stoppable && item.sub === now.sub);
-      tools.append(button('btn btn-small', 'Stop all', () => stopAll(now.sub ? { sub: now.sub } : {}, members)));
+    if (running && now.stoppable) tools.append(button('btn btn-small', 'Stop', () => stopTask(current())));
+    else if (running && now.kind === 'command') {
+      tools.append(button('btn btn-small', 'Stop all', () => {
+        const cur = current();
+        const members = active().filter(item => item.kind === 'command' && !item.stoppable && item.sub === cur.sub);
+        stopAll(cur.sub ? { sub: cur.sub } : {}, members);
+      }));
     }
-    if (now.kind === 'command' && now.state === 'failed') tools.append(button('btn btn-small', 'Ask the agent', () => askAgent(now)));
+    if (now.kind === 'command' && now.state === 'failed') tools.append(button('btn btn-small', 'Ask the agent', () => askAgent(current())));
     parts.push(tools);
-    head.replaceChildren(...parts);
-    // Spinner on the tab while the item runs.
-    if (poly.tabs.has(id)) poly.tabs.update(id, { busy: live() });
+    keepSame(head, parts);
+    // Spinner on the tab while the item runs (update only on actual transition so the spinner never resets).
+    if (running !== lastBusy && poly.tabs.has(id)) {
+      lastBusy = running;
+      poly.tabs.update(id, { busy: running });
+    }
   };
   const read = async () => {
     if (poly.state.chatId !== chatId) return;
@@ -66,11 +76,26 @@ export function mountItem(context, host) {
       const answer = (await poly.get(tasksPath(chatId, `${enc(task.id)}/output`))).text;
       failure?.remove();
       failure = null;
-      // An answer that has not changed leaves the tab as it is.
+      // An answer that has not changed leaves the tab as it is; streaming appends mutate the existing text node so
+      // active text selection survives live polls.
       const key = JSON.stringify(answer ?? null);
       if (key !== shown) {
         shown = key;
-        body.replaceChildren(answer ? make('pre', 'item-output', answer) : make('p', 'item-empty', 'No output yet'));
+        if (answer) {
+          if (!outputNode || !outputNode.isConnected) {
+            outputNode = make('pre', 'item-output', answer);
+            body.replaceChildren(outputNode);
+          } else {
+            const text = outputNode.firstChild;
+            if (text?.nodeType === Node.TEXT_NODE) {
+              if (answer.startsWith(text.data)) text.appendData(answer.slice(text.data.length));
+              else text.data = answer;
+            } else outputNode.textContent = answer;
+          }
+        } else {
+          outputNode = null;
+          body.replaceChildren(make('p', 'item-empty', 'No output yet'));
+        }
       }
       if (atEnd) element.scrollTop = element.scrollHeight;
     } catch (error) {
@@ -78,7 +103,7 @@ export function mountItem(context, host) {
       // its words alone.
       failure?.remove();
       failure = make('p', 'item-empty', error.message);
-      if (shown === null) body.replaceChildren(failure); else body.append(failure);
+      if (shown === null) { outputNode = null; body.replaceChildren(failure); } else body.append(failure);
     } finally {
       reading = false;
       drawHead();

@@ -61,7 +61,7 @@ export type WorkerMessage = WorkerResponse | WorkerEvent;
 
 const SAMPLE_RATE = 16_000;
 const VAD_MIN_SAMPLES = SAMPLE_RATE / 2; // 0.5s
-const VAD_PAD_SAMPLES = Math.round(SAMPLE_RATE * 0.08); // 80ms padding
+const VAD_PAD_SAMPLES = Math.round(SAMPLE_RATE * 0.3); // 300ms padding (Silero VAD default speech_pad_ms)
 const MIN_SPLIT_SAMPLES = 4_000; // 0.25s
 
 let loadedModel: TranscribeModel | null = null;

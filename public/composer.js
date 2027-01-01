@@ -14,7 +14,7 @@ import { baseName, icon, isGenericAcp as coreIsGenericAcp, keepSame, quotePathFo
 import { subagentName } from './final-frame/agents.js';
 import { acpPermissionItems, confirmFull, createPicker, optionName } from './model-picker.js';
 import { createPlaceChip, secondAgentFor, startCompare } from './final-conversation/compare.js';
-import { isUnsentDelivered, keptForm, restoreFlightImages, stripDraftText, stripFlightDraft, stripPrefix } from './final-conversation/sending.js';
+import { isUnsentDelivered, keptForm, keptSteersOf, restoreFlightImages, setKeptSteers, stripDraftText, stripFlightDraft, stripPrefix } from './final-conversation/sending.js';
 import * as usage from './usage.js';
 import { treeDetail } from './projects.js';
 import { agentMakers, makersOf } from './final-settings/provider-catalogue.js';
@@ -188,14 +188,17 @@ export function cycleAgentMode({ view, poly, picker, sel, running, chat, cli, ac
   announce(next.row.label);
   return true;
 }
-export function autoResizeInput(input, scroller = null) {
+export function autoResizeInput(input, scroller = null, writeScroll = null) {
   const place = scroller ? scroller.scrollTop : null;
   input.style.height = 'auto';
   const wanted = input.scrollHeight;
   const height = Math.min(Math.max(120, Math.round(window.innerHeight * 0.4)), Math.max(40, wanted));
   input.style.height = `${height}px`;
   input.style.overflowY = wanted > height ? 'auto' : 'hidden';
-  if (scroller && scroller.scrollTop !== place) scroller.scrollTop = place;
+  if (scroller && scroller.scrollTop !== place) {
+    const write = typeof writeScroll === 'function' ? writeScroll : fn => fn();
+    write(() => { scroller.scrollTop = place; });
+  }
 }
 export function createRichBinding({ poly, view, input, resize, onChange, mountOptions }) {
   const plainText = () => poly.store.get('plain-text-composer', false) === true;
@@ -343,9 +346,19 @@ const FITS = (() => {
 const FIT_CLASSES = [...new Set(FITS.flat())];
 export function fitBar(bar, controls) {
   if (!bar.isConnected || !bar.clientWidth) return;
-  // One row: nothing past the controls' end. Two rows (`wrap`): nothing past the box's end, and no third row.
+  const actions = bar.querySelector('.composer-actions');
+  // One row: nothing past the controls' or bar's end, and no shrinkable recording widget clipped. Two rows (`wrap`):
+  // nothing past the box's end, and no third row.
   const fits = () => {
-    if (!bar.classList.contains('wrap')) return controls.scrollWidth <= controls.clientWidth;
+    if (!bar.classList.contains('wrap')) {
+      if (controls.scrollWidth > controls.clientWidth || bar.scrollWidth > bar.clientWidth + 1) return false;
+      if (actions) {
+        for (const node of actions.querySelectorAll('.media-level, .media-cleaning-label')) {
+          if (node.scrollWidth > node.clientWidth + 1) return false;
+        }
+      }
+      return true;
+    }
     if (bar.scrollWidth > bar.clientWidth + 1) return false;
     const rows = [];
     for (const item of [...controls.children, ...[...bar.children].filter(node => node !== controls)]) {
@@ -935,11 +948,12 @@ export function createComposer(view) {
   const hint = make('span', 'sr-only', SEND_HINT.enter);
   hint.id = hintId;
   input.setAttribute('aria-describedby', hintId);
-  // Expose the active mention row to screen readers via `aria-activedescendant`.
+  // Expose the active mention row to screen readers via `aria-activedescendant`; promoted to top-layer `popover="manual"`
+  // so tall composers never clip it against the pane or viewport top.
   const mentionList = make('div', 'mention-list');
+  mentionList.setAttribute('popover', 'manual');
   mentionList.setAttribute('role', 'listbox');
   mentionList.id = `${hintId}-files`;
-  mentionList.hidden = true;
   input.setAttribute('aria-controls', mentionList.id);
   // When Settings › General's "Plain text composer" is off (default), ProseMirror sits over the textarea
   // (`final-compose/rich.js`, `richMode`) while the textarea remains the canonical text store; when on, only the textarea
@@ -1543,7 +1557,7 @@ export function createComposer(view) {
     }
     whereChip.setAttribute('aria-label', `Worktree: ${words}`);
   }
-  async function switchChatToFolder(chatId, project, folder, label) {
+  async function switchChatToFolder(chatId, project, folder) {
     if (!chatId || !folder || handingOff) return;
     handingOff = 'Switching…';
     update();
@@ -1553,7 +1567,6 @@ export function createComposer(view) {
       shell.applySummary(summary);
       shell.emit('trees-changed', { projectId: project.id, chatId });
       await readBranches(project).catch(() => {});
-      poly.ui.toast(`Switched to ${label}`);
     } catch (error) {
       poly.ui.toast(`Couldn’t switch worktree: ${error.message}`, { error: true });
     } finally {
@@ -1614,7 +1627,7 @@ export function createComposer(view) {
               if (!chosen) return;
               const chatId = await poly.ensureChat();
               if (!chatId) return;
-              await switchChatToFolder(chatId, project, chosen, baseName(chosen));
+              await switchChatToFolder(chatId, project, chosen);
               await poly.openChat(chatId);
             } catch (error) { view.fail(error); }
           },
@@ -1632,7 +1645,7 @@ export function createComposer(view) {
       items.push(...whereTreeItems({
         trees,
         isChecked: tree => barePath(tree.top) === currentFolder,
-        onPick: (tree, _, name) => { if (barePath(tree.top) !== currentFolder) switchChatToFolder(chatId, project, tree.top, name); },
+        onPick: tree => { if (barePath(tree.top) !== currentFolder) switchChatToFolder(chatId, project, tree.top); },
       }), '-');
       items.push({
         label: '+ New worktree…',
@@ -1658,7 +1671,7 @@ export function createComposer(view) {
             const { chooseChatFolder } = await import('./projects.js');
             const chosen = await chooseChatFolder(chatId, currentFolder, project.connection || null);
             if (!chosen || barePath(chosen) === currentFolder) return;
-            await switchChatToFolder(chatId, project, chosen, baseName(chosen));
+            await switchChatToFolder(chatId, project, chosen);
           } catch (error) { view.fail(error); }
         },
       });
@@ -2177,7 +2190,11 @@ export function createComposer(view) {
   }
   // Auto-grow the composer from two lines up to 40% of window height before scrolling, restoring the conversation's scroll
   // position across the temporary `height: auto` measurement so the log does not jump.
-  const resize = () => autoResizeInput(input, view.scroller);
+  const resize = () => {
+    autoResizeInput(input, view.scroller, view.writeScroll);
+    if (mention.open) placeMention();
+    if (prompts.open) placePrompts();
+  };
   // `unsent`: the message at the head of the box that went and is not known to be taken, by its id and its words. Sent again
   // as it is, it goes under the same id, so that its agent gets it once. Its words or attachments changed, it is a new one;
   // what is typed after it leaves it be. `typedAfter`: that, or null once the message is no longer there.
@@ -2260,7 +2277,9 @@ export function createComposer(view) {
     const end = input.selectionEnd ?? start;
     const before = input.value.slice(0, start);
     const gap = ownLine ? (before && !before.endsWith('\n') ? '\n' : '') : (before && !/\s$/.test(before) ? ' ' : '');
-    typeInto(start, end, `${gap}${text}${ownLine ? '\n' : ''}`);
+    const words = `${gap}${text}${ownLine ? '\n' : ''}`;
+    if (focused) typeInto(start, end, words);
+    else input.setRangeText(words, start, end, 'end');
     edited();
   }
   // Insert a diff line comment for the next message formatted as "path:line: comment".
@@ -2280,7 +2299,7 @@ export function createComposer(view) {
   let mentionLoad = null, mentionParts = null;
   function mentionModule() {
     return (mentionLoad ||= Promise.all([import('./final-compose/mention.js'), picker.load()])
-      .then(([module]) => (mentionParts = module.mentionParts({ view, textBeforeCaret, selection, poly, mention, closeMention, drawMention, missing, mentionList, make, input, enc, commandsFor, commandsKey, button, chooseMention, subagentMentions, picker, appCommands })))
+      .then(([module]) => (mentionParts = module.mentionParts({ view, textBeforeCaret, selection, poly, mention, closeMention, drawMention, missing, make, enc, commandsFor, commandsKey, button, subagentMentions, picker, appCommands })))
       .catch(error => { mentionLoad = null; throw error; }));
   }
   function updateMention() { mentionModule().then(parts => parts.updateMention(), error => view.fail(error)); }
@@ -2290,11 +2309,85 @@ export function createComposer(view) {
   function atRows() { return mentionParts.atRows(); }
   function referenceRows() { return mentionParts.referenceRows(); }
   const mention = { open: false, kind: null, start: -1, query: '', paths: null, folders: null, commands: null, servers: null, plugins: null, references: null, sigil: '#', note: null, reading: new Set(), items: [], active: 0, ticket: 0, read: null };
+  let disposeMentionOverlay = null;
+  let mentionPressed = false;
+  let mentionDirty = false;
+  function releaseMentionPress() {
+    if (!mentionPressed) return;
+    mentionPressed = false;
+    window.removeEventListener('mouseup', releaseMentionPress, true);
+    window.removeEventListener('pointerup', releaseMentionPress, true);
+    window.removeEventListener('pointercancel', releaseMentionPress, true);
+    window.removeEventListener('blur', releaseMentionPress);
+    if (mentionDirty && mention.open) {
+      mentionDirty = false;
+      // Macrotask so a deferred redraw runs after the full `pointerup` -> `mouseup` -> `click` dispatch sequence.
+      setTimeout(() => { if (mention.open && !mentionPressed) drawMention(); }, 0);
+    }
+  }
+  function placeMention() {
+    if (!mentionList.matches(':popover-open')) return;
+    const rect = form.getBoundingClientRect();
+    mentionList.style.width = `${Math.min(Math.max(Math.round(rect.width - 16), 200), window.innerWidth - 16)}px`;
+    poly.ui.place(mentionList, form, { prefer: 'above', gap: 4, align: 'center', maxHeight: 240 });
+  }
+  function onMentionFocusOut(event) {
+    if (!mention.open) return;
+    const next = event.relatedTarget;
+    if (next === null) return;
+    if (next instanceof Node && !mentionList.contains(next) && !form.contains(next)) closeMention();
+  }
+  function bindMentionOverlay() {
+    if (disposeMentionOverlay) return;
+    disposeMentionOverlay = poly.ui.bindOverlay(mentionList, form, {
+      onReposition: placeMention,
+      onClose: closeMention,
+      onEscape: () => { closeMention(); focusBox(); },
+      closeOnScroll: false,
+      closeOnOutside: true,
+    });
+    form.addEventListener('focusout', onMentionFocusOut);
+  }
+  function unbindMentionOverlay() {
+    disposeMentionOverlay?.();
+    disposeMentionOverlay = null;
+    form.removeEventListener('focusout', onMentionFocusOut);
+  }
+  // Keep focus in the composer when clicking a row (while leaving scrollbar drags untouched) and delegate row selection so
+  // rows preserved across async `readFiles`/`readCommands`/`readServers` updates always resolve the latest item. Defer
+  // background redraws while a row is actively pressed so a resolving search never shifts or removes the target mid-click.
+  mentionList.addEventListener('mousedown', event => {
+    if (event.button !== 0) return;
+    if (event.target instanceof Element && event.target.closest('.mention-row:not(:disabled)')) {
+      event.preventDefault();
+      if (!mentionPressed) {
+        mentionPressed = true;
+        window.addEventListener('mouseup', releaseMentionPress, true);
+        window.addEventListener('pointerup', releaseMentionPress, true);
+        window.addEventListener('pointercancel', releaseMentionPress, true);
+        window.addEventListener('blur', releaseMentionPress);
+      }
+    }
+  });
+  mentionList.addEventListener('click', event => {
+    const row = event.target instanceof Element ? event.target.closest('.mention-row:not(:disabled)') : null;
+    if (!row || !mention.open) return;
+    const index = Number(row.dataset.index);
+    const entry = Number.isInteger(index) ? mention.items[index] : null;
+    if (entry) chooseMention(entry);
+  });
+  mentionList.addEventListener('toggle', event => {
+    if (event.newState === 'closed' && mention.open) closeMention();
+  });
   function closeMention() {
     Object.assign(mention, { open: false, kind: null, start: -1, paths: null, folders: null, commands: null, servers: null, plugins: null, references: null, sigil: '#', note: null, reading: new Set(), items: [], active: 0, read: null });
     mention.ticket += 1;
-    mentionList.hidden = true;
+    mentionDirty = false;
+    releaseMentionPress();
+    unbindMentionOverlay();
+    if (mentionList.matches(':popover-open')) mentionList.hidePopover();
     input.removeAttribute('aria-activedescendant');
+    rich?.refresh();
   }
   // Slash commands and Codex skills (`AgentCommand.skill`) for the selected agent (`GET /api/chats/:id/commands`, or
   // `/api/projects/:id/commands` for unsaved chats). The engine filters out Poly-managed commands (`/model`, `/config`,
@@ -2496,13 +2589,46 @@ export function createComposer(view) {
     runAppCommand(entry, text.slice(name.length + 1).trim());
     return true;
   }
-  function drawMention() {
+  function drawMention(scrollActive = false) {
     if (!mention.open) return;
-    mentionList.replaceChildren(...(mention.kind === 'command' ? commandRows() : mention.kind === 'skill' ? skillRows() : mention.kind === 'reference' ? referenceRows() : atRows()));
-    mentionList.hidden = !mentionList.childElementCount;
+    if (mentionPressed) { mentionDirty = true; return; }
+    mentionDirty = false;
+    const prevScroll = mentionList.scrollTop;
+    const rows = mention.kind === 'command' ? commandRows()
+      : mention.kind === 'skill' ? skillRows()
+      : mention.kind === 'reference' ? referenceRows()
+      : atRows();
+    for (const child of mentionList.children) {
+      if (!child.classList?.contains('mention-row')) continue;
+      child.removeAttribute('id');
+      child.removeAttribute('data-index');
+      child.removeAttribute('aria-selected');
+      child.classList.remove('active');
+    }
+    keepSame(mentionList, rows);
+    let index = 0;
+    for (const child of mentionList.children) {
+      if (!child.classList?.contains('mention-row')) continue;
+      if (child.disabled) { child.setAttribute('aria-selected', 'false'); continue; }
+      const active = index === mention.active;
+      child.dataset.index = String(index);
+      child.id = `${mentionList.id}-${index}`;
+      child.classList.toggle('active', active);
+      child.setAttribute('aria-selected', String(active));
+      index += 1;
+    }
+    if (mentionList.childElementCount) {
+      if (mentionList.isConnected && !mentionList.matches(':popover-open')) mentionList.showPopover();
+      if (mentionList.matches(':popover-open')) { bindMentionOverlay(); placeMention(); }
+    } else {
+      unbindMentionOverlay();
+      if (mentionList.matches(':popover-open')) mentionList.hidePopover();
+    }
     if (mention.items.length) input.setAttribute('aria-activedescendant', `${mentionList.id}-${mention.active}`);
     else input.removeAttribute('aria-activedescendant');
-    mentionList.querySelector('.active')?.scrollIntoView?.({ block: 'nearest' });
+    rich?.refresh();
+    mentionList.scrollTop = prevScroll;
+    if (scrollActive) mentionList.querySelector('.active')?.scrollIntoView?.({ block: 'nearest' });
   }
   function chooseMention(entry) {
     // The "/", "@" or "$" and what was typed after it, up to the caret, give way to the choice, the caret after it.
@@ -2551,7 +2677,7 @@ export function createComposer(view) {
     const count = mention.items.length;
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
-      if (count) { mention.active = (mention.active + (event.key === 'ArrowDown' ? 1 : -1) + count) % count; drawMention(); }
+      if (count) { mention.active = (mention.active + (event.key === 'ArrowDown' ? 1 : -1) + count) % count; drawMention(true); }
       return true;
     }
     if ((event.key === 'Enter' || event.key === 'Tab') && count) {
@@ -2566,7 +2692,7 @@ export function createComposer(view) {
       if (runs) enterSend();
       return true;
     }
-    if (event.key === 'Escape' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) { event.preventDefault(); closeMention(); return true; }
+    if (event.key === 'Escape' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) { event.preventDefault(); event.stopPropagation(); closeMention(); return true; }
     return false;
   }
 
@@ -2701,16 +2827,14 @@ export function createComposer(view) {
   }
   // Return, the round button and Tab: a comparison while the model menu compares; broadcast when Compare broadcast
   // applies; else to the queue or `send`. A command is one of the chat's own agent, known once its selection is read.
-  const submit = (queueing = returnQueues, { broadcastOverride = null } = {}) => {
-    if (unsettled() && composedText().trim().startsWith('/')) return selectionReady(unsettled).then(ready => (ready ? submit(queueing, { broadcastOverride }) : undefined));
+  const submit = (queueing = returnQueues, { broadcastOverride = null, refocus = true } = {}) => {
+    if (unsettled() && composedText().trim().startsWith('/')) return selectionReady(unsettled).then(ready => (ready ? submit(queueing, { broadcastOverride, refocus }) : undefined));
     if (comparing()) return sendCompare();
     if (picker.comparePicks()) return dispatchAppCommand(composedText().trim());
     if (shouldBroadcast(broadcastOverride)) return sendBroadcast();
-    return queueing() ? queue() : send();
+    return queueing() ? queue({ refocus }) : send({ refocus });
   };
   input.addEventListener('input', () => { edited(); updateMention(); });
-  input.addEventListener('blur', boxBlur);
-  function boxBlur() { setTimeout(() => { if (document.activeElement !== input && !rich?.dom.contains(document.activeElement)) closeMention(); }, 150); }
   // The caret is on the box's first line.
   const firstLine = () => (rich ? rich.firstLine() : !input.value.slice(0, input.selectionStart).includes('\n'));
   const lastLine = () => (rich ? rich.lastLine() : !input.value.slice(input.selectionEnd).includes('\n'));
@@ -2722,11 +2846,11 @@ export function createComposer(view) {
     if (gone && (input.value.trim() || attachments.length)) { poly.ui.toast(gone.words); return; }
     if ((input.value.trim() || attachments.length) && !action.disabled) submit();
   }
-  function trySubmit() {
+  function trySubmit({ focus: refocus = true } = {}) {
     if (action.dataset.mode !== 'send' || action.disabled) return false;
     if (!input.value.trim() && !attachments.length) return false;
     closeMention();
-    submit();
+    submit(returnQueues, { refocus });
     return true;
   }
   // Prompt history recall with ↑ and ↓: ↑ in an empty box (or on the first line of a recalled prompt) steps backward
@@ -2806,9 +2930,19 @@ export function createComposer(view) {
   const promptHead = make('div', 'prompt-search-head');
   promptHead.append(promptField, promptScope);
   const promptPop = make('div', 'mention-list prompt-search');
+  promptPop.setAttribute('popover', 'manual');
   promptPop.append(promptHead, promptRows);
-  promptPop.hidden = true;
   mentionList.after(promptPop);
+  let disposePromptOverlay = null;
+  function placePrompts() {
+    if (!promptPop.matches(':popover-open')) return;
+    const rect = form.getBoundingClientRect();
+    promptPop.style.width = `${Math.min(Math.max(Math.round(rect.width - 16), 200), window.innerWidth - 16)}px`;
+    poly.ui.place(promptPop, form, { prefer: 'above', gap: 4, align: 'center', scrollEl: promptRows });
+  }
+  promptPop.addEventListener('toggle', event => {
+    if (event.newState === 'closed' && prompts.open) closePrompts(false);
+  });
   const sameText = (a, b) => a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
   async function chatPrompts(query, ticket) {
     const chat = poly.state.chatId;
@@ -2880,6 +3014,7 @@ export function createComposer(view) {
     const empty = failed || (query ? 'No earlier prompt matches' : 'No earlier prompts in this chat');
     promptRows.replaceChildren(...(rows.length ? rows : [make('p', 'mention-note', empty)]));
     if (rows.length) promptField.setAttribute('aria-activedescendant', rows[prompts.active].id); else promptField.removeAttribute('aria-activedescendant');
+    placePrompts();
     rows[prompts.active]?.scrollIntoView({ block: 'nearest' });
   }
   function openPrompts() {
@@ -2887,8 +3022,20 @@ export function createComposer(view) {
     closeMention();
     if (!prompts.open) { prompts.open = true; prompts.active = 0; promptField.value = ''; }
     else { stepPrompt(1); return true; }
-    promptPop.hidden = false;
-    promptField.focus();
+    if (promptPop.isConnected && !promptPop.matches(':popover-open')) promptPop.showPopover();
+    if (promptPop.matches(':popover-open')) {
+      disposePromptOverlay?.();
+      disposePromptOverlay = poly.ui.bindOverlay(promptPop, form, {
+        onReposition: placePrompts,
+        onClose: () => closePrompts(false),
+        onEscape: () => closePrompts(true),
+        closeOnScroll: false,
+        closeOnOutside: 'node-only',
+        closeOnFocusOut: 'node-only',
+      });
+      placePrompts();
+    }
+    promptField.focus({ preventScroll: true });
     searchPrompts();
     return true;
   }
@@ -2897,7 +3044,9 @@ export function createComposer(view) {
     prompts.open = false;
     prompts.ticket += 1;
     clearTimeout(prompts.timer);
-    promptPop.hidden = true;
+    disposePromptOverlay?.();
+    disposePromptOverlay = null;
+    if (promptPop.matches(':popover-open')) promptPop.hidePopover();
     prompts.items = [];
     promptRows.replaceChildren();
     if (focusTheBox) focusBox();
@@ -2945,9 +3094,6 @@ export function createComposer(view) {
     else if (event.key === 'ArrowUp') { event.preventDefault(); stepPrompt(-1); }
     else if (ctrl && event.key.toLowerCase() === 's') { event.preventDefault(); cycleScope(); }
     else if ((event.key === 'Enter' && !event.shiftKey) || (event.key === 'Tab' && !event.shiftKey)) { event.preventDefault(); usePrompt(); }
-  });
-  promptField.addEventListener('blur', () => {
-    setTimeout(() => { if (prompts.open && !promptPop.contains(document.activeElement)) closePrompts(false); }, 0);
   });
   poly.commands.register('composer.searchPrompts', { title: 'Search Earlier Prompts', run: () => openPrompts() });
 
@@ -3022,7 +3168,7 @@ export function createComposer(view) {
   const richBinding = createRichBinding({
     poly, view, input, resize, onChange: next => { rich = next; },
     mountOptions: () => ({
-      keydown: boxKey, paste: boxPaste, blur: boxBlur, menuOpen: () => mention.open,
+      keydown: boxKey, paste: boxPaste, blur: () => {}, menuOpen: () => mention.open,
       // Whether a page command holds this chord (`rich.js` gives the page the ones the box has no use for).
       appKey: event => poly.commands.list().some(command => shell.parseKey(command.key).some(key => shell.matchesKey(key, event))),
       placeholder: () => input.placeholder, editable: () => !input.disabled,
@@ -3038,7 +3184,7 @@ export function createComposer(view) {
   // box and shows "Sending…" while preserving the draft until the engine responds (`takeOff`), restoring ahead of new
   // typing on refusal (`giveBack`). Preserves original image filenames. When editing the last message, submits via
   // `POST …/edit` (`EditInput`); retries (`conversation.js` `retry`) reuse engine-saved `images` and `imageNames`.
-  async function send({ continuing = false, offer = null, text: given = null, images: again = null, imageNames: againNames = null, selection: chosen = null, background = false, plan = undefined, clearContext = false } = {}) {
+  async function send({ continuing = false, offer = null, text: given = null, images: again = null, imageNames: againNames = null, selection: chosen = null, background = false, plan = undefined, clearContext = false, refocus = true } = {}) {
     const fromBox = given === null && !continuing;
     // What is not typed goes once the chat's own agent, model, effort and permissions are read, never with the new chat's
     // defaults the box held meanwhile; what is typed goes at once, naming none (`held`), but an edit of the last message.
@@ -3125,7 +3271,7 @@ export function createComposer(view) {
       }
       giveBack(flightEntry, sending.filter(item => !item.refused));
       view.render();
-      if (chatKeyOf() === startKey || (made && poly.state.chatId === made)) focus();
+      if (refocus && (chatKeyOf() === startKey || (made && poly.state.chatId === made))) focus();
     };
     const cancelling = on => {
       pendingEntry.cancelling = on;
@@ -3275,7 +3421,7 @@ export function createComposer(view) {
         if (made) view.deleteSending(made, sendingEntry);
       }
       view.render();
-      if (chatKeyOf() === startKey || (made && poly.state.chatId === made)) focus();
+      if (refocus && (chatKeyOf() === startKey || (made && poly.state.chatId === made))) focus();
     }
   }
   async function finishBackgroundSend(projectId, sentChat) {
@@ -3389,9 +3535,8 @@ export function createComposer(view) {
   // each steered message is tracked locally alongside the chat draft (`{ id, text, turn, after }`) until its `message`
   // record arrives or its turn ends without taking it (at which point it restores to the composer). Before the send
   // responds, the text stays in the draft (`flight`).
-  const keptKey = chatId => `waiting:${chatId}`;
-  function keptOf(chatId) { const list = poly.store.get(keptKey(chatId), []); return Array.isArray(list) ? list.filter(entry => typeof entry?.text === 'string' && entry.text && typeof entry.id === 'string' && entry.id) : []; }
-  const setKept = (chatId, list) => poly.store.set(keptKey(chatId), list.length ? list : undefined);
+  const keptOf = chatId => keptSteersOf(poly.store, chatId);
+  const setKept = (chatId, list) => setKeptSteers(poly.store, chatId, list);
   // The conversation can be hidden when Take back, a tail read or an indexed receipt
   // settles a steer. Clear only that steer's acknowledged placeholder.
   function clearSteer(chatId, resolved) {
@@ -3488,7 +3633,7 @@ export function createComposer(view) {
     return Array.isArray(list) ? list.filter(item => item?.id) : [];
   };
   const followUpPath = (chatId, id, action) => view.chatPath(chatId, `follow-ups/${enc(id)}/${action}`);
-  async function queue() {
+  async function queue({ refocus = true } = {}) {
     const { chatId } = poly.state;
     const text = composedText().trim();
     if (dispatchAppCommand(text)) return;
@@ -3519,7 +3664,7 @@ export function createComposer(view) {
     } finally {
       if (pendingByChat.get(qKey) === entry) pendingByChat.delete(qKey);
       update();
-      if (chatKeyOf() === qKey) focus();
+      if (refocus && chatKeyOf() === qKey) focus();
     }
   }
   // One request on one row at a time, its buttons disabled meanwhile.
@@ -4019,8 +4164,11 @@ export function createComposer(view) {
     fitBar(bar, controls);
     lastFitSig = fitSignature();
   }
-  // The row's end too: plan usage's share coming or going beside its ring changes what the controls have.
-  const watch = new ResizeObserver(fit);
+  // The row's end too: plan usage's share or dictation controls coming or going changes what the controls have.
+  // Defer ResizeObserver reflows to rAF so toggling `.wrap`/`.squeeze` never resizes `bar`/`actions` mid-callback.
+  let fitFrame = 0;
+  const scheduleFit = () => { if (!fitFrame) fitFrame = requestAnimationFrame(() => { fitFrame = 0; fit(); }); };
+  const watch = new ResizeObserver(scheduleFit);
   watch.observe(bar);
   watch.observe(actions);
 
@@ -4187,6 +4335,15 @@ export function createComposer(view) {
   return Object.assign(self, {
     picker, update, syncSelection, route, send, submit: trySubmit, stop, fill, put, insert, comment, dragOver, drop, dragEnd, edit, compareOn, moveChat, take, restoreMessage, unrestoreMessage, resize,
     exportDraft, clearDraft, setCompareFooter, setBroadcastHandler,
+    exportStart: () => {
+      const project = poly.state.project;
+      const worktree = !poly.state.chatId && Boolean(project) && Boolean(poly.worktree.start()?.available) && project.available !== false && poly.worktree.mode(project) === 'worktree';
+      return {
+        selection: selectionBody(),
+        worktree,
+        worktreeOptions: worktree && project ? { ...poly.worktree.options(project) } : {},
+      };
+    },
     busy: () => Boolean(currentPending()),
     pending: () => pendingKind(),
     canCancelSend,

@@ -607,13 +607,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     // MARK: Find
 
     /// The system's Find menu (`TextEditingCommands`) sends `performFindPanelAction:` up the responder chain, and the
-    /// web view answers no find action: the app runs the page's own find, a focused terminal's (`terminal.find…`), or
-    /// else the chat's (`chat.find…`), just as Close falls back to the window when the page closes no tab.
+    /// web view answers no find action: the app runs the focused browser tab's (`browser.find…`), a focused terminal's
+    /// (`terminal.find…`), or else the chat's (`chat.find…`), just as Close falls back to the window when the page
+    /// closes no tab.
     @objc func performFindPanelAction(_ sender: Any?) {
         guard let action = Self.findActions[(sender as? NSMenuItem)?.tag ?? 0] else { return }
         let bridge = commandBridge
-        bridge.command("terminal.\(action)") { took in
-            if took != true { bridge.command("chat.\(action)") }
+        if BrowserPageView.from(window?.firstResponder) != nil {
+            bridge.command("browser.\(action)")
+            return
+        }
+        bridge.command("browser.\(action)") { took in
+            if took == true { return }
+            bridge.command("terminal.\(action)") { took in
+                if took != true { bridge.command("chat.\(action)") }
+            }
         }
     }
 
@@ -697,12 +705,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 sender.reply(toApplicationShouldTerminate: false)
                 return
             }
-            let question = Self.question(await engine.running())
+            let running = await engine.running()
+            let question = Self.question(running.map { ($0.chats, $0.terminals) })
+            let canResume = (running?.resumable ?? 0) > 0
             if lost != nil || question != nil {
+                let resumeSetting = canResume ? await engine.resumeOnRestart() : true
                 activateApp()
                 let alert = NSAlert()
                 alert.messageText = "Quit Poly?"
                 alert.informativeText = [lost, question].compactMap { $0 }.joined(separator: "\n\n")
+                if canResume {
+                    alert.showsSuppressionButton = true
+                    alert.suppressionButton?.title = "Resume chats when Poly reopens"
+                    alert.suppressionButton?.state = resumeSetting ? .on : .off
+                }
                 // Where edits would be lost, Cancel comes first and is the default, as in the window's close, so that
                 // Return never loses them; about running chats alone, Quit stays the default.
                 let quitFirst = lost == nil
@@ -711,6 +727,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                     terminating = false
                     sender.reply(toApplicationShouldTerminate: false)
                     return
+                }
+                if canResume, let chosen = alert.suppressionButton.map({ $0.state == .on }), chosen != resumeSetting {
+                    await engine.setResumeOnRestart(chosen)
                 }
             }
             // Always: the engine ends before the app goes, so no agent, command or shell outlives it, nor computer use's

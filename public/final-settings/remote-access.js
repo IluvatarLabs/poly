@@ -67,33 +67,9 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
   let localSubscribed = null;
   let draftPort = null;
   let draftTunnelHost = null;
-  let pendingRedraw = false;
   let savingPort = false;
   let savingTunnel = false;
   let confirmingClaimId = null;
-
-  function hasFocusedTextInput() {
-    const active = document.activeElement;
-    if (!active || active.tagName !== 'INPUT') return false;
-    const type = String(active.type || 'text').toLowerCase();
-    if (type === 'checkbox' || type === 'radio' || type === 'button' || type === 'submit') return false;
-    return Boolean(active.closest?.('.settings-group[data-page="remote-access"]'));
-  }
-
-  function redraw({ force = false } = {}) {
-    if (!force && hasFocusedTextInput()) {
-      pendingRedraw = true;
-      return;
-    }
-    pendingRedraw = false;
-    draw();
-  }
-
-  function flushPendingRedraw() {
-    queueMicrotask(() => {
-      if (pendingRedraw && !savingPort && !savingTunnel && !hasFocusedTextInput()) redraw();
-    });
-  }
 
   function onLeave(closing = false) {
     if (closing) {
@@ -106,7 +82,6 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     }
     draftPort = null;
     draftTunnelHost = null;
-    pendingRedraw = false;
   }
 
   async function copy(text, confirmation) {
@@ -196,7 +171,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
       loadError = error?.message || 'Remote Access status could not be read.';
     }
     const nextPendingId = status?.pendingApproval?.claimId || null;
-    redraw({ force: prevPendingId !== nextPendingId });
+    draw({ force: prevPendingId !== nextPendingId });
   }
 
   async function updateSettings(rowId, patch) {
@@ -209,12 +184,12 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
       }
       if (Object.hasOwn(patch, 'port') && draftPort === String(patch.port)) draftPort = null;
       if (Object.hasOwn(patch, 'tunnelHost') && draftTunnelHost === patch.tunnelHost) draftTunnelHost = null;
-      redraw();
+      draw();
       return true;
     } catch (error) {
       if (Object.hasOwn(patch, 'port') && draftPort === String(patch.port)) draftPort = null;
       if (Object.hasOwn(patch, 'tunnelHost') && draftTunnelHost === patch.tunnelHost) draftTunnelHost = null;
-      redraw();
+      draw();
       rowOf(rowId)?.showError(error?.message || String(error));
       return false;
     }
@@ -228,9 +203,9 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         status = next;
         syncSelectedBaseUrl(status);
       }
-      redraw();
+      draw();
     } catch (error) {
-      redraw();
+      draw();
       rowOf('remote-access-tailscale')?.showError(error?.message || String(error));
     }
   }
@@ -245,9 +220,9 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         status = { ...status, activePairing: answer.pairing };
       }
       syncSelectedBaseUrl(status);
-      redraw();
+      draw();
     } catch (error) {
-      redraw();
+      draw();
       rowOf('remote-access-pair')?.showError(error?.message || String(error));
     }
   }
@@ -257,9 +232,9 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     try {
       const next = await poly.post('/api/remote-access/pair/cancel', {});
       if (next && typeof next === 'object') status = next;
-      redraw();
+      draw();
     } catch (error) {
-      redraw();
+      draw();
       rowOf('remote-access-pair')?.showError(error?.message || String(error));
     }
   }
@@ -269,12 +244,12 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     if (confirmingClaimId === claimId) return;
     rowOf('remote-access-pair')?.showError('');
     confirmingClaimId = claimId;
-    redraw({ force: true });
+    draw({ force: true });
     try {
       status = await poly.post(`/api/remote-access/pair/${answer}`, { claimId });
       syncSelectedBaseUrl(status);
       confirmingClaimId = null;
-      redraw({ force: true });
+      draw({ force: true });
       tell(answer === 'approve' ? 'Device approved and paired' : 'Pairing request denied');
     } catch (error) {
       confirmingClaimId = null;
@@ -303,10 +278,10 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     try {
       const next = await poly.post(`/api/remote-access/devices/${enc(device.id)}/revoke`, {});
       if (next && typeof next === 'object') status = next;
-      redraw();
+      draw();
       tell(`Revoked ${device.name || 'device'}`);
     } catch (error) {
-      redraw();
+      draw();
       rowOf(rowId)?.showError(error?.message || String(error));
     }
   }
@@ -323,7 +298,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     try {
       const next = await poly.post('/api/remote-access/devices/revoke-all', {});
       if (next && typeof next === 'object') status = next;
-      redraw();
+      draw();
       tell('All paired devices revoked');
     } catch (error) {
       tell(error?.message || String(error));
@@ -380,7 +355,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
           poly.state.remoteSession = session;
           tell('Phone notifications disabled');
         }
-        redraw();
+        draw();
         return;
       }
       if (checked) {
@@ -439,9 +414,9 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
         poly.state.remoteSession = session;
         tell('Phone notifications disabled');
       }
-      redraw();
+      draw();
     } catch (error) {
-      redraw();
+      draw();
       rowOf(rowId)?.showError(error?.message || String(error));
     }
   }
@@ -578,7 +553,6 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
               if (!Number.isFinite(parsed) || parsed < 1024 || parsed > 65535) {
                 draftPort = null;
                 input.value = String(port);
-                if (pendingRedraw) redraw({ force: true });
                 rowOf('remote-access-port')?.showError('Port must be between 1024 and 65535.');
                 return;
               }
@@ -591,12 +565,10 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
               draftPort = String(parsed);
               void updateSettings('remote-access-port', { port: parsed }).finally(() => {
                 savingPort = false;
-                if (pendingRedraw) flushPendingRedraw();
               });
             });
             input.addEventListener('blur', () => {
               if (!savingPort && input.value === String(port)) draftPort = null;
-              flushPendingRedraw();
             });
             return input;
           },
@@ -675,12 +647,10 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
               draftTunnelHost = nextHost;
               void updateSettings('remote-access-tunnel', { tunnelHost: nextHost }).finally(() => {
                 savingTunnel = false;
-                if (pendingRedraw) flushPendingRedraw();
               });
             });
             input.addEventListener('blur', () => {
               if (!savingTunnel && input.value.trim() === (settings.tunnelHost || '')) draftTunnelHost = null;
-              flushPendingRedraw();
             });
             return [
               input,
@@ -712,7 +682,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
               controls.push(select(choices, currentBase, next => {
                 selectedBaseUrl = next;
                 if (activePairing) void generatePair(next);
-                else redraw();
+                else draw();
               }, 'Pairing address'));
             }
             if (activePairing) {

@@ -17,6 +17,8 @@ import { mount as mountHistory } from './history.js';
 import { lowerDivider, mount as mountLower } from './lower.js';
 import { actLabel, copyChatLocation, connectionMark, machineState, refreshConnectionColors } from './final-sidebar/shared.js';
 import { edgeScroll, resumeFlips, startFlip } from './final-sidebar/glide.js';
+import { alertsOff, badge, dismissAlertsOff, openNotificationSettings } from './notify.js';
+import { collectRestartCut, restartCutKey, restartResumeBanner } from './final-sidebar/restart-resume.js';
 
 const { el, icon } = poly.ui;
 const LIMIT = 10;
@@ -278,16 +280,18 @@ function drawGroup(key, entry) {
 export const scheduleOf = chat => chat.schedule;
 
 const say = text => { speaker.textContent = ''; speaker.textContent = text; };
-// Shared running/waiting helpers (also imported by `palette.js`).
-export const runs = chat => chat.status === 'running' || (chat.subagents || 0) > 0;
-const WAIT_WORDS = { approval: 'Awaiting approval', question: 'Needs input', setup: 'Setup failed', limit: 'Usage limit' };
+// What a chat is doing, as the engine says it (`ChatSummary.state`, `src/services/chat-state.ts`), by the four groups it is
+// listed and counted in; none for an idle one. A failed one opened since (`read`: a snapshot of the unread set) is as if it had not.
+const KINDS = { 'needs-you': 'needs', failed: 'problems', stuck: 'problems', working: 'running' };
+const ownKind = (chat, read = unread) => (chat.state === 'failed' && !read.has(chat.id) ? (chat.since ? 'running' : null) : KINDS[chat.state] || null);
+const WAIT_WORDS = { approval: 'Awaiting approval', question: 'Has a question', setup: 'Setup failed', limit: 'Usage limit' };
 function terminalWaitWords(wait) {
   if (!wait) return '';
   const base = wait.kind === 'error' ? 'Terminal error' : 'Terminal waiting';
   const parts = [wait.app, wait.detail].map(value => (typeof value === 'string' ? value.trim() : '')).filter(Boolean);
   return parts.length ? `${base}: ${parts.join(' · ')}` : base;
 }
-export const waitWords = chat => (chat.waitingFor ? WAIT_WORDS[chat.waitingFor] || 'Needs input'
+export const waitWords = chat => (chat.waitingFor ? WAIT_WORDS[chat.waitingFor] || 'Needs you'
   : chat.terminalWaiting ? terminalWaitWords(chat.terminalWaiting) : '');
 const isOpen = project => unfolded.has(project.id);
 const inFront = () => document.visibilityState === 'visible' && document.hasFocus();
@@ -301,12 +305,21 @@ function activeSidesOf(chat) {
   const project = shell.projectById(chat.project);
   return (project?.sides || []).filter(side => side.sideParent === chat.id && !side.archived && !String(side.sideParent).startsWith('session:'));
 }
-const sideRollupFor = chat => (showWorkingSides || chat?.sideParent ? [] : activeSidesOf(chat));
-const ownWaits = chat => Boolean(chat.waitingFor || chat.terminalWaiting);
-const chatWaits = chat => ownWaits(chat) || sideRollupFor(chat).some(ownWaits);
-const chatRuns = chat => runs(chat) || sideRollupFor(chat).some(runs);
+// `rolled`: whether a chat stands for its side chats too, as where they have no rows ("Working side chats" off, ⌘K).
+const sideRollupFor = (chat, rolled = !showWorkingSides) => (rolled ? activeSidesOf(chat) : []);
+// A chat's kind with those of its side chats that have no rows of their own: the first that applies.
+const firstKind = kinds => ['needs', 'problems', 'running'].find(kind => kinds.includes(kind)) || null;
+const kindOf = (chat, read = unread, rolled) => firstKind([chat, ...sideRollupFor(chat, rolled)].map(item => ownKind(item, read)));
+// The group a chat stands in with all its side chats, as it is counted and as the phone lists it, and the one of them it is for.
+export function placeOf(chat, read = unread) {
+  const kind = kindOf(chat, read, true);
+  const these = [chat, ...activeSidesOf(chat)].filter(item => ownKind(item, read) === kind);
+  return { kind: kind || (read.has(chat.id) ? 'unread' : null), of: kind === 'needs' ? these.sort(oldestWaiting)[0] : these[0] };
+}
+const ownWaits = chat => ownKind(chat) === 'needs';
+const chatWaits = chat => kindOf(chat) === 'needs';
 // Filter logic: OR within each category (agents, states; tags default Any or optional All for 2+ real tags), AND across categories.
-const STATE_TEST = { needs: chatWaits, running: chatRuns, unread: chat => unread.has(chat.id) };
+const inState = (chat, state) => (state === 'unread' ? unread.has(chat.id) : kindOf(chat) === state);
 // Match every whitespace-separated word against chat title, project name, branch/tree name, or tag names.
 function typedIn(chat) {
   if (!query) return true;
@@ -328,11 +341,15 @@ function matches(chat) {
     }
   }
   if (filters.agents.size && !filters.agents.has(chat.agent)) return false;
-  if (filters.states.size && ![...filters.states].some(state => STATE_TEST[state]?.(chat))) return false;
+  if (filters.states.size && ![...filters.states].some(state => inState(chat, state))) return false;
   return typedIn(chat);
 }
-// Activity sort priority: waiting for user (oldest-waiting-first), unread, running, background work, then last updated (shared with ⌘K).
-export const activityRank = (chat, read = unread) => (chatWaits(chat) ? 0 : read.has(chat.id) ? 1 : chatRuns(chat) ? 2 : chat.background > 0 ? 3 : 4);
+// Activity's order: needs you (longest wait first), problems, unread, working, background work, then last updated (shared with ⌘K).
+const ACTIVITY = ['needs', 'problems', 'unread', 'running'];
+export function activityRank(chat, read = unread, rolled) {
+  const kind = kindOf(chat, read, rolled) || (read.has(chat.id) ? 'unread' : null);
+  return kind ? ACTIVITY.indexOf(kind) : chat.background > 0 ? 4 : 5;
+}
 const newest = field => (a, b) => String(b[field]).localeCompare(String(a[field]));
 const validSince = value => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null);
 function waitingSinceOf(chat) {
@@ -388,30 +405,24 @@ function clearAllUnreads() {
   loadMore().then(module => module.clearAllUnreads()).catch(shell.fail);
   return true;
 }
-// ⌥⌘U / View › Activity: toggles filtering the sidebar to chats that need user input, are running, or are unread.
-const ACTIVITY = ['needs', 'running', 'unread'];
+// ⌥⌘U / View › Activity: toggles the sidebar to one list of the chats that need you, have a problem, are unread or work,
+// each under its heading (`oneList`).
 const isActivityOn = () => filters.states.size === ACTIVITY.length && ACTIVITY.every(state => filters.states.has(state));
-// Every count of the listed chats, in one pass, kept until what it counts changes (`tally`): Activity's (a chat that needs
-// you, works or is unread; its tone warns where one waits on you, its side chats' too), the status bar's needs-you and
-// working (mutually exclusive, waiting first, unread alone not counted), and each tag's chats and the untagged (with the
-// pinned side chats and the working ones shown, each once).
+// Every count of the listed chats, in one pass, kept until what it counts changes (`tally`): those that need you (Activity's
+// badge, the Dock's), have a problem and work, each chat once with its side chats, and each tag's chats and the untagged
+// (with the pinned side chats and the working ones shown, each once).
 function counts() {
   const tags = poly.state.settings?.tags;
   if (tally && tally.projects === poly.state.projects && tally.chatId === poly.state.chatId && tally.working === showWorkingSides
     && tally.inProjects === showPinnedInProjects && tally.tagList === tags) return tally;
-  const activity = { count: 0, tone: '' };
-  const attention = { needs: 0, working: 0 };
+  const attention = { needs: 0, problems: 0, running: 0 };
   const byTag = new Map();
   let untagged = 0;
   for (const project of poly.state.projects) {
     for (const chat of project.chats || []) {
       if (!listed(chat)) continue;
-      const sides = showWorkingSides ? standingSides(chat) : [];
-      if (chatWaits(chat) || sides.some(ownWaits)) { activity.count += 1; activity.tone = 'warn'; attention.needs += 1; }
-      else {
-        if (chatRuns(chat) || unread.has(chat.id) || sides.length) { activity.count += 1; activity.tone ||= 'work'; }
-        if (chatRuns(chat) || sides.some(runs)) attention.working += 1;
-      }
+      const { kind } = placeOf(chat);
+      if (kind && kind !== 'unread') attention[kind] += 1;
     }
     const seen = new Set();
     for (const chat of [...chatsFor(project), ...sidebarSides(project)]) {
@@ -421,10 +432,9 @@ function counts() {
       if (!(chat.tags || []).length) untagged += 1;
     }
   }
-  tally = { projects: poly.state.projects, chatId: poly.state.chatId, working: showWorkingSides, inProjects: showPinnedInProjects, tagList: tags, activity, attention, tags: byTag, untagged };
+  tally = { projects: poly.state.projects, chatId: poly.state.chatId, working: showWorkingSides, inProjects: showPinnedInProjects, tagList: tags, attention, tags: byTag, untagged };
   return tally;
 }
-const activityCount = () => counts().activity;
 function showActivity() {
   const on = isActivityOn();
   filters.states.clear();
@@ -435,16 +445,11 @@ function showActivity() {
   if (!on) list.querySelector('.chat-row')?.focus({ preventScroll: true });
   return true;
 }
-// Status bar summary counts ("1 needs you · 2 working"): mutually exclusive across listed chats (waiting takes priority
-// over running so no chat is double-counted; includes active/waiting side chats; excludes merely unread chats).
-export function attentionCounts() {
-  const { needs, working } = counts().attention;
-  return { needs, working };
-}
-// Its click: the chats it counts and no others, the State filter's Needs you and Running (one test each, the counts'
-// own, `STATE_TEST`), with a chip saying so that takes it off (`drawTags`); never taken off by the click, which asks to
-// see them. Activity (⌥⌘U), which adds the unread, is the sidebar's own.
-const ATTENTION = ['needs', 'running'];
+// The status bar's counts ("1 needs you · 1 problem · 2 working"), each chat in one; the unread are not counted.
+export const attentionCounts = () => counts().attention;
+// Its click: the chats it counts and no others, by the State filter, with a chip saying so that takes it off (`drawTags`);
+// never taken off by the click, which asks to see them. Activity (⌥⌘U), which adds the unread, is the sidebar's own.
+const ATTENTION = ['needs', 'problems', 'running'];
 const isAttentionOn = () => filters.states.size === ATTENTION.length && ATTENTION.every(state => filters.states.has(state));
 export function showActive() {
   if (!list) return false;
@@ -458,6 +463,12 @@ export function showActive() {
   render();
   return true;
 }
+// A row's place in Activity: the group it is counted in, else that of an unread side chat drawn under it.
+const rowRank = chat => {
+  const { kind } = placeOf(chat);
+  return kind ? ACTIVITY.indexOf(kind) : Math.min(activityRank(chat), ...standingSides(chat).map(side => activityRank(side)));
+};
+const byActivity = (a, b) => rowRank(a) - rowRank(b) || (rowRank(a) === 0 ? oldestWaiting(placeOf(a).of, placeOf(b).of) : newest('updatedAt')(a, b));
 // Comparator for the active sort mode. Manual order is stored per group key (`manual`); newly created chats appear first.
 function bySort(key) {
   if (sort === 'manual') {
@@ -465,11 +476,7 @@ function bySort(key) {
     return (a, b) => (order.indexOf(a.id) - order.indexOf(b.id)) || newest('createdAt')(a, b);
   }
   if (sort === 'name') return (a, b) => (a.title || 'New chat').localeCompare(b.title || 'New chat', undefined, { sensitivity: 'base' });
-  if (sort === 'activity') return (a, b) => {
-    const rankDiff = activityRank(a) - activityRank(b);
-    if (rankDiff) return rankDiff;
-    return activityRank(a) === 0 ? oldestWaiting(a, b) : newest('updatedAt')(a, b);
-  };
+  if (sort === 'activity') return byActivity;
   return newest(sort === 'created' ? 'createdAt' : 'updatedAt');
 }
 // Order pinned chats first in their persistent pin order (`manual[PINNED]`, appending newly pinned chats at the bottom
@@ -534,8 +541,8 @@ const inList = project => includePinnedInProject() || !project.pinned;
 const listProjects = () => shell.ordered(poly.state.projects).filter(inList);
 // In flat List view, sort every shown chat purely by the active List sort so pinned chats aren't duplicated at the top.
 const allChats = () => shell.ordered(poly.state.projects)
-  .flatMap(project => chatsFor(project).filter(chat => listed(chat) && matchesHere(chat) && (includePinnedInProject() || !chat.pinned)))
-  .sort(bySort(LIST));
+  .flatMap(project => chatsFor(project).filter(chat => listed(chat) && matchesHere(chat) && (includePinnedInProject() || isActivityOn() || !chat.pinned)))
+  .sort(isActivityOn() ? byActivity : bySort(LIST));
 // Pinned's folders, after its own chats, in the projects' one order (`shell.ordered`), the list's too; under a filter,
 // those with a match, as the list keeps its projects.
 const pinnedFolders = () => shell.ordered(poly.state.projects).filter(project => project.pinned && (!filtering() || sortedChats(project).length));
@@ -795,15 +802,13 @@ shell.neighborChat = neighborChat;
 function toolButton(iconName, label, run, extra = {}) {
   return el('button', { type: 'button', class: 'icon-btn', title: extra.title || label, 'aria-label': extra.aria || label, disabled: Boolean(extra.disabled), onclick: event => { event.stopPropagation(); run(event); } }, icon(iconName));
 }
-// Leading chat mark: agent logo/color, tag colours (up to 4), or hidden ('none'), with an unread dot when unread.
-// Shared by sidebar and command palette (`inline` for inline flow; `read` allows a snapshot unread set).
-export function chatMark(chat, inline = false, read = unread, { mode = agentMarks } = {}) {
+// Leading chat mark: agent logo/color, tag colours (up to 4), or hidden ('none'). Shared by sidebar and command palette
+// (`inline` for inline flow).
+export function chatMark(chat, inline = false, { mode = agentMarks } = {}) {
   const mark = mode === 'none' ? null
     : mode === 'tag' ? tagPieMark(chat.tags)
     : (chat.agent ? agentMark(chat.agent) : (chat.terminals || 0) > 0 ? icon('terminal') : null);
-  const isUnread = read.has(chat.id);
-  return el('span', { class: `chat-mark${inline ? ' inline' : ''}${isUnread ? ' unread' : ''}`, title: isUnread ? 'Unread' : null },
-    mark, isUnread ? el('span', { class: 'unread-dot' }) : null);
+  return el('span', { class: `chat-mark${inline ? ' inline' : ''}` }, mark);
 }
 // A running chat's time, "12s", "3m", "1h 5m", as T3 Code's `formatWorkingDurationLabel`.
 function elapsed(since) {
@@ -822,11 +827,17 @@ function tick() {
   for (const node of nodes) { const text = elapsed(node.dataset.since); if (node.textContent !== text) node.textContent = text; }
 }
 const startTicking = () => { if (!ticking && document.querySelector('.state-time[data-since]')) ticking = setInterval(tick, 1000); };
-// Trailing status/age slot on a chat row: waiting state, running spinner + elapsed time, failed turn, background count,
-// or relative age (never covered by hover buttons). Uses compact labels ("Approval", "Input", "Limited") so titles keep
-// horizontal room, with full descriptions in the tooltip. When "Working side chats" is off, active/waiting side chats
-// roll up onto their parent row (main waiting > side waiting > main running > side running > failed/bg/age).
-const SHORT_WAIT = { approval: 'Approval', question: 'Input', setup: 'Setup failed', limit: 'Limited' };
+// macOS does not let Poly show an alert (`notify.js` `alertsOff`): said once, till it is dismissed or allowed.
+const alertsOffBanner = () => el('div', { class: 'restart-banner', role: 'region', 'aria-label': 'Mac alerts are off' },
+  el('span', { class: 'restart-banner-text' }, 'Mac alerts are off'),
+  el('button', { type: 'button', class: 'btn restart-banner-action', title: 'Open System Settings', onclick: () => openNotificationSettings().catch(shell.fail) }, 'Turn on'),
+  el('button', { type: 'button', class: 'icon-btn restart-banner-dismiss', title: 'Dismiss', 'aria-label': 'Dismiss', onclick: dismissAlertsOff }, icon('close')));
+// Trailing state/age slot on a chat row: what waits for you, a problem, the running time, the unread dot with the age, a
+// background count, or the age (never covered by hover buttons). Uses compact labels ("Approval", "Question", "Limited") so
+// titles keep horizontal room, with full descriptions in the tooltip. When "Working side chats" is off, their states roll up
+// onto their parent row, the first of each kind (`kindOf`) its own.
+const SHORT_WAIT = { approval: 'Approval', question: 'Question', setup: 'Setup failed', limit: 'Limited' };
+const WAIT_ICONS = { approval: 'approval', question: 'question' };
 function earliestSince(chats) {
   let best = null;
   let bestMs = Infinity;
@@ -840,49 +851,36 @@ function earliestSince(chats) {
 }
 const oldestWaitingSide = sides => [...sides].filter(ownWaits)
   .sort((a, b) => ((Date.parse(validSince(a.waitingSince) || a.updatedAt || '') || Infinity) - (Date.parse(validSince(b.waitingSince) || b.updatedAt || '') || Infinity)))[0] || null;
-export function stateNode(chat) {
+export function stateNode(chat, read = unread, rolled) {
+  const kind = kindOf(chat, read, rolled);
+  const own = ownKind(chat, read) === kind;
+  const sides = sideRollupFor(chat, rolled).filter(side => ownKind(side, read) === kind);
+  const of = own ? chat : kind === 'needs' ? oldestWaitingSide(sides) : sides[0];
+  const tip = words => (own ? words : `Side chat (${of.title || 'Side chat'}): ${words}`);
+  const timeOf = since => (since ? el('span', { class: 'state-time', dataset: { since } }, elapsed(since)) : null);
   // Its words are its tooltip too, for while the pointer is on the row and only its icon shows.
-  const state = (tone, mark, words, extra = null, title = null) => el('span', { class: 'chat-state', dataset: { tone }, title: title || words }, mark, el('span', null, words), extra);
-  const rollupSides = sideRollupFor(chat);
-  const waitingSide = oldestWaitingSide(rollupSides);
-  const runningSides = rollupSides.filter(runs);
-  if (chat.waitingFor) {
-    const since = validSince(chat.waitingSince);
-    return state(chat.waitingFor === 'setup' ? 'danger' : 'warn', icon(chat.waitingFor === 'approval' ? 'approval' : chat.waitingFor === 'question' ? 'question' : 'warning'),
-      SHORT_WAIT[chat.waitingFor] || 'Input', since ? el('span', { class: 'state-time', dataset: { since } }, elapsed(since)) : null, waitWords(chat));
+  const state = (tone, mark, words, title = words, since = null) => el('span', { class: 'chat-state', dataset: { tone }, title: tip(title) }, mark, el('span', null, words), timeOf(since));
+  if (kind === 'needs') {
+    if (of.waitingFor) return state('warn', icon(WAIT_ICONS[of.waitingFor] || 'warning'), SHORT_WAIT[of.waitingFor] || 'Needs you', waitWords(of), validSince(of.waitingSince));
+    const failed = of.terminalWaiting?.kind === 'error';
+    return state(failed ? 'danger' : 'warn', icon('terminal'), failed ? 'Terminal error' : 'Terminal', terminalWaitWords(of.terminalWaiting));
   }
-  if (chat.terminalWaiting) {
-    const isErr = chat.terminalWaiting.kind === 'error';
-    return state(isErr ? 'danger' : 'warn', icon('terminal'), isErr ? 'Terminal error' : 'Terminal', null, terminalWaitWords(chat.terminalWaiting));
+  if (kind === 'problems') {
+    if (of.state === 'stuck') return state('warn', icon('clock'), 'Stuck', 'Stuck: no output', validSince(of.silentSince));
+    return of.last === 'limit' ? state('warn', icon('warning'), 'Limited', 'Usage limit') : state('danger', icon('failed'), 'Failed');
   }
-  if (waitingSide) {
-    const since = validSince(waitingSide.waitingSince);
-    const tip = `Side chat (${waitingSide.title || 'Side chat'}): ${waitWords(waitingSide)}`;
-    if (waitingSide.waitingFor) {
-      return state(waitingSide.waitingFor === 'setup' ? 'danger' : 'warn', icon(waitingSide.waitingFor === 'approval' ? 'approval' : waitingSide.waitingFor === 'question' ? 'question' : 'warning'),
-        SHORT_WAIT[waitingSide.waitingFor] || 'Input', since ? el('span', { class: 'state-time', dataset: { since } }, elapsed(since)) : null, tip);
-    }
-    const isErr = waitingSide.terminalWaiting?.kind === 'error';
-    return state(isErr ? 'danger' : 'warn', icon('terminal'), isErr ? 'Terminal error' : 'Terminal', null, tip);
+  // Working: spinner + elapsed time, with "Working" in tooltip and screen-reader text so titles fit at 275 px.
+  if (kind === 'running') {
+    const since = own ? validSince(chat.since) : earliestSince(sides);
+    const words = own ? (sides.length ? `Working (+ ${sides.length} side ${sides.length === 1 ? 'chat' : 'chats'})` : 'Working')
+      : sides.length === 1 ? `Side chat working: ${of.title || 'Side chat'}` : `${sides.length} side chats working`;
+    return el('span', { class: 'chat-state', dataset: { tone: 'work' }, title: words }, el('span', { class: 'spinner' }),
+      el('span', { class: since ? 'sr-only' : null }, 'Working'), timeOf(since));
   }
-  // Running state: spinner + elapsed time, with "Working" in tooltip and screen-reader text so titles fit at 275 px.
-  if (runs(chat)) {
-    const since = validSince(chat.since);
-    const tip = runningSides.length ? `Working (+ ${runningSides.length} side ${runningSides.length === 1 ? 'chat' : 'chats'})` : 'Working';
-    return el('span', { class: 'chat-state', dataset: { tone: 'work' }, title: tip }, el('span', { class: 'spinner' }),
-      el('span', { class: since ? 'sr-only' : null }, 'Working'), since ? el('span', { class: 'state-time', dataset: { since } }, elapsed(since)) : null);
-  }
-  if (runningSides.length) {
-    const since = earliestSince(runningSides);
-    const tip = runningSides.length === 1
-      ? `Side chat working: ${runningSides[0].title || 'Side chat'}`
-      : `${runningSides.length} side chats working`;
-    return el('span', { class: 'chat-state', dataset: { tone: 'work' }, title: tip }, el('span', { class: 'spinner' }),
-      el('span', { class: since ? 'sr-only' : null }, 'Working'), since ? el('span', { class: 'state-time', dataset: { since } }, elapsed(since)) : null);
-  }
-  if (chat.last === 'failed') return state('danger', icon('failed'), 'Failed');
-  if (chat.background > 0) return state('muted', icon('terminal'), String(chat.background), null, `${chat.background} in background`);
-  return el('span', { class: 'age' }, age(chat.updatedAt));
+  const time = el('span', { class: 'age' }, age(chat.updatedAt));
+  if (read.has(chat.id)) return el('span', { class: 'row-unread', title: 'Unread' }, el('span', { class: 'unread-dot' }), time);
+  if (chat.background > 0) return state('muted', icon('terminal'), String(chat.background), `${chat.background} in background`);
+  return time;
 }
 // Format checkout location: "Worktree" or "Local" plus tree/branch name (or commit + base branch when detached).
 const isLinkedWorktree = chat => Boolean(chat?.checkout?.kind === 'worktree' || chat?.checkout?.removed || chat?.worktree || chat?.checkout?.tree?.primary === false);
@@ -1066,7 +1064,7 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
   const place = compactPinned && !grouped && pinnedProject && owner ? placeMark(owner) : null;
   const dots = compactPinned && !underTag && rowTags !== 'off' && !(place && agentMarks === 'tag') ? tagDots(chat.tags, place ? 4 : 3) : null;
   const row = el('div', {
-    class: `side-row chat-row${side && !inPinned ? ' side-chat-row' : ''}${selected ? ' selected' : ''}${selection.has(chat.id) ? ' multi-selected' : ''}${unread.has(chat.id) ? ' unread' : ''}${hasExtraLine ? ' has-line' : ''}`,
+    class: `side-row chat-row${side && !inPinned ? ' side-chat-row' : ''}${selected ? ' selected' : ''}${selection.has(chat.id) ? ' multi-selected' : ''}${activityRank(chat) < 3 ? ' unread' : ''}${hasExtraLine ? ' has-line' : ''}`,
     role: 'treeitem', tabIndex: -1, 'aria-selected': String(selection.size ? selection.has(chat.id) : selected),
     title: rowTitle, draggable: 'true',
     dataset: { chat: chat.id, nav: '', ...(side ? { parent: chat.sideParent } : {}) },
@@ -1077,7 +1075,7 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
       selectionAnchor = chat.id; anchorTag = inTagOf(event.currentTarget); poly.openChat(chat.id, { reveal: false, focus: true });
     },
     oncontextmenu: event => { event.preventDefault(); if (side) sideMenu({ x: event.clientX, y: event.clientY }, chat); else sidebarChatMenu(event, chat.id); },
-  }, chatMark(chat, false, unread),
+  }, chatMark(chat),
   // Keep line 1 non-wrapping so an optional second line never displaces status/age; the title truncates first.
   el('span', { class: 'chat-main' },
     chatTitle(chat),
@@ -1091,7 +1089,7 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
     place,
     // Trailing status/age slot followed by hover tools at the right edge so clicks on the title never hit hover icons.
     // In Pinned with Show time off, omit idle ages while keeping active/waiting states.
-    el('span', { class: 'row-end' }, ((end) => (inPinned && !pinnedTime && end.classList.contains('age') ? null : end))(stateNode(chat))),
+    el('span', { class: 'row-end' }, ((end) => { if (inPinned && !pinnedTime) end.querySelector(':scope > .age')?.remove(); return inPinned && !pinnedTime && end.classList.contains('age') ? null : end; })(stateNode(chat))),
     el('span', { class: 'row-tools' },
       inPinned && chat.pinned ? toolButton('pin', 'Unpin', () => pinChat(chat.id).catch(shell.fail), { title: 'Unpin', aria: `Unpin ${title}` }) : null,
       // In Pinned, Unpin replaces Archive as the hover shortcut (Archive stays in ⋯ / right-click) to keep two hover icons.
@@ -1102,17 +1100,15 @@ export function chatRow(chat, { project = false, line: withLine = rowWorktree, i
   if (side && !inPinned && !canDragSideWorktree) row.draggable = false;
   return row;
 }
-// Folded group summary badge: highest-priority state across contained chats (waiting, running spinner, or unread dot).
+// Folded group summary badge: its most urgent chat's state, in Activity's order.
 // Includes pinned chats when shown inside folders, and active/waiting side chats whether Working side chats is on or off.
 function foldedState(project) { return foldedOf([...(project.chats || []), ...(project.chats || []).flatMap(chat => standingSides(chat))], pinnedHere(project)); }
 function foldedOf(all, pinnedToo = includePinnedInProject()) {
   const chats = all.filter(chat => listed(chat) && (pinnedToo || !chat.pinned));
-  const waitingList = chats.filter(chatWaits);
-  const waiting = waitingList.length ? [...waitingList].sort(oldestWaiting)[0] : null;
-  if (waiting) return stateNode(waiting);
-  if (chats.some(chatRuns)) return el('span', { class: 'spinner', title: 'Running' });
-  if (chats.some(chat => unread.has(chat.id))) return el('span', { class: 'unread-dot', title: 'Unread' });
-  return null;
+  const [first] = chats.map(chat => [activityRank(chat), chat]).sort((a, b) => a[0] - b[0] || (a[0] === 0 ? oldestWaiting(a[1], b[1]) : 0));
+  if (!first || first[0] > 3) return null;
+  if (first[0] < 2) return stateNode(first[1]);
+  return first[0] === 2 ? el('span', { class: 'unread-dot', title: 'Unread' }) : el('span', { class: 'spinner', title: 'Working' });
 }
 // Project row header: shows remote host badge (opening the host menu) when not grouped by machine, plus a secondary
 // status/action line (Connect / Retry) while disconnected. Hover tools provide Mark all as read (when unread chats
@@ -1138,7 +1134,7 @@ function projectRow(project, { pinned = false } = {}) {
   const away = notConnected(project);
   const location = remote ? `${machine}:${project.path}` : missing ? 'This project folder was deleted or moved' : project.path;
   const counted = project.chats || [];
-  const title = `${location}\n${counted.length} chats · ${counted.filter(chatRuns).length} active · ${counted.filter(chat => unread.has(chat.id)).length} unread · ${counted.filter(chatWaits).length} waiting`;
+  const title = `${location}\n${counted.length} chats · ${counted.filter(chat => kindOf(chat) === 'running').length} working · ${counted.filter(chat => unread.has(chat.id)).length} unread · ${counted.filter(chatWaits).length} need you`;
   // Highlight the active project's folder icon (`current`, updated by onRoute).
   const current = project.id === poly.state.project?.id;
   const named = remote && (pinned || group !== 'connection');
@@ -1147,7 +1143,7 @@ function projectRow(project, { pinned = false } = {}) {
   const generalHint = project.standalone && !remote
     ? (poly.state.settings?.projectlessFolder ? baseName(poly.state.settings.projectlessFolder) : '~')
     : null;
-  const first = [el('span', { class: 'project-icon' }, missing && !remote ? icon('warning') : project.standalone ? icon('chat') : projectMark(project), icon('chevron-right')),
+  const first = [el('span', { class: 'project-icon', onmousedown: event => { if (event.button === 0) event.preventDefault(); } }, missing && !remote ? icon('warning') : project.standalone ? icon('chat') : projectMark(project), icon('chevron-right')),
   el('span', { class: 'side-label project-label' }, project.name),
   generalHint ? el('span', { class: 'project-home-hint', title: project.path }, generalHint) : null,
   named ? el('button', {
@@ -1168,7 +1164,7 @@ const showMoreRow = key => el('button', { type: 'button', class: 'side-row show-
 // it); Pinned uses Compact (1-line) or Tall (2-line) style; regular rows show quiet pin mark when duplicated.
 const listRow = (chat, { inPinned = false, hideProject = false } = {}) => (inPinned
   ? chatRow(chat, { project: !hideProject, inPinned: true, grouped: hideProject })
-  : chatRow(chat, { project: group === 'list' && !hideProject, line: group === 'worktree' ? false : rowWorktree }));
+  : chatRow(chat, { project: (group === 'list' || isActivityOn()) && !hideProject, line: group === 'worktree' && !isActivityOn() ? false : rowWorktree }));
 // ---- Side chats as rows ----------------------------------------------------------------------------------------------
 // Side chats are stored alongside a project's chats in `sides` (`core.js` `sidesApart`). When "Working side chats" is
 // enabled, active, waiting, or unread side chats nest indented under their parent chat row and clear once viewed.
@@ -1188,8 +1184,8 @@ const sideShown = side => inFront() && Boolean(poly.tabs?.isShown?.(sideTab(side
 const standingSides = (chat, inPinned = false) => {
   if (!showWorkingSides) return [];
   const project = shell.projectById(chat.project);
-  return sidesFor(project).filter(side => side.sideParent === chat.id && !side.archived && (runs(side) || ownWaits(side) || unread.has(side.id))
-    && (!side.pinned || (!inPinned && pinnedHere(project))));
+  return sidesFor(project).filter(side => side.sideParent === chat.id && !side.archived && (ownKind(side) || unread.has(side.id))
+    && (!side.pinned || isActivityOn() || (!inPinned && pinnedHere(project))));
 };
 // Under a filter, a chat stands where one of its side chats that stands matches, so that Activity or a tag finds it.
 const matchesHere = chat => matches(chat) || (showWorkingSides && filtering() && standingSides(chat).some(matches));
@@ -1218,7 +1214,7 @@ const liveSubagentRows = chat => (chat.liveSubagents || []).map(sub => {
     role: 'treeitem', tabIndex: -1, 'aria-selected': 'false', title: tip, draggable: 'false',
     dataset: { subagent: sub.id, parent: chat.id, nav: '' },
     onclick: () => { if (selection.size) { selection.clear(); render(); } openLiveSubagent(chat, sub); },
-  }, chatMark({ agent: sub.agent }, false, unread, { mode: agentMarks === 'tag' ? 'logo' : agentMarks }),
+  }, chatMark({ agent: sub.agent }, false, { mode: agentMarks === 'tag' ? 'logo' : agentMarks }),
   el('span', { class: 'chat-main' },
     el('span', { class: 'chat-title' }, title),
     el('span', { class: 'row-gap' }),
@@ -1317,7 +1313,15 @@ function projectGroup(project) {
 function oneList() {
   const chats = allChats();
   const shown = chats.slice(0, limitOf(LIST));
-  const node = el('div', { class: 'project one-list', role: 'group' }, shown.flatMap(chat => rowsOf(chat)),
+  // Activity's headings, each over the first chat of its kind.
+  const headed = isActivityOn() ? shown.flatMap((chat, at) => {
+    const rank = rowRank(chat);
+    if (at && rowRank(shown[at - 1]) === rank) return rowsOf(chat);
+    const kind = ACTIVITY[rank];
+    return [el('div', { class: 'side-row activity-heading', dataset: { heading: kind } }, el('span', { class: 'side-label' }, STATES.find(([value]) => value === kind)[1]),
+      el('span', { class: 'section-count' }, String(shown.filter(item => rowRank(item) === rank).length))), ...rowsOf(chat)];
+  }) : null;
+  const node = el('div', { class: 'project one-list', role: 'group' }, headed || shown.flatMap(chat => rowsOf(chat)),
     chats.length > LIMIT && !filtering() ? showMoreRow(LIST) : null);
   drawGroup(LIST, { group: node, ids: shown.map(chat => chat.id), heads: [] });
   return chats.length ? node : null;
@@ -1467,6 +1471,8 @@ const LOCAL = '\u0000local';
 // The keys of a machine's row and of the unreadable chats among the groups drawn (`keepGroup`).
 const MACHINE = '\u0000machine:';
 const UNREADABLE = '\u0000unreadable';
+const RESTART_CUT = '\u0000restart-cut';
+const ALERTS_OFF = '\u0000alerts-off';
 const foldedMachines = new Set(poly.store.get('machines-folded', []) || []);
 const machineTitle = id => {
   const status = connectionOf(id);
@@ -1583,7 +1589,7 @@ function focusOrigin(node) {
 // `pinnedInputs`).
 function sharedInputs() {
   return JSON.stringify([group, sort, rowWorktree, pinnedStyle, pinnedLayout, pinnedOrder, pinnedProject, pinnedTime,
-    showPinnedInProjects, rowTags, showWorkingSides, agentMarks, showEmptyTrees, query, tagMatch, generalOnly, [...filters.tags], [...filters.agents],
+    showPinnedInProjects, rowTags, showWorkingSides, agentMarks, showEmptyTrees, query, tagMatch, generalOnly, [...filters.tags], [...filters.agents], poly.prompts?.enabled?.('continue') !== false,
     [...filters.states], [...selection], poly.state.settings?.tags || [], poly.state.settings?.projectlessFolder || '',
     poly.state.connections || [], (poly.state.agents || []).map(agent => [agent.id, agent.name]), keyOf('chat.archive'), new Date().toDateString()]);
 }
@@ -1764,96 +1770,74 @@ function place({ parent, wanted, how }) {
   }
   for (const node of [...parent.children]) if (!held.has(node) && !node.classList.contains('drop-line')) node.remove();
 }
-// The person scrolling the list (`mount`): a wheel's or a trackpad's turn and its glide, whose wheel events WebKit sends,
-// until 100 ms after the last; its scroll bar while held, a press WebKit gives the list itself, not a row.
-let wheeled = -Infinity;
-let barHeld = false;
-const scrolling = () => barHeld || performance.now() - wheeled < 100;
-// The list never moves unless the person scrolls it. Every redraw of it goes through here (one row drawn again in its
-// place by the same rule, `replaceRow`), as CSS scroll anchoring has it in Chrome and Firefox (WebKit has none; the
-// list's own is off, `sidebar.css`, so no browser adds its own): the rows in view are noted, with where each is; after
-// the redraw they are put back where they were, the offset moved by as much as they moved (`shiftOf`): by none for a
-// change among them, by the shift most of them share for a change above them.
-// Not at offset 0, where what comes in above shows, nor while the person scrolls (`scrolling`). The offset is always put
-// back where WebKit pulls it in on its own: it does as soon as laid-out nodes leave, before what replaces them is laid
-// out, to the top for a whole list drawn again. Positions are layout's (`offsetTop`), so a drop's settling glide
-// (`startFlip`) is not taken for a move. The layout is read only for a redraw, never for a drawing that leaves the page
-// as it is.
-// `from`, rows noted earlier (`noteView`): put back where they were then, as a filter ends.
-function steady(change, from = null) {
-  const { top, seen } = from || noteView();
-  change();
-  const to = top + shiftOf(seen);
-  if (Math.abs(list.scrollTop - to) >= 0.5) list.scrollTop = to;
-}
-function noteView() {
-  const top = list.scrollTop;
-  return { top, seen: top > 0 && !scrolling() ? inView(top) : [] };
-}
-// A node's place in the list's content, whatever the offset or a transform: the list is its rows' offset parent, or
-// that of a section holding them (`styles.css`, `sidebar.css`).
+// One minimal anchor compensator shared by `render`, `redrawGroup`, and `replaceRow`: before a DOM update while
+// scrolled down (`scrollTop > 0`), note the first rows inside the viewport starting strictly below any partially
+// clipped top-edge row (falling back to the first intersecting row if none starts inside). After the update, if the
+// anchor moved and native `overflow-anchor` did not already compensate, adjust with `scrollBy({ behavior: 'instant' })`.
+// Positions use layout (`offsetTop`) so FLIP glides (`startFlip`) are never misread as scroll shifts.
+const ROW_KEYS = ['chat', 'subagent', 'project', 'pinnedFolder', 'tree', 'pinnedProjectHead', 'pinnedTagHead', 'pinnedHead', 'machine', 'more'];
+const inTagOf = row => row.dataset.inTag ?? null;
 function topOf(node) {
   let top = 0;
   for (let at = node; at && at !== list; at = at.offsetParent) top += at.offsetTop;
   return top;
 }
-// What a row is drawn for, the same in a group drawn again: its chat, project, tree, Pinned's heading or one of its
-// projects, machine, or Show more; Pinned's rows apart from the same chats' in their projects.
-const ROW_KEYS = ['chat', 'subagent', 'project', 'pinnedFolder', 'tree', 'pinnedProjectHead', 'pinnedTagHead', 'pinnedHead', 'machine', 'more'];
-// The tag group a row is in by tag (`pinnedTagGroup`), told apart from the same chat's row under its other tags.
-const inTagOf = row => row.dataset.inTag ?? null;
-// The rows in view, the one just above them and the one just below, in the page's order, which is the list's from the top.
-function inView(top) {
+function noteView() {
+  const top = list.scrollTop;
+  if (top <= 0) return { top: 0, anchors: [] };
   const rows = [...list.querySelectorAll('[data-nav]')];
   let first = 0;
   for (let high = rows.length; first < high;) {
     const mid = (first + high) >> 1;
-    if (topOf(rows[mid]) + rows[mid].offsetHeight <= top) first = mid + 1; else high = mid;
+    if (topOf(rows[mid]) + rows[mid].offsetHeight <= top + 0.5) first = mid + 1; else high = mid;
   }
   const end = top + list.clientHeight;
-  const seen = [];
-  for (let at = Math.max(0, first - 1); at < rows.length; at++) {
+  const full = [];
+  let fallback = null;
+  for (let at = first; at < rows.length && full.length < 8; at++) {
     const row = rows[at];
     const y = topOf(row);
-    seen.push({ row, y, shown: at >= first && y < end, key: ROW_KEYS.find(key => key in row.dataset), pinned: Boolean(row.closest('.pinned-group')) });
     if (y >= end) break;
+    const key = ROW_KEYS.find(name => name in row.dataset) || null;
+    const entry = { row, offset: y - top, key, id: key ? row.dataset[key] : null, pinned: Boolean(row.closest('.pinned-group')), inTag: inTagOf(row) };
+    if (y >= top - 0.5) full.push(entry);
+    else if (!fallback) fallback = entry;
   }
-  return seen;
+  return { top, anchors: full.length ? full : fallback ? [fallback] : [] };
 }
-// How far the rows in view moved, to be undone. Where the first of them still drawn that moved as the nearest row still
-// drawn above or below it did (within rounding, 2 px; a row gone or moved on its own passed over) stands where it stood,
-// nothing above the view changed and the offset stays: a change in the view alone (a project folded there, a chat
-// archived there) moves the rows below it, as in every browser. Where it moved, something above the view changed, and
-// the offset follows the shift most rows in view share, the first's where as many share another: with a change in the
-// view too, the rows on its smaller side move, above it or below it (a chat in view that sorts away above the view
-// moves the row above its place, not every row below it). None where no row moved with another.
-function shiftOf(seen) {
-  const moves = new Map();
-  const move = at => {
-    if (!moves.has(at)) {
-      const { row, key, pinned, y } = seen[at];
-      const now = list.contains(row) ? row : key ? [...list.querySelectorAll(`[data-nav][data-${key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`)}]`)]
-        .find(other => other.dataset[key] === row.dataset[key] && Boolean(other.closest('.pinned-group')) === pinned && inTagOf(other) === inTagOf(row)) : null;
-      moves.set(at, now ? topOf(now) - y : null);
-    }
-    return moves.get(at);
-  };
-  const near = (at, step) => { for (let other = at + step; other >= 0 && other < seen.length; other += step) if (move(other) !== null) return move(other); return null; };
-  let first = null;
-  for (let at = 0; at < seen.length && first === null; at++) {
-    if (!seen[at].shown && at + 1 < seen.length) continue;
-    const moved = move(at);
-    if (moved !== null && [near(at, -1), near(at, 1)].some(other => other !== null && Math.abs(other - moved) < 2)) first = moved;
+function resolveAnchor(anchor) {
+  if (list.contains(anchor.row)) return anchor.row;
+  if (!anchor.key) return null;
+  const attr = anchor.key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`);
+  for (const other of list.querySelectorAll(`[data-nav][data-${attr}="${CSS.escape(anchor.id)}"]`)) {
+    if (Boolean(other.closest('.pinned-group')) === anchor.pinned && inTagOf(other) === anchor.inTag) return other;
   }
-  if (first === null || Math.abs(first) < 2) return first ?? 0;
-  const shares = [];
-  for (let at = 0; at < seen.length; at++) {
-    const moved = seen[at].shown ? move(at) : null;
-    if (moved === null) continue;
-    const share = shares.find(one => Math.abs(one.moved - moved) < 2);
-    if (share) share.rows += 1; else shares.push({ moved, rows: 1 });
+  return null;
+}
+function anchorDelta(anchors) {
+  const deltas = [];
+  for (const anchor of anchors) {
+    const now = resolveAnchor(anchor);
+    if (!now) continue;
+    const delta = (topOf(now) - list.scrollTop) - anchor.offset;
+    if (deltas.length === 0 && Math.abs(delta) < 1) return 0;
+    deltas.push(delta);
   }
-  return shares.length ? shares.reduce((most, one) => (one.rows > most.rows ? one : most)).moved : first;
+  if (!deltas.length) return null;
+  if (deltas.length === 1) return deltas[0];
+  const match = deltas.find((d, i) => deltas.some((o, j) => j !== i && Math.abs(o - d) < 2));
+  return match ?? deltas[0];
+}
+function steady(change, from = null) {
+  const snap = from || noteView();
+  change();
+  if (!snap.anchors.length) return;
+  const delta = anchorDelta(snap.anchors);
+  if (delta === null) {
+    if (from && snap.top > 0 && list.scrollTop === 0) list.scrollTop = snap.top;
+    return;
+  }
+  if (Math.abs(delta) >= 1) list.scrollBy({ top: Math.round(delta), behavior: 'instant' });
 }
 // A filter the person changes (typed, a pill, Activity, Clear) is their own act, so the list may move for it, as T3
 // Code's sidebar search and VS Code's tree filter move theirs: each change shows the first match, the chat Return opens
@@ -1892,12 +1876,21 @@ function render() {
   if (refiltered && !filterDrawn) unfiltered = { ...noteView(), chatId: poly.state.chatId };
   const shared = sharedInputs();
   const parts = new Map();
-  const pinned = keepGroup(PINNED, pinnedInputs(shared, parts), () => pinnedGroup(parts));
+  const pinned = isActivityOn() ? null : keepGroup(PINNED, pinnedInputs(shared, parts), () => pinnedGroup(parts));
   // While a filter is active, hide projects that have no matching chats.
   const projects = listProjects().filter(project => !filtering() || sortedChats(project).length);
-  const rest = group === 'list' ? [oneList()].filter(Boolean)
+  const rest = group === 'list' || isActivityOn() ? [oneList()].filter(Boolean)
     : group === 'connection' ? connectionGroups(projects, shared) : projects.map(project => keptProject(project, shared));
   const nodes = [];
+  const restartCut = !filtering() ? collectRestartCut(poly.state.projects || []) : [];
+  if (restartCut.length) {
+    nodes.push(keepGroup(RESTART_CUT, [shared, restartCutKey(restartCut)],
+      () => restartResumeBanner(restartCut, {
+        machineName,
+        onOpen: chat => (chat.sideParent ? openSide(chat) : poly.openChat(chat.id, { reveal: true, focus: true })),
+      })));
+  }
+  if (alertsOff() && !filtering()) nodes.push(keepGroup(ALERTS_OFF, [], alertsOffBanner));
   if (pinned) nodes.push(pinned);
   // Show unreadable chat logs above projects (suppressed while any filter is active).
   if (unreadable.length && !filtering()) {
@@ -1923,13 +1916,29 @@ function render() {
     }
   }
   // While chats are selected their bar takes the sort row's place, inside that row's own box (as Gmail's, Drive's and
-  // Finder's selection toolbars take their toolbar's): nothing in the list moves or is covered as it comes and goes.
+  // Finder's selection toolbars take their toolbar's): patch in place so live updates never drop clicks or lose focus.
   const bar = selectionBar();
   heading.classList.toggle('selecting', Boolean(bar));
-  if (bar) { if (selectionShown?.isConnected) selectionShown.replaceWith(bar); else heading.append(bar); }
-  else selectionShown?.remove();
-  selectionShown = bar;
-  if (onBar && bar) (bar.querySelector(`[aria-label="${CSS.escape(onBar.getAttribute('aria-label') || '')}"]`) || bar.querySelector('button'))?.focus({ preventScroll: true });
+  if (bar) {
+    if (selectionShown?.isConnected) {
+      const nextLabel = bar.querySelector('.side-label');
+      const curLabel = selectionShown.querySelector('.side-label');
+      if (curLabel && nextLabel && curLabel.textContent !== nextLabel.textContent) curLabel.textContent = nextLabel.textContent;
+      const nextTag = bar.querySelector('.sidebar-selection-tag');
+      const curTag = selectionShown.querySelector('.sidebar-selection-tag');
+      if (nextTag && !curTag) curLabel?.after(nextTag);
+      else if (!nextTag && curTag) curTag.remove();
+    } else {
+      heading.append(bar);
+      selectionShown = bar;
+    }
+  } else {
+    selectionShown?.remove();
+    selectionShown = null;
+  }
+  if (onBar && selectionShown && !onBar.isConnected) {
+    (selectionShown.querySelector(`[aria-label="${CSS.escape(onBar.getAttribute('aria-label') || '')}"]`) || selectionShown.querySelector('button'))?.focus({ preventScroll: true });
+  }
   kept = keeping;
   keeping = null;
   sections = sectionsNext;
@@ -1996,10 +2005,7 @@ export function treeKeys(event) {
   return true;
 }
 // Preserve keyboard focus (including focus inside a row's ⋯ button) and the rows in view when replacing a row in place.
-// Its group is drawn whole again at the next render (`markChanged`). What `steady` would find, without reading every row
-// in view (a working chat's row and its project's are drawn again at each of its changes): one row drawn again where it
-// stood moves the rows in view only where it lies wholly above them, by as much as its height changed; the offset WebKit
-// pulls in, where the row is within the list's last screen, is put back. The layout is read after only for those two.
+// Uses `steady` directly so top-edge partial rows and momentum scrolling share one anchor compensator.
 function replaceRow(old, fresh) {
   if (rowsHeld()) return;
   fresh.tabIndex = old.tabIndex;
@@ -2012,15 +2018,7 @@ function replaceRow(old, fresh) {
   if (reads(old, fresh)) return;
   const hadFocus = old.contains(document.activeElement);
   markChanged(old);
-  const top = list.scrollTop;
-  const height = old.offsetHeight;
-  const above = top > 0 && !scrolling() && topOf(old) + height <= top;
-  const last = height > list.scrollHeight - list.clientHeight - top - 1;
-  old.replaceWith(fresh);
-  if (above || last) {
-    const to = top + (above ? fresh.offsetHeight - height : 0);
-    if (Math.abs(list.scrollTop - to) >= 0.5) list.scrollTop = to;
-  }
+  steady(() => old.replaceWith(fresh));
   if (hadFocus) fresh.focus({ preventScroll: true });
 }
 function redrawGroup(key) {
@@ -2066,10 +2064,12 @@ const stale = key => {
 // Incremental update on chat summary change: patch just the row (or folded project row), redrawing the group only if
 // visibility or order changed, or the whole list while filters are active.
 function onSummary(summary, previous) {
+  badge(attentionCounts().needs);
   // The engine alone decides whether a completed chat is unread across all viewing devices.
   // A side chat's pin stays in Pinned's order. Redraw its rows or the parent and folded badges.
   if (summary.sideParent) {
     if (String(summary.sideParent).startsWith('session:')) return;
+    if (Boolean(summary.restartCut) !== Boolean(previous?.restartCut)) { render(); return; }
     takePin(summary, previous);
     if (summary.archived && unread.delete(summary.id)) keep('unread', unread);
     const prevFolder = bare(previous?.checkout?.folder);
@@ -2080,7 +2080,7 @@ function onSummary(summary, previous) {
     }
     if (showWorkingSides || summary.pinned || previous?.pinned) { render(); return; }
     const sideStateChanged = !previous
-      || previous.status !== summary.status
+      || previous.state !== summary.state
       || (previous.subagents || 0) !== (summary.subagents || 0)
       || (previous.waitingFor || null) !== (summary.waitingFor || null)
       || JSON.stringify(previous.terminalWaiting || null) !== JSON.stringify(summary.terminalWaiting || null)
@@ -2127,6 +2127,7 @@ function onSummary(summary, previous) {
     if (tEntry) tEntry.fresh = false;
   }
   if (filtering()) { render(); return; }
+  if (Boolean(summary.restartCut) !== Boolean(previous?.restartCut)) { render(); return; }
   // Pinning/unpinning moves a chat between the Pinned section and its project group.
   if (Boolean(summary.pinned) !== Boolean(previous?.pinned)) { render(); return; }
   // Live cross-harness sub-agent rows sit as siblings under the parent row, so redraw when they appear, change, or end.
@@ -2271,13 +2272,23 @@ function onRoute({ projectId, chatId, reveal = false } = {}) {
   // Drop an empty chat that was just navigated away from, and insert the newly opened chat if not yet rendered.
   const keys = [...(drawn.has(PINNED) ? [PINNED] : []), ...(group === 'list' ? [LIST] : [...new Set([projectId, left?.project].filter(Boolean))])];
   const moved = keys.filter(key => stale(key) || (key !== LIST && key === left?.project && left.empty));
-  // A folded Pinned's badge, and a folded pinned folder's, count the unread in it.
-  const pinnedFoldedChanged = (pinnedFolded && !filtering() && ((clearedUnread && (opened?.pinned || routed?.pinned)) || (left?.empty && left.pinned) || (opened?.empty && opened.pinned)))
-    || (clearedUnread && Boolean(routed?.pinned) && !isOpen(routed) && !filtering());
-  if (moved.includes(PINNED) || pinnedFoldedChanged) { render(); renderHead(); drawActivity(); showOpen(); return; }
+  // A folded Pinned's badge, a folded pinned folder's, a folded project's, or a folded machine's count the unread in it.
+  const chatSummary = opened || (chatId ? sideOf(chatId) : null);
+  const unreadProject = routed || (chatSummary?.project ? shell.projectById(chatSummary.project) : null);
+  const pinnedFoldedChanged = (pinnedFolded && !filtering() && ((clearedUnread && (chatSummary?.pinned || unreadProject?.pinned)) || (left?.empty && left.pinned) || (opened?.empty && opened.pinned)))
+    || (clearedUnread && Boolean(unreadProject?.pinned) && !isOpen(unreadProject) && !filtering());
+  const foldedMachineChanged = clearedUnread && group === 'connection' && Boolean(unreadProject) && foldedMachines.has(unreadProject.connection || LOCAL) && !filtering();
+  const unreadFilterChanged = clearedUnread && filters.states.has('unread');
+  if (moved.includes(PINNED) || pinnedFoldedChanged || foldedMachineChanged || unreadFilterChanged) { render(); renderHead(); drawActivity(); showOpen(); return; }
   for (const key of moved) redrawGroup(key);
+  if (clearedUnread && unreadProject && !isOpen(unreadProject) && !moved.includes(unreadProject.id)) {
+    const pRow = list.querySelector(`.project-row[data-project="${CSS.escape(unreadProject.id)}"]`);
+    if (pRow) replaceRow(pRow, projectRow(unreadProject));
+    const head = list.querySelector(`.project-row[data-pinned-folder="${CSS.escape(unreadProject.id)}"]`);
+    if (head) replaceRow(head, projectRow(unreadProject, { pinned: true }));
+  }
   if (chatId) {
-    const summary = opened || { id: chatId, project: projectId };
+    const summary = chatSummary || { id: chatId, project: projectId };
     for (const row of list.querySelectorAll(`[data-chat="${CSS.escape(chatId)}"]`)) {
       if (row.classList.contains('selected')) continue;
       replaceRow(row, rowAgain(row, summary));
@@ -2288,12 +2299,16 @@ function onRoute({ projectId, chatId, reveal = false } = {}) {
   renderHead();
   drawActivity();
 }
-// `inPinned`: folded or opened at its row in Pinned (a pinned folder), which keeps the keys.
-function setOpen(projectId, open, inPinned = false) {
+// `inPinned`: folded or opened at its row in Pinned (a pinned folder). Only keyboard fold/unfold focuses the row
+// (via roving `takeRow`); mouse clicks leave focus untouched (e.g. in the composer).
+function setOpen(projectId, open, inPinned = false, { focus = false } = {}) {
   if (open) unfolded.add(projectId); else unfolded.delete(projectId);
   keep('unfolded', unfolded);
   redrawGroup(projectId);
-  list.querySelector(`[data-${inPinned ? 'pinned-folder' : 'project'}="${CSS.escape(projectId)}"]`)?.focus({ preventScroll: true });
+  if (focus) {
+    const row = list.querySelector(`[data-${inPinned ? 'pinned-folder' : 'project'}="${CSS.escape(projectId)}"]`);
+    if (row) takeRow(row);
+  }
 }
 let renderHead = () => {};
 
@@ -2314,7 +2329,7 @@ const movable = row => Boolean(
   row?.dataset.project
   || row?.dataset.pinnedProjectHead
   || row?.dataset.pinnedFolder
-  || (row?.dataset.chat && (!row.dataset.parent || !row.classList.contains('side-chat-row'))
+  || (row?.dataset.chat && !isActivityOn() && (!row.dataset.parent || !row.classList.contains('side-chat-row'))
       && row.parentElement?.matches('.project, .worktree-group, .pinned-group, .pinned-project-group, .pinned-tag-group, .pinned-folder, .one-list')),
 );
 function peers(row) {
@@ -2737,8 +2752,6 @@ async function dropOn(source, target) {
     if (!summary) return;
     shell.applySummary(summary);
     shell.emit('trees-changed', { projectId: target.projectId, chatId: target.chatId });
-    const label = tree.querySelector('.worktree-words')?.textContent || 'worktree';
-    poly.ui.toast(`Switched to ${label}`);
     return;
   }
   const id = row.dataset.project || row.dataset.chat;
@@ -2794,7 +2807,7 @@ function stepRecent(delta) {
   return true;
 }
 // ⌥⌘A: jump to the next chat needing attention (oldest-waiting-first, including a waiting side chat of the open chat
-// when nested rows are hidden), falling back to the next unread chat in sidebar order.
+// when nested rows are hidden), falling back to the next with a problem or unread in sidebar order.
 function needsYou() {
   const current = poly.state.chatId ? shell.chatSummary(poly.state.chatId) : null;
   if (!showWorkingSides && current && !ownWaits(current)) {
@@ -2817,7 +2830,7 @@ function needsYou() {
   if (!next) {
     const at = all.findIndex(chat => chat.id === poly.state.chatId);
     const after = [...all.slice(at + 1), ...all.slice(0, at + 1)];
-    next = after.find(chat => unread.has(chat.id) && chat.id !== poly.state.chatId) || null;
+    next = after.find(chat => activityRank(chat) < 3 && chat.id !== poly.state.chatId) || null;
   }
   if (!next) {
     if (!showWorkingSides && current && !ownWaits(current)) {
@@ -2851,7 +2864,7 @@ const SORTS = [['updated', 'Last updated'], ['created', 'Created'], ['name', 'Na
 const PROJECT_ORDERS = [['manual', 'Manual'], ['recent', 'Recent activity']];
 // Grouping views: Projects, Worktrees, List, and Machines (shown when at least one remote connection exists).
 const GROUPS = [['project', 'Projects', 'Chats under their project'], ['worktree', 'Worktrees', 'Chats under their worktree'], ['list', 'Recents', 'Recent chats across all projects'], ['connection', 'Machines', 'Projects under their machine']];
-const STATES = [['needs', 'Needs you'], ['running', 'Running'], ['unread', 'Unread']];
+const STATES = [['needs', 'Needs you'], ['problems', 'Problems'], ['unread', 'Unread'], ['running', 'Working']];
 function setGroup(next) {
   if (next === group) return;
   group = next;
@@ -2927,6 +2940,7 @@ function applyPref(key) {
     }
   }
   if (all || key === 'project-order') changed = true;
+  if (key === 'prompts') changed = true;
   if (all || key === 'unfolded') if (syncSet(unfolded, 'unfolded')) changed = true;
   if (all || key === 'unread') if (syncSet(unread, 'unread')) changed = true;
   if (all || key === 'machines-folded') if (syncSet(foldedMachines, 'machines-folded')) changed = true;
@@ -3018,34 +3032,27 @@ function sortMenu(anchor) {
   ]);
 }
 // Count how many sidebar-visible, non-archived chats (including pinned or shown working side chats) carry each tag.
-const sidebarSides = project => sidesFor(project).filter(side => !side.archived && (side.pinned || (showWorkingSides && (runs(side) || ownWaits(side) || unread.has(side.id)))));
+const sidebarSides = project => sidesFor(project).filter(side => !side.archived && (side.pinned || (showWorkingSides && (ownKind(side) || unread.has(side.id)))));
 const tagCounts = () => counts().tags;
 const untaggedCount = () => counts().untagged;
 function stateCounts() {
-  const counts = { needs: 0, running: 0, unread: 0 };
+  const counts = { needs: 0, problems: 0, running: 0, unread: 0 };
   const seen = new Set();
-  const rolledUpNeeds = new Set();
-  const rolledUpRunning = new Set();
+  const rolledUp = new Set();
+  const count = (chat, kind) => {
+    seen.add(chat.id);
+    if (kind) counts[kind] += 1;
+    if (unread.has(chat.id)) counts.unread += 1;
+  };
   for (const project of poly.state.projects || []) {
     for (const chat of chatsFor(project)) {
       if (seen.has(chat.id) || !listed(chat)) continue;
-      seen.add(chat.id);
-      if (STATE_TEST.needs(chat)) {
-        counts.needs += 1;
-        if (!showWorkingSides && !ownWaits(chat)) for (const side of activeSidesOf(chat)) if (ownWaits(side)) rolledUpNeeds.add(side.id);
-      }
-      if (STATE_TEST.running(chat)) {
-        counts.running += 1;
-        if (!showWorkingSides && !runs(chat)) for (const side of activeSidesOf(chat)) if (runs(side)) rolledUpRunning.add(side.id);
-      }
-      if (STATE_TEST.unread(chat)) counts.unread += 1;
+      const kind = kindOf(chat);
+      count(chat, kind);
+      if (kind !== ownKind(chat)) for (const side of sideRollupFor(chat)) if (ownKind(side) === kind) rolledUp.add(side.id);
     }
     for (const side of sidesFor(project).filter(item => !item.archived && (item.pinned || showWorkingSides))) {
-      if (seen.has(side.id) || !listed(side)) continue;
-      seen.add(side.id);
-      if (STATE_TEST.needs(side) && !rolledUpNeeds.has(side.id)) counts.needs += 1;
-      if (STATE_TEST.running(side) && !rolledUpRunning.has(side.id)) counts.running += 1;
-      if (STATE_TEST.unread(side)) counts.unread += 1;
+      if (!seen.has(side.id) && listed(side)) count(side, rolledUp.has(side.id) ? null : ownKind(side));
     }
   }
   return counts;
@@ -3159,8 +3166,13 @@ function fitTagBar() {
     chips[0].classList.add('sole');
     return before.size > 0;
   }
+  const setOverflowLabel = text => {
+    const label = overflowButton.querySelector('.tag-chip-overflow-count');
+    if (label) { if (label.textContent !== text) label.textContent = text; }
+    else overflowButton.replaceChildren(el('span', { class: 'tag-chip-overflow-count' }, text), icon('chevron-down'));
+  };
   overflowButton.hidden = false;
-  overflowButton.replaceChildren(el('span', null, `+${orderedTags.length}`), icon('chevron-down'));
+  setOverflowLabel(`+${orderedTags.length}`);
   const ovWidth = overflowButton.offsetWidth + gap;
   const budget = available - fixedWidth - ovWidth;
   let used = 0;
@@ -3180,9 +3192,12 @@ function fitTagBar() {
   }
   if (shown === 1 && widths[0] > budget) chips[0].classList.add('sole');
   for (let i = shown; i < chips.length; i += 1) chips[i].hidden = true;
+  if (tagBar.contains(document.activeElement) && document.activeElement.hidden) {
+    overflowButton.focus({ preventScroll: true });
+  }
   const hiddenTags = orderedTags.slice(shown);
   for (const tag of hiddenTags) overflowTagIds.add(tag.id);
-  overflowButton.replaceChildren(el('span', null, `+${hiddenTags.length}`), icon('chevron-down'));
+  setOverflowLabel(`+${hiddenTags.length}`);
   overflowButton.title = `${hiddenTags.length} more ${hiddenTags.length === 1 ? 'tag' : 'tags'}`;
   overflowButton.setAttribute('aria-label', `${hiddenTags.length} more tags`);
   overflowButton.onclick = event => poly.ui.menu(event.currentTarget, [
@@ -3210,7 +3225,8 @@ function tagMatchPill() {
   }, tagMatch === 'all' ? 'All' : 'Any');
 }
 // Tag strip (shown when tags exist and `show-tag-bar` is on): in Compact mode, strictly 1 row with `+N ⌄` overflow;
-// in Full mode (`tag-bar-full`), wraps across rows so every tag is visible at once.
+// in Full mode (`tag-bar-full`), wraps across rows so every tag is visible at once. Chips are patched in place keyed by
+// `tag.id` so live count updates never drop clicks or lose keyboard focus.
 function drawTags() {
   if (!tagBar) return;
   const tags = poly.state.settings?.tags || [];
@@ -3226,21 +3242,61 @@ function drawTags() {
   }
   const counts = tagCounts();
   if (!headChanged('tags', [tags, [...counts], [...filters.tags], tagMatch, full])) return;
+  const focusedEl = tagBar.contains(document.activeElement) ? document.activeElement : null;
   const realSelected = tags.filter(tag => filters.tags.has(tag.id));
   const orderedTags = full ? tags : [...realSelected, ...tags.filter(tag => !filters.tags.has(tag.id))];
+  const existingChips = new Map([...tagBar.querySelectorAll(':scope > .tag-chip[data-tag-id]')].map(btn => [btn.dataset.tagId, btn]));
   const chips = orderedTags.map(tag => {
     const active = filters.tags.has(tag.id);
     const count = counts.get(tag.id) || 0;
-    return el('button', {
-      type: 'button', class: 'tag-chip', 'aria-pressed': String(active),
-      title: `${active ? `Filtering by ${tag.name}` : `Click to filter by ${tag.name}`} · Right-click for options`,
-      onclick: () => toggleTagFilter(tag.id),
-      oncontextmenu: event => { event.preventDefault(); tagChipMenu(event, tag); },
-    }, tagDot(tag, { title: false }), el('span', { class: 'tag-chip-name' }, tag.name), count ? el('span', { class: 'tag-chip-count' }, String(count)) : null);
+    const title = `${active ? `Filtering by ${tag.name}` : `Click to filter by ${tag.name}`} · Right-click for options`;
+    let btn = existingChips.get(tag.id);
+    if (!btn) {
+      btn = el('button', {
+        type: 'button', class: 'tag-chip', dataset: { tagId: tag.id }, 'aria-pressed': String(active), title,
+        onclick: () => toggleTagFilter(tag.id),
+        oncontextmenu: event => {
+          event.preventDefault();
+          const current = (poly.state.settings?.tags || []).find(item => item.id === tag.id) || tag;
+          tagChipMenu(event, current);
+        },
+      }, tagDot(tag, { title: false }), el('span', { class: 'tag-chip-name' }, tag.name), count ? el('span', { class: 'tag-chip-count' }, String(count)) : null);
+    } else {
+      if (btn.getAttribute('aria-pressed') !== String(active)) btn.setAttribute('aria-pressed', String(active));
+      if (btn.title !== title) btn.title = title;
+      const dot = btn.querySelector(':scope > .tag-dot');
+      if (dot) {
+        const color = tag.color || 'grey';
+        if (dot.dataset.color !== color) dot.dataset.color = color;
+        if (dot.getAttribute('aria-label') !== tag.name) dot.setAttribute('aria-label', tag.name);
+      }
+      const nameEl = btn.querySelector(':scope > .tag-chip-name');
+      if (nameEl && nameEl.textContent !== tag.name) nameEl.textContent = tag.name;
+      const countEl = btn.querySelector(':scope > .tag-chip-count');
+      if (count) {
+        if (countEl) { if (countEl.textContent !== String(count)) countEl.textContent = String(count); }
+        else btn.append(el('span', { class: 'tag-chip-count' }, String(count)));
+      } else if (countEl) {
+        countEl.remove();
+      }
+    }
+    return btn;
   });
-  const matchChip = realSelected.length >= 2 ? tagMatchPill() : null;
-  const overflowButton = el('button', { type: 'button', class: 'tag-chip tag-chip-overflow', 'aria-haspopup': 'menu', hidden: true });
-  const addChip = el('button', {
+  let matchChip = null;
+  if (realSelected.length >= 2) {
+    matchChip = tagBarState?.matchChip?.isConnected ? tagBarState.matchChip : tagMatchPill();
+    const pressed = String(tagMatch === 'all');
+    const title = tagMatch === 'all' ? 'Matching all selected tags · Click to match any' : 'Matching any selected tag · Click to match all';
+    const text = tagMatch === 'all' ? 'All' : 'Any';
+    if (matchChip.getAttribute('aria-pressed') !== pressed) matchChip.setAttribute('aria-pressed', pressed);
+    if (matchChip.title !== title) matchChip.title = title;
+    if (matchChip.textContent !== text) matchChip.textContent = text;
+  }
+  const overflowButton = tagBarState?.overflowButton?.isConnected
+    ? tagBarState.overflowButton
+    : el('button', { type: 'button', class: 'tag-chip tag-chip-overflow', 'aria-haspopup': 'menu', hidden: true },
+      el('span', { class: 'tag-chip-overflow-count' }), icon('chevron-down'));
+  const addChip = tagBarState?.addChip?.isConnected ? tagBarState.addChip : el('button', {
     type: 'button', class: 'icon-btn tag-chip-add', title: 'Add tag · Right-click to manage tags', 'aria-label': 'Add tag',
     onclick: () => editTags({ startAdding: true }),
     oncontextmenu: event => {
@@ -3251,7 +3307,16 @@ function drawTags() {
       ]);
     },
   }, icon('plus'));
-  tagBar.replaceChildren(...[...chips, overflowButton, matchChip, addChip].filter(Boolean));
+  const wanted = [...chips, overflowButton, matchChip, addChip].filter(Boolean);
+  const plan = placement(tagBar, wanted);
+  if (plan.how) place({ ...plan, how: 'some' });
+  if (focusedEl) {
+    if (focusedEl.isConnected && !focusedEl.hidden) {
+      if (document.activeElement !== focusedEl) focusedEl.focus({ preventScroll: true });
+    } else {
+      (wanted.find(btn => btn.isConnected && !btn.hidden) || filterButton || filterField)?.focus({ preventScroll: true });
+    }
+  }
   tagBarState = { orderedTags, counts, chips, matchChip, overflowButton, addChip };
   fitTagsSoon();
 }
@@ -3352,7 +3417,7 @@ function drawFilterPop() {
   if (!filterPop.matches(':popover-open')) return;
   const activeKey = filterPop.contains(document.activeElement) ? document.activeElement?.dataset?.filterKey || null : null;
   const sections = [];
-  // 1. State (Needs you, Running, Unread — with live counts)
+  // 1. State, with live counts
   const sCounts = stateCounts();
   sections.push(el('div', { class: 'filter-pop-section' },
     el('div', { class: 'filter-pop-head' }, el('span', { class: 'filter-pop-heading' }, 'State')),
@@ -3454,15 +3519,14 @@ function drawFilterPop() {
 function drawActivity(refreshPop = true) {
   if (!activityButton) return;
   const on = isActivityOn();
-  const { count, tone } = activityCount();
+  const count = attentionCounts().needs;
   if (refreshPop && filterPop?.matches(':popover-open')) drawFilterPop();
-  if (!headChanged('activity', [on, count, tone, keyOf('view.activity')])) return;
+  if (!headChanged('activity', [on, count, keyOf('view.activity')])) return;
   activityButton.classList.toggle('filled', on);
   activityButton.setAttribute('aria-pressed', String(on));
-  activityButton.dataset.attention = tone;
-  activityButton.replaceChildren(icon('activity'), ...(count ? [el('span', { class: 'activity-count', dataset: { tone } }, String(count))] : []));
+  activityButton.replaceChildren(icon('activity'), ...(count ? [el('span', { class: 'activity-count' }, String(count))] : []));
   const key = keyOf('view.activity');
-  const words = on ? 'Show every chat' : count ? `Show only the ${count} ${count === 1 ? 'chat that needs you, works or is unread' : 'chats that need you, work or are unread'}` : 'Show only chats that need you, work or are unread';
+  const words = on ? 'Show every chat' : `Activity${count ? `: ${count} ${count === 1 ? 'needs' : 'need'} you` : ''}`;
   activityButton.title = `${words}${key ? ` ${key}` : ''}`;
   activityButton.setAttribute('aria-label', words);
 }
@@ -3576,13 +3640,10 @@ export function mount() {
   sortButton = el('button', { type: 'button', class: 'view-sort', title: 'Sort & Display', 'aria-haspopup': 'menu', onclick: event => sortMenu(event.currentTarget),
     oncontextmenu: event => { event.preventDefault(); sortMenu(event.currentTarget); } });
   activityButton = el('button', { type: 'button', class: 'icon-btn activity-button', 'aria-pressed': 'false', onclick: () => showActivity() }, icon('activity'));
-  let suppressFilterOpen = false;
   filterButton = el('button', {
     type: 'button', class: 'icon-btn filter-button', title: 'Filter chats', 'aria-label': 'Filter chats', 'aria-haspopup': 'dialog', 'aria-expanded': 'false',
-    onpointerdown: () => { suppressFilterOpen = Boolean(filterPop?.matches(':popover-open')); },
-    onpointercancel: () => { suppressFilterOpen = false; },
     onclick: () => {
-      if (suppressFilterOpen) { suppressFilterOpen = false; return; }
+      if (poly.ui.wasToggleDismissed(filterButton)) return;
       if (filterPop?.matches(':popover-open')) closeFilter(true);
       else openFilter();
     },
@@ -3641,11 +3702,23 @@ export function mount() {
   filterPop = el('div', { class: 'filter-pop', popover: 'auto', role: 'dialog', 'aria-label': 'Filter chats' },
     filterPopBody,
     filterPopFoot);
+  let disposeFilterOverlay = null;
   filterPop.addEventListener('toggle', event => {
     const open = event.newState === 'open';
     filterButton.setAttribute('aria-expanded', String(open));
-    if (open) { drawFilterPop(); placeFilterPop(); }
-    else suppressFilterOpen = false;
+    if (open) {
+      disposeFilterOverlay?.();
+      disposeFilterOverlay = poly.ui.bindOverlay(filterPop, filterButton, {
+        onReposition: placeFilterPop,
+        onClose: () => closeFilter(false),
+        closeOnScroll: false,
+      });
+      drawFilterPop();
+      placeFilterPop();
+    } else {
+      disposeFilterOverlay?.();
+      disposeFilterOverlay = null;
+    }
   });
   filterPop.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || event.defaultPrevented) return;
@@ -3653,11 +3726,12 @@ export function mount() {
     event.stopPropagation();
     closeFilter(true);
   });
-  window.addEventListener('resize', placeFilterPop);
-  const tagObserver = new ResizeObserver(() => {
+  const sideObserver = new ResizeObserver(() => {
     if (fitTagBar()) drawActiveFilters();
+    placeFilterPop();
   });
-  tagObserver.observe(tagBar);
+  sideObserver.observe(side);
+  sideObserver.observe(tagBar);
   // Esc on a row or on the selection's bar clears the selection (VS Code's `list.clear`), before Esc reaches the chat,
   // where it would stop a running turn; the sort row comes back.
   clearsSelection = event => {
@@ -3672,14 +3746,21 @@ export function mount() {
   list = el('div', { class: 'project-list', role: 'tree', 'aria-label': 'Chats', 'aria-multiselectable': 'true' });
   // The row under a stationary pointer changes even before WebKit sends another dragover.
   edgeScrolling = edgeScroll(list, at => showDrop(dropTarget({ ...at, target: document.elementFromPoint(at.clientX, at.clientY) })));
-  list.addEventListener('wheel', () => { wheeled = performance.now(); }, { passive: true });
-  list.addEventListener('pointerdown', event => {
-    barHeld = event.target === list;
+  let focusBeforeProjectClick = null;
+  side.addEventListener('pointerdown', event => {
+    if (event.button === 0 && event.target.closest?.('.project-row') && !event.target.closest?.('button, input')) {
+      const active = document.activeElement;
+      focusBeforeProjectClick = active && active !== document.body && !list.contains(active) ? active : null;
+    } else {
+      focusBeforeProjectClick = null;
+    }
+    if ((event.button !== 0 && event.button !== 2) || event.target === list || event.target.closest?.('.divider')) return;
     letGo();
-    if (event.button === 0 && !barHeld) press = { redraw: false, timer: setTimeout(letGo, 1000) };
-  });
-  for (const type of ['pointerup', 'pointercancel', 'dragend']) window.addEventListener(type, () => { barHeld = false; setTimeout(letGo); }, true);
+    press = { redraw: false, timer: setTimeout(letGo, 1000) };
+  }, true);
+  for (const type of ['pointerup', 'pointercancel', 'dragend']) window.addEventListener(type, () => { setTimeout(letGo); }, true);
   window.addEventListener('click', letGo, true);
+  window.addEventListener('blur', letGo);
   const historyHost = el('div', { class: 'history', hidden: true });
   const body = el('div', { class: 'side-body' }, listHead, list, historyHost);
   const lowerHost = el('div', { class: 'lower-scroll' });
@@ -3779,8 +3860,11 @@ export function mount() {
       const project = shell.projectById(row.dataset.project || row.dataset.pinnedFolder);
       if (!project) return;
       const wasOpen = isOpen(project);
+      const restore = focusBeforeProjectClick;
+      focusBeforeProjectClick = null;
       setOpen(project.id, !wasOpen, !row.dataset.project);
       if (!wasOpen && event.target.closest('.project-label')) poly.openProject(project.id, { reveal: false, focus: true });
+      else if (restore?.isConnected && document.activeElement !== restore) restore.focus({ preventScroll: true });
     }
   });
   list.addEventListener('contextmenu', event => {
@@ -3833,10 +3917,10 @@ export function mount() {
     const pinnedFolder = row.dataset.pinnedFolder && shell.projectById(row.dataset.pinnedFolder);
     const machineFolded = row.dataset.machine ? foldedMachines.has(row.dataset.machine) : null;
     if (machineFolded !== null && (event.key === 'ArrowRight' ? machineFolded : event.key === 'ArrowLeft' && !machineFolded)) toggleMachine(row.dataset.machine);
-    else if (event.key === 'ArrowRight' && project && sortedChats(project).length && !isOpen(project)) setOpen(project.id, true);
-    else if (event.key === 'ArrowLeft' && project && isOpen(project)) setOpen(project.id, false);
-    else if (event.key === 'ArrowRight' && pinnedFolder && sortedChats(pinnedFolder).length && !isOpen(pinnedFolder)) setOpen(pinnedFolder.id, true, true);
-    else if (event.key === 'ArrowLeft' && pinnedFolder && isOpen(pinnedFolder)) setOpen(pinnedFolder.id, false, true);
+    else if (event.key === 'ArrowRight' && project && sortedChats(project).length && !isOpen(project)) setOpen(project.id, true, false, { focus: true });
+    else if (event.key === 'ArrowLeft' && project && isOpen(project)) setOpen(project.id, false, false, { focus: true });
+    else if (event.key === 'ArrowRight' && pinnedFolder && sortedChats(pinnedFolder).length && !isOpen(pinnedFolder)) setOpen(pinnedFolder.id, true, true, { focus: true });
+    else if (event.key === 'ArrowLeft' && pinnedFolder && isOpen(pinnedFolder)) setOpen(pinnedFolder.id, false, true, { focus: true });
     else if (event.key === 'ArrowLeft' && row.dataset.subagent) {
       const container = row.closest('.pinned-project-group, .pinned-tag-group, .pinned-folder, .pinned-group, .worktree-group, .project, .one-list') || list;
       (container.querySelector(`.chat-row[data-chat="${CSS.escape(row.dataset.parent || '')}"]:not(.side-chat-row)`)
@@ -3939,7 +4023,8 @@ export function mount() {
 
   // Mark cached working trees stale on `index` so Worktrees view refreshes them lazily on next draw.
   if (poly.state.projects.length) readPins();
-  poly.on('index', () => { for (const entry of trees.values()) entry.fresh = false; readPins(); render(); });
+  poly.on('index', () => { for (const entry of trees.values()) entry.fresh = false; readPins(); render(); badge(attentionCounts().needs); });
+  poly.on('alerts-off', render);
   // Immediately refresh worktrees and active tree highlight when any chat switches worktrees.
   poly.on('trees-changed', event => {
     if (event?.projectId) {

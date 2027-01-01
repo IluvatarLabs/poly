@@ -342,19 +342,40 @@ final class Engine {
     }
 
     /// What Quit asks about (`GET /api/running`): the chats that run a turn together with those whose agent left work
-    /// running after its turn, since Quit ends both, and the terminals that run a command. None with no engine: nothing
-    /// runs then. `nil` when a running engine has not said within two seconds.
-    func running() async -> (chats: Int, terminals: Int)? {
+    /// running after its turn, since Quit ends both, the terminals that run a command, and how many actively working
+    /// chats can be auto-resumed on reopen. None with no engine: nothing runs then. `nil` when a running engine has not
+    /// said within two seconds.
+    func running() async -> (chats: Int, terminals: Int, resumable: Int)? {
         struct Running: Decodable {
             var chats: Int
             var background: Int
             var terminals: Int
+            var resumable: Int?
         }
-        guard state == .ready else { return (0, 0) }
+        guard state == .ready else { return (0, 0, 0) }
         guard let reply = await request(method: "GET", path: "/api/running", within: .seconds(2)),
             let running = try? JSONDecoder().decode(Running.self, from: reply.body)
-        else { return process == nil ? (0, 0) : nil }
-        return (running.chats + running.background, running.terminals)
+        else { return process == nil ? (0, 0, 0) : nil }
+        return (running.chats + running.background, running.terminals, running.resumable ?? 0)
+    }
+
+    /// Reads whether planned restarts resume actively working chats (`GET /api/settings`), defaulting to true.
+    func resumeOnRestart() async -> Bool {
+        struct Resumable: Decodable { var resumeOnRestart: Bool? }
+        guard state == .ready,
+            let reply = await request(method: "GET", path: "/api/settings", within: .seconds(2)),
+            let decoded = try? JSONDecoder().decode(Resumable.self, from: reply.body)
+        else { return true }
+        return decoded.resumeOnRestart ?? true
+    }
+
+    /// Saves the Quit checkbox choice locally before `stop()`, without stalling Quit on remote SSH sync.
+    func setResumeOnRestart(_ on: Bool) async {
+        guard state == .ready else { return }
+        _ = await request(
+            method: "POST", path: "/api/settings",
+            body: "{\"resumeOnRestart\":\(on ? "true" : "false"),\"_localOnly\":true}",
+            within: .seconds(5))
     }
 
     /// Ends the engine and returns when it has gone. Closing its stdin makes it stop its running turns and exit

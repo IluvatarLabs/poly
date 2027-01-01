@@ -196,7 +196,7 @@ export interface EndedSubagent extends SubagentProgress {
   canMessage?: boolean;
 }
 /** A persisted side chat belonging to a chat (on any agent): its own chat id, agent, title, running status, and last activity timestamp. */
-export interface SideChat { id: string; agent: string | null; title: string; status: 'idle' | 'running'; at: string }
+export interface SideChat { id: string; agent: string | null; title: string; status: 'idle' | 'running' | 'waiting'; at: string }
 /**
  * A file a rewind changed (`restore`'s `files`): its absolute path; what it was just before, a file (its `mode`, kept as
  * `backup`, its name in the rewind's folder), a symbolic link (its `target`) or nothing; and a SHA-256 of what the rewind
@@ -256,6 +256,17 @@ export interface Settings {
    */
   bypassNeverAsks?: boolean;
   deleteAgentHistory?: boolean;
+  /** Automatically continue chats that were actively running when Poly shut down cleanly (never after a crash). Default true. */
+  resumeOnRestart?: boolean;
+  /** Whether the built-in Continue prompt is enabled; when false, restart auto-resume and prompts stay off across all hosts. Default true. */
+  continueEnabled?: boolean;
+  /**
+   * What the person is told of, on this Mac and a paired phone alike: a chat that finished (`background`: only while Poly is
+   * not in front), one that needs an approval, asks a question, or failed or is stuck. Absent: `NOTIFICATIONS`.
+   */
+  notifications?: { finished: 'never' | 'background' | 'always'; approvals: boolean; questions: boolean; problems: boolean };
+  /** How many messages chats may send each other with no message from a person between, before the next is refused; 0, or absent, never. */
+  chatMessageLimit?: number;
   sitrep?: { on: boolean; url: string };
   /**
    * A provider the CLI already knows, chosen in Poly and passed at each launch of its CLI by the CLI's own means, never
@@ -292,7 +303,7 @@ export interface ChatSitrep extends SitrepStatus {
 export interface ChatSummary {
   /** How many shells the chat holds: a chat with terminals and no message stays listed. */
   terminals?: number;
-  /** When the running turn began, null while idle ("Working 12s"). */
+  /** When the running turn began, or, between turns, the oldest work that will wake the chat; absent while it does not work ("Working 12s"). */
   since?: string | null;
   /** Whether the chat holds active work that archiving, deleting, or quitting would stop (`engine.ts` `chatWork`). */
   holdsWork?: boolean;
@@ -300,6 +311,8 @@ export interface ChatSummary {
   remote?: { on: boolean; url: string | null; state: string | null } | null;
   /** Size of a Poly chat's log in bytes for History (`historyChats` only). */
   size?: number;
+  /** Whether the chat was interrupted by this engine's most recent restart (until resumed, archived, or dismissed). */
+  restartCut?: true;
   /** The chat a fork was made from, by its current title, while that chat exists (`engine.ts` `forkedFromOf`). */
   forkedFrom?: { chat: string; title: string } | null;
 }
@@ -400,6 +413,8 @@ export interface Engine {
   historyResume(session: { agent: HistoryAgent; id: string; folder: string }): Promise<{ command: string }>;
   /** Chat logs that could not be read at startup, each with its error reason; the rest loaded normally. */
   unreadableChats(): { file: string; error: string }[];
+  /** Dismisses the restart-interrupted marker for the given chats (or all currently marked chats when omitted). */
+  dismissRestartCut(chatIds?: string[]): number;
   /** Toggles Claude Code's Remote Control for the chat via the CLI's own request; refused for other agents. */
   remoteControl(chatId: string, on: boolean): Promise<ChatSummary>;
   /** Every non-prunable working tree of the repositories in the project's folders, deduplicated by top folder. */
@@ -1291,6 +1306,18 @@ export interface ChatSummary {
   createdAt: string;
   updatedAt: string;
   status: 'idle' | 'running';
+  /**
+   * What the chat is doing (`services/chat-state.ts`), the first that applies: something waits for the person; its last turn
+   * failed, or stopped at a limit nothing takes over; its turn has said nothing for 15 minutes; it works, or work it began
+   * will wake it; else idle. `failed` holds until the person opens the chat (`Engine.unread`).
+   */
+  state: 'needs-you' | 'failed' | 'stuck' | 'working' | 'idle';
+  /** While `stuck`: when its agent last said anything, UTC ISO 8601. */
+  silentSince?: string;
+  /** A wake-up, loop or goal of its CLI's is set: it goes on by itself. */
+  wakes?: true;
+  /** Another chat started it and gets its answer. */
+  reports?: true;
   /** The agent of the last turn. */
   agent: Agent | null;
   /**
@@ -1419,13 +1446,13 @@ export interface ProjectFolder { path: string; name: string; available: boolean;
 
 /** Poly's harness choices are one app-wide preference. A remote keeps a local copy so it can work while detached. */
 export const GLOBAL_HARNESS_SETTINGS_KEYS = [
-  'order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents', 'atLimit', 'bypassNeverAsks',
+  'order', 'start', 'hidden', 'hiddenModels', 'agentDefaults', 'agents', 'atLimit', 'bypassNeverAsks', 'continueEnabled', 'chatMessageLimit',
 ] as const;
 
 /** Other shared settings may still be overridden on one machine. Global harness settings may not. */
 export const SHARED_SETTINGS_KEYS = [
   'tags', ...GLOBAL_HARNESS_SETTINGS_KEYS,
-  'autoDeleteWorktrees', 'worktreesToKeep', 'upstreamRefresh', 'forcePush', 'deleteAgentHistory',
+  'autoDeleteWorktrees', 'worktreesToKeep', 'upstreamRefresh', 'forcePush', 'deleteAgentHistory', 'resumeOnRestart',
 ] as const;
 
 /**
@@ -1614,6 +1641,7 @@ export type Answer =
 
 export interface BriefPreview { session: SessionMode; why: string; brief: BriefKind; text: string; bytes: number }
 
+export type AlertKind = NonNullable<ChatSummary['waitingFor']> | 'terminal' | 'stuck' | 'failed' | 'finished' | 'message';
 export type EngineEvent =
   /** Something about this chat changed: a record was appended, or its live turn moved. */
   | { type: 'chat'; chat: string; project: string;
@@ -1648,6 +1676,8 @@ export type EngineEvent =
   | { type: 'connection'; status: ConnectionStatus }
   /** Live CUA state or preview frame changed. */
   | { type: 'cua'; status: CuaLiveStatus; frame?: CuaFrame | null }
+  /** A chat has something to tell the person. `text`: Claude's own message (its PushNotification tool), else absent. */
+  | { type: 'alert'; chat: string; kind: AlertKind; text?: string }
   /** Cross-device unread chat IDs changed. */
   | { type: 'unread'; ids: string[] }
   /** Remote Access status, pairing, devices, or push subscriptions changed. */
@@ -2463,7 +2493,7 @@ export interface Engine {
    * What Quit asks about: how many chats run a turn, how many others have work their agent left running,
    * and how many shells run a command.
    */
-  running(): { chats: number; background: number; terminals: number };
+  running(): { chats: number; background: number; terminals: number; resumable?: number };
 
   // ---- Follow-ups, editing, handoff, reviews, trust, memories, and git ----------------------------------------------
   /** Queues a follow-up at the end (or `before`); where no turn runs and the queue is not paused, its turn starts now. */

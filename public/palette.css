@@ -24,7 +24,6 @@
 .palette .palette-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .palette .palette-chip .icon { flex: none; width: 12px; height: 12px; color: var(--fg-muted); }
 .palette .palette-chip:hover .icon { color: var(--fg); }
-.palette .palette-menu { max-height: 280px; overflow-y: auto; }
 
 /* A row: its mark (for a chat, agent, or tab kind), its name, its detail, and at its right its state, its age, its key
    or its place in Settings. */

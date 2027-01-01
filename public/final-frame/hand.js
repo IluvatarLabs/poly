@@ -144,6 +144,7 @@ export function prompt({ title, value = '', placeholder = '', submit = 'Save', s
 // is a setting, drawn as a checkbox, empty while off (figures 5 and 6's "Always switch automatically"). `whole: true`
 // sizes the menu to its longest words, to the window's width, rather than cutting them at 320 px (figures 5 and 6).
 let openMenu = null;
+let openAnchor = null;
 // A checkable item's slot: a checkbox for a setting (`box`), else the tick alone while checked.
 const checkMark = item => (item.box ? el('span', { class: 'menu-box' }, item.checked === true ? icon('check') : null)
   : item.checked === 'mixed' ? icon('minus') : item.checked ? icon('check') : null);
@@ -155,9 +156,15 @@ document.addEventListener('keydown', event => {
   openMenu.hidePopover();
 }, true);
 document.addEventListener('pointerdown', event => {
-  if (openMenu?.isConnected && !openMenu.contains(event.target)) openMenu.hidePopover();
+  if (openMenu?.isConnected && !openMenu.contains(event.target)) {
+    if (openAnchor instanceof Element && event.target instanceof Node && openAnchor.contains(event.target)) {
+      poly.ui.noteToggleDismissed(openAnchor);
+    }
+    openMenu.hidePopover();
+  }
 }, true);
 export function menu(anchor, items, { whole = false } = {}) {
+  if (poly.ui.wasToggleDismissed(anchor)) return () => {};
   const node = el('div', { class: `menu has-scroll${whole ? ' menu-whole' : ''}`, role: 'menu', popover: 'manual' });
   // Where the focus goes back as it closes (`focusBefore`), and the element the browser itself gives it back to as the
   // popover hides (the one focused as it opened: a clicked ⋯ or row in Chromium).
@@ -275,15 +282,24 @@ export function menu(anchor, items, { whole = false } = {}) {
       sub?.opener.focus({ preventScroll: true });
     }
   });
+  let disposeOverlay = null;
+  const close = () => {
+    disposeOverlay?.();
+    disposeOverlay = null;
+    if (node.isConnected) node.hidePopover();
+  };
   node.addEventListener('toggle', event => {
     if (event.newState !== 'closed') return;
+    disposeOverlay?.();
+    disposeOverlay = null;
+    closeFrom(1);
     // Left as it was drawn: a mark left on it would have its row read as changed at the next live update, and drawn anew.
     if (anchor instanceof Element) { if (marked) anchor.setAttribute('aria-expanded', 'false'); else anchor.removeAttribute('aria-expanded'); }
     const at = document.activeElement;
     if (after) after();
     else if (!at || at === document.body || node.contains(at) || at === opener) returnFocus(home);
     node.remove();
-    if (openMenu === node) openMenu = null;
+    if (openMenu === node) { openMenu = null; openAnchor = null; }
   });
   // While a modal dialog is open (opened via `showModal`) everything outside it is inert, so a menu opened from inside
   // it is mounted inside the dialog (e.g., the color picker menu); popovers still render in the top layer as usual.
@@ -294,14 +310,26 @@ export function menu(anchor, items, { whole = false } = {}) {
   (modal || document.body).append(node);
   node.showPopover();
   openMenu = node;
-  place(node, anchor);
+  openAnchor = anchor instanceof Element ? anchor : null;
+  const placeOpts = { scrollEl: rootBody, prefer: 'below' };
+  place(node, anchor, placeOpts);
+  disposeOverlay = poly.ui.bindOverlay(node, anchor, {
+    onClose: close,
+    onReposition: () => {
+      place(node, anchor, placeOpts);
+      closeFrom(1);
+    },
+    closeOnScroll: true,
+    closeOnTab: true,
+  });
   const marked = anchor instanceof Element && anchor.hasAttribute('aria-expanded');
   if (anchor instanceof Element) anchor.setAttribute('aria-expanded', 'true');
   levels.get(node).find(button => !button.disabled)?.focus({ preventScroll: true });
-  return () => { if (node.isConnected) node.hidePopover(); };
+  return close;
 }
 
 export function tabMenu(event, id, { pane = false } = {}) {
+  if (poly.ui.wasToggleDismissed(event)) return;
   const record = tabRecords.get(id);
   const leaf = record && paneHolding(recordLayout(record), id);
   if (!leaf) return;
@@ -395,7 +423,7 @@ export function renameInPlace(record) {
       drawItem(record);
     } else if (save && value !== shownTitle(record)) nameTab(record, value === record.title ? '' : value);
     else drawItem(record);
-    if (focused && record.item.isConnected) record.item.focus();
+    if (focused && record.item.isConnected) record.item.focus({ preventScroll: true });
   };
   // The field's keys and pointer are its own: not the tab's Return, arrows or drag, nor a key of the page's.
   field.addEventListener('keydown', event => {

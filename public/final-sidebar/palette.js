@@ -6,7 +6,7 @@
 // look up GitHub issues/PRs or GitLab MRs via `gh`/`glab`. Loaded lazily by `palette.js` on first opening.
 import { poly, shell } from '../core.js';
 import { age, agentMark, machineName, projectMark, tagDots, tagNames } from '../projects.js';
-import { activityRank, chatMark, planCountMark, stateNode } from '../sidebar.js';
+import { activityRank, chatMark, placeOf, planCountMark, stateNode } from '../sidebar.js';
 import { connectionMark } from './shared.js';
 
 const { el, icon } = poly.ui;
@@ -94,13 +94,19 @@ export function open() {
     onmousedown: event => event.preventDefault(), onclick: () => setScope(name),
   }, name)));
   drawScopes();
-  const projectControl = el('button', { type: 'button', class: 'palette-tab palette-projects', tabIndex: -1, 'aria-haspopup': 'menu', onclick: () => openFilter() }, icon('folder'), 'Projects');
+  const projectControl = el('button', {
+    type: 'button', class: 'palette-tab palette-projects', tabIndex: -1, 'aria-haspopup': 'menu',
+    onmousedown: event => event.preventDefault(), onclick: () => openFilter(),
+  }, icon('folder'), 'Projects');
   const scopeBar = el('div', { class: 'palette-scopes' }, scopeTabs, projectControl);
   const list = el('div', { class: 'palette-list', id: 'palette-list', role: 'listbox', 'aria-label': 'Results' });
   // Keyboard hint footer.
   const foot = el('div', { class: 'palette-foot' }, ...[['Enter', 'Open'], ['Esc', 'Close'], ['↑↓', 'Move'], ['Tab', 'Scope'], ['F6', 'Projects']]
     .flatMap(([key, word]) => [el('kbd', null, key), el('span', null, word)]));
   const dialog = el('dialog', { class: 'dialog palette', 'aria-label': 'Command menu' }, fieldBox, scopeBar, list, foot);
+  // Capture pre-open focus without registering `dialog` in `focusHomes`, so nested menus (`openFilter`) return focus
+  // to `field` inside the modal dialog while dismissing the dialog itself restores `home`.
+  const home = shell.focusBefore();
   node = dialog;
   const isOpen = () => node === dialog;
   const digits = Array.from({ length: RECENT }, (_, at) => shell.parseKey(`⌘${at + 1}`)[0]);
@@ -115,12 +121,12 @@ export function open() {
   let searching = null;
   let more = {};
   let settingsRows = null;
-  let filter = null;
+  let closeFilterMenu = null;
   // Hold async redraws while a pointer press is in flight on the results list so late search/history/issue responses
   // cannot swap the row between pointerdown and click.
   let pointerLocked = false;
   let deferredDraw = false;
-  let deferredKeep = 0;
+  let deferredKeep = null;
   let releaseTimer = null;
   const releasePointer = () => {
     if (!pointerLocked) return;
@@ -131,11 +137,11 @@ export function open() {
       if (deferredDraw && isOpen()) {
         const keep = deferredKeep;
         deferredDraw = false;
-        deferredKeep = 0;
+        deferredKeep = null;
         draw(keep);
       } else {
         deferredDraw = false;
-        deferredKeep = 0;
+        deferredKeep = null;
       }
     }, 0);
   };
@@ -163,9 +169,10 @@ export function open() {
   const chatsOf = () => poly.state.projects.flatMap(project => (project.chats || []).filter(chat => !chat.empty).map(chat => ({ chat, project })));
   const unread = new Set(poly.store.get('unread', []) || []);
   const listed = chatsOf();
-  const rank = chat => activityRank(chat, unread);
+  const rank = chat => activityRank(chat, unread, true);
   const newest = (a, b) => String(b.chat.updatedAt).localeCompare(String(a.chat.updatedAt));
-  const waitMs = chat => {
+  const waitMs = parent => {
+    const chat = placeOf(parent, unread).of;
     const since = typeof chat?.waitingSince === 'string' ? Date.parse(chat.waitingSince) : NaN;
     if (Number.isFinite(since)) return since;
     const updated = Date.parse(chat?.updatedAt || '');
@@ -179,37 +186,39 @@ export function open() {
     }).slice(0, RECENT);
   const pinned = listed.filter(entry => entry.chat.pinned && !recent.includes(entry)).sort(newest);
 
-  function close() {
+  function close(restore = true) {
     if (!isOpen()) return;
     clearTimeout(timer);
     clearTimeout(releaseTimer);
     releaseTimer = null;
     pointerLocked = false;
     deferredDraw = false;
-    deferredKeep = 0;
+    deferredKeep = null;
     window.removeEventListener('pointerup', releasePointer);
     window.removeEventListener('pointercancel', releasePointer);
     window.removeEventListener('blur', releasePointer);
-    closeFilter(false);
+    closeFilterMenu?.();
+    closeFilterMenu = null;
     dialog.close();
     dialog.remove();
     node = null;
+    if (restore) shell.returnFocus(home);
   }
   function choose(row) {
     if (row.stay) { row.run(); field.focus(); return; }
-    close();
+    close(true);
     try { Promise.resolve(row.run()).catch(shell.fail); } catch (error) { shell.fail(error); }
   }
-  function highlight(at) {
+  function highlight(at, { scroll = true } = {}) {
     rows[active]?.node.classList.remove('active');
     active = Math.max(0, Math.min(at, rows.length - 1));
     const row = rows[active];
     if (!row) { field.removeAttribute('aria-activedescendant'); return; }
     row.node.classList.add('active');
     field.setAttribute('aria-activedescendant', row.node.id);
-    row.node.scrollIntoView({ block: 'nearest' });
+    if (scroll) row.node.scrollIntoView({ block: 'nearest' });
   }
-  function item({ mark = null, label, detail = '', end = [], title = '', className = '', stay = false, disabled = false, run }) {
+  function item({ key = '', mark = null, label, detail = '', end = [], title = '', className = '', stay = false, disabled = false, run }) {
     const at = rows.length;
     const button = el('button', {
       type: 'button', class: `palette-row${className ? ` ${className}` : ''}`, role: 'option', id: `palette-row-${at}`, tabIndex: -1, title: title || null,
@@ -217,43 +226,48 @@ export function open() {
       onclick: () => choose(rows[at]), onmousemove: () => { if (active !== at) highlight(at); },
     }, el('span', { class: 'palette-mark' }, mark), el('span', { class: 'side-label' }, label),
     detail ? el('span', { class: 'palette-detail' }, detail) : null, el('span', { class: 'palette-end' }, ...[end].flat()));
-    rows.push({ node: button, run, stay });
+    const identity = key || `${className}:${label}:${typeof detail === 'string' ? detail : ''}`;
+    rows.push({ key: identity, node: button, run, stay });
     return button;
   }
   const pickedItem = action => item({
+    key: `picked:${action.label}`,
     mark: icon(action.icon), label: action.label, detail: action.reason || '', className: action.reason ? 'is-reason' : '',
     title: action.reason ? `${action.label}: ${action.reason}` : '', stay: Boolean(action.reason), disabled: Boolean(action.reason),
     run: action.reason ? () => {} : action.run,
   });
   const ageOf = iso => el('span', { class: 'palette-age' }, age(iso));
-  // Chat row matching the sidebar: agent logo and unread dot, title, and status or age.
-  function chatItem({ chat, project }, { key = '', detail = projectLabel(project) } = {}) {
-    const state = stateNode(chat);
-    if (state.classList.contains('age')) state.className = 'palette-age';
+  // Chat row matching the sidebar: agent logo, title, and state or age.
+  function chatItem({ chat, project }, { key = '', detail = projectLabel(project), identity = `chat:${chat.id}` } = {}) {
+    const state = stateNode(chat, unread, true);
+    const time = state.classList.contains('age') ? state : state.querySelector('.age');
+    if (time) time.className = 'palette-age';
     return item({
-      mark: chatMark(chat, true, unread), label: chat.title || 'New chat', detail: [connectionMark(project?.connection), detail],
+      key: identity,
+      mark: chatMark(chat, true), label: chat.title || 'New chat', detail: [connectionMark(project?.connection), detail],
       end: [tagDots(chat.tags, 3), planCountMark(chat), state, key ? el('kbd', { class: 'menu-key' }, key) : null],
       run: () => poly.openChat(chat.id, { reveal: true, focus: true }),
     });
   }
-  const tabItem = tab => item({ mark: icon((KINDS[tab.kind] || ['file'])[0]), label: tab.title, title: tab.tooltip, run: () => poly.tabs.front(tab.id) });
+  const tabItem = tab => item({ key: `tab:${tab.id}`, mark: icon((KINDS[tab.kind] || ['file'])[0]), label: tab.title, title: tab.tooltip, run: () => poly.tabs.front(tab.id) });
   // Message search hit: agent mark (or search icon if unspecified), matched snippet, chat title, and " · Archived" when
   // archived. Clicking opens the chat and reveals the matched message via `poly.conversation.reveal`.
   const hitItem = hit => item({
+    key: `hit:${hit.chat}:${hit.seq}`,
     mark: hit.agent ? agentMark(hit.agent) : icon('search'), label: hit.snippet, className: 'palette-hit',
     detail: `${hit.title || 'New chat'}${hit.archived ? ' · Archived' : ''}`, end: ageOf(hit.at),
     run: async () => { await poly.openChat(hit.chat, { reveal: true, focus: true }); poly.conversation?.reveal?.(hit.chat, hit.seq, hit.query); },
   });
   const archivedItem = ({ chat }) => {
     const project = shell.projectById(chat.project);
-    return chatItem({ chat, project }, { detail: [projectLabel(project), 'Archived'].filter(Boolean).join(' · ') });
+    return chatItem({ chat, project }, { identity: `archived:${chat.id}`, detail: [projectLabel(project), 'Archived'].filter(Boolean).join(' · ') });
   };
-  const projectItem = project => item({ mark: project.standalone ? icon('chat') : projectMark(project), label: project.name, detail: [connectionMark(project.connection), onMachine(project.connection, project.path)], run: () => poly.openProject(project.id, { reveal: true, focus: true }) });
+  const projectItem = project => item({ key: `project:${project.id}`, mark: project.standalone ? icon('chat') : projectMark(project), label: project.name, detail: [connectionMark(project.connection), onMachine(project.connection, project.path)], run: () => poly.openProject(project.id, { reveal: true, focus: true }) });
   const keyOf = spec => String(spec || '').split(/,\s+/).map(shell.keyLabel).filter(Boolean)[0] || '';
-  const actionItem = command => item({ mark: icon('keyboard'), label: command.title, end: keyOf(command.key) ? el('kbd', { class: 'menu-key' }, keyOf(command.key)) : null, run: () => poly.commands.run(command.id) });
+  const actionItem = command => item({ key: `action:${command.id}`, mark: icon('keyboard'), label: command.title, end: keyOf(command.key) ? el('kbd', { class: 'menu-key' }, keyOf(command.key)) : null, run: () => poly.commands.run(command.id) });
   // Settings row with "Settings › {page}" context label, opening directly to that setting.
-  const settingItem = setting => item({ mark: icon('settings'), label: setting.title, end: el('span', { class: 'palette-place' }, `Settings › ${setting.pageTitle}`), run: () => poly.settings.open(setting.page, setting.row) });
-  const fileItem = hit => item({ mark: icon('file'), label: hit.path, detail: hit.project.name, run: async () => {
+  const settingItem = setting => item({ key: `setting:${setting.page}:${setting.row || ''}:${setting.title}`, mark: icon('settings'), label: setting.title, end: el('span', { class: 'palette-place' }, `Settings › ${setting.pageTitle}`), run: () => poly.settings.open(setting.page, setting.row) });
+  const fileItem = hit => item({ key: `file:${hit.project?.id || ''}:${hit.folder || ''}:${hit.path}`, mark: icon('file'), label: hit.path, detail: hit.project.name, run: async () => {
     if (hit.chatId) await poly.openChat(hit.chatId, { reveal: true });
     else await poly.newChat(hit.project.id, { reveal: true });
     poly.workbench.openFile(hit.path, { folder: hit.folder });
@@ -339,10 +353,10 @@ export function open() {
     return (poly.state.connections || []).filter(connection => connection.state !== 'connected' && (!wanted || wanted.has(connection.id)));
   }
 
-  function draw(keep = 0, { force = false } = {}) {
+  function draw(keep = null, { force = false } = {}) {
     if (pointerLocked && !force) {
       deferredDraw = true;
-      deferredKeep = keep;
+      if (keep !== null) deferredKeep = keep;
       return;
     }
     if (force) {
@@ -350,8 +364,11 @@ export function open() {
       releaseTimer = null;
       pointerLocked = false;
       deferredDraw = false;
-      deferredKeep = 0;
+      deferredKeep = null;
     }
+    const prevKey = keep === null ? (rows[active]?.key ?? null) : null;
+    const prevScroll = keep === null ? list.scrollTop : 0;
+    const prevActive = active;
     rows = [];
     recentRows = [];
     const typed = field.value.trim();
@@ -410,7 +427,7 @@ export function open() {
         const left = section.items.length - shown;
         if (left > 0) {
           const at = rows.length;
-          parts.push(item({ label: `${left} more`, className: 'palette-more', stay: true, run: () => { more[section.id] = (more[section.id] || 0) + STEP; draw(at, { force: true }); } }));
+          parts.push(item({ key: `more:${section.id}`, label: `${left} more`, className: 'palette-more', stay: true, run: () => { more[section.id] = (more[section.id] || 0) + STEP; draw(at, { force: true }); } }));
         }
       });
       if (!found.length) parts.push(el('p', { class: 'palette-empty' }, 'No matches'));
@@ -418,7 +435,14 @@ export function open() {
       for (const connection of unsearched()) parts.push(el('p', { class: 'palette-note' }, connectionMark(connection.id), `Not searched: ${connection.name} is not connected.`));
     }
     list.replaceChildren(...parts);
-    highlight(keep);
+    if (keep === null) {
+      list.scrollTop = prevScroll;
+      const keptAt = prevKey ? rows.findIndex(row => row.key === prevKey) : -1;
+      highlight(keptAt >= 0 ? keptAt : Math.min(prevActive, Math.max(0, rows.length - 1)), { scroll: false });
+    } else {
+      if (keep === 0) list.scrollTop = 0;
+      highlight(keep);
+    }
   }
 
   // Asks this Mac's and each connected machine's engine; a session ID is found among the sessions its chats hold
@@ -517,49 +541,20 @@ export function open() {
     }));
     search();
   }
-  function closeFilter(refocus = true) {
-    if (!filter) return;
-    filter.remove();
-    filter = null;
-    if (refocus && isOpen()) field.focus();
-  }
   function openFilter() {
     const projects = shell.ordered(poly.state.projects);
     // A choice of one narrows nothing, so Orca offers none (`cmd-j/PaletteFilterMenu.tsx:87-104`).
     if (projects.length < 2) return;
-    closeFilter(false);
-    const entries = projects.map(project => ({ mark: connectionMark(project.connection), label: projectLabel(project), checked: chips.has(project.id), run: () => { if (!chips.delete(project.id)) chips.add(project.id); changed(); } }));
-    if (chips.size) entries.push(null, { label: 'Clear all', run: () => { chips.clear(); changed(); } });
-    const menu = el('div', { class: 'menu palette-menu', role: 'menu', popover: 'manual', 'aria-label': 'Filter' });
-    for (const entry of entries) {
-      if (!entry) { menu.append(el('div', { class: 'menu-separator', role: 'separator' })); continue; }
-      const checkable = Object.hasOwn(entry, 'checked');
-      menu.append(el('button', {
-        type: 'button', class: 'menu-item', role: checkable ? 'menuitemcheckbox' : 'menuitem', 'aria-checked': checkable ? String(entry.checked) : null,
-        onclick: () => { closeFilter(); entry.run(); },
-      }, checkable ? el('span', { class: 'menu-check' }, entry.checked ? icon('check') : null) : null,
-      el('span', { class: 'menu-label' }, el('span', { class: 'menu-name' }, entry.mark, entry.label))));
-    }
-    // ↑/↓ navigate items, Enter toggles, Esc/Tab returns focus to the search input without bubbling.
-    menu.addEventListener('keydown', event => {
-      const items = [...menu.querySelectorAll('.menu-item')];
-      const at = items.indexOf(document.activeElement);
-      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-        event.preventDefault();
-        items[(at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
-      } else if (event.key === 'Escape' || event.key === 'Tab') {
-        event.preventDefault();
-        event.stopPropagation();
-        closeFilter();
-      }
-    });
-    dialog.append(menu);
-    menu.showPopover();
-    const box = fieldBox.getBoundingClientRect();
-    menu.style.setProperty('left', `${box.left}px`);
-    menu.style.setProperty('top', `${box.bottom + 6}px`);
-    filter = menu;
-    menu.querySelector('.menu-item')?.focus();
+    const focusField = () => { if (isOpen()) field.focus(); };
+    const entries = projects.map(project => ({
+      mark: connectionMark(project.connection),
+      label: projectLabel(project),
+      checked: chips.has(project.id),
+      focus: focusField,
+      run: () => { if (!chips.delete(project.id)) chips.add(project.id); changed(); },
+    }));
+    if (chips.size) entries.push('-', { label: 'Clear all', focus: focusField, run: () => { chips.clear(); changed(); } });
+    closeFilterMenu = poly.ui.menu(projectControl, entries);
   }
 
   field.addEventListener('input', search);
@@ -578,10 +573,10 @@ export function open() {
       if (at >= 0 && recentRows[at]) { event.preventDefault(); choose(recentRows[at]); }
     }
   });
-  // Esc closes the project filter menu, then clears the search input, then resets a non-All scope, then closes the dialog without bubbling.
+  // Esc clears the search input, then resets a non-All scope, then closes the dialog without bubbling (an open project
+  // filter menu handles its own Esc in capture phase via `poly.ui.menu`).
   const escape = () => {
-    if (filter) closeFilter();
-    else if (field.value) { field.value = ''; search(); }
+    if (field.value) { field.value = ''; search(); }
     else if (scope !== 'All') setScope('All');
     else close();
   };
@@ -591,7 +586,6 @@ export function open() {
     event.preventDefault();
     escape();
   });
-  dialog.addEventListener('pointerdown', event => { if (filter && !filter.contains(event.target)) closeFilter(false); });
   dialog.addEventListener('click', event => { if (event.target === dialog) close(); });
   document.body.append(dialog);
   dialog.showModal();

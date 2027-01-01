@@ -1,6 +1,8 @@
-/* Live partial transcript chip shown beside the waveform while streaming dictation is active. */
+/* Live partial transcript chip shown above the composer toolbar while streaming dictation is active. */
 .media-preview-live {
-  max-width: 240px;
+  align-self: flex-start;
+  max-width: 100%;
+  min-width: 0;
   padding: 2px var(--space-2);
   border-radius: var(--radius-md);
   background: var(--chip-bg);
@@ -17,6 +19,9 @@
   display: inline-flex;
   align-items: center;
   gap: var(--space-1);
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   height: var(--control);
   padding: 0 var(--space-1) 0 var(--space-2);
   border: 1px solid var(--border-strong);
@@ -25,9 +30,11 @@
   color: var(--fg-muted);
   font-size: var(--text-sm);
   white-space: nowrap;
+  overflow: hidden;
 }
-.media-cleaning-label { line-height: 18px; }
+.media-cleaning-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 18px; }
 .media-skip-btn {
+  flex: none;
   height: 22px;
   padding: 0 var(--space-2);
   font-size: var(--text-sm);

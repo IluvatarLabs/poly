@@ -363,7 +363,7 @@ export function createCards(view) {
       requestAnimationFrame(() => {
         if (seq !== focusSeq || !target.node.isConnected) return;
         if (target === fresh || shifted) view.reveal?.(target.node);
-        if (typing()) return;
+        if (typing() || view.covered?.() || poly.isFocused?.() === false || !poly.tabs?.isShown?.(view.tabId || 'chat')) return;
         target.focus();
         armHold(target, holdMs);
       });

@@ -54,7 +54,7 @@ import { connectionArgs, type ConnectionOptions } from './final-machines/connect
 import { commitDownloadTemp, resolveDownloadPlan, type DownloadOptions, type DownloadPlan } from './final-machines/downloads.ts';
 import { classifyRemoteRequest, needsSignIn, nodeBuild, scpTarget } from './final-machines/remote-policy.ts';
 import { moveToTrash, sshControlSocketSupport } from './platform/index.ts';
-import { CHAIN_LIMIT } from './services/mailbox-service.ts';
+import { withState } from './services/chat-state.ts';
 import {
   PolyError, type Connection, type ConnectionLinger, type ConnectionState, type ConnectionStatus, type EngineEvent, 
   type RelayReply, type RemoteMailboxRequest, type Remotes, type SettingsPatch, type Reached,
@@ -1076,7 +1076,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         || !access || !validLevel || typeof access.key !== 'string'
         || typeof message.target !== 'string' || !message.target.trim()
         || typeof message.text !== 'string' || !message.text.trim()
-        || typeof message.hop !== 'number' || !Number.isInteger(message.hop) || message.hop < 1 || message.hop > CHAIN_LIMIT
+        || typeof message.hop !== 'number' || !Number.isInteger(message.hop) || message.hop < 1
       ) {
         reply({ ok: false, error: 'Malformed mailbox request.' });
         return;
@@ -1287,7 +1287,10 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       terminals.set(event.id, id);
       terminalChats.set(event.id, event.chat);
       if (event.chat) chats.set(event.chat, id);
-    } else if (event.type === 'summary') learn(m, event.summary, 0);
+    } else if (event.type === 'summary') {
+      learn(m, event.summary, 0);
+      event = { ...event, summary: withState(event.summary) };
+    }
     emit(event.type === 'usage' || event.type === 'agent-lists' ? { ...event, connection: id } : event);
   }
 

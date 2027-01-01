@@ -227,6 +227,12 @@ export class Schedules {
   runForTurn(chatId: string, turn: string | null): string | undefined {
     return turn ? this.state.runs.find(run => run.chatId === chatId && run.turn === turn)?.id : undefined;
   }
+  /** Whether an ended run is to be told of, by its task's own setting, as the page's notice of it is. */
+  tells(id: string): boolean {
+    const run = this.state.runs.find(run => run.id === id);
+    return Boolean(run) && (run!.notifications === 'all' || (run!.notifications === 'failed' && run!.status !== 'completed')
+      || (run!.notifications === 'important' && run!.important !== false));
+  }
   /** `reply`: the run's answer, read for its decision where the task has Important updates (`scheduledResult`). */
   finish(id: string, status: ScheduledRun['status'], error: string | null, turn?: string, reply: string | null = null): void {
     if (!this.state.runs.some(run => run.id === id && active(run))) return;

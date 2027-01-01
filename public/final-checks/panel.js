@@ -12,7 +12,7 @@
 // (which triggers a refresh afterward); Repair reads failed check logs and comments on click. Switching to a chat whose
 // Checks tab was left open, or refocusing the window, shows the last reading from this run with its timestamp, or
 // "Not read yet".
-import { shell } from '../core.js';
+import { keepSame, shell } from '../core.js';
 import { repoChecks } from '../checks.js';
 import { fenced } from '../terminals.js';
 
@@ -207,8 +207,28 @@ export function checks(poly, kit, host, repos = new Map()) {
 
   const root = make('div', 'wb-checks');
   const head = make('div', 'wb-bar wb-checks-head');
+  const headPr = make('span', 'wb-checks-pr');
+  headPr.hidden = true;
+  const headState = make('span', 'badge wb-pr-state');
+  headState.hidden = true;
+  const headSpacer = make('span', 'spacer');
+  const refreshBtn = iconButton('refresh', 'Refresh', () => read(true));
+  let headMoreItems = [];
+  const moreBtn = iconButton('more', 'More', () => { if (headMoreItems.length) poly.ui.menu(moreBtn, headMoreItems); });
+  moreBtn.setAttribute('aria-haspopup', 'menu');
+  moreBtn.hidden = true;
+  head.append(headPr, headState, headSpacer, refreshBtn, moreBtn);
   const body = make('div', 'wb-scroll');
   root.append(head, body);
+  let lastBodyScope = '';
+  let currentPrimarySpec = null;
+  let currentRest = null;
+  let currentRepair = null;
+  function replaceBody(nodes, keepScroll = false) {
+    const top = keepScroll ? body.scrollTop : 0;
+    keepSame(body, nodes);
+    if (keepScroll && body.scrollTop !== top) body.scrollTop = top;
+  }
   const kept = new Map();       // a folder's last reading in this run: { reading, error }
   const logs = new Map();       // the check logs' tabs open, by tab id: { id, owner }, `owner` their chat's key
   let asking = null;            // { folder, refresh, promise }
@@ -278,20 +298,28 @@ export function checks(poly, kit, host, repos = new Map()) {
   }
 
   function render() {
+    currentPrimarySpec = null;
+    currentRest = null;
+    currentRepair = null;
     const scope = kit.scope();
+    const scopeKey = scope?.key || '';
+    const keepScroll = scopeKey === lastBodyScope;
+    lastBodyScope = scopeKey;
     const now = scope ? kept.get(scope.key) : null;
     const loading = Boolean(scope && asking?.folder === scope.key);
     const reading = now?.reading || null;
-    head.replaceChildren();
     // Worktree placeholder ("Available when the chat is ready" or the restore message) in place of the reading, with
     // Refresh disabled; empty while worktree availability is still pending.
     const place = poly.worktree.place();
     wasHeld = Boolean(place);
     if (place) {
-      const refresh = iconButton('refresh', 'Refresh', () => read(true));
-      refresh.disabled = true;
-      head.append(make('span', 'spacer'), refresh);
-      body.replaceChildren(...(place.words ? [make('p', 'wb-held', place.words)] : []));
+      headPr.hidden = true;
+      headState.hidden = true;
+      refreshBtn.disabled = true;
+      refreshBtn.setAttribute('aria-busy', 'false');
+      headMoreItems = [];
+      moreBtn.hidden = true;
+      replaceBody(place.words ? [make('p', 'wb-held', place.words)] : [], keepScroll);
       return;
     }
     // Header holds the request number, state, Refresh, and ⋯ with secondary actions (Open on GitHub, Add to message,
@@ -301,12 +329,14 @@ export function checks(poly, kit, host, repos = new Map()) {
     if (reading?.pr) {
       const { pr } = reading;
       const words = hostOf(pr);
-      const number = make('span', 'wb-checks-pr', `${words.sign}${pr.number}`);
-      number.title = pr.title;
-      head.append(number);
+      headPr.hidden = false;
+      headPr.textContent = `${words.sign}${pr.number}`;
+      headPr.title = pr.title;
       // Merged or closed pull request status details.
       const state = pr.state === 'MERGED' ? 'Merged' : pr.state === 'CLOSED' ? 'Closed' : pr.draft ? 'Draft' : 'Open';
-      head.append(make('span', `badge wb-pr-state wb-pr-${state.toLowerCase()}`, state));
+      headState.hidden = false;
+      headState.className = `badge wb-pr-state wb-pr-${state.toLowerCase()}`;
+      headState.textContent = state;
       more.push(
         { label: `Open on ${words.name}`, run: () => poly.open('browser', { url: pr.url }).catch(shell.fail) },
         { label: 'Open review', run: () => openPrPage(pr.url, scope) },
@@ -318,13 +348,13 @@ export function checks(poly, kit, host, repos = new Map()) {
         '-',
         { label: `Detach ${words.noun}`, run: () => detachPr(scope).catch(shell.fail) },
       );
+    } else {
+      headPr.hidden = true;
+      headState.hidden = true;
     }
-    head.append(make('span', 'spacer'));
-    // Icon spins while a reading is in flight (`aria-busy`, styles.css).
-    const refresh = iconButton('refresh', 'Refresh', () => read(true));
-    refresh.disabled = !scope || loading;
-    refresh.setAttribute('aria-busy', String(loading));
-    head.append(refresh);
+    // Icon spins while a reading is in flight (`aria-busy`, styles.css); kept mounted so clicks and focus persist.
+    refreshBtn.disabled = !scope || loading;
+    refreshBtn.setAttribute('aria-busy', String(loading));
     // Not where the reading was refused (gh not signed in, not there), nor where it found no Git remote: an attached
     // request would be refused alike.
     if (scope && !now?.error && reading?.remote !== false) {
@@ -336,19 +366,20 @@ export function checks(poly, kit, host, repos = new Map()) {
       }
       more.push(...(more.length ? ['-'] : []), ...prItems);
     }
-    if (more.length) {
-      const menuButton = iconButton('more', 'More', () => poly.ui.menu(menuButton, more));
-      menuButton.setAttribute('aria-haspopup', 'menu');
-      head.append(menuButton);
-    }
+    headMoreItems = more;
+    moreBtn.hidden = !more.length;
     badge(reading);
-    if (!scope) { body.replaceChildren(line('Add a project to continue.')); return; }
+    if (!scope) { replaceBody([line('Add a project to continue.')]); return; }
     // Error state explaining the failure, with a Retry button.
-    if (now?.error) { body.replaceChildren(line(now.error), row(button('Retry', 'btn', () => read(true)))); return; }
-    if (!reading) { body.replaceChildren(line(loading ? 'Loading…' : 'Not read yet')); return; }
+    if (now?.error) { replaceBody([line(now.error), row(button('Retry', 'btn', () => read(true)))], keepScroll); return; }
+    if (!reading) { replaceBody([line(loading ? 'Loading…' : 'Not read yet')], keepScroll); return; }
     const parts = [];
     if (reading.pr) {
-      const title = button(reading.pr.title, 'wb-checks-title', () => openPrPage(reading.pr.url, scope));
+      const title = button(reading.pr.title, 'wb-checks-title', event => {
+        const liveScope = kit.scope();
+        if (liveScope) openPrPage(event.currentTarget.dataset.url, liveScope);
+      });
+      title.dataset.url = reading.pr.url;
       title.title = 'Open review';
       parts.push(title);
     }
@@ -368,7 +399,7 @@ export function checks(poly, kit, host, repos = new Map()) {
       else parts.push(...reading.checks.map(check => checkRow(check)));
       parts.push(...prParts(reading));
     }
-    body.replaceChildren(...parts);
+    replaceBody(parts, keepScroll);
     follow(reading);
   }
   // Poll checks every 15 seconds while the Checks panel is visible, the window is focused, and at least one check is
@@ -432,7 +463,11 @@ export function checks(poly, kit, host, repos = new Map()) {
         { label: `Close ${words.noun}`, danger: true, run: () => act(closeSpec(pr, words)) },
       ];
     }
-    const fix = button(preparing ? 'Preparing…' : 'Repair', 'btn', () => repair(fix, reading, merging.conflicts));
+    currentRest = rest;
+    currentRepair = { reading, conflicts: merging.conflicts };
+    const fix = button(preparing ? 'Preparing…' : 'Repair', 'btn', event => {
+      if (currentRepair) repair(event.currentTarget, currentRepair.reading, currentRepair.conflicts);
+    });
     fix.disabled = preparing;
     fix.setAttribute('aria-haspopup', 'menu');
     // The primary act and its ⌄ as one split button (Merge ⌄ with its methods), as Changes' Commit ⌄.
@@ -441,7 +476,9 @@ export function checks(poly, kit, host, repos = new Map()) {
       const group = make('div', 'split-btn');
       group.append(first);
       if (rest) {
-        const choose = iconButton('chevron-down', 'More actions', () => poly.ui.menu(choose, rest));
+        const choose = iconButton('chevron-down', 'More actions', event => {
+          if (currentRest) poly.ui.menu(event.currentTarget, currentRest);
+        });
         choose.className = `btn ${first.classList.contains('btn-primary') ? 'btn-primary' : ''} wb-commit-more`;
         choose.disabled = Boolean(acting);
         group.append(choose);
@@ -566,7 +603,11 @@ export function checks(poly, kit, host, repos = new Map()) {
     return texts.join('\n\n');
   }
   function actButton(text, className, spec) {
-    const node = button(text, className, () => act(spec));
+    currentPrimarySpec = spec;
+    const node = button(text, className, () => { if (currentPrimarySpec) act(currentPrimarySpec); });
+    node.dataset.action = spec.action || '';
+    if (spec.url) node.dataset.url = spec.url;
+    if (spec.number != null) node.dataset.number = String(spec.number);
     node.disabled = Boolean(acting);
     return node;
   }
@@ -759,6 +800,8 @@ export function checks(poly, kit, host, repos = new Map()) {
   function checkRow(check) {
     const node = make('div', 'wb-row wb-check');
     node.dataset.bucket = check.bucket;
+    if (check.link) node.dataset.link = check.link;
+    if (check.job) node.dataset.job = String(check.job);
     const open = button(null, 'wb-check-open', () => { if (check.link) poly.open('browser', { url: check.link }).catch(shell.fail); });
     open.title = check.name;
     const mark = make('span', 'wb-check-mark');

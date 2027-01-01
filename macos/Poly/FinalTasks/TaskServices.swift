@@ -103,7 +103,10 @@ enum TaskServices {
             }
             return (status, nil)
         case "notificationSettings":
-            let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!
+            // Poly's own page there.
+            let app = Bundle.main.bundleIdentifier ?? ""
+            let url = URL(
+                string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=\(app)")!
             return NSWorkspace.shared.open(url) ? (true, nil) : (nil, "Couldn’t open System Settings.")
         default:
             return (nil, "Unknown task action.")

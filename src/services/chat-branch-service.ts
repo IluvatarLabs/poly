@@ -174,13 +174,17 @@ export class ChatBranchService {
 
   async sidesOf(entry: ChatEntry): Promise<SideChat[]> {
     const sides = this.sidesEntries(entry.id).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    return Promise.all(sides.map(async side => ({
-      id: side.id,
-      agent: side.run?.agent ?? await this.host.selectedAgent(side) ?? side.agent ?? null,
-      title: this.host.title(side),
-      status: side.run ? 'running' as const : 'idle' as const,
-      at: side.updatedAt,
-    })));
+    const status = { working: 'running', stuck: 'running', 'needs-you': 'waiting', failed: 'idle', idle: 'idle' } as const;
+    return Promise.all(sides.map(async side => {
+      const { state, since } = this.host.summary(side);
+      return {
+        id: side.id,
+        agent: side.run?.agent ?? await this.host.selectedAgent(side) ?? side.agent ?? null,
+        title: this.host.title(side),
+        status: state === 'failed' && since ? 'running' : status[state],
+        at: side.updatedAt,
+      };
+    }));
   }
 
   sideForkedFrom(records: readonly LogRecord[]): boolean {

@@ -89,6 +89,12 @@ export function checkSettings(settings: Settings, known: Set<Agent> | null): voi
   }
   if (typeof settings.worktreeRoot !== 'string' || settings.worktreeRoot.length > 1000) throw invalid('The worktree root is a folder\'s path, or empty for the default.');
   if (settings.deleteAgentHistory !== undefined && typeof settings.deleteAgentHistory !== 'boolean') throw invalid('Delete agent history with a chat is on or off.');
+  if (settings.resumeOnRestart !== undefined && typeof settings.resumeOnRestart !== 'boolean') throw invalid('Resume chats after restart is on or off.');
+  if (settings.continueEnabled !== undefined && typeof settings.continueEnabled !== 'boolean') throw invalid('Continue prompt enabled is on or off.');
+  if (settings.chatMessageLimit !== undefined && (!Number.isSafeInteger(settings.chatMessageLimit) || settings.chatMessageLimit < 0 || settings.chatMessageLimit > 100_000)) throw invalid('Stop chats messaging each other after 1 to 100,000 messages, or 0 for never.');
+  const told = settings.notifications;
+  if (told !== undefined && (!plain(told) || !['never', 'background', 'always'].includes(told.finished)
+    || [told.approvals, told.questions, told.problems].some(on => typeof on !== 'boolean'))) throw invalid('Notifications are finished: never, background or always, and approvals, questions and problems on or off.');
   if (settings.bypassNeverAsks !== undefined && typeof settings.bypassNeverAsks !== 'boolean') throw invalid('Never ask in Bypass permissions is on or off.');
   const provider = settings.provider;
   if (provider !== undefined && (!plain(provider)
@@ -838,6 +844,10 @@ export class SettingsService {
       projectlessFolder: effective.projectlessFolder ?? this.currentValue.projectlessFolder ?? '',
       ...(given('bypassNeverAsks') ? { bypassNeverAsks: effective.bypassNeverAsks } : {}),
       ...(given('deleteAgentHistory') ? { deleteAgentHistory: effective.deleteAgentHistory } : {}),
+      ...(given('resumeOnRestart') ? { resumeOnRestart: effective.resumeOnRestart } : {}),
+      ...(given('continueEnabled') ? { continueEnabled: effective.continueEnabled } : {}),
+      ...(given('chatMessageLimit') ? { chatMessageLimit: effective.chatMessageLimit } : {}),
+      ...(given('notifications') ? { notifications: effective.notifications } : {}),
       ...(given('provider') ? { provider: effective.provider } : {}),
       ...(given('sitrep') ? { sitrep: effective.sitrep && typeof effective.sitrep === 'object' ? { on: effective.sitrep.on, url: typeof effective.sitrep.url === 'string' ? effective.sitrep.url.trim() : effective.sitrep.url } : effective.sitrep } : {}),
     };

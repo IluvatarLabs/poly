@@ -89,6 +89,7 @@ export class ScheduleService {
   pause(id: string, paused: boolean) { return this.inner.pause(id, paused); }
   remove(id: string) { return this.inner.remove(id); }
   run(id: string) { return this.inner.run(id); }
+  tells(id: string) { return this.inner.tells(id); }
   projection(chatId: string) { return this.inner.projection(chatId); }
   runForTurn(chatId: string, turnId: string | null) { return this.inner.runForTurn(chatId, turnId); }
   follow(chatId: string, turnId: string, next: string) { this.inner.follow(chatId, turnId, next); }

@@ -21,7 +21,7 @@ img.ProseMirror-separator { display: inline !important; border: none !important;
 .composer-rich > :first-child { margin-top: 0; }
 .composer-rich > :last-child { margin-bottom: 0; }
 .composer-rich p { margin: 0; }
-.composer-rich[data-empty]::before { content: attr(data-placeholder); position: absolute; color: var(--fg-muted); pointer-events: none; }
+.composer-rich[data-empty]::before { content: attr(data-placeholder); position: absolute; left: var(--space-1, 4px); right: var(--space-1, 4px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg-muted); pointer-events: none; }
 .composer-rich :is(h1, h2, h3) { margin: var(--space-1, 4px) 0; font-weight: var(--weight-bold); line-height: 1.3; color: var(--fg-strong); }
 .composer-rich h1 { font-size: var(--text-reading-heading); }
 .composer-rich h2 { font-size: var(--text-reading-lg); }

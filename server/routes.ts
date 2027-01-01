@@ -10,10 +10,10 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findCommand } from '../src/binaries.ts';
 import { checkLog, issueContext, listReferences, readChecks, sayReadFailure } from '../src/checks.ts';
+import { withState } from '../src/services/chat-state.ts';
 import { readImageFile } from '../src/services/image-files.ts';
 import { openExternal, revealInFileManager } from '../src/platform/index.ts';
 import { destination, shellWord } from '../src/remote.ts';
-import { CHAIN_LIMIT } from '../src/services/mailbox-service.ts';
 import { isVSCode, remoteEditorAddress } from '../src/final-machines/editors.ts';
 import {
   gitAbort, gitBranch, gitBranches, gitContinue, gitDiff, gitDiffBase, gitFetch, gitForcePush, gitIn, gitPr, gitPull, gitRevert, gitStage,
@@ -86,7 +86,7 @@ const STATUS: Record<ErrorCode, number> = {
 const SEND_FIELDS = ['text', 'continue', 'requestId', 'agent', 'model', 'effort', 'access', 'approval', 'options', 'speed', 'plan', 'images', 'imageNames', 'clearContext'];
 // `POST /api/settings`: fields editable in Settings; `connections` is managed via `/api/connections`, and
 // `worktreeRootDefault` is read-only.
-const SETTINGS_FIELDS = ['order', 'atLimit', 'keepAwake', 'agents', 'start', 'programs', 'hidden', 'hiddenModels', 'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'largeFileMb', 'agentDefaults', 'worktreeRoot', 'upstreamRefresh', 'bypassNeverAsks', 'deleteAgentHistory', 'provider', 'sitrep', 'claudeChrome', 'localOverrides', '_sharedSync', '_localOnly', '_markOverride', '_clearOverride'];
+const SETTINGS_FIELDS = ['order', 'atLimit', 'keepAwake', 'agents', 'start', 'programs', 'hidden', 'hiddenModels', 'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'largeFileMb', 'agentDefaults', 'worktreeRoot', 'upstreamRefresh', 'bypassNeverAsks', 'deleteAgentHistory', 'resumeOnRestart', 'continueEnabled', 'chatMessageLimit', 'notifications', 'provider', 'sitrep', 'claudeChrome', 'localOverrides', '_sharedSync', '_localOnly', '_markOverride', '_clearOverride'];
 const SELECTION_FIELDS = ['agent', 'model', 'effort', 'access', 'approval', 'options', 'speed', 'plan'];
 
 export function fail(message: string, status: number): never {
@@ -626,7 +626,7 @@ async function projectList(poly: Engine): Promise<Listed[]> {
       const before = JSON.stringify(listed.map(project => lastListed.get(project.id)));
       for (const project of listed) {
         if (project.standalone) poly.keepRemoteStandalone(machine, project);
-        lastListed.set(project.id, { available: project.available, repo: project.repo, folders: project.folders, chats: project.chats, updatedAt: project.updatedAt });
+        lastListed.set(project.id, { available: project.available, repo: project.repo, folders: project.folders, chats: project.chats.map(withState), updatedAt: project.updatedAt });
       }
       if (late && JSON.stringify(listed.map(project => lastListed.get(project.id))) !== before) poly.index();
     }).catch(error => {
@@ -1932,7 +1932,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     const access = sender?.access as Record<string, unknown> | undefined;
     const target = typeof body.target === 'string' ? body.target : '';
     const text = typeof body.text === 'string' ? body.text : '';
-    const hop = typeof body.hop === 'number' && Number.isInteger(body.hop) && body.hop >= 1 && body.hop <= CHAIN_LIMIT ? body.hop : -1;
+    const hop = typeof body.hop === 'number' && Number.isInteger(body.hop) && body.hop >= 1 ? body.hop : -1;
     const validLevel = access && (access.level === null
       || (typeof access.level === 'number' && Number.isInteger(access.level) && access.level >= 0 && access.level <= 3));
     if (
@@ -2084,6 +2084,12 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     if (body.projectlessFolder !== undefined) patch.projectlessFolder = homeExpanded(body.projectlessFolder);
     if (patch.worktreeRoot !== undefined) patch.worktreeRoot = homeExpanded(patch.worktreeRoot);
     return json(200, await poly.setSettings(patch as SettingsPatch));
+  }
+  if (where === '/api/restart/dismiss') {
+    const host = url.searchParams.get('connection');
+    if (host) return carried(poly, host, url, body, {}, context);
+    const chatIds = Array.isArray(body.chatIds) && body.chatIds.every(item => typeof item === 'string') ? body.chatIds as string[] : undefined;
+    return json(200, { dismissed: poly.dismissRestartCut(chatIds) });
   }
   // Opens a local or remote file/folder (remote files via `zed://ssh/...` or VS Code Remote-SSH).
   if (where === '/api/open') return requireLocalAdmin(context) ?? open(poly, url, body);

@@ -39,11 +39,18 @@ export function finding({ make, kit, poly, lib, marks }) {
     find.next = control('chevron-down', 'Next ⌘G', 'Next match', () => { search(find, 1); field.focus(); });
     const close = control('close', 'Close Esc', 'Close search', () => closeFind(find));
     bar.append(field, find.exact, find.regex, find.count, find.previous, find.next, close);
+    bar.addEventListener('keydown', event => {
+      if (event.isComposing) return;
+      if (event.key === 'Escape' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        closeFind(find);
+      }
+    });
     field.addEventListener('input', () => search(find, 1, true));
     field.addEventListener('keydown', event => {
       if (event.isComposing) return;
-      if (event.key === 'Escape' && !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey) { event.preventDefault(); closeFind(find); }
-      else if (event.key === 'Enter') { event.preventDefault(); search(find, event.shiftKey ? -1 : 1); }
+      if (event.key === 'Enter') { event.preventDefault(); search(find, event.shiftKey ? -1 : 1); }
     });
     view.pane.append(bar);
     view.find = find;

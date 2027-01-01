@@ -22,6 +22,7 @@ import {
   type FollowUpInput,
   type LogRecord,
   type MailboxDeliverResult,
+  type ChatSummary,
   type MailboxSenderMeta,
   type PendingRequest,
   type RecordBody,
@@ -59,18 +60,6 @@ const READ_MAX = 50;
 const READ_BYTES = 512 * 1024;
 /** Orca's mark where it cuts a transcript's text (`worker-transcript-payload.ts`, `TRUNCATION_MARKER`). */
 const CUT_MARK = '\n… (truncated)';
-/**
- * Claude Code's own bound on agents messaging each other: at most 50 messages between two of them without anyone else
- * messaging either, after which a send is refused and the agent is told to stop and tell the person (Claude Code 2.1.337,
- * its hop count per pair of agents, reset for a pair's member by a message from anyone else).
- */
-const PAIR_LIMIT = 50;
-/**
- * Claude Code's own bound on a chain of messages (2.1.337, its limiter's `maxChainLength: 28`, refused past it as
- * `hop-runaway`): a message carries how many chats' messages led to it since a person last wrote, and the 29th is
- * refused, so a ring of chats, which the pair limit never stops, ends.
- */
-export const CHAIN_LIMIT = 28;
 /**
  * Claude Code's own bound on one sender, across every chat it messages (2.1.337, its limiter's `bucketCapacity: 30` and
  * `refillPerSecond: 0.5`): 30 at once, then one more each 2 s. Its other two are not copied: the same words dropped within
@@ -138,10 +127,13 @@ export interface MailboxHost {
   start: (sender: string, input: MailboxStartInput, hop: number, onCreated?: (childId: string) => void) => Promise<MailboxStartResult>;
   /** Creates a durable, action-specific local integration approval card bound inside the caller chat's Meta. */
   requestApproval: (sender: string, input: MailboxApprovalInput) => Promise<string>;
+  /** Why a message this far down a chain is refused, by the person's own limit; null where it goes. */
+  chainRefusal: (hop: number) => string | null;
   /** Stops a hung factory worker strictly on behalf of its parent lead (optionally pinned to exact turn id). */
   stopWorker: (sender: string, childId: string, expectedTurn?: string) => Promise<string>;
   /** Whether the chat still exists, is unarchived, and is currently running, queued to run, or waiting on the user. */
   active: (chatId: string) => boolean;
+  working: (chatId: string) => boolean;
   /** Whether the chat still exists and can be reached by mailbox messages. */
   canReach: (chatId: string) => boolean;
   /** Whether the chat was started as a factory worker (`entry.meta.factoryWorker === true`, durable across archive/restore/restart). */
@@ -194,10 +186,8 @@ export class MailboxService {
   private scanning = false;
   private again = false;
   private closed = false;
-  /** Messages between two chats since anyone else messaged either, by the pair's ids in order (`PAIR_LIMIT`). */
-  private readonly pairs = new Map<string, number>();
   /**
-   * Each chat's place in a chain (`CHAIN_LIMIT`): the hop of the message that started its latest turn, none where the
+   * Each chat's place in a chain (`Settings.chatMessageLimit`): the hop of the message that started its latest turn, none where the
    * person's own did (`began`, `heard`). Kept in memory, as Claude Code keeps its own; a restart ends every turn.
    */
   private readonly chains = new Map<string, number>();
@@ -208,6 +198,7 @@ export class MailboxService {
   private readonly notifyingTurns = new Set<string>();
   private readonly flushingParents = new Set<string>();
   private readonly retryParents = new Set<string>();
+  private readonly retryTimers = new Map<string, { timer: NodeJS.Timeout; at: number }>();
 
   constructor(root: string, host: MailboxHost) {
     this.dir = path.join(root, 'mailbox');
@@ -240,11 +231,12 @@ export class MailboxService {
     this.closed = true;
     this.watcher?.close();
     if (this.timer) clearInterval(this.timer);
+    for (const entry of this.retryTimers.values()) clearTimeout(entry.timer);
+    this.retryTimers.clear();
   }
 
-  /** The person wrote in this chat: every count of messages between it and another chat starts again, and its chain. */
+  /** The person wrote in this chat: its chain starts again. */
   heard(chatId: string): void {
-    for (const key of [...this.pairs.keys()]) if (key.split(' ').includes(chatId)) this.pairs.delete(key);
     this.chains.delete(chatId);
   }
 
@@ -276,6 +268,18 @@ export class MailboxService {
     if (changed) this.saveSpawned();
   }
 
+  /** The chat that started this one and gets its answer, where one does. */
+  reportsTo(childId: string): string | null {
+    const record = this.spawned.get(childId);
+    return record?.notify && this.host.canReach(record.parentChatId) ? record.parentChatId : null;
+  }
+
+  /** The chats this one started that are still at work, whose answers will wake it. */
+  awaited(parentId: string): string[] {
+    return [...this.spawned.values()].filter(record => record.parentChatId === parentId && record.notify
+      && (this.host.active(record.childChatId) || this.host.working(record.childChatId))).map(record => record.childChatId);
+  }
+
   /** Returns parent chat id for a spawned child, if tracked. */
   parentOf(childId: string): string | null {
     return this.spawned.get(childId)?.parentChatId ?? null;
@@ -284,6 +288,14 @@ export class MailboxService {
   /** Waits until the latest `spawned.json` save reaches disk; returns null on success or the disk error. */
   flushSpawned(): Promise<Error | null> {
     return saved(this.spawnedFile);
+  }
+
+  /** Returns true when a worker turn's outcome is neither notified nor already queued in `pendingOutcomes`. */
+  needsOutcome(childId: string, turnId: string): boolean {
+    const record = this.spawned.get(childId);
+    if (!record || !record.notify || record.lastNotifiedTurn === turnId) return false;
+    if (record.worker !== true && !this.host.isFactoryWorker(childId)) return false;
+    return !(record.pendingOutcomes ?? []).some(item => item.turnId === turnId);
   }
 
   /** Queues a durable worker turn outcome in `spawned.json` (ordered, deduped per `(child, turn)`). */
@@ -346,6 +358,11 @@ export class MailboxService {
         console.error(`Poly could not flush pending worker outcomes for parent ${parentId}:`, (error as Error).message);
       } finally {
         this.flushingParents.delete(parentId);
+        const stillPending = [...this.spawned.values()].some(rec => rec.parentChatId === parentId && rec.notify && rec.pendingOutcomes?.length);
+        if (!stillPending) {
+          const armed = this.retryTimers.get(parentId);
+          if (armed) { clearTimeout(armed.timer); this.retryTimers.delete(parentId); }
+        }
         if (this.retryParents.delete(parentId) && !this.closed) {
           queueMicrotask(() => this.flushPendingOutcomes(parentId));
         }
@@ -418,7 +435,7 @@ export class MailboxService {
       const body = excerpt
         ? `From chat ${childId} ("${title}", ${agent}) ${tag}: finished (${outcome}). Last reply excerpt: ${excerpt} Use read_chat to see the full output.`
         : `From chat ${childId} ("${title}", ${agent}) ${tag}: finished (${outcome}). Use read_chat to see the full output.`;
-      const delivered = await this.notifyParent(record, body);
+      const delivered = await this.notifyParent(record, body, record.worker === true || this.host.isFactoryWorker(childId));
       if (delivered) {
         const flushed = await this.host.flushChat(record.parentChatId);
         if (flushed) {
@@ -528,7 +545,20 @@ export class MailboxService {
     if (!this.closed) saveJson(this.spawnedFile, [...this.spawned.values()]);
   }
 
-  private async notifyParent(record: SpawnRecord, text: string): Promise<boolean> {
+  private scheduleParentRetry(parentId: string, delayMs: number): void {
+    if (this.closed) return;
+    const due = Date.now() + delayMs;
+    const existing = this.retryTimers.get(parentId);
+    if (existing && existing.at <= due) return;
+    if (existing) clearTimeout(existing.timer);
+    const timer = setTimeout(() => {
+      this.retryTimers.delete(parentId);
+      this.flushPendingOutcomes(parentId);
+    }, delayMs).unref();
+    this.retryTimers.set(parentId, { timer, at: due });
+  }
+
+  private async notifyParent(record: SpawnRecord, text: string, retryOnLimit = false): Promise<boolean> {
     if (this.closed) return false;
     const sender = record.childChatId;
     const target = record.parentChatId;
@@ -542,26 +572,22 @@ export class MailboxService {
     }
     if (!this.host.canReach(sender)) return false;
     const hop = (this.chains.get(sender) ?? 0) + 1;
-    if (hop > CHAIN_LIMIT) {
-      console.error(`Poly skipped callback from chat ${sender} to ${target}: chain limit (${CHAIN_LIMIT}) reached.`);
-      return false;
-    }
-    const pair = [sender, target].sort().join(' ');
-    const count = (this.pairs.get(pair) ?? 0) + 1;
-    if (count > PAIR_LIMIT) {
-      console.error(`Poly skipped callback from chat ${sender} to ${target}: pair limit (${PAIR_LIMIT}) reached.`);
+    if (this.host.chainRefusal(hop)) {
+      console.error(`Poly skipped callback from chat ${sender} to ${target}: message limit reached.`);
       return false;
     }
     const { left, now } = this.allowance(sender);
     if (left < 1) {
       console.error(`Poly skipped callback from chat ${sender} to ${target}: rate limit reached.`);
+      if (retryOnLimit) {
+        const waitMs = Math.max(100, Math.ceil(((1 - left) / RATE_REFILL) * 1000) + 50);
+        this.scheduleParentRetry(target, waitMs);
+      }
       return false;
     }
     try {
       await this.host.deliver(sender, target, text, hop);
       this.allowances.set(sender, { left: left - 1, at: now });
-      for (const key of [...this.pairs.keys()]) if (key !== pair && key.split(' ').includes(target)) this.pairs.delete(key);
-      this.pairs.set(pair, count);
       return true;
     } catch (error) {
       console.error(`Poly could not notify parent chat ${target} from ${sender}:`, (error as Error).message);
@@ -720,9 +746,8 @@ export class MailboxService {
         throw new Error(`Not started: this chat already has ${activeCount} active worker chats, the most (${SPAWN_MAX_ACTIVE}) it may run at once. Wait for one to finish before starting another.`);
       }
       const hop = (this.chains.get(sender) ?? 0) + 1;
-      if (hop > CHAIN_LIMIT) {
-        throw new Error(`Not started: this would be message ${hop} in a chain of chats messaging each other with no person writing in between, past the ${CHAIN_LIMIT} a chain may hold. Tell the person the chain reached its limit and what is left, and stop.`);
-      }
+      const refusal = this.host.chainRefusal(hop);
+      if (refusal) throw new Error(`Not started: ${refusal}`);
       const { left, now } = this.allowance(sender);
       if (left < 1) {
         throw new Error(`Not started: this chat has sent ${RATE_BURST} messages to other chats in a short time, the most it may send at once; one more may go every ${1 / RATE_REFILL} seconds. Wait before starting another chat, or tell the person.`);
@@ -749,8 +774,6 @@ export class MailboxService {
         );
         if (!createdId) register(result.chatId);
         this.allowances.set(sender, { left: left - 1, at: now });
-        const pair = [sender, result.chatId].sort().join(' ');
-        this.pairs.set(pair, 1);
         this.saveSpawned();
         return result.reply;
       } catch (error) {
@@ -786,23 +809,14 @@ export class MailboxService {
       if (text.length > MAILBOX_TEXT_LIMIT) throw new Error(`The message is over the ${MAILBOX_TEXT_LIMIT.toLocaleString('en-US')} characters a message may hold. Put the bulk in a file the other chat can read, and send its path.`);
       if (target === sender) throw new Error('That is this chat.');
       const hop = (this.chains.get(sender) ?? 0) + 1;
-      if (hop > CHAIN_LIMIT) {
-        throw new Error(`Not sent: this would be message ${hop} in a chain of chats messaging each other with no person writing in between, past the ${CHAIN_LIMIT} a chain may hold. Tell the person the chain reached its limit and what is left, and stop.`);
-      }
-      const pair = [sender, target].sort().join(' ');
-      const count = (this.pairs.get(pair) ?? 0) + 1;
-      if (count > PAIR_LIMIT) {
-        throw new Error(`Not sent: ${PAIR_LIMIT} messages have passed between this chat and "${(await this.host.title(target)) || 'New chat'}" with no one else writing to either. Tell the person the limit was reached and what is left, and stop.`);
-      }
+      const refusal = this.host.chainRefusal(hop);
+      if (refusal) throw new Error(`Not sent: ${refusal}`);
       const { left, now } = this.allowance(sender);
       if (left < 1) {
         throw new Error(`Not sent: this chat has sent ${RATE_BURST} messages to other chats in a short time, the most it may send at once; one more may go every ${1 / RATE_REFILL} seconds. Wait before sending again, or tell the person.`);
       }
       const answer = await this.host.deliver(sender, target, text, hop);
       this.allowances.set(sender, { left: left - 1, at: now });
-      // The target heard from someone: its counts with every other chat start again.
-      for (const key of [...this.pairs.keys()]) if (key !== pair && key.split(' ').includes(target)) this.pairs.delete(key);
-      this.pairs.set(pair, count);
       return answer;
     }
     throw new Error('The request could not be read.');
@@ -811,9 +825,7 @@ export class MailboxService {
 
 // ---- Engine-side Mailbox & A2A Coordinator --------------------------------------------------------------------------
 
-/** At most this many messages from other chats wait in one chat (`deliver`). */
-const MAILBOX_WAITING = 10;
-/** At most this many serialized queue bytes of other chats' messages wait in one chat. */
+/** At most this many serialized queue bytes of other chats' messages wait in one chat: each change of a queue writes it whole to the chat's log. */
 const MAILBOX_BYTES = 131_072;
 /** Per-remote timeout when fanning out `list_chats` so a sluggish remote never stalls local chat listing. */
 const REMOTE_MAILBOX_LIST_MS = 3_000;
@@ -823,6 +835,8 @@ const REMOTE_MAILBOX_OP_MS = 12_000;
 export interface MailboxCoordinatorHost {
   root: string;
   remote: string | null;
+  /** `Settings.chatMessageLimit`; 0 for none. */
+  messageLimit: () => number;
   entries: Map<string, ChatEntry>;
   procs: Set<Proc>;
   remotes: () => Remotes;
@@ -833,6 +847,8 @@ export interface MailboxCoordinatorHost {
   cwd: (entry: ChatEntry) => string;
   ownFolder: (entry: ChatEntry) => string;
   title: (entry: ChatEntry) => string;
+  summary: (entry: ChatEntry) => ChatSummary;
+  working: (entry: ChatEntry) => boolean;
   name: (agent: Agent) => string;
   known: (agent: Agent) => boolean;
   agents: () => AgentInfo[];
@@ -886,8 +902,10 @@ export class MailboxCoordinator {
       move: (chatId, folder) => host.moveAsked(chatId, folder),
       start: (sender, input, hop, onCreated) => this.startWorkerChat(sender, input, hop, onCreated),
       requestApproval: (sender, input) => host.requestIntegrationApproval(sender, input),
+      chainRefusal: hop => this.chainRefusal(hop),
       stopWorker: (sender, childId, expectedTurn) => host.stopWorkerChat(sender, childId, expectedTurn),
       active: chatId => this.isActive(chatId),
+      working: chatId => { const entry = host.entries.get(chatId); return Boolean(entry && host.working(entry)); },
       canReach: chatId => { const entry = host.entries.get(chatId); return Boolean(entry && this.reachable(entry)); },
       isFactoryWorker: chatId => host.entries.get(chatId)?.meta.factoryWorker === true,
       hasNotified: (parentId, childId, turnId) => this.hasParentNotified(parentId, childId, turnId),
@@ -907,6 +925,13 @@ export class MailboxCoordinator {
   close(): void {
     this.remoteMailboxBridge = null;
     this.mailbox.close();
+  }
+
+  private chainRefusal(hop: number): string | null {
+    const limit = this.host.messageLimit();
+    return limit && hop > limit
+      ? `the person set chats to stop messaging each other after ${limit} messages with none from them, and this would be message ${hop}. Tell the person what is left, and stop.`
+      : null;
   }
 
   heard(chatId: string): void { this.mailbox.heard(chatId); }
@@ -1040,7 +1065,7 @@ export class MailboxCoordinator {
         try { project = this.host.project(this.host.projectOf(entry)).name || null; } catch { project = null; }
         return {
           id: entry.id, title: this.host.title(entry) || 'New chat', agent: this.agentOf(entry), project,
-          working: Boolean(entry.run), sideOf: entry.meta.sideParent ?? null,
+          working: this.host.working(entry), sideOf: entry.meta.sideParent ?? null,
         };
       });
   }
@@ -1168,19 +1193,14 @@ export class MailboxCoordinator {
     if (text.length > MAILBOX_TEXT_LIMIT) {
       throw new Error(`The message is over the ${MAILBOX_TEXT_LIMIT.toLocaleString('en-US')} characters a message may hold. Put the bulk in a file the other chat can read, and send its path.`);
     }
-    if (hop > CHAIN_LIMIT) {
-      throw new Error(`Not sent: this would be message ${hop} in a chain of chats messaging each other with no person writing in between, past the ${CHAIN_LIMIT} a chain may hold. Tell the person the chain reached its limit and what is left, and stop.`);
-    }
+    const refusal = this.chainRefusal(hop);
+    if (refusal) throw new Error(`Not sent: ${refusal}`);
     const target = this.reachableEntry(targetId);
     const rawFrom = sender.access;
     const validFromLevel = rawFrom && (rawFrom.level === null
       || (typeof rawFrom.level === 'number' && Number.isInteger(rawFrom.level) && rawFrom.level >= 0 && rawFrom.level <= 3));
     const fromLevel = validFromLevel ? rawFrom.level : null;
     const title = this.host.title(target) || 'New chat';
-    const waiting = target.meta.followUps.filter(each => each.from).length;
-    if (waiting >= MAILBOX_WAITING) {
-      throw new Error(`Not sent: "${title}" has ${waiting} messages from other chats waiting, so its queue is full. Tell the person.`);
-    }
     const mode = fromLevel === null ? undefined : fromLevel >= 3 ? 'bypass' as const : 'prompting' as const;
     const senderTitle = sender.title || 'New chat';
     const fromWhere = sender.machine ? `${sender.agent} on ${sender.machine}` : sender.agent;
@@ -1267,7 +1287,7 @@ export class MailboxCoordinator {
         || !rawAccess || typeof rawAccess !== 'object' || !validLevel || typeof rawAccess.key !== 'string'
         || typeof request.target !== 'string' || !request.target.trim()
         || typeof request.text !== 'string' || !request.text.trim()
-        || typeof request.hop !== 'number' || !Number.isInteger(request.hop) || request.hop < 1 || request.hop > CHAIN_LIMIT
+        || typeof request.hop !== 'number' || !Number.isInteger(request.hop) || request.hop < 1
       ) {
         throw new PolyError('invalid', 'Malformed mailbox request.');
       }
@@ -1377,11 +1397,30 @@ export class MailboxCoordinator {
     return this.mailbox.parentOf(childId);
   }
 
-  markPendingCut(childId: string, turnId: string, reason: string): void {
-    this.mailbox.enqueuePendingOutcome(childId, turnId, 'cut', null, reason);
-  }
+  reportsTo(childId: string): string | null { return this.mailbox.reportsTo(childId); }
+  awaited(parentId: string): ChatEntry[] { return this.mailbox.awaited(parentId).flatMap(id => this.host.entries.get(id) ?? []); }
 
-  flushSpawned(): Promise<Error | null> {
+  async recoverWorkerOutcomes(
+    items: { chatId: string; turnId: string; status: MailboxTurnOutcome; error: string | null }[],
+  ): Promise<Error | null> {
+    for (const item of items) {
+      if (this.host.isClosed()) return null;
+      if (!this.mailbox.needsOutcome(item.chatId, item.turnId)) continue;
+      let reply: string | null = null;
+      if (item.status !== 'cut') {
+        const entry = this.host.entries.get(item.chatId);
+        if (!entry || !this.host.holds(entry)) continue;
+        try {
+          const records = await this.host.load(entry);
+          if (!derive(records).turns.some(t => t.rec.turn === item.turnId)) continue;
+          const msg = records.findLast(r => r.type === 'message' && r.role === 'assistant' && r.turn === item.turnId);
+          reply = msg && msg.type === 'message' ? msg.text : null;
+        } catch {
+          // Fall back to delivering the outcome without a reply excerpt.
+        }
+      }
+      this.mailbox.enqueuePendingOutcome(item.chatId, item.turnId, item.status, reply, item.error);
+    }
     return this.mailbox.flushSpawned();
   }
 
@@ -1414,7 +1453,7 @@ export class MailboxCoordinator {
     const entry = this.host.entries.get(chatId);
     if (!entry || entry.meta.archived) return false;
     if (entry.run) return true;
-    if (entry.meta.followUps.some(each => each.state === 'queued')) return true;
+    if (!entry.meta.followUpsPaused && entry.meta.followUps.some(each => each.state === 'queued')) return true;
     return this.waitingKind(entry) !== null;
   }
 
