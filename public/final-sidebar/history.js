@@ -11,7 +11,7 @@
 // Loaded lazily by `history.js` on first open. Each machine's CLI sessions come a page at a time from its own index
 // (`/api/history/list`, `src/session-index.ts`), filtered, scoped and sorted there as here; asked again every 5 s while
 // History is open, an answer that would be the same is a few bytes (Orca's `session-list-fingerprint.ts`).
-import { keepSame, poly, shell } from '../core.js';
+import { asRead, keepSame, poly, shell } from '../core.js';
 import {
   age, agentMark, agentName, baseName, chatMenu, connectionOf, copyText, deleteMany, deleteWords, historySummaries, machineName, plural, summaryOf, tagChips, tagDot, tagNames,
 } from '../projects.js';
@@ -631,7 +631,7 @@ export function mount(host, ctx) {
     const { session } = item;
     const preview = previews.get(item.key);
     const previewParts = !preview ? ['Loading…'] : preview.error ? [preview.error]
-      : [preview.lastMessage && [el('strong', null, 'You: '), preview.lastMessage, '\n\n'], preview.lastReply && [el('strong', null, `${agentName(session.agent)}: `), preview.lastReply]].flat().filter(Boolean);
+      : [preview.lastMessage && [el('strong', null, 'You: '), asRead(preview.lastMessage), '\n\n'], preview.lastReply && [el('strong', null, `${agentName(session.agent)}: `), preview.lastReply]].flat().filter(Boolean);
     const words = previewParts.length ? previewParts : ['No message preview available.'];
     const gone = session.gone ? `There is no folder at ${session.folder}` : unplaced(item) ? UNPLACED_WHY : null;
     // Import first, the row's main action (today's Continue in Poly, named for what it does): a Poly chat that continues
@@ -863,7 +863,8 @@ export function mount(host, ctx) {
     const id = typeof chatOrId === 'string' ? chatOrId : chat?.id;
     if (!id) return;
     full?.shut();
-    leave();
+    // On the phone the chat slides over History, and Back is back in it.
+    if (!shell.phone) leave();
     if (isSideChat(chat)) {
       import('../final-conversation/side.js')
         .then(side => side.reopenSideChat(poly, { parentId: chat.sideParent, sideId: chat.id, agent: chat.agent || null, title: chat.title || null }))
@@ -968,8 +969,10 @@ export function mount(host, ctx) {
       { label: 'Copy session ID', run: () => copyText(session.id) },
       '-',
       { label: 'Open log', disabled: !session.log || Boolean(away || compressed), title: away || compressed, run: () => openLog(item) },
-      { label: 'Reveal log in Finder', disabled: !session.log || Boolean(away), title: away, run: () => revealLog(item) },
-      { label: 'Reveal folder in Finder', disabled: Boolean(away || session.gone || !session.folder), title: away || (session.gone ? 'The folder is gone' : !session.folder ? 'No folder recorded' : null), run: () => reveal(session.folder) },
+      ...(poly.offers('open') ? [
+        { label: 'Reveal log in Finder', disabled: !session.log || Boolean(away), title: away, run: () => revealLog(item) },
+        { label: 'Reveal folder in Finder', disabled: Boolean(away || session.gone || !session.folder), title: away || (session.gone ? 'The folder is gone' : !session.folder ? 'No folder recorded' : null), run: () => reveal(session.folder) },
+      ] : []),
       ...((session.agent === 'codex' || session.agent === 'claude') && !held ? ['-', { label: session.archived ? 'Unarchive session' : 'Archive session', run: () => archive(item, !session.archived) }] : ['-']),
       { label: 'Delete session…', danger: true, disabled: !canDelete, title: canDelete ? null : `Delete from ${cliName(session.agent)} directly`, run: () => deleteSession(item) },
     ]);
@@ -1127,7 +1130,7 @@ export function mount(host, ctx) {
       if (chat) { opened.add(`chat:${chat}`); scrollTo = `chat:${chat}`; }
       if (!shown) { focusBack = shell.focusBefore(); shown = true; ctx.show(); }
       readAll();
-      field.focus();
+      if (!shell.phone) field.focus();
     },
   });
   return { leave };

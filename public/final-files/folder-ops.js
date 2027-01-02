@@ -102,7 +102,7 @@ export function createFolderOps({
 
   function canPasteInto(tabEntry) {
     const copied = getCopied();
-    if (!copied || poly.state.remoteSession?.remote === true) return false;
+    if (!copied) return false;
     return !copied.connection || copied.connection === connectionFor(tabEntry.scope);
   }
 
@@ -190,7 +190,6 @@ export function createFolderOps({
     const place = placeForAbs(item.absPath, tabEntry.scope);
     const isDir = item.kind === 'directory';
     const remoteName = remoteNameFor(tabEntry.scope);
-    const remoteSession = poly.state.remoteSession?.remote === true;
     if (!isDir) await menuReady(place);
     const opening = [];
     if (isDir) {
@@ -205,11 +204,11 @@ export function createFolderOps({
         opening.push(...views);
       }
       opening.push({ label: 'Quick Preview', key: 'Space', run: () => helpers.preview(item) });
-      opening.push(openWithItem(place));
+      if (poly.offers('open')) opening.push(openWithItem(place));
     }
     opening.push({ label: 'Attach to chat', run: () => attachToChat(tabEntry, [item.absPath]) });
-    if (remoteName && !remoteSession) opening.push({ label: 'Download', run: () => downloadEntries(tabEntry, [item.absPath]) });
-    if (!remoteName && !remoteSession) opening.push({ label: 'Reveal in Finder', run: () => openWith('finder', place).catch(shell.fail) });
+    if (remoteName && poly.offers('open')) opening.push({ label: 'Download', run: () => downloadEntries(tabEntry, [item.absPath]) });
+    if (!remoteName && poly.offers('open')) opening.push({ label: 'Reveal in Finder', run: () => openWith('finder', place).catch(shell.fail) });
     if (isDir) {
       opening.push(canOpenTerminalAt(tabEntry.scope)
         ? { label: 'Open terminal here', run: () => openTerminalAt(item.absPath, tabEntry.scope) }
@@ -225,7 +224,7 @@ export function createFolderOps({
       { label: 'New folder…', run: () => helpers.promptNew('folder', targetDir) },
       '-',
       { label: 'Copy', key: '⌘C', run: () => copyItem(tabEntry, item) },
-      ...(!remoteSession ? [{ label: 'Paste', key: '⌘V', disabled: !canPasteInto(tabEntry), run: () => helpers.paste(targetDir) }] : []),
+      { label: 'Paste', key: '⌘V', disabled: !canPasteInto(tabEntry), run: () => helpers.paste(targetDir) },
       { label: 'Duplicate', run: () => helpers.duplicate(item) },
       '-',
       { label: 'Rename', key: 'F2', run: () => helpers.promptRename(item) },

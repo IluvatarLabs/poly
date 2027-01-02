@@ -3,7 +3,7 @@
 // provider dialog, which then asks only for its key and any provider-specific fields (a plan, a Workspace ID), with a
 // plain link to the provider's key page. The engine writes the documented configuration; the key typed goes to it once
 // and never comes back to the page.
-import { poly, shell } from '../core.js';
+import { poly, preserveScroll, shell } from '../core.js';
 import { colour, loadXterm } from '../terminals.js';
 
 const { el, icon } = poly.ui;
@@ -365,10 +365,9 @@ export function keysField(agent, { connection = null, input, label = 'API key', 
     input.placeholder = '';
     const add = adding ? input : el('button', { type: 'button', class: 'provider-key-add', onclick: () => { adding = true; draw(); input.focus(); } }, icon('plus'), 'Add key');
     // Preserve scroll position when redrawing the list after an action (`pages.css`).
-    const before = node.querySelector('.provider-key-list');
-    const top = before && drawnFor === group ? before.scrollTop : 0;
-    node.replaceChildren(el('div', { class: 'field' }, title, list, add), ...(failed ? [el('p', { class: 'setting-error' }, failed)] : []), ...(all.length > 1 ? [lineUnder] : []), ...(under ? [under] : []));
-    list.scrollTop = top;
+    preserveScroll(() => node.querySelector('.provider-key-list'), () => {
+      node.replaceChildren(el('div', { class: 'field' }, title, list, add), ...(failed ? [el('p', { class: 'setting-error' }, failed)] : []), ...(all.length > 1 ? [lineUnder] : []), ...(under ? [under] : []));
+    }, { keep: drawnFor === group });
     drawnFor = group;
   }
   return {

@@ -5,6 +5,8 @@
 // The next note can be edited in place before sending (`POST /api/chats/:id/brief` `{ agent, text }`; Reset restores the
 // generated note), and per-chat user notes (`/api/chats/:id/notes`) are included in every switch note. A message sent
 // while the target agent's turn is already running joins that turn without sending a switch note.
+import { preserveScroll } from './core.js';
+
 const WHY = { 'no-session': 'no session in this chat yet', 'same-agent': 'it ran the last turn', return: 'it worked in this chat before', provider: 'it runs on another provider now', account: 'the account changed', 'no-resume': 'it cannot resume its earlier session', 'own-settings': 'back to its own settings' };
 const NOTE = { none: '; nothing is added.', delta: ' and is told what it missed.', full: ' and is told the whole chat.' };
 const size = text => `${Math.max(0.1, new TextEncoder().encode(text).length / 1024).toFixed(1)} KB`;
@@ -260,7 +262,10 @@ export function createBrief(view) {
     const pinned = chatId ? pinsPart(chatId) : null;
     const mine = chatId ? [...(pinned ? [pinned] : []), notesPart(chatId)] : [];
     if (chatId) readNotes(chatId);
-    const show = (...nodes) => { element.replaceChildren(head, ...nodes, ...mine); landOnPins(pinned); };
+    const show = (...nodes) => {
+      preserveScroll(element, () => { element.replaceChildren(head, ...nodes, ...mine); });
+      landOnPins(pinned);
+    };
     // A message sent while its agent's turn runs goes into that turn (a steer, or the queue after it): no note goes.
     const chat = view.chat();
     if (chat?.status === 'running' && chat.turn?.agent === agent) {

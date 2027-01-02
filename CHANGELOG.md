@@ -5,6 +5,31 @@ Poly follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+- Active and recent downloads now appear on the left side of the bottom status bar while downloading, with a popover showing live progress, cancel, and Show in Finder controls (hidden when idle).
+- Turning off **Also show pinned in list** now hides pinned chats from project lists even when every chat in a project is pinned.
+- Clicking another provider icon in a side chat's model picker now switches providers instead of closing the picker.
+- Rewind now tracks files changed by commands before a mid-turn quit, avoids listing renamed-and-edited files twice, and opens checkpoints and legacy compressed logs smoothly on large chats.
+- Remote host updates taking over 60 seconds now complete without timing out while active, Ports stays responsive when `lsof` is slow, and large image uploads over slow SSH links no longer hold up other requests.
+- Codex keeps showing the active turn's permission mode when settings change mid-turn and refreshes its default model label after `config.toml` edits; external permission changes apply right away instead of waiting up to 10 seconds, and turning off Claude's bypass mode reaches running sessions immediately.
+- A paired phone can now do what Poly on your Mac does: Settings, projects, History, SSH hosts, terminals and files anywhere on the Mac. API keys, pairing and whatever opens on the Mac's own screen stay on the Mac.
+- Approval buttons on a phone are ready at once.
+- Poly on a phone has a new layout: Home lists chats by what they need, a chat fills the screen, and Changes, Files, Terminal and Settings are pages you swipe back from.
+- On a phone, touch and hold opens the menus a right-click opens on the Mac.
+- Text on a phone is larger, and follows the sizes in Settings › Appearance.
+- Files attached from a phone or browser show by name in the message they were sent with, and open from it.
+- A paired phone follows the Mac's choices for follow-ups, switching agents, prompts, pull requests, branch names and confirmations.
+- Poly opens faster on a phone over a slow connection.
+- Words typed and files attached in a side chat are kept when Poly is opened again, and go with it when it moves to the main chats.
+- Words dictated on a phone appear in the message box as you speak.
+- A terminal opened on a phone fits its screen, and a phone follows when the Mac resizes a terminal it is showing.
+- Changing a setting (such as Default model & effort or Voice options) while scrolled down no longer jumps Settings or other scrollable views back to the top.
+- Clicking a notification or menu-bar item for a side chat now opens its main chat and shows the side chat in its existing or second split pane instead of opening it alone.
+- **Stuck** alerts now wait 45 minutes by default (configurable in **Settings › Notifications › Mark stuck after**, including **Never**) and stay quiet while spawned worker chats or active child processes are making progress.
+- Voice AI cleanup now reuses your installed agents and **Settings › Providers** keys with live CLI model dropdowns, fast low-effort Codex defaults, per-provider model picks, and automatic ordered fallback.
+- Local speech recognition adds **Cohere Transcribe 2.0 Nano**, **Cohere Transcribe 2.0**, **Moonshine Streaming Medium**, and **Granite Speech 5.0 470M**, plus installing any SHA-256-verified GGUF directly from Hugging Face.
+
 ## [0.3.31] - 2027-01-01
 
 - Dictation now starts capturing immediately without clipping your first words, with a faster push-to-talk hold threshold.

@@ -59,6 +59,7 @@ enum WebView {
     /// The page goes: the engine stopped, and the window shows why.
     static func dismantle(_ view: PageView, coordinator: Coordinator) {
         coordinator.appearance.reset()
+        coordinator.downloads.reset()
         coordinator.media.cancel()
         coordinator.browser.reset()
         coordinator.bridge.detach(view)
@@ -96,19 +97,140 @@ enum WebView {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     }
 
+    /// Tracks native `WKDownload` transfers across both the main page and browser tabs, pushing throttled progress and
+    /// completion updates to the status bar (`mac.download`) while allowing cancel and Finder reveal for tracked files.
+    @MainActor
+    final class DownloadTracker {
+        private final class Entry {
+            let id: String
+            weak var download: WKDownload?
+            let name: String
+            let destination: URL
+            var observation: NSKeyValueObservation?
+            var lastEmit: CFAbsoluteTime = 0
+
+            init(id: String, download: WKDownload, name: String, destination: URL) {
+                self.id = id
+                self.download = download
+                self.name = name
+                self.destination = destination
+            }
+        }
+
+        private weak var bridge: Bridge?
+        private var byDownload: [ObjectIdentifier: Entry] = [:]
+        private var byID: [String: Entry] = [:]
+        private var completedPaths: Set<String> = []
+
+        init(bridge: Bridge) { self.bridge = bridge }
+
+        func track(_ download: WKDownload, filename: String, destination: URL) {
+            let key = ObjectIdentifier(download)
+            if let existing = byDownload.removeValue(forKey: key) {
+                existing.observation?.invalidate()
+                byID.removeValue(forKey: existing.id)
+            }
+            let id = UUID().uuidString.lowercased()
+            let entry = Entry(id: id, download: download, name: filename, destination: destination)
+            byDownload[key] = entry
+            byID[id] = entry
+            emit(entry, state: "downloading", force: true)
+            let trackedID = id
+            entry.observation = download.progress.observe(\.completedUnitCount, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self, let current = self.byID[trackedID] else { return }
+                    self.emit(current, state: "downloading", force: false)
+                }
+            }
+        }
+
+        func finish(_ download: WKDownload) {
+            let key = ObjectIdentifier(download)
+            guard let entry = byDownload.removeValue(forKey: key) else { return }
+            entry.observation?.invalidate()
+            entry.observation = nil
+            byID.removeValue(forKey: entry.id)
+            completedPaths.insert(entry.destination.path)
+            emit(entry, state: "done", force: true)
+        }
+
+        func fail(_ download: WKDownload, error: Error) {
+            let key = ObjectIdentifier(download)
+            guard let entry = byDownload.removeValue(forKey: key) else { return }
+            entry.observation?.invalidate()
+            entry.observation = nil
+            byID.removeValue(forKey: entry.id)
+            let ns = error as NSError
+            if ns.domain == NSURLErrorDomain, ns.code == NSURLErrorCancelled {
+                emit(entry, state: "cancelled", force: true)
+                return
+            }
+            emit(entry, state: "failed", error: error.localizedDescription, force: true)
+        }
+
+        func cancel(id: String) {
+            guard let entry = byID.removeValue(forKey: id) else { return }
+            entry.observation?.invalidate()
+            entry.observation = nil
+            if let download = entry.download {
+                byDownload.removeValue(forKey: ObjectIdentifier(download))
+                download.cancel { _ in }
+            }
+            emit(entry, state: "cancelled", force: true)
+        }
+
+        func reveal(path: String) -> Bool {
+            guard completedPaths.contains(path), FileManager.default.fileExists(atPath: path) else { return false }
+            NSWorkspace.shared.activateFileViewerSelecting([URL(filePath: path)])
+            return true
+        }
+
+        func reset() {
+            for entry in byDownload.values { entry.observation?.invalidate() }
+            byDownload.removeAll()
+            byID.removeAll()
+        }
+
+        private func emit(_ entry: Entry, state: String, error: String? = nil, force: Bool) {
+            let now = CFAbsoluteTimeGetCurrent()
+            if !force, now - entry.lastEmit < 0.12 { return }
+            entry.lastEmit = now
+            let progress = entry.download?.progress
+            let received = max(0, progress?.completedUnitCount ?? 0)
+            let total = max(0, progress?.totalUnitCount ?? 0)
+            var payload: [String: Any] = [
+                "id": entry.id,
+                "name": entry.name,
+                "path": entry.destination.path,
+                "state": state,
+                "receivedBytes": received,
+                "totalBytes": total,
+                "canCancel": state == "downloading",
+            ]
+            if let error { payload["error"] = error }
+            guard let data = try? JSONSerialization.data(withJSONObject: payload),
+                let json = String(data: data, encoding: .utf8)
+            else { return }
+            bridge?.command("mac.download", json)
+        }
+    }
+
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply,
         WKDownloadDelegate
     {
         let bridge: Bridge
         let appearance = FinalSettingsAppearance()
+        let downloads: DownloadTracker
         private let titled: @MainActor (String) -> Void
         private var titleObservation: NSKeyValueObservation?
 
         init(bridge: Bridge, titled: @escaping @MainActor (String) -> Void) {
             self.bridge = bridge
+            self.downloads = DownloadTracker(bridge: bridge)
             self.titled = titled
             super.init()
+            browser.downloads = downloads
             browser.readStream = { [weak bridge] path, range, receive in
                 bridge?.readStream(path: path, range: range, receive)
             }
@@ -130,6 +252,16 @@ enum WebView {
         private func mac(_ body: Any) async -> (Any?, String?) {
             guard let fields = body as? [String: Any], let action = fields["action"] as? String else {
                 return (nil, "A Mac action is required.")
+            }
+            if action == "cancelDownload" {
+                if let id = fields["id"] as? String, !id.isEmpty { downloads.cancel(id: id) }
+                return (nil, nil)
+            }
+            if action == "revealDownload" {
+                guard let path = fields["path"] as? String, !path.isEmpty else {
+                    return (nil, "A download path is required.")
+                }
+                return downloads.reveal(path: path) ? (nil, nil) : (nil, "That downloaded file could not be found.")
             }
             guard let delegate = AppDelegate.current else { return (nil, "Poly is not ready.") }
             return await delegate.macAction(action, fields: fields, bridge: bridge)
@@ -215,14 +347,22 @@ enum WebView {
             async -> URL?
         {
             if DownloadPreferences.saveToDefault, let folder = DownloadPreferences.preparedFolderURL() {
-                return DownloadPreferences.uniqueDestination(in: folder, filename: suggestedFilename)
+                let url = DownloadPreferences.uniqueDestination(in: folder, filename: suggestedFilename)
+                downloads.track(download, filename: url.lastPathComponent, destination: url)
+                return url
             }
             guard let window = download.webView?.window else { return nil }
             let panel = NSSavePanel()
             panel.canCreateDirectories = true
             if let dir = DownloadPreferences.panelDirectoryURL() { panel.directoryURL = dir }
             panel.nameFieldStringValue = DownloadPreferences.sanitizedFilename(suggestedFilename)
-            return await Self.destination(panel, for: window)
+            guard let url = await Self.destination(panel, for: window) else { return nil }
+            downloads.track(download, filename: url.lastPathComponent, destination: url)
+            return url
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {
+            downloads.finish(download)
         }
 
         /// The file chosen in a download's save panel. WebKit writes no file over another, so one the person chose to
@@ -238,6 +378,7 @@ enum WebView {
         }
 
         func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            downloads.fail(download, error: error)
             let error = error as NSError
             if error.domain == NSURLErrorDomain, error.code == NSURLErrorCancelled { return }
             guard let window = download.webView?.window else { return }

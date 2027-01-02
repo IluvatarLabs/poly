@@ -4,7 +4,8 @@
 // (`log.ts` `appendRecord`); one written otherwise (made plain from gzip, a torn last line cut, moved to the Trash and
 // back) is read again whole. A search then reads the index, never a log.
 import fs from 'node:fs';
-import { compressedLog, decodeLog } from './log.ts';
+import { compressedLog, decodeLogAsync } from './log.ts';
+import { asRead } from './services/log-derive.ts';
 import type { SessionIndex } from './session-index.ts';
 
 /** A chat's log, with its size as the engine last wrote it (`ChatEntry.size`): one the index read at that size is not opened. */
@@ -109,7 +110,7 @@ async function syncLog(index: SessionIndex, file: string, known: LogRow | undefi
     if (from === 0 && await compressedLog(handle, stat.size)) {
       // A legacy compressed log, never appended to (it is made plain first, `log.ts` `expandLog`).
       const lines: { kind: string; line: Buffer; pos: number }[] = [];
-      eachLine(decodeLog(await handle.readFile()), 0, (kind, line, pos) => lines.push({ kind, line, pos }));
+      eachLine(await decodeLogAsync(await handle.readFile()), 0, (kind, line, pos) => lines.push({ kind, line, pos }));
       write(lines, 0, true, true);
       return;
     }
@@ -199,9 +200,11 @@ export function searchIn(index: SessionIndex, chats: SearchedLog[], query: strin
       after = own;
     }
     for (const row of matches.all(chat.file, after, needle, limit - hits.length) as { seq: number; role: 'user' | 'assistant'; at: string; agent: string | null; text: string; lower: string }[]) {
-      const at = row.lower.indexOf(needle);
+      // As the page shows it, an attached file by its name; where that alone differs, nothing that was written matches.
+      const read = row.role === 'user' ? asRead(row.text) : row.text;
+      const at = (read === row.text ? row.lower : read.toLowerCase()).indexOf(needle);
       if (at < 0) continue;
-      hits.push({ file: chat.file, seq: row.seq, role: row.role, snippet: snippet(row.text, at, needle.length), at: row.at, agent: row.agent });
+      hits.push({ file: chat.file, seq: row.seq, role: row.role, snippet: snippet(read, at, needle.length), at: row.at, agent: row.agent });
     }
   }
   return hits;

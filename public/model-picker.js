@@ -10,7 +10,7 @@
 // Also provides `@` model mention completions, `/reasoning` & `/fast` helpers, and `createModelControl` for Settings.
 import { keepSame, poly, settingsForHost, shell } from './core.js';
 import { agentMark } from './marks.js';
-import { CHOICE_WORD, fullAccessConfirmed, ownPlanPicked } from './final-compose/permissions.js';
+import { CHOICE_WORD, fullAccessConfirmed, isNativePermissionAgent, ownPlanPicked, refreshCliPermissions } from './final-compose/permissions.js';
 import { makersOf } from './final-settings/provider-catalogue.js';
 
 // Display labels for reasoning effort levels.
@@ -195,7 +195,13 @@ function tell(key, agent, changed) {
 export function refreshLists({ agent = null, connection, usage = true, force = usage } = {}) {
   const asked = [...listAsks].filter(([, ask]) => (!agent || ask.agent === agent) && (connection === undefined || ask.machine === (connection || null)));
   if (usage) poly.usage.refreshEverything();
-  return Promise.all(asked.map(([key, ask]) => readList(key, ask, { refresh: true, force })));
+  const perms = [];
+  if (agent) {
+    if (isNativePermissionAgent(agent)) perms.push(refreshCliPermissions(poly, agent, { connection: connection || null, force }));
+  } else {
+    perms.push(refreshCliPermissions(poly, null, { connection: connection || null, force }));
+  }
+  return Promise.all([...asked.map(([key, ask]) => readList(key, ask, { refresh: true, force })), ...perms]);
 }
 // Whether a list of `agent` is being read again; any agent's, without one.
 const listsBusy = (agent = null) => [...listReads.keys()].some(key => !agent || key.endsWith(`:${agent}`));
@@ -403,13 +409,12 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // provider…" or "Change provider…" depending on active provider kind), or OpenCode, Kilo and Pi (the key window).
   const providerRow = button('picker-row picker-foot picker-foot-next', '', () => setUpFromMenu());
   providerRow.hidden = true;
-  const isRemoteClient = () => poly.state.remoteSession?.remote === true;
   // Claude Code's provider on each machine ('' for this Mac) as its settings say (`account` or another kind); undefined
   // while it is read, null where it could not be (no row then; asked again when the menu opens). Read once, and again
   // after a provider is saved there.
   const claudeKinds = new Map();
   function readClaudeKind() {
-    if (isRemoteClient()) return;
+    if (!poly.offers('keys')) return;
     const connection = view.connection() || '';
     if (claudeKinds.has(connection)) return;
     claudeKinds.set(connection, undefined);
@@ -418,7 +423,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       .finally(() => { if (isOpen()) draw(); });
   }
   function providerWords(agent) {
-    if (!inProject || isRemoteClient()) return null;
+    if (!inProject || !poly.offers('keys')) return null;
     if (agent === 'codex') return 'Add a provider…';
     if (agent === 'claude') {
       const kind = claudeKinds.get(view.connection() || '');
@@ -442,7 +447,16 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   rail.setAttribute('aria-label', 'Agents');
   // Beside the search, the one refresh (`refreshLists`): every agent's providers and models read again from the agents
   // themselves, and every plan's usage with them; it turns while they are read, and every picker redraws in place.
-  const refreshButton = button('icon-btn picker-refresh', '', () => { refreshLists({ force: true }).catch(() => {}); draw(); });
+  const cliScopeFor = () => composer.cliScope?.() ?? {
+    connection: view.connection?.() || (inProject ? poly.state.project?.connection || null : null),
+    projectId: inProject ? poly.state.project?.id || null : fixedProjectId || null,
+    chatId: inProject ? view.chat?.()?.id || null : null,
+  };
+  const refreshButton = button('icon-btn picker-refresh', '', () => {
+    refreshLists({ force: true }).catch(() => {});
+    if (railAgent && isNativePermissionAgent(railAgent)) refreshCliPermissions(poly, railAgent, { ...cliScopeFor(), force: true });
+    draw();
+  });
   refreshButton.append(svg('refresh'));
   refreshButton.title = 'Refresh models and providers';
   refreshButton.setAttribute('aria-label', 'Refresh models and providers');
@@ -510,6 +524,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   // An installed ACP agent with its own sign-in (`AgentInfo.signIn`: its `terminal-auth`, else its connect line) and no key
   // window of Poly's.
   const signsIn = agent => isGeneric(agent.id) && !KEY_AGENTS.has(agent.id) && agent.installed && !agent.custom && Boolean(agent.signIn?.command);
+  const canSignIn = () => Boolean(view.connection()) || poly.offers('sign-in');
   // "Sign in…": the agent's own sign-in, run as Settings' Account row runs it (`poly.settings.signIn`), on the chat's machine.
   function signInRow(agent) {
     const row = button('picker-row', 'Sign in…', () => {
@@ -552,7 +567,15 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     const focused = rail.contains(document.activeElement);
     keepSame(rail, railAgents().map(agent => {
       // Its list from the top, the row ⏎ takes (its first) in view.
-      const pick = button('picker-rail-agent', '', () => { railAgent = agent.id; highlighted = -1; freshen(agent.id); draw(); list.scrollTop = 0; rail.querySelector('[aria-pressed="true"]')?.focus(); });
+      const pick = button('picker-rail-agent', '', () => {
+        railAgent = agent.id;
+        highlighted = -1;
+        freshen(agent.id);
+        if (isNativePermissionAgent(agent.id)) refreshCliPermissions(poly, agent.id, { ...cliScopeFor(), force: true });
+        draw();
+        list.scrollTop = 0;
+        rail.querySelector('[aria-pressed="true"]')?.focus();
+      });
       pick.dataset.agent = agent.id;
       pick.append(view.mark(agent.id));
       pick.title = agent.name;
@@ -1143,7 +1166,12 @@ export function createPicker(view, composer, { heading = null, project: inProjec
   }
   // What of the chat a drawn menu shows: whether a turn runs (another agent's rows are off meanwhile) and how the last
   // ended (a model at its limit).
-  const turnOf = () => { const chat = view.chat(); return chat ? `${chat.status}:${chat.turn?.id || ''}:${chat.last?.turn || ''}:${chat.last?.status || ''}` : ''; };
+  const turnOf = () => {
+    const chat = view.chat();
+    const base = chat ? `${chat.status}:${chat.turn?.id || ''}:${chat.last?.turn || ''}:${chat.last?.status || ''}` : '';
+    const shownDefault = railAgent ? defaultModelLabel(railAgent) : '';
+    return `${base}|${shownDefault}`;
+  };
   // A heading inside an agent's list: "Recent", a provider's name with its plan marked ("Plan" on every plan, its name
   // saying so or not, as figure 1: "Z.AI Coding Plan  Plan", one tag to scan for), or "Pay per token" (`paid`).
   function groupHead(name, plan = null, paid = false) {
@@ -1320,8 +1348,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     if (setUp && providerRow.textContent !== setUp) providerRow.textContent = setUp;
     // An agent's own enabled models and providers (OpenCode, Kilo, Pi): Claude's, Codex's and Antigravity's menus as they were.
     // Only where the sheet opens (`pages.js` `manageModels`): the agent's list names a model, or it is OpenCode's own switch.
-    // Omitted on paired remote devices where Mac-only agent settings are unavailable.
-    manageRow.hidden = isRemoteClient() || !inProject || !poly.state.project || !isGeneric(listedAgent()) || (!OWN_SWITCH.has(listedAgent()) && !listsModels(listedAgent()));
+    manageRow.hidden = !inProject || !poly.state.project || !isGeneric(listedAgent()) || (!OWN_SWITCH.has(listedAgent()) && !listsModels(listedAgent()));
     // The switch: "N of 3" while on; off, with why where there is nothing to compare.
     compareBar.hidden = Boolean(purpose) || !compareOffered();
     if (!compareBar.hidden) {
@@ -1354,7 +1381,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
           // Not signed in (Antigravity's `agy models`): its own words, and its own sign-in (`poly.settings.signIn`).
           if (query) continue;
           note.textContent = '';
-          rows = [make('p', 'picker-empty', failures.get(agent.id) || ''), ...(isRemoteClient() ? [] : [signInRow(agent)])];
+          rows = [make('p', 'picker-empty', failures.get(agent.id) || ''), ...(canSignIn() ? [signInRow(agent)] : [])];
           kids.push(section, ...rows);
           continue;
         }
@@ -1368,7 +1395,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
             retry.dataset.nav = 'true';
             retry.dataset.agent = agent.id;
             rows.push(retry);
-          } else if (!isRemoteClient() && signsIn(agent) && !reportsModels(agent.id)) {
+          } else if (canSignIn() && signsIn(agent) && !reportsModels(agent.id)) {
             // An agent without Poly's key window that has reported no model yet (each of these refuses a session signed out,
             // so reports its models only once signed in): its own sign-in under its Default, as Antigravity's signed out.
             rows.push(signInRow(agent));
@@ -1404,7 +1431,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       endCompare();
       const then = purpose?.onChoose;
       close();
-      if (then) await then(agent.id); else composer.focus();
+      if (then) await then(agent.id); else if (!shell.phone) composer.focus();
     } catch (error) {
       failure = error.message;
     } finally {
@@ -1456,7 +1483,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       disposeOverlay = poly.ui.bindOverlay(popup, anchor, {
         onReposition: position,
         onClose: close,
-        onEscape: () => { close(); composer.focus(); },
+        onEscape: () => { close(); if (!shell.phone) composer.focus(); },
         closeOnScroll: true,
         closeOnFocusOut: true,
       });
@@ -1464,13 +1491,16 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       pointerAt = null;
       preload(true);
       // The agent shown, read again where its list is older than `STALE_MS`, so that a provider or model turned on in it
-      // since shows; another agent's as the rail turns to it (`freshen`).
-      if (railAgent) freshen(railAgent);
+      // since shows; another agent's as the rail turns to it (`freshen`). Also refresh native CLI defaults (`defaultModel`).
+      if (railAgent) {
+        freshen(railAgent);
+        if (isNativePermissionAgent(railAgent)) refreshCliPermissions(poly, railAgent, { ...cliScopeFor(), force: true });
+      }
     } finally { opening = false; }
     draw();
     const current = navigable().findIndex(row => row.getAttribute('aria-selected') === 'true');
     highlight(current >= 0 ? current : 0);
-    search.focus({ preventScroll: true });
+    if (!shell.phone) search.focus({ preventScroll: true });
   }
   trigger.addEventListener('click', () => show(trigger));
   search.addEventListener('input', () => {
@@ -1623,6 +1653,7 @@ export function createPicker(view, composer, { heading = null, project: inProjec
       effort.disabled = off;
     }
     preload();
+    composer.drawn?.();
   }
   // A provider saved in Settings › Agents (`final-settings/provider-catalogue.js`): that agent's models are read again, as
   // its CLI now lists them (the engine reads them again too, `providers.ts` `listModels`).
@@ -1707,7 +1738,19 @@ export function createPicker(view, composer, { heading = null, project: inProjec
     fitOptions,
     names: () => catalog.size,
     // Helpers for `/reasoning` and `/fast` slash commands.
-    openEffort: anchor => openEffort(anchor),
+    openEffort: (anchor, part) => openEffort(anchor, part),
+    // The phone's one button for agent, model and effort, and its rows for each (`mobile-box.js`): the model and the level
+    // the next message runs at, by their own names where none is picked; null while comparing.
+    inBrief() {
+      if (comparePicks()) return null;
+      const { agent, model } = composer.selection();
+      const { offered, current, standard, word } = levels();
+      const named = model ? wordsOf(agent, model) : defaultModelLabel(agent);
+      return { agent, name: view.agentName(agent), model: /^Default \((.+)\)$/.exec(named)?.[1] || named, effort: offered && (current || standard) ? word(current || standard) : '' };
+    },
+    agentRows: () => railAgents(),
+    levels, speeds,
+    popup,
     effortShown: () => !effort.hidden,
     fastSpeed,
     // Models for `@` mention completion once `load()` has resolved.
@@ -1787,7 +1830,7 @@ export function createModelControl(view) {
         picker.update();
         return Promise.resolve(onChange?.({ ...current }));
       },
-      focus: () => picker.trigger.focus(),
+      focus: () => picker.trigger.focus({ preventScroll: true }),
     };
     const picker = createPicker(own, self, { heading, project: false, only, projectId });
     // `modes`: an ACP agent's own mode chip beside effort (plus launch Full access when `full` is set).

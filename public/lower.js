@@ -281,7 +281,7 @@ export function mount(host) {
       menu(event.currentTarget, [
         // New terminals start in the chat's working folder (including its worktree).
         { label: 'Open terminal', disabled: Boolean(gone), title: gone, run: () => { if (poly.workbench?.terminal) Promise.resolve(poly.workbench.terminal({})).catch(shell.fail); else toast('Terminals are not available.', { error: true }); } },
-        { label: 'Reveal in Finder', disabled: remote || Boolean(gone), title: gone || (remote ? `On ${machineName(project.connection)}` : null), run: () => poly.open('finder', { path: '' }).catch(shell.fail) },
+        ...(poly.offers('open') ? [{ label: 'Reveal in Finder', disabled: remote || Boolean(gone), title: gone || (remote ? `On ${machineName(project.connection)}` : null), run: () => poly.open('finder', { path: '' }).catch(shell.fail) }] : []),
         { label: 'Copy path', run: () => copyText(path) },
       ]);
     } });

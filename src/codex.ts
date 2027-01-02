@@ -13,7 +13,7 @@ import {
   toolQuestionRequest, type CommandParams, type ElicitationParams, type Offer, type PermissionsParams,
 } from './questions.ts';
 import { JsonRpcStdioClient, type RpcError, type RpcMessage as Message } from './json-rpc-stdio.ts';
-import { codexStartingSettings } from './final-machines/permissions.ts';
+import { codexConfigMode, codexModeOf, codexStartingSettings } from './final-machines/permissions.ts';
 import { codexApproveForMe, codexPermissions, codexPlanEffort } from './permission-modes.ts';
 import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
 import { POLY_VERSION } from './version.ts';
@@ -823,6 +823,9 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
   // What the thread holds of what Poly gave: a resumed one what its session last ran with (`held`), one this process
   // starts nothing, until its first turn is accepted; then what each turn Codex accepted gave it.
   let holds: WorkerConfig['held'] = config.sessionId ? config.held : NOTHING;
+  // The resolved permission settings and plan flag applied to the active turn, updated only when a turn applies them or `setMode` adopts a change in place.
+  let activeTurnPerms: Record<string, unknown> | null = null;
+  let activeTurnPlan = false;
   // A choice's permissions for this thread (`permissions`), Approve for me as Codex takes it now: asked of this process
   // once, the first time a choice is it (`codexApproveForMe`; on where Codex cannot say, as its feature is by default).
   let approves: Promise<boolean> | undefined;
@@ -1472,7 +1475,7 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
     // Ask Codex itself (ephemeral thread with the same workspace roots and all configured MCP servers disabled, as
     // `makeTitle` does, immediately unsubscribed) for the exact live effective permissions for this workspace.
     // Fails closed on error so revoked or stale grants are never reused.
-    const readLivePerms = async (): Promise<Record<string, unknown>> => {
+    const readLivePerms = async (): Promise<{ perms: Record<string, unknown>; configMode: string | null }> => {
       let temporary: string | undefined;
       probingPerms += 1;
       try {
@@ -1491,9 +1494,12 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
         const profile = typeof probed?.activePermissionProfile?.id === 'string' && probed.activePermissionProfile.id ? probed.activePermissionProfile.id : null;
         if (!profile && !probed?.sandbox) throw new Error('Codex returned no effective permission policy.');
         return {
-          ...(profile ? { permissions: profile } : { sandboxPolicy: probed.sandbox }),
-          ...(probed.approvalPolicy !== undefined ? { approvalPolicy: probed.approvalPolicy } : {}),
-          ...(probed.approvalsReviewer ? { approvalsReviewer: probed.approvalsReviewer } : {}),
+          perms: {
+            ...(profile ? { permissions: profile } : { sandboxPolicy: probed.sandbox }),
+            ...(probed.approvalPolicy !== undefined ? { approvalPolicy: probed.approvalPolicy } : {}),
+            ...(probed.approvalsReviewer ? { approvalsReviewer: probed.approvalsReviewer } : {}),
+          },
+          configMode: codexConfigMode(cfg),
         };
       } catch (error) {
         throw new Error(`Codex could not read its current permission settings: ${(error as Error).message}`);
@@ -1506,7 +1512,7 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       const back = toGiveBack(next, holds);
       const cliMode = next.mode === 'edit' && next.approvalPolicy === 'cli';
       const live = back.model || back.effort ? await readLive() : null;
-      let ownPerms: Record<string, unknown> | null = null;
+      let ownPerms: { perms: Record<string, unknown>; configMode: string | null } | null = null;
       if (cliMode) {
         try { ownPerms = await readLivePerms(); } catch (error) { return error as Error; }
       }
@@ -1521,10 +1527,11 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       const runsAt = next.effort || (next.plan ? await codexPlanEffort(client, effective, ownEffort) : null) || byName || ownEffort;
       const mode = next.plan || inPlan ? { mode: next.plan ? 'plan' : 'default', settings: { model, ...(runsAt ? { reasoning_effort: runsAt } : {}) } } : null;
       const chosen = await permissionsNow(next);
+      const turnPerms = cliMode ? (ownPerms?.perms ?? {}) : chosen;
       const settings = {
         ...chosen,
         ...(next.model ? { model: next.model } : {}), ...(next.effort ? { effort: next.effort } : {}),
-        ...(ownPerms ?? {}),
+        ...(ownPerms?.perms ?? {}),
         ...(back.model && ownModel ? { model: ownModel } : {}),
         ...(byName ? { effort: byName } : {}),
         ...(tier === undefined ? {} : { serviceTier: tier }), ...(summary ? { summary } : {}),
@@ -1532,6 +1539,14 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       };
       if (Object.keys(settings).length) await client.request('thread/settings/update', { threadId: thread, ...settings });
       holds = next;
+      activeTurnPerms = turnPerms;
+      activeTurnPlan = Boolean(next.plan);
+      callbacks.holds(
+        { mode: next.mode, approvalPolicy: next.approvalPolicy, plan: next.plan },
+        codexModeOf(activeTurnPerms),
+        true,
+        cliMode ? ownPerms?.configMode ?? null : undefined,
+      );
       summary = null;
       if (tier !== undefined) threadTier = standard(tier);
       return mode;
@@ -1573,16 +1588,25 @@ export async function runCodex(config: WorkerConfig, callbacks: WorkerCallbacks)
       setMode: async part => {
         const next = { ...NOTHING, ...holds, mode: part.mode, approvalPolicy: part.approvalPolicy };
         const isCli = (turn: typeof next) => turn.mode === 'edit' && turn.approvalPolicy === 'cli';
-        const prev = { ...NOTHING, ...holds };
-        const ownPerms = isCli(next) ? await readLivePerms() : isCli(prev) ? await readLivePerms().catch(() => null) : null;
-        const given = async (turn: typeof next) => (isCli(turn) ? ownPerms ?? {} : await permissionsNow(turn)) as { approvalsReviewer?: string } & Record<string, unknown>;
-        const settings = await given(next);
-        const was = await given(prev);
+        const live = isCli(next) ? await readLivePerms() : null;
+        const settings = (isCli(next) ? live?.perms ?? {} : await permissionsNow(next)) as { approvalsReviewer?: string } & Record<string, unknown>;
         if (Object.keys(settings).length) await client.request('thread/settings/update', { threadId: thread, ...settings });
-        holds = next;
+        if (!activeTurnPerms) return false;
+        if (part.plan !== undefined && Boolean(part.plan) !== activeTurnPlan) return false;
+        const was = activeTurnPerms as { approvalsReviewer?: string } & Record<string, unknown>;
         const rest = ({ approvalsReviewer: _reviewer, ...other }: Record<string, unknown>) => JSON.stringify(other);
         if (rest(settings) !== rest(was)) return false;
-        if (settings.approvalsReviewer !== was.approvalsReviewer && turnId) await client.request('turn/settings/update', { threadId: thread, turnId, approvalsReviewer: settings.approvalsReviewer });
+        if (settings.approvalsReviewer !== was.approvalsReviewer && turnId) {
+          await client.request('turn/settings/update', { threadId: thread, turnId, approvalsReviewer: settings.approvalsReviewer });
+        }
+        holds = next;
+        activeTurnPerms = settings;
+        callbacks.holds(
+          { mode: next.mode, approvalPolicy: next.approvalPolicy, plan: activeTurnPlan },
+          codexModeOf(activeTurnPerms),
+          true,
+          isCli(next) ? live?.configMode ?? null : undefined,
+        );
         return true;
       },
       stopTask: async id => {

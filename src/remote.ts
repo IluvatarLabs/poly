@@ -52,6 +52,7 @@ import { fileURLToPath } from 'node:url';
 import { findCommand } from './binaries.ts';
 import { connectionArgs, type ConnectionOptions } from './final-machines/connections.ts';
 import { commitDownloadTemp, resolveDownloadPlan, type DownloadOptions, type DownloadPlan } from './final-machines/downloads.ts';
+import { eachLine, LineWriter } from './final-machines/lines.ts';
 import { classifyRemoteRequest, needsSignIn, nodeBuild, scpTarget } from './final-machines/remote-policy.ts';
 import { moveToTrash, sshControlSocketSupport } from './platform/index.ts';
 import { withState } from './services/chat-state.ts';
@@ -145,8 +146,13 @@ const CONTROL_TIME = 3_000;
 const FIRST_RETRY = 500;
 const LAST_RETRY = 120_000;
 const HELD = 60_000;
-/** Force restart (`restart`): how long until the machine must be Connected again. */
+/** Stall/unreachable budget for `reach` and `restart`; active updates/restarts extend up to their ceilings. */
 const RESTART_TIME = 60_000;
+const FORCE_RESTART_TIME = 180_000;
+const UPDATE_TIME = 600_000;
+/** Upstream request chunking: large bodies split into 64 KiB pieces with at most 4 in flight (256 KiB). */
+const UPLOAD_CHUNK = 64 * 1024;
+const UPLOAD_WINDOW = 4;
 /** How long after a link drops what is asked of the machine waits for it: as long as the page shows it as it was (`public/core.js`, `AWAY_AFTER`). */
 const LINK_WAIT = 60_000;
 const SIGN_IN_RETRIES = [120_000, 300_000, 600_000];
@@ -248,6 +254,9 @@ interface Machine {
   step: ChildProcess | null;
   /** The `ssh` carrying the thin `remote-bridge.ts` attached to this machine's persistent holder. */
   engine: ChildProcess | null;
+  writer: LineWriter | null;
+  chunkedRequests: boolean;
+  uploadInFlight: number;
   heartbeat: NodeJS.Timeout | null;
   pongTimer: NodeJS.Timeout | null;
   /** The last ping not answered yet; whether any byte came since the last beat; the beats running with a ping out and none. */
@@ -263,6 +272,8 @@ interface Machine {
   running: Set<string>;
   /** Force restart: the next bridge ends the holder there if it gives no answer on its own socket; Update now: if it is another version (`restart`). */
   restart: false | '--restart' | '--update';
+  restartSeq: number;
+  restartToken: number;
   /** The bridge there is up, and the holder has given it no answer (`remote-bridge.ts`, `silent`). */
   silent: boolean;
   /** An `ssh` was started for it in this run, so a control master may stand in `/tmp/poly-ssh-<uid>/`. */
@@ -291,7 +302,6 @@ const NAMING = /^\/api\/(projects|compare|history\/(chats|continue|open)|search|
  * machine holds each chat and terminal from what each engine answers and sends (`machineOf`), adds `connection` to each
  * `usage` event it passes on, and sends a `connection` event at each change of state.
  */
-import { eachLine } from './final-machines/lines.ts';
 export function openRemotes(options: { dataDir: string; remote: string | null }): Remotes {
   const sshControl = sshControlSocketSupport();
   const uid = process.geteuid!();
@@ -323,6 +333,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   const hostShells = new Map<string, { seq: number; at: number }>();
   const compareGroups = new Map<string, string>();
   const listeners = new Set<(event: EngineEvent) => void>();
+  const watchers = new Set<() => void>();
   let mailboxHandler: ((connectionId: string, request: RemoteMailboxRequest) => Promise<unknown>) | null = null;
   let fields: SettingsPatch | null = null;
   let version: string | null = null;
@@ -346,7 +357,13 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     ...(m.version !== null ? { version: m.version } : {}),
     ...(m.silent ? { silent: true } : {}),
   });
-  const changed = (m: Machine) => emit({ type: 'connection', status: status(m) });
+  const poke = () => {
+    for (const watch of [...watchers]) watch();
+  };
+  const changed = (m: Machine) => {
+    emit({ type: 'connection', status: status(m) });
+    poke();
+  };
   function set(m: Machine, state: ConnectionState, line: string | null = null, details: string | null = null): void {
     if (m.state === state && m.line === line && m.details === details) return;
     if (m.state === 'connected' && state === 'reconnecting') m.droppedAt = performance.now();
@@ -378,7 +395,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   function machine(conn: Connection): Machine {
     return {
       conn: { ...conn }, state: 'off', line: null, details: null, held: false, attempts: 0, signInAttempts: 0, readyAt: 0, droppedAt: -Infinity, timer: null, turn: 0,
-      busy: false, step: null, engine: null, heartbeat: null, pongTimer: null, pendingPing: null, heard: false, missedPongs: 0, pending: new Map(), inflightGets: new Map(), waits: new Map(), streams: new Map(), next: 0, running: new Set(), restart: false, silent: false, mastered: false,
+      busy: false, step: null, engine: null, writer: null, chunkedRequests: false, uploadInFlight: 0, heartbeat: null, pongTimer: null, pendingPing: null, heard: false, missedPongs: 0, pending: new Map(), inflightGets: new Map(), waits: new Map(), streams: new Map(), next: 0, running: new Set(), restart: false, restartSeq: 0, restartToken: 0, silent: false, mastered: false,
       home: null, transfers: new Set(), bootId: null, lastEventId: 0, linger: null, upgradePending: false, version: null, updateAt: 0,
       settingsSync: Promise.resolve(), settingsApplied: null,
     };
@@ -530,12 +547,19 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     if (m.timer) clearTimeout(m.timer);
     m.timer = null;
     m.silent = false;
+    m.restart = false;
+    m.restartToken = 0;
     stopHeartbeat(m);
     clearPongTimer(m);
     const step = m.step;
     step?.kill('SIGTERM');
     m.step = null;
     for (const copy of m.transfers) copy.kill('SIGTERM');
+    const prevWriter = m.writer;
+    m.writer = null;
+    m.chunkedRequests = false;
+    m.uploadInFlight = 0;
+    prevWriter?.close();
     refusePending(m);
     m.running.clear();
     if (stop) {
@@ -546,6 +570,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     }
     const child = m.engine;
     m.engine = null;
+    poke();
     if (child && child.exitCode === null && child.signalCode === null) {
       const gone = new Promise<void>(resolve => child.once('close', () => resolve()));
       const wait = (time: number) => new Promise<boolean>(resolve => { const timer = setTimeout(() => resolve(false), time); void gone.then(() => { clearTimeout(timer); resolve(true); }); });
@@ -750,7 +775,10 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     } catch (error) {
       if (!stale()) set(m, 'cannot-connect', (error as Error).message, null);
     } finally {
-      if (m.turn === turn) m.busy = false;
+      if (m.turn === turn) {
+        m.busy = false;
+        poke();
+      }
     }
   }
 
@@ -761,15 +789,26 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   function start(m: Machine, ssh: string, node: string, script: string, engineVer: string): Promise<void> {
     return new Promise(resolve => {
       const name = m.conn.name;
+      const restartFlag = m.restart;
+      const restartToken = m.restartToken;
       const child = spawn(
         ssh,
-        [...connectionArgs(m.conn), ...SSH_OPTIONS, '--', m.conn.host, login(`exec ${node} ${script} --remote ${quote(m.conn.id)} --version ${quote(engineVer)}${m.restart ? ` ${m.restart}` : ''}`)],
+        [...connectionArgs(m.conn), ...SSH_OPTIONS, '--', m.conn.host, login(`exec ${node} ${script} --remote ${quote(m.conn.id)} --version ${quote(engineVer)}${restartFlag ? ` ${restartFlag}` : ''}`)],
         { stdio: ['pipe', 'pipe', 'pipe'] },
       );
+      const writer = new LineWriter({
+        write: text => (!child.stdin.destroyed && child.stdin.writable ? child.stdin.write(text) : true),
+        stream: child.stdin,
+        canWritePiece: () => m.uploadInFlight < UPLOAD_WINDOW,
+      });
       m.engine = child;
+      m.writer = writer;
+      m.chunkedRequests = false;
+      m.uploadInFlight = 0;
       m.silent = false; m.pendingPing = null; m.missedPongs = 0; m.heard = false;
       m.settingsApplied = null;
       m.mastered = true;
+      poke();
       let ready = false;
       let refusedInUse = false;
       let said = '';
@@ -777,7 +816,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       child.stdin.on('error', () => {});
       // Immediately send bridge resume hello so the remote holder can replay missed events or attach cleanly.
       try {
-        child.stdin.write(`${JSON.stringify({ hello: 1, lastBootId: m.bootId, lastEventId: m.lastEventId })}\n`);
+        writer.line(`${JSON.stringify({ hello: 1, lastBootId: m.bootId, lastEventId: m.lastEventId })}\n`);
       } catch { /* handled on close */ }
       // Any byte says the link moves: on a slow one a pong waits its turn behind a file on its way.
       child.stdout.on('data', (chunk: Buffer) => {
@@ -800,6 +839,11 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         // `rx` is the bridge's own, while an upload comes in: a machine not responding responds once its engine speaks.
         // What was read of it meanwhile may have been given up (`server/routes.ts` `projectList`): the list is read again.
         if (ready && m.silent && !('rx' in message)) { m.silent = false; changed(m); emit({ type: 'index' }); }
+        if ('ack' in message) {
+          if (m.uploadInFlight > 0) m.uploadInFlight -= 1;
+          m.writer?.pump();
+          return;
+        }
         if ('pong' in message) {
           if (message.pong === m.pendingPing) m.pendingPing = null;
           return;
@@ -810,7 +854,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
           }
           if (message.event === 'ready') {
             ready = true;
-            m.restart = false;
+            if (m.restartToken === restartToken) m.restart = false;
             m.silent = false;
             let info: Record<string, unknown> = {};
             try { info = JSON.parse(String(message.data ?? '{}')) as Record<string, unknown>; } catch { info = {}; }
@@ -823,6 +867,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
             if (nextEventId !== null && (!sameBoot || missed || replayed === 0)) m.lastEventId = nextEventId;
             m.linger = info.linger && typeof info.linger === 'object' ? info.linger as ConnectionLinger : null;
             m.upgradePending = info.upgradePending === true;
+            m.chunkedRequests = info.chunkedRequests === true;
             m.version = typeof info.version === 'string' ? info.version : null;
             connected(m);
             if (missed) {
@@ -880,11 +925,17 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         resolve();
         if (m.engine !== child) return;
         m.engine = null;
+        const prevWriter = m.writer;
+        m.writer = null;
+        m.chunkedRequests = false;
+        m.uploadInFlight = 0;
+        prevWriter?.close();
         m.silent = false;
         stopHeartbeat(m);
         clearPongTimer(m);
         refusePending(m);
         m.running.clear();
+        poke();
         if (ready) return dropped(m);
         if (refusedInUse || said.includes('Another Poly is using')) {
           set(m, m.held ? 'reconnecting' : 'in-use', null, tail(said));
@@ -902,6 +953,11 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   function relink(m: Machine): void {
     const link = m.engine;
     m.engine = null;
+    const prevWriter = m.writer;
+    m.writer = null;
+    m.chunkedRequests = false;
+    m.uploadInFlight = 0;
+    prevWriter?.close();
     m.turn++;
     m.busy = false;
     m.step?.kill('SIGTERM');
@@ -914,6 +970,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     try { link?.kill('SIGKILL'); } catch { /* already gone */ }
     m.attempts = 0;
     set(m, 'reconnecting');
+    poke();
     void attempt(m, 'reconnecting');
   }
 
@@ -969,7 +1026,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
         if (m.pongTimer) continue;
         const deadChild = m.engine;
         const seq = ++pingSeq;
-        try { deadChild.stdin?.write(`${JSON.stringify({ ping: seq })}\n`); } catch { /* timer handles disconnect */ }
+        try { m.writer?.line(`${JSON.stringify({ ping: seq })}\n`); } catch { /* timer handles disconnect */ }
         m.pongTimer = setTimeout(() => {
           m.pongTimer = null;
           if (closed || !m.conn.on || m.engine !== deadChild) return;
@@ -1002,6 +1059,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     m.held = true;
     m.signInAttempts = 0;
     m.busy = false;
+    poke();
     stopHeartbeat(m);
     m.heartbeat = setInterval(() => {
       const late = m.pendingPing !== null;
@@ -1015,7 +1073,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       // come, brings bytes and holds the pong back.
       if (!late || !(heard || (m.transfers.size && !silent))) for (const wait of [...m.waits.values()]) if (--wait.beats < 0) wait.end();
       const seq = ++pingSeq; m.pendingPing ??= seq;
-      try { m.engine?.stdin?.write(`${JSON.stringify({ ping: seq })}\n`); } catch { /* handled on close */ }
+      try { m.writer?.line(`${JSON.stringify({ ping: seq })}\n`); } catch { /* handled on close */ }
       if (!m.silent) updateWhenIdle(m).catch(() => { /* The link dropped or the answer was late: the next beat asks again. */ });
     }, HEARTBEAT);
     m.heartbeat.unref();
@@ -1050,7 +1108,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     const reqId = message.mailbox as number;
     const reply = (payload: { ok: true; data: unknown } | { ok: false; error: string }) => {
       if (m.engine !== child || child.killed || child.exitCode !== null) return;
-      try { child.stdin?.write(`${JSON.stringify({ mailboxReply: reqId, ...payload })}\n`); } catch { /* link closed */ }
+      try { m.writer?.line(`${JSON.stringify({ mailboxReply: reqId, ...payload })}\n`); } catch { /* link closed */ }
     };
     if (!mailboxHandler) {
       reply({ ok: false, error: 'Cross-machine mailbox is not available.' });
@@ -1105,8 +1163,10 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
   }
 
   function send(m: Machine, request: { method: 'GET' | 'POST'; path: string; body?: string; range?: string; remoteClient?: boolean }, timeoutMs = 0): Promise<RelayReply> {
-    const stdin = m.engine?.stdin;
-    if (!stdin || stdin.destroyed || !stdin.writable) return Promise.reject(notConnected(m));
+    const child = m.engine;
+    const writer = m.writer;
+    const stdin = child?.stdin;
+    if (!child || !writer || !stdin || stdin.destroyed || !stdin.writable) return Promise.reject(notConnected(m));
     const id = ++m.next;
     const pathname = request.path.split('?')[0];
     let cmdId: string | undefined;
@@ -1122,17 +1182,52 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     const answer = new Promise<RelayReply>((resolve, reject) => {
       const entry = { resolve, reject, method: request.method, written: false };
       m.pending.set(id, entry);
+      const chunked = m.chunkedRequests && typeof request.body === 'string' && request.body.length > UPLOAD_CHUNK;
       try {
-        stdin.write(`${JSON.stringify({
-          id,
-          method: request.method,
-          path: request.path,
-          ...(request.body !== undefined ? { body: request.body } : {}),
-          ...(request.range !== undefined ? { range: request.range } : {}),
-          ...(request.remoteClient ? { remoteClient: true } : {}),
-          ...(cmdId ? { cmdId } : {}),
-        })}\n`);
-        entry.written = true;
+        if (chunked) {
+          writer.line(`${JSON.stringify({
+            id,
+            method: request.method,
+            path: request.path,
+            ...(request.range !== undefined ? { range: request.range } : {}),
+            ...(request.remoteClient ? { remoteClient: true } : {}),
+            ...(cmdId ? { cmdId } : {}),
+            more: true,
+          })}\n`);
+          const body = request.body!;
+          const dropped = () => m.engine !== child || m.pending.get(id) !== entry;
+          void (async () => {
+            let offset = 0;
+            while (offset < body.length) {
+              if (dropped()) return;
+              let end = Math.min(offset + UPLOAD_CHUNK, body.length);
+              if (end < body.length) {
+                const code = body.charCodeAt(end - 1);
+                if (code >= 0xD800 && code <= 0xDBFF) end -= 1;
+              }
+              const piece = body.slice(offset, end);
+              offset = end;
+              const taken = await writer.piece(`${JSON.stringify({ id, piece })}\n`, dropped, () => {
+                if (m.engine === child) m.uploadInFlight += 1;
+              });
+              if (!taken) return;
+            }
+            await writer.piece(`${JSON.stringify({ id, end: true })}\n`, dropped, () => {
+              entry.written = true;
+            });
+          })();
+        } else {
+          writer.line(`${JSON.stringify({
+            id,
+            method: request.method,
+            path: request.path,
+            ...(request.body !== undefined ? { body: request.body } : {}),
+            ...(request.range !== undefined ? { range: request.range } : {}),
+            ...(request.remoteClient ? { remoteClient: true } : {}),
+            ...(cmdId ? { cmdId } : {}),
+          })}\n`);
+          entry.written = true;
+        }
       } catch {
         m.pending.delete(id);
         reject(notConnected(m));
@@ -1145,7 +1240,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
           if (!pending && (!stream || stream instanceof PassThrough)) return;
           if (pending) m.pending.delete(id);
           else m.streams.delete(id);
-          try { m.engine?.stdin?.write(`${JSON.stringify({ cancel: id })}\n`); } catch { /* The timeout is reported below. */ }
+          try { m.writer?.line(`${JSON.stringify({ cancel: id })}\n`); m.writer?.pump(); } catch { /* The timeout is reported below. */ }
           reject(new PolyError('unavailable', `${m.conn.name} did not answer in ${timeoutMs / 1000} s.`));
         } });
       }
@@ -1239,7 +1334,8 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       pieces.on('close', () => {
         if (m.streams.get(id) !== pieces) return;
         m.streams.delete(id);
-        m.engine?.stdin?.write(`${JSON.stringify({ cancel: id })}\n`);
+        m.writer?.line(`${JSON.stringify({ cancel: id })}\n`);
+        m.writer?.pump();
       });
       waiting.resolve({ status, type, headers, body: '', pieces });
       return;
@@ -1283,7 +1379,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
     if (!event || typeof event !== 'object' || typeof event.type !== 'string') return;
     const id = m.conn.id;
     if ((event.type === 'chat' || event.type === 'terminals' || event.type === 'terminal-wait') && event.chat) chats.set(event.chat, id);
-    else if (event.type === 'terminal' || event.type === 'terminal-reset') {
+    else if (event.type === 'terminal' || event.type === 'terminal-reset' || event.type === 'terminal-resized') {
       terminals.set(event.id, id);
       terminalChats.set(event.id, event.chat);
       if (event.chat) chats.set(event.chat, id);
@@ -1381,14 +1477,61 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
       if (!m) return Promise.reject(new PolyError('not-found', 'No such connection.'));
       if (!m.conn.on) return Promise.reject(notConnected(m));
       return new Promise((resolve, reject) => {
-        const done = (settle: () => void) => { clearTimeout(timer); listeners.delete(look); m.restart = false; settle(); };
+        let settled = false;
+        let stallRemaining = RESTART_TIME;
+        let stallStartedAt: number | null = null;
+        let stallTimer: NodeJS.Timeout | null = null;
+        const token = ++m.restartSeq;
+        const done = (settle: () => void) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(ceilingTimer);
+          if (stallTimer) clearTimeout(stallTimer);
+          watchers.delete(look);
+          if (m.restartToken === token && !(m.restart === '--update' && m.state === 'installing' && m.busy)) {
+            m.restart = false;
+          }
+          settle();
+        };
         const failed = () => done(() => reject(new PolyError('unavailable', `${m.conn.name} is not connected${m.details ? `: ${lastLine(m.details)}` : '.'}`)));
+        const syncStall = () => {
+          if (settled) return;
+          const active = (m.state === 'installing' && m.busy) || (m.engine !== null && !m.silent);
+          if (active) {
+            if (stallTimer) {
+              clearTimeout(stallTimer);
+              stallTimer = null;
+              if (stallStartedAt !== null) {
+                stallRemaining = Math.max(0, stallRemaining - (performance.now() - stallStartedAt));
+                stallStartedAt = null;
+              }
+            }
+            if (m.attempts === 0) stallRemaining = RESTART_TIME;
+          } else if (!stallTimer) {
+            if (stallRemaining <= 0) { failed(); return; }
+            stallStartedAt = performance.now();
+            stallTimer = setTimeout(failed, stallRemaining);
+            stallTimer.unref();
+          }
+        };
         const was = m.bootId;
-        const look = () => { if (m.state === 'connected') done(() => resolve({ restarted: update ? !m.upgradePending : m.bootId !== was })); else if (!['connecting', 'reconnecting', 'installing', 'cannot-connect'].includes(m.state)) failed(); };
-        const timer = setTimeout(failed, RESTART_TIME);
+        const look = () => {
+          if (settled) return;
+          if (m.state === 'connected') {
+            done(() => resolve({ restarted: update ? !m.upgradePending : m.bootId !== was }));
+          } else if (closed || !machines.has(id) || !['connecting', 'reconnecting', 'installing', 'cannot-connect'].includes(m.state)) {
+            failed();
+          } else {
+            syncStall();
+          }
+        };
+        const ceilingTimer = setTimeout(failed, update ? UPDATE_TIME : FORCE_RESTART_TIME);
+        ceilingTimer.unref();
         m.restart = update ? '--update' : '--restart';
+        m.restartToken = token;
         relink(m);
-        listeners.add(look);
+        watchers.add(look);
+        syncStall();
       });
     },
 
@@ -1515,6 +1658,7 @@ export function openRemotes(options: { dataDir: string; remote: string | null })
 
     async close() {
       closed = true;
+      poke();
       if (wakeWatch) clearInterval(wakeWatch);
       // Detach bridges cleanly on Poly Quit without shutting down remote holders; wait for any already-ending machines.
       const all = [...machines.values()].filter(m => !endings.has(m.conn.id));

@@ -26,7 +26,7 @@ export const test = (...args) => load().then(module => module.test(...args));
 
 // What the person is told of (Settings › Notifications), one choice for this Mac and a paired phone, kept by the engine
 // (`Settings.notifications`), which lets through only what is on.
-export const notifications = () => ({ finished: 'background', approvals: true, questions: true, problems: true, ...poly.state.settings?.notifications });
+export const notifications = () => ({ finished: 'background', approvals: true, questions: true, problems: true, stuckMinutes: 45, ...poly.state.settings?.notifications });
 // The choices this page kept before the engine did, given to it once.
 function moveChoices() {
   if (!poly.state.settings) return;

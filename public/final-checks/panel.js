@@ -12,7 +12,7 @@
 // (which triggers a refresh afterward); Repair reads failed check logs and comments on click. Switching to a chat whose
 // Checks tab was left open, or refocusing the window, shows the last reading from this run with its timestamp, or
 // "Not read yet".
-import { keepSame, shell } from '../core.js';
+import { keepSame, preserveScroll, shell } from '../core.js';
 import { repoChecks } from '../checks.js';
 import { fenced } from '../terminals.js';
 
@@ -225,9 +225,7 @@ export function checks(poly, kit, host, repos = new Map()) {
   let currentRest = null;
   let currentRepair = null;
   function replaceBody(nodes, keepScroll = false) {
-    const top = keepScroll ? body.scrollTop : 0;
-    keepSame(body, nodes);
-    if (keepScroll && body.scrollTop !== top) body.scrollTop = top;
+    preserveScroll(body, () => keepSame(body, nodes), { keep: keepScroll });
   }
   const kept = new Map();       // a folder's last reading in this run: { reading, error }
   const logs = new Map();       // the check logs' tabs open, by tab id: { id, owner }, `owner` their chat's key

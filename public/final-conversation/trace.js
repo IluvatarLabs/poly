@@ -4,6 +4,7 @@
 // Hover or click-lock any file, error, retry, sub-agent, reasoning block, or switch badge to illuminate connected
 // turns and `.message-rail` ticks across the full session.
 
+import { asRead } from '../core.js';
 import { effortWord } from '../model-picker.js';
 import { MAX_PINS, PIN, PIN_BYTES, pinWithToast, unpinWithUndo } from '../final-compose/pins.js';
 import { createChatScroll } from './scroll.js';
@@ -1235,7 +1236,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
 
   // A message the person sent while the turn ran, where the chat draws it among the steps, labelled as the chat does.
   function noteRow(message, turn) {
-    const words = String(message.from?.text ?? message.text ?? '');
+    const words = asRead(message.from?.text ?? message.text);
     if (!words.trim()) return null;
     const box = make('div', 'trace-note');
     if (Number.isSafeInteger(message.seq)) box.dataset.seq = String(message.seq);
@@ -1455,7 +1456,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
 
     // Prompt
     if (turn.prompt && (turn.prompt.text || turn.prompt.from?.text)) {
-      const promptText = turn.prompt.from?.text ?? turn.prompt.text;
+      const promptText = asRead(turn.prompt.from?.text ?? turn.prompt.text);
       const pBox = make('div', `trace-prompt${expandedPrompts.has(turn.id) ? ' is-expanded' : ''}`);
       if (Number.isSafeInteger(turn.prompt.seq)) pBox.dataset.seq = String(turn.prompt.seq);
       const pBody = make('div', 'message-text markdown');
@@ -1907,7 +1908,7 @@ export function createTraceView(view, { onClose, onFocus, onOpenRewind, onOpenBr
     const { allReasoning, toolSteps, replies } = turnParts(entry, null);
     if (!entry.switched && switches.has(entry.id)) entry.switched = switches.get(entry.id);
     if (!matchesFilter(entry, toolSteps, allReasoning)) return null;
-    const words = item === entry.prompt || (item.type === 'message' && item.role === 'user') ? item.from?.text ?? item.text
+    const words = item === entry.prompt || (item.type === 'message' && item.role === 'user') ? asRead(item.from?.text ?? item.text)
       : replies.includes(item) ? item.text : item.type === 'step' && item.kind === 'reasoning' ? item.output : null;
     if (!words) return null;
     const node = make('div', 'message-text');

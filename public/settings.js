@@ -175,10 +175,10 @@ poly.prompts = {
   },
 };
 // Keep the engine (and connected remote hosts) aligned with the browser's Continue prompt toggle, including for users
-// who turned Continue off before `continueEnabled` existed in `settings.json`.
+// who turned Continue off before `continueEnabled` existed in `settings.json`. The Mac's own page alone: a phone's follows.
 let syncedContinue = false;
 function syncContinueEnabled(value) {
-  if (syncedContinue || !value || value !== poly.state.settings || poly.state.remoteClient) return;
+  if (syncedContinue || !value || value !== poly.state.settings || !(poly.app.native || poly.state.remoteSession?.remote === false)) return;
   syncedContinue = true;
   const continueOn = poly.prompts.enabled('continue');
   if ((value.continueEnabled !== false) !== continueOn) {

@@ -34,6 +34,7 @@ import { connectionMark, machineState } from './final-sidebar/shared.js';
 import { agentMark, agentName, connectionOf, keyOf, machineName, notConnected } from './projects.js';
 import { attentionCounts, showActive } from './sidebar.js';
 import { subagentName } from './final-frame/agents.js';
+import { mountDownloads } from './final-frame/downloads.js';
 import { effortWord } from './model-picker.js';
 
 const { el, icon } = poly.ui;
@@ -54,7 +55,8 @@ export const DEFAULT_ITEMS = Object.fromEntries(SEGMENTS.map(([id]) => [id, true
 // Poll listening ports while the page is visible.
 const PORTS_EVERY = 15_000;
 
-const shown = () => poly.store.get(KEY, true) !== false;
+// The phone has none (`mobile.css`), and reads nothing for it.
+const shown = () => !shell.phone && poly.store.get(KEY, true) !== false;
 // Stored segment visibility: migrates legacy `activity` preference into `agents` and `terminals` when not separately
 // configured, and keeps legacy Minimal presets minimal (leaving `attention` and `ports` off). Also read by Settings.
 const OLD_MINIMAL = { machine: true, git: false, activity: false, model: false, context: false, usage: true };
@@ -156,6 +158,7 @@ export function mount(frame) {
   drawSettingsTitle();
 
   left.append(machine, git, attention, ports, terminals, cua);
+  const downloads = mountDownloads(left);
   right.append(agents, model, context, usage, zoom, windowZoom, updateBtn, settingsBtn);
   bar.append(left, right);
   frame.append(bar);
@@ -221,6 +224,8 @@ export function mount(frame) {
     if (on) {
       draw();
       if (items.git) ensureGit();
+    } else {
+      downloads.close();
     }
     readPorts();
   }
@@ -252,6 +257,7 @@ export function mount(frame) {
     if (event?.key === KEY && bar.hidden === shown()) apply();
     else if (event?.key === ITEMS_KEY) itemsChanged();
   });
+  poly.on('phone', apply);
   window.addEventListener('storage', event => {
     if (event.key === `poly:${KEY}`) apply();
     else if (event.key === `poly:${ITEMS_KEY}`) itemsChanged();

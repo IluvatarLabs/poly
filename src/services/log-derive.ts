@@ -14,7 +14,7 @@ import { BLOCKED } from '../final-conversation/hooks.ts';
 import { sanitizeStepOutput } from '../final-conversation/step-sanitize.ts';
 import { claudeProvider, claudeProviderKey, claudeTurnProvider, isEffort } from '../final-machines/permissions.ts';
 import { codexModel, listFetched, makerListFile } from '../final-machines/provider-catalogue.ts';
-import { antigravityMode, givenClaudeMode, isApproval, settled } from '../permission-modes.ts';
+import { antigravityMode, givenClaudeMode, isApproval, levelOf, profileOf, settled } from '../permission-modes.ts';
 import { parse as parseToml } from 'smol-toml';
 import { codexHome } from '../../server/explorer.ts';
 import { harnessAcp, ownPlanPicked } from '../providers.ts';
@@ -32,8 +32,35 @@ export const gone = (error: unknown): boolean => {
   return code === 'ESRCH' || (code === 'EPERM' && process.platform === 'darwin');
 };
 
+// The folder of a file attached to a message, which names it by its path alone on a line after the words (`public/core.js`
+// `messageParts`). `asRead`: the message with its files by their names, as the page shows it; `titled`: a title's words,
+// the message's own, or, where there are none, the files' names.
+const KEPT_IN = /\/(?:staged|staged-remote|\.poly\/drops)\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+function messageParts(text: string): { words: string; names: string[] } {
+  let words = text;
+  const names: string[] = [];
+  for (;;) {
+    const from = words.lastIndexOf('\n') + 1;
+    const line = words.slice(from), ticks = /^`+/.exec(line)?.[0] ?? '';
+    const path = ticks ? line.slice(ticks.length, -ticks.length).replace(/^ (.*) $/, '$1') : line;
+    const at = path.lastIndexOf('/');
+    // Alone on its line: in backticks where it holds a space or a bracket (`quotePathForPrompt`), and no backticks like them inside.
+    if (!path.startsWith('/') || at === path.length - 1 || !KEPT_IN.test(path.slice(0, at))
+      || Boolean(ticks) !== /[\s()[\]<>]/.test(path) || (ticks && (!line.endsWith(ticks) || path.includes(ticks)))) return { words, names };
+    names.unshift(path.slice(at + 1));
+    words = words.slice(0, Math.max(0, from - 1));
+  }
+}
+export function asRead(text: string): string {
+  const { words, names } = messageParts(text);
+  return names.length ? [words, ...names].filter(Boolean).join('\n') : text;
+}
+export function titled(text: string): string {
+  const { words, names } = messageParts(text.trim());
+  return words.trim() || names.join(' ');
+}
 export const titleOf = (text: string): string => {
-  const chars = [...text.trim()];
+  const chars = [...titled(text)];
   return chars.length > 64 ? `${chars.slice(0, 63).join('').trimEnd()}…` : chars.join('');
 };
 
@@ -46,9 +73,24 @@ export const chosen = (selection: Partial<Selection>, field: (typeof SELECTION_F
 export const sameSelection = (a: Selection, b: Selection): boolean =>
   SELECTION_FIELDS.every(field => chosen(a, field) === chosen(b, field)) && sameOptions(a.options, b.options);
 
-/** The agent's own mode a selection gives its session, Claude's or Antigravity's; null for its own (CLI settings). */
+/** Codex's own mode key a selection gives its session; null for CLI settings. */
+const givenCodexMode = (selection: Pick<Selection, 'access' | 'approval'>): string | null => {
+  const level = selection.access === 'read' ? 'manual' : levelOf('codex', selection.approval);
+  if (level === 'cli') return null;
+  const profile = profileOf(level);
+  if (profile) return profile;
+  if (level === 'manual') return 'read-only';
+  if (level === 'edits') return 'ask';
+  if (level === 'auto') return 'auto';
+  if (level === 'full') return 'full';
+  return null;
+};
+
+/** The agent's own mode a selection gives its session, Claude's, Codex's, or Antigravity's; null for its own (CLI settings). */
 export const givenMode = (selection: Selection): string | null => (selection.agent === 'antigravity'
-  ? antigravityMode({ mode: selection.access, approvalPolicy: selection.approval, plan: selection.plan === true }) : givenClaudeMode(selection));
+  ? antigravityMode({ mode: selection.access, approvalPolicy: selection.approval, plan: selection.plan === true })
+  : selection.agent === 'codex' ? givenCodexMode(selection)
+  : givenClaudeMode(selection));
 
 /**
  * How a chat's last turn ended. One its agent gave up by itself failed (Codex, once its own reviewer has refused it three

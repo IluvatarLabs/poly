@@ -106,18 +106,37 @@ interface PooledCodex {
   ready: Promise<void>;
   active: number;
   timer: NodeJS.Timeout | null;
+  configStamp: string;
 }
 const codexPool = new Map<string, PooledCodex>();
 let shuttingDown = false;
 
+function codexConfigStamp(): string {
+  const file = path.join(codexHome(), 'config.toml');
+  try {
+    const { mtimeMs, size } = fs.statSync(file);
+    return `${file}:${mtimeMs}:${size}`;
+  } catch {
+    return `${file}:-`;
+  }
+}
+
 /**
  * Pooled, idle-reaped `codex app-server` keyed by binary path. Every Codex RPC in `importer.ts` and
  * `integrations.ts` passes `cwd` / `cwds` explicitly, so one isolated app-server per binary serves concurrent
- * JSON-RPC requests across folders, reaps after 60 s idle, and recreates automatically if it closes or errors.
+ * JSON-RPC requests across folders, reaps after 60 s idle, and recreates automatically if it closes, errors, or
+ * `config.toml` changes on disk.
  */
 async function useCodex<T>(bin: string, call: (client: CodexClient) => Promise<T>): Promise<T> {
   if (shuttingDown) throw new PolyError('unavailable', 'Poly is stopping.');
+  const stamp = codexConfigStamp();
   let entry = codexPool.get(bin);
+  if (entry && !entry.client.closed && entry.configStamp !== stamp && entry.active === 0) {
+    if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
+    codexPool.delete(bin);
+    entry.client.close();
+    entry = undefined;
+  }
   if (!entry || entry.client.closed) {
     if (entry) {
       if (entry.timer) clearTimeout(entry.timer);
@@ -125,7 +144,7 @@ async function useCodex<T>(bin: string, call: (client: CodexClient) => Promise<T
     }
     const client = new CodexClient({ bin, cwd: os.homedir(), isolated: true });
     client.setMaxListeners(64);
-    const created: PooledCodex = { bin, client, ready: client.initialize(), active: 0, timer: null };
+    const created: PooledCodex = { bin, client, ready: client.initialize(), active: 0, timer: null, configStamp: stamp };
     const evict = () => {
       if (codexPool.get(bin) === created) {
         if (created.timer) { clearTimeout(created.timer); created.timer = null; }
@@ -141,6 +160,10 @@ async function useCodex<T>(bin: string, call: (client: CodexClient) => Promise<T
   if (entry.timer) { clearTimeout(entry.timer); entry.timer = null; }
   try {
     await entry.ready;
+    if (entry.configStamp !== stamp) {
+      const reloaded = await entry.client.request('config/batchWrite', { edits: [], reloadUserConfig: true }).then(() => true, () => false);
+      if (reloaded) entry.configStamp = stamp;
+    }
     return await call(entry.client);
   } finally {
     entry.active = Math.max(0, entry.active - 1);

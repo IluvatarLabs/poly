@@ -626,7 +626,7 @@ export function chooseProject(view, anchor) {
   sizeAndPlace();
   const currentRow = rows.find(entry => entry.project.id === current);
   if (currentRow) currentRow.button.scrollIntoView({ block: 'nearest' });
-  search.focus({ preventScroll: true });
+  if (!shell.phone) search.focus({ preventScroll: true });
 }
 
 // Auto-fix: opens a new chat for the project in a fresh worktree without running the setup script

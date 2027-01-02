@@ -1,922 +1,801 @@
 /*
- * Phone-first mobile shell & sheet styles (`public/mobile-shell.js`).
- * Every layout rule is strictly scoped under `.shell.phone-ui` (enabled only for `poly.app.ios` or paired remote
- * sessions at `<= 768px`) so desktop Mac `Poly.app` and desktop browsers remain 100% untouched.
- * Uses strictly Poly theme tokens and respects `check:tokens` font-size floors (`>= 12px`; 12 px only on caption classes).
+ * Poly on a phone (`mobile-shell.js`): the desktop's own parts laid out as one screen at a time.
+ * Every rule of the desktop's parts is under `.phone-ui`, the root's class while `shell.phone` (core.js), and the phone's own
+ * parts are in the page only then, so nothing here reaches the Mac's window or a wide browser. Colours are the themes'
+ * tokens. Targets are 44 pt: a control drawn smaller keeps its size and takes the finger further out (`::after`, "Reach",
+ * below).
  */
 
-/* Default hidden outside `.shell.phone-ui`. */
-.mobile-inbox,
-.mc-header,
-.mc-sheet-bar,
-.mc-term-status,
-.mc-term-keys,
-.mc-jump-pill,
-.mc-panel-close {
-  display: none;
+/* ---- Sizes ---------------------------------------------------------------------------------------------------------
+   The desktop's type scale made larger by a step, so that Settings › Appearance's sizes move the phone's text as they move
+   the desktop's (`theme.js` sets them on the root, read here once as `--desk-*`). At the default (Apple's standard sizes):
+   17 px rows, titles, buttons, the chat and the message box; 15 px second lines, labels, ages, times and section headings,
+   and code in a chat or a card; 14 px code in diffs, files and the terminal; 13 px (`--text-caption`) only the line under a
+   page's title, line numbers, count badges and tags. Nothing is smaller. */
+.phone-ui {
+  --desk-xs: var(--text-xs); --desk-sm: var(--text-sm); --desk-base: var(--text-base); --desk-md: var(--text-md); --desk-lg: var(--text-lg); --desk-heading: var(--text-heading);
+  --desk-reading: var(--text-reading); --desk-code: var(--code-size);
+  --safe-top: env(safe-area-inset-top, 0px); --safe-bottom: env(safe-area-inset-bottom, 0px); --safe-left: env(safe-area-inset-left, 0px); --safe-right: env(safe-area-inset-right, 0px);
+  --keys: 250ms cubic-bezier(.32, .72, 0, 1);
+  height: 100%; overflow: hidden; overscroll-behavior: none; -webkit-text-size-adjust: 100%; text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent; touch-action: manipulation; background: var(--bg);
 }
+.phone-ui body {
+  --text-caption: calc(var(--desk-xs) + 1px); --text-sm: calc(var(--desk-sm) + 2px); --text-xs: var(--text-sm); --text-base: calc(var(--desk-base) + 3px); --text-md: calc(var(--desk-md) + 2px);
+  --text-lg: calc(var(--desk-lg) + 2px); --text-heading: calc(var(--desk-heading) + 4px); --text-title: calc(var(--desk-heading) + 14px);
+  --text-reading: calc(var(--desk-reading) + 3px); --page-reading: var(--text-reading); --text-field: max(16px, var(--text-base));
+  --text-reading-sm: max(13px, calc(var(--text-reading) - 2px)); --text-reading-lg: calc(var(--text-reading) + 2px); --text-reading-heading: calc(var(--text-reading) + 4px);
+  --reading-line: calc(var(--text-reading) * 1.5); --reading-line-close: calc(var(--text-reading) * 1.45);
+  --code-size: max(13px, calc(var(--desk-code) + 1px)); --page-code: var(--code-size);
+  --control: 36px; --row: 44px; --top: 60px;
+  position: fixed; inset: 0; overflow: hidden; overscroll-behavior: none; font-size: var(--text-base);
+}
+.phone-ui :is(button, a, label, summary, [role="button"], [role="menuitem"], [role="treeitem"], [role="tab"], [role="radio"], .side-row) { touch-action: manipulation; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+/* iOS zooms the page to a field whose text is under 16 px. */
+.phone-ui :is(input:not([type="checkbox"], [type="radio"], [type="range"], [type="color"]), textarea, select, .ProseMirror) { font-size: var(--text-field); }
+.phone-ui :is(button, .side-row, .menu-item) { cursor: default; }
+.phone-ui :is(.conversation, .composer, .side-chat) { --code-size: max(13px, calc(var(--desk-code) + 2px)); --page-code: var(--code-size); }
+.phone-ui :is(.wb-count, .tag-chip-count, .filter-pill-count, .settings-tab-count, .settings-scope-count, .activity-count, .filter-count, .lower-count, .trace-chip-count, .tags-dialog .tag-count, .browser-zoom-badge), .phone-ui #sidebar :is(.tag-chip-count, .activity-count, .filter-count, .lower-count) { font-size: var(--text-caption); }
 
-/* Tap-guard caption rendered beneath approval buttons on remote / iOS sessions (`final-tasks/cards.js`). */
-.shell:not(.native) .card-arm-note {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding-top: var(--space-1);
-  color: var(--fg-muted);
-  font-size: var(--text-sm);
-  line-height: 18px;
-}
-.shell:not(.native) .card-arm-note[data-armed="1"] .card-arm-state {
-  color: var(--success);
-  font-weight: var(--weight-medium);
-}
-.shell:not(.native) .card-arm-instant {
-  color: var(--fg-muted);
-}
+/* ---- The screens, one over another -----------------------------------------------------------------------------------
+   Home under the chat under a page, each the whole screen, moved by `mobile-shell.js`; one covered stays as it was, unseen. */
+.phone-ui .shell { position: fixed; inset: var(--vv-top, 0px) 0 var(--vv-keyboard, 0px); display: block; height: auto; overflow: hidden; transition: bottom var(--keys); }
+.phone-ui .shell > .main { position: static; display: block; }
+.phone-ui :is(#sidebar, .center, #panel-right, .phone-page) { position: absolute; inset: 0; width: auto; max-width: none; border: 0; box-shadow: none; background: var(--bg); visibility: visible; }
+.phone-ui :is(#sidebar, .center, #panel-right, .phone-page)[data-away], .phone-ui .center[data-away] .pin-bar { visibility: hidden; }
+.phone-ui :is(#sidebar, .center) { display: flex; flex-direction: column; }
+.phone-ui .phone-sliding { box-shadow: var(--shadow-lg); }
+.phone-ui .center { z-index: 10; }
+.phone-ui .phone-scrim { display: block; position: absolute; inset: 0; z-index: 9; background: var(--backdrop); animation: phone-scrim-in 250ms ease; }
+.phone-ui .phone-scrim[hidden] { display: none; }
+.phone-ui .panes { overflow: visible; }
+.phone-ui .pane { position: absolute; inset: 0 !important; width: auto !important; height: auto !important; background: transparent; }
+.phone-ui .pane[hidden] { display: none; }
+.phone-ui .pane-bodies { position: static; }
+.phone-ui .tab-body.tab-chat.behind { display: flex; }
+.phone-ui .tab-body.phone-page { position: fixed; overflow: hidden; background: var(--bg); }
+.phone-ui .center > :is(#header, #welcome), .phone-ui .shell > :is(.status-bar, .scrim, .panel-scrim, .divider),
+.phone-ui .main > .divider, .phone-ui :is(.bar-lead, .bar-end, .bar-corner, .pane-row, .pane-divider) { display: none !important; }
 
-/* ---- Phone-First Shell Frame (`.shell.phone-ui`) ------------------------------------------------------------------- */
-.shell.phone-ui {
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
-  position: relative;
-  overflow: hidden;
-}
-.shell.phone-ui > .sidebar,
-.shell.phone-ui > .status-bar,
-.shell.phone-ui .bar-lead,
-.shell.phone-ui .bar-end,
-.shell.phone-ui .bar-corner,
-.shell.phone-ui #header,
-.shell.phone-ui #welcome,
-.shell.phone-ui .pane-row,
-.shell.phone-ui .pane-divider {
-  display: none !important;
-}
-.shell.phone-ui > .main {
-  grid-column: 1;
-  grid-row: 1;
-}
+/* Every screen's controls: a round Back, icons 44 pt apart, and a pressed state at the touch itself. */
+.phone-ui .phone-icon, .phone-ui .phone-round { position: relative; display: grid; place-items: center; flex: none; width: 44px; height: 44px; padding: 0; border: 0; background: transparent; color: var(--fg-strong); }
+.phone-ui .phone-icon > .icon { width: 22px; height: 22px; }
+.phone-ui .phone-round { border: 1px solid var(--border); border-radius: 9999px; background: var(--chip-bg); box-shadow: var(--shadow-sm); }
+.phone-ui .phone-round > .icon { width: 22px; height: 22px; }
+.phone-ui :is(.phone-icon, .phone-round, .phone-title, .phone-mac, .phone-new, .phone-search, .btn, .icon-btn, .menu-item, .side-row):active:not(:disabled) { opacity: .55; }
+.phone-ui :is(.phone-icon, .phone-round, .phone-title, .phone-mac, .phone-new, .phone-search, .btn, .icon-btn) { transition: opacity var(--basic) ease; }
+.phone-ui :is(.phone-icon, .phone-round, .phone-title, .phone-mac, .phone-new, .phone-search, .btn, .icon-btn):active { transition: none; }
 
-/* ---- Phone-First Inbox Home (Fig 1 & Fig 2a–c) --------------------------------------------------------------------- */
-.shell.phone-ui.mobile-view-inbox .mobile-inbox,
-.shell.phone-ui.mobile-view-revoked .mobile-inbox {
-  position: fixed;
-  inset: 0;
-  z-index: 40;
-  display: flex;
-  flex-direction: column;
-  background: var(--bg);
-  color: var(--fg);
-}
-.shell.phone-ui.mobile-view-inbox > .main,
-.shell.phone-ui.mobile-view-revoked > .main {
-  visibility: hidden;
-  pointer-events: none;
-}
+/* ---- Home (F1) ------------------------------------------------------------------------------------------------------- */
+.phone-ui #sidebar { z-index: 0; overflow: hidden; }
+.phone-ui #sidebar > :is(.sidebar-top, .side-head, .lower-part), .phone-ui #sidebar .list-head > :is(.view-switch, .projects-heading, .filter-box) { display: none !important; }
+.phone-home-top { display: flex; align-items: center; justify-content: space-between; flex: none; height: calc(52px + var(--safe-top)); padding: var(--safe-top) calc(8px + var(--safe-right)) 0 calc(10px + var(--safe-left)); }
+.phone-home-tools { display: flex; flex: none; }
+.phone-mac { display: flex; align-items: center; min-width: 0; height: 44px; padding: 0; border: 0; background: transparent; color: var(--fg-strong); }
+.phone-mac > span { display: flex; align-items: center; gap: 8px; min-width: 0; height: 36px; padding: 0 14px; border-radius: 18px; background: var(--chip-bg); font-size: var(--text-base); font-weight: var(--weight-bold); }
+button.phone-mac > span { padding-right: 12px; }
+.phone-mac-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-mac .icon { flex: none; width: 16px; height: 16px; color: var(--fg-muted); }
+.phone-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--fg-muted); opacity: .6; }
+.phone-dot.on { background: var(--success); opacity: 1; }
+.phone-ui #sidebar .side-body { display: flex; flex-direction: column; flex: 1 1 0; min-height: 0; container: none; }
+.phone-ui #sidebar .list-head { flex: none; margin: 0; padding: 0; border: 0; }
+.phone-ui #sidebar .project-list { flex: 1 1 0; min-height: 0; margin: 0; padding: 0 0 8px; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.phone-ui #sidebar .project-list > :is(.project, .pinned-group, .restart-banner) { margin: 0; padding: 0; border: 0; }
 
-.shell.phone-ui .mi-header {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  min-height: calc(52px + env(safe-area-inset-top, 0px));
-  padding: env(safe-area-inset-top, 0px) var(--space-3) var(--space-1);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
+.phone-ui #sidebar :is(.activity-heading, .pinned-heading, .project-row, .tree-row, .pinned-project-label, .machine-row) {
+  display: flex; align-items: center; gap: 6px; height: auto; min-height: 44px; margin: 0; padding: 14px calc(16px + var(--safe-right)) 4px calc(16px + var(--safe-left)); border-radius: 0; background: transparent; box-shadow: none;
+  color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-bold); line-height: 20px;
 }
-.shell.phone-ui .mi-header-left {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  flex: 1 1 auto;
-  min-width: 0;
-}
-.shell.phone-ui .mi-header-right {
-  display: flex;
-  align-items: center;
-  gap: var(--space-1);
-  flex: none;
-}
-.shell.phone-ui .mi-macs-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  min-height: 44px;
-  padding: 0 var(--space-2) 0 0;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--link);
-  font-size: var(--text-md);
-  font-weight: var(--weight-medium);
-  white-space: nowrap;
-}
-.shell.phone-ui .mi-macs-btn .icon {
-  width: 18px;
-  height: 18px;
-}
-.shell.phone-ui .mi-dot {
-  flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 9999px;
-  background: var(--fg-muted);
-}
-.shell.phone-ui .mi-dot-ok { background: var(--success); }
-.shell.phone-ui .mi-dot-warn { background: var(--warn); }
-.shell.phone-ui .mi-dot-bad { background: var(--danger); }
-.shell.phone-ui .mi-host {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-strong);
-  font-size: var(--text-lg);
-  font-weight: var(--weight-bold);
-}
-.shell.phone-ui .mi-search-btn {
-  min-width: 44px;
-  min-height: 44px;
-}
-.shell.phone-ui .mi-new-btn {
-  min-height: 40px;
-  padding: 0 var(--space-4);
-  border-radius: 9999px;
-  font-size: var(--text-base);
-  font-weight: var(--weight-bold);
-}
-.shell.phone-ui .mi-new-btn .icon {
-  width: 15px;
-  height: 15px;
-}
+.phone-ui #sidebar .project-list > :first-child > :is(.activity-heading, .pinned-heading, .project-row):first-child { min-height: 32px; padding-top: 6px; }
+.phone-ui #sidebar .activity-heading { min-height: 0; padding-top: 18px; }
+.phone-ui #sidebar :is(.activity-heading, .pinned-heading) :is(.section-count, .row-tools) { display: none; }
+.phone-ui #sidebar :is(.project-row, .tree-row, .pinned-heading, .machine-row, .pinned-project-label) :is(.side-label, .pinned-heading-label) { flex: 0 1 auto; color: inherit; font: inherit; }
+.phone-ui #sidebar .row-tools { display: none !important; }
 
-/* Reconnecting banner (Fig 2b) */
-.shell.phone-ui .mi-reconnect {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: var(--space-2) var(--space-4);
-  border-bottom: 1px solid var(--warning-border);
-  background: var(--warning-bg);
-  color: var(--warn);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
+.phone-ui #sidebar .chat-row {
+  position: relative; display: flex; flex-direction: column; align-items: stretch; justify-content: center; gap: 3px; height: auto; min-height: 64px; margin: 0;
+  padding: 10px calc(16px + var(--safe-right)) 10px calc(16px + var(--safe-left)); border: 0; border-radius: 0; background: transparent; box-shadow: none; color: var(--fg); font-weight: var(--weight);
 }
-.shell.phone-ui .mi-reconnect-left {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-.shell.phone-ui .mi-retry-btn {
-  min-height: 36px;
-  padding: 0 var(--space-3);
-  border: 1px solid var(--border-strong);
-  background: var(--surface-raised);
-  color: var(--fg-strong);
-}
+.phone-ui #sidebar .chat-row:active { opacity: 1; background: var(--active); }
+.phone-ui #sidebar .chat-row + .chat-row::before { content: ""; position: absolute; top: 0; right: 0; left: calc(16px + var(--safe-left)); height: 1px; background: var(--border); }
+.phone-ui #sidebar .chat-row .chat-main { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; height: auto; }
+.phone-ui #sidebar .chat-row .chat-title { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--fg); font-size: var(--text-base); font-weight: var(--weight); line-height: 1.375; text-overflow: ellipsis; white-space: nowrap; }
+.phone-ui #sidebar .chat-row.unread .chat-title { color: var(--fg-strong); font-weight: var(--weight-bold); }
+.phone-ui #sidebar .chat-row .row-gap { flex: 1 1 0; min-width: 4px; }
+.phone-ui #sidebar .chat-row .chat-pin { display: grid; flex: none; color: var(--fg-muted); }
+.phone-ui #sidebar .chat-row .chat-pin .icon { width: 14px; height: 14px; }
+.phone-ui #sidebar .chat-row .row-end { display: flex; align-items: center; flex: none; gap: 6px; color: var(--fg-muted); font-size: var(--text-sm); font-variant-numeric: tabular-nums; }
+.phone-ui #sidebar .chat-row .row-end :is(.age, .state-time, .chat-state) { color: inherit; font: inherit; }
+.phone-ui #sidebar .chat-row .row-end .chat-state { display: flex; align-items: center; gap: 6px; }
+.phone-ui #sidebar .chat-row .row-end .chat-state[data-tone="warn"] { color: var(--warning); }
+.phone-ui #sidebar .chat-row .row-end .chat-state[data-tone="danger"] { color: var(--danger); }
+.phone-ui #sidebar .chat-row .row-end .chat-state .state-time { color: var(--fg-muted); }
+.phone-ui #sidebar .chat-row .row-end .spinner { width: 15px; height: 15px; }
+.phone-ui #sidebar .chat-row .row-unread { display: grid; place-items: center; }
+.phone-ui #sidebar .chat-row .row-unread .age { display: none; }
+.phone-ui #sidebar .chat-row .row-unread .unread-dot { position: static; width: 10px; height: 10px; margin: 0; background: var(--gemini); }
+.phone-ui #sidebar .chat-row .chat-line { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; height: auto; margin: 0; padding: 0; overflow: hidden; color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight); line-height: 1.43; white-space: nowrap; }
+.phone-ui #sidebar .chat-row .chat-mark { position: static; display: grid; place-items: center; flex: none; width: 16px; height: 16px; margin: 0; transform: none; }
+.phone-ui #sidebar .chat-row .chat-mark:empty { display: none; }
+.phone-ui #sidebar .chat-row .chat-line-part { display: flex; align-items: center; gap: 4px; flex: 0 1 auto; min-width: 0; margin: 0; }
+.phone-ui #sidebar .chat-row .chat-line-project:not(:only-child) { flex: 0 0 auto; max-width: 60%; }
+.phone-ui #sidebar .chat-row .chat-line-words { overflow: hidden; text-overflow: ellipsis; }
+.phone-ui #sidebar .chat-row .chat-line-part + .chat-line-part::before { content: "·"; flex: none; margin-right: 2px; opacity: .7; }
+.phone-ui #sidebar .chat-row .chat-line-wait { flex-shrink: 0; color: var(--warning); }
+.phone-ui #sidebar .chat-row .chat-line-wait::before { color: var(--fg-muted); }
+.phone-ui #sidebar .chat-row :is(.chat-pr, .chat-plan-count, .chat-remote, .chat-tags-compact) { flex: none; }
+.phone-ui #sidebar .side-chat-row { padding-left: calc(32px + var(--safe-left)); }
+.phone-ui #sidebar .show-more { width: 100%; min-height: 44px; margin: 0; padding: 0 calc(16px + var(--safe-left)); border-radius: 0; color: var(--fg-muted); font-size: var(--text-sm); }
 
-/* Inline search bar */
-.shell.phone-ui .mi-search-bar {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
-}
-.shell.phone-ui .mi-search-bar > .icon {
-  color: var(--fg-muted);
-}
-.shell.phone-ui .mi-search-input {
-  flex: 1 1 auto;
-  height: 40px;
-  border: 0;
-  background: transparent;
-  color: var(--fg-strong);
-  font-size: var(--text-lg);
-}
-.shell.phone-ui .mi-search-clear {
-  min-width: 36px;
-  min-height: 36px;
-}
+.phone-dock { display: flex; gap: 10px; flex: none; padding: 8px calc(16px + var(--safe-right)) max(calc(8px + var(--safe-bottom)), 16px) calc(16px + var(--safe-left)); }
+.phone-new { display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0; height: 48px; padding: 0 16px 0 2px; border: 1px solid var(--input-border); border-radius: 24px; background: var(--input-bg); color: var(--fg-muted); font-size: var(--text-base); }
+.phone-new > .icon { width: 44px; height: 22px; color: var(--fg-strong); }
+.phone-search { display: grid; place-items: center; flex: none; width: 48px; height: 48px; padding: 0; border: 1px solid var(--input-border); border-radius: 50%; background: var(--input-bg); color: var(--fg-strong); }
+.phone-search > .icon { width: 21px; height: 21px; }
 
-/* Filter pills (Fig 1) */
-.shell.phone-ui .mi-filters {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-3) var(--space-4) var(--space-2);
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-.shell.phone-ui .mi-filters::-webkit-scrollbar { display: none; }
-.shell.phone-ui .mi-filter-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  flex: none;
-  min-height: 40px;
-  padding: 0 var(--space-4);
-  border: 1px solid var(--border-strong);
-  border-radius: 9999px;
-  background: transparent;
-  color: var(--fg);
-  font-size: var(--text-base);
-  font-weight: var(--weight-medium);
-  white-space: nowrap;
-}
-.shell.phone-ui .mi-filter-pill.is-active {
-  border-color: transparent;
-  background: var(--primary);
-  color: var(--on-primary);
-  font-weight: var(--weight-bold);
-}
-.shell.phone-ui .mi-filter-count {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 22px;
-  height: 22px;
-  padding: 0 6px;
-  border-radius: 9999px;
-  background: var(--chip-bg);
-  color: var(--fg-strong);
-  font-size: var(--text-xs);
-  font-weight: var(--weight-bold);
-  font-variant-numeric: tabular-nums;
-}
-.shell.phone-ui .mi-filter-count.is-warn {
-  background: var(--warning-bg);
-  color: var(--warn);
-}
-.shell.phone-ui .mi-filter-pill.is-active .mi-filter-count {
-  background: color-mix(in srgb, var(--on-primary) 20%, transparent);
-  color: var(--on-primary);
-}
+/* The link lost (`core.js` `renderOffline`): a row of its own over the list, and in a chat under its header. */
+.phone-ui .offline { position: static; display: flex; align-items: center; gap: 10px; flex: none; height: 56px; margin: 4px 16px; padding: 0 6px 0 14px; transform: none; border: 0; border-radius: 12px; background: var(--chip-bg); color: var(--fg); font-size: var(--text-sm); pointer-events: auto; animation: phone-offline-late 0s 5s backwards !important; }
+@keyframes phone-offline-late { from { height: 0; margin-block: 0; visibility: hidden; } }
+.phone-ui .offline[hidden], .phone-ui:not(.phone-offline) #sidebar > .offline { display: none; }
+.phone-ui .offline > span:not(.spinner) { flex: 1; min-width: 0; }
+.phone-ui .offline .spinner { width: 14px; height: 14px; }
+.phone-ui .offline .btn { min-height: 44px; padding: 0 20px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--surface-strong); color: var(--fg-strong); font-size: var(--text-sm); font-weight: var(--weight-bold); }
 
-/* Scrollable inbox list */
-.shell.phone-ui .mi-body {
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
-  padding: var(--space-2) var(--space-4) var(--space-6);
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-4);
-}
-.shell.phone-ui .mi-section {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-.shell.phone-ui .mi-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: 0 2px;
-  color: var(--fg-muted);
-}
-.shell.phone-ui .mi-section-head-warn .mi-section-title {
-  color: var(--warn);
-}
-.shell.phone-ui .mi-section-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-sm);
-  font-weight: var(--weight-bold);
-}
-.shell.phone-ui .mi-section-title .icon {
-  width: 15px;
-  height: 15px;
-}
-.shell.phone-ui .mi-section-count {
-  color: var(--fg-muted);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
-}
+/* No chats yet, and this phone removed on the Mac: in the list's place. */
+.phone-blank { display: flex; flex-direction: column; align-items: center; justify-content: center; flex: 1; padding: 0 24px 12vh; text-align: center; }
+.phone-blank[hidden] { display: none; }
+.phone-blank > .icon { width: 52px; height: 52px; stroke-width: 1.5; color: var(--fg-muted); }
+.phone-blank[data-kind="revoked"] > .icon { color: var(--warning); }
+.phone-blank h1 { margin: 20px 0 8px; color: var(--fg-strong); font-size: var(--text-heading); font-weight: 700; line-height: 1.27; }
+.phone-blank p { max-width: 15.5em; margin: 0 0 14px; color: var(--fg-muted); font-size: var(--text-base); line-height: 1.45; }
+.phone-blank .btn { width: 100%; height: 50px; margin-top: 10px; border-radius: 14px; font-size: var(--text-md); font-weight: var(--weight-bold); justify-content: center; }
+.phone-ui #sidebar .phone-blank:not([hidden]) ~ :is(.side-body, .phone-dock), .phone-ui .phone-revoked .phone-home-tools { display: none; }
 
-/* Needs-you cards */
-.shell.phone-ui .mi-cards {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-}
-.shell.phone-ui .mi-card {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  width: 100%;
-  min-height: 76px;
-  padding: var(--space-3) var(--space-3) var(--space-3) var(--space-4);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-xl);
-  background: var(--surface-raised);
-  color: var(--fg);
-  text-align: left;
-}
-.shell.phone-ui .mi-card-waiting {
-  border-color: color-mix(in srgb, var(--warn) 55%, var(--border-strong));
-}
-.shell.phone-ui .mi-card:active {
-  background: var(--active);
-}
-.shell.phone-ui .mi-card-top {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-.shell.phone-ui .mi-card-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-strong);
-  font-size: var(--text-base);
-  font-weight: var(--weight-bold);
-}
-.shell.phone-ui .mi-card-top > .icon {
-  color: var(--fg-muted);
-}
-.shell.phone-ui .mi-card-meta {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  font-size: var(--text-sm);
-}
-.shell.phone-ui .mi-wait-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  color: var(--warn);
-  font-weight: var(--weight-medium);
-  white-space: nowrap;
-}
-.shell.phone-ui .mi-card[data-tone="danger"] { border-color: color-mix(in srgb, var(--danger) 55%, var(--border-strong)); }
-.shell.phone-ui .mi-card[data-tone="danger"] .mi-wait-status { color: var(--danger); }
-.shell.phone-ui .mi-wait-status .icon {
-  width: 14px;
-  height: 14px;
-}
+/* ---- A screen's top bar (F2, F4) --------------------------------------------------------------------------------------- */
+.phone-ui .phone-bar { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 6px; flex: none; height: calc(60px + var(--safe-top)); padding: var(--safe-top) calc(8px + var(--safe-right)) 0 calc(8px + var(--safe-left)); background: var(--bg); }
+.phone-title { display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 0; height: 44px; padding: 0 10px; border: 0; border-radius: 22px; background: var(--chip-bg); color: var(--fg-strong); }
+.phone-title > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-title-words { font-size: var(--text-md); font-weight: var(--weight-bold); line-height: 1.24; }
+.phone-title-place { color: var(--fg-muted); font-size: var(--text-caption); line-height: 1.3; }
+.phone-title-place:empty { display: none; }
+.phone-tools { display: flex; border-radius: 22px; background: var(--chip-bg); }
+.phone-tools .phone-icon > .icon { width: 21px; height: 21px; }
+.phone-count { position: absolute; top: 3px; right: 1px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--fg-strong); color: var(--bg); font-size: var(--text-caption); font-weight: 700; font-variant-numeric: tabular-nums; line-height: 18px; text-align: center; }
+.phone-count[hidden] { display: none; }
 
-/* Active & Recent grouped list */
-.shell.phone-ui .mi-group {
-  display: flex;
-  flex-direction: column;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-xl);
-  background: var(--surface-raised);
-  overflow: hidden;
-}
-.shell.phone-ui .mi-row {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-  width: 100%;
-  min-height: 62px;
-  padding: var(--space-3) var(--space-3);
-  border: 0;
-  border-bottom: 1px solid var(--border);
-  background: transparent;
-  color: var(--fg);
-  text-align: left;
-}
-.shell.phone-ui .mi-row:last-child {
-  border-bottom: 0;
-}
-.shell.phone-ui .mi-row:active {
-  background: var(--active);
-}
-.shell.phone-ui .mi-row-mark {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 30px;
-  height: 30px;
-  border-radius: var(--radius-md);
-  background: var(--chip-bg);
-}
-.shell.phone-ui .mi-row-main {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.shell.phone-ui .mi-row-top {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-.shell.phone-ui .mi-row-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg);
-  font-size: var(--text-base);
-  font-weight: var(--weight-medium);
-}
-.shell.phone-ui .mi-row.is-unread .mi-row-title {
-  color: var(--fg-strong);
-  font-weight: var(--weight-bold);
-}
-.shell.phone-ui .mi-row-trail {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-}
-.shell.phone-ui .mi-row-spinner {
-  color: var(--fg-muted);
-}
-.shell.phone-ui .mi-row-age {
-  color: var(--fg-muted);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
-}
-.shell.phone-ui .mi-row-sub {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  font-size: var(--text-sm);
-}
-.shell.phone-ui .mi-proj-badge {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: var(--radius-sm);
-  background: var(--chip-bg);
-  color: var(--fg-muted);
-  font-size: var(--text-xs);
-  font-weight: var(--weight-medium);
-  max-width: 140px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.shell.phone-ui .mi-branch {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  max-width: 170px;
-  color: var(--fg-muted);
-  font-family: var(--mono);
-  font-size: var(--text-sm);
-}
-.shell.phone-ui .mi-branch .icon {
-  width: 13px;
-  height: 13px;
-}
-.shell.phone-ui .mi-branch-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.shell.phone-ui .mi-unread-dot {
-  flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 9999px;
-  background: var(--gemini);
-}
+/* ---- Menus (`final-frame/hand.js` `menu`) --------------------------------------------------------------------------------- */
+.phone-ui .menu { min-width: 250px; max-width: calc(100vw - 24px); border-color: var(--border); font-size: var(--text-base); }
+.phone-ui .menu .menu-scroll { padding: 6px 0; }
+.phone-ui .menu-item { min-height: 44px; gap: 12px; padding: 4px 16px; border-radius: 0; font-size: var(--text-base); line-height: 1.3; }
+.phone-ui .menu-item:hover:enabled { background: transparent; }
+.phone-ui .menu-item:focus-visible { background: transparent; outline: none; }
+.phone-ui .menu-item:active:enabled { opacity: 1; background: var(--active); }
+.phone-ui .menu-check { width: 18px; }
+.phone-ui .menu-check .icon { width: 18px; height: 18px; }
+.phone-ui .menu-heading { padding: 8px 16px 4px; font-size: var(--text-sm); }
+.phone-ui .menu-separator { height: 1px; margin: 4px 0; background: var(--border-strong); }
+.phone-ui .menu:has(.menu-heading) .menu-separator { height: 6px; margin: 6px 0; background: var(--border); }
+.phone-ui .menu :is(kbd.menu-key) { display: none; }
+.phone-ui .menu-value { font-size: var(--text-sm); }
+.phone-ui .menu-icon { display: grid; flex: none; margin-left: auto; color: var(--fg-strong); }
+.phone-ui .menu-item.danger .menu-icon { color: inherit; }
+.phone-ui .menu-icon .icon { width: 20px; height: 20px; }
+.phone-ui .menu-more .icon { width: 16px; height: 16px; }
+.phone-ui .menu::backdrop { background: color-mix(in srgb, black 25%, transparent); }
+.phone-ui[data-theme="light"] .menu::backdrop { background: color-mix(in srgb, black 12%, transparent); }
 
-/* Empty & Revoked centered states (Fig 2a & Fig 2c) */
-.shell.phone-ui .mi-state-screen {
-  margin: auto 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: var(--space-3);
-  padding: var(--space-6) var(--space-4);
-}
-.shell.phone-ui .mi-state-icon {
-  display: grid;
-  place-items: center;
-  width: 56px;
-  height: 56px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-2xl);
-  background: var(--surface-raised);
-  color: var(--fg-strong);
-}
-.shell.phone-ui .mi-state-icon .icon {
-  width: 24px;
-  height: 24px;
-}
-.shell.phone-ui .mi-state-icon-danger {
-  border-color: var(--danger-border);
-  background: var(--danger-bg);
-  color: var(--danger);
-}
-.shell.phone-ui .mi-state-title {
-  margin: var(--space-1) 0 0;
-  color: var(--fg-strong);
-  font-size: var(--text-heading);
-  font-weight: var(--weight-bold);
-}
-.shell.phone-ui .mi-state-desc {
-  margin: 0;
-  max-width: 300px;
-  color: var(--fg-muted);
-  font-size: var(--text-base);
-  line-height: 21px;
-}
-.shell.phone-ui .mi-state-actions {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--space-3);
-  width: 100%;
-  max-width: 290px;
-  margin-top: var(--space-2);
-}
-.shell.phone-ui .mi-cta-btn {
-  width: 100%;
-  min-height: 48px;
-  border-radius: var(--radius-xl);
-  font-size: var(--text-md);
-  font-weight: var(--weight-bold);
-}
-.shell.phone-ui .mi-project-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-height: 44px;
-  padding: 0 var(--space-4);
-  border: 1px solid var(--border-strong);
-  border-radius: 9999px;
-  background: var(--surface-raised);
-  color: var(--fg);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-}
-.shell.phone-ui .mi-empty-filter {
-  margin: var(--space-6) 0;
-  text-align: center;
-  color: var(--fg-muted);
-  font-size: var(--text-base);
-}
+.phone-ui .menu:has(> .menu-sub) > .menu-scroll { opacity: .45; pointer-events: none; }
 
-/* Inbox Footer */
-.shell.phone-ui .mi-footer {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  min-height: calc(48px + env(safe-area-inset-bottom, 0px));
-  padding: var(--space-1) var(--space-4) env(safe-area-inset-bottom, 0px);
-  border-top: 1px solid var(--border);
-  background: var(--bg-sunken);
-  color: var(--fg-muted);
-  font-size: var(--text-sm);
+/* ---- Sheets: the desktop's dialogs, from the bottom ----------------------------------------------------------------------- */
+/* Every dialog of the page and every popover that is one (the filter's, the model menu, usage, a schedule's): the width of
+   the screen, over its foot, a grabber on top, dragged or tapped shut (`mobile-shell.js`). Where each puts itself beside
+   its button on the desktop gives way here. */
+.phone-ui :is(dialog, [popover][role="dialog"]) {
+  position: fixed !important; inset: auto 0 var(--vv-keyboard, 0px) 0 !important; box-sizing: border-box; width: 100% !important; min-width: 0 !important; max-width: none !important; height: auto; min-height: 0 !important;
+  max-height: calc(100% - var(--safe-top) - var(--vv-top, 0px) - var(--vv-keyboard, 0px) - 12px) !important; margin: 0 !important; padding: 0 calc(16px + var(--safe-right)) max(16px, calc(var(--safe-bottom) + 8px - var(--vv-keyboard, 0px))) calc(16px + var(--safe-left)); overflow: hidden auto; overscroll-behavior: contain;
+  border: 0; border-radius: 20px 20px 0 0; background: var(--overlay-bg); color: var(--fg); box-shadow: var(--shadow-lg), 0 48px 0 var(--overlay-bg); font-size: var(--text-base); transition: bottom var(--keys), padding-bottom var(--keys); opacity: 1;
 }
-.shell.phone-ui .mi-footer-status {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-}
-.shell.phone-ui .mi-footer-label {
-  color: var(--fg);
-  white-space: nowrap;
-}
-.shell.phone-ui .mi-footer-time {
-  color: var(--fg-muted);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
-}
-.shell.phone-ui .mi-settings-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 44px;
-  padding: 0 var(--space-2);
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--fg);
-  font-size: var(--text-base);
-  font-weight: var(--weight-medium);
-}
+.phone-ui :is(dialog[open], [popover][role="dialog"]:popover-open) { animation: phone-sheet-in 350ms cubic-bezier(.32, .72, 0, 1); }
+@keyframes phone-sheet-in { from { transform: translate3d(0, 100%, 0); } }
+.phone-ui :is(dialog, [popover][role="dialog"])::before { content: ""; position: sticky; top: 0; z-index: 3; display: block; flex: none; width: 36px; height: 5px; margin: 8px auto 10px; border-radius: 3px; background: var(--border-strong); }
+.phone-ui :is(dialog, [popover][role="dialog"])::backdrop { background: var(--backdrop); animation: phone-scrim-in 250ms ease; }
+@keyframes phone-scrim-in { from { opacity: 0; } }
+/* One closing: its picture goes down as the page goes on without it. */
+.phone-ui .phone-ghost { pointer-events: none; animation: none !important; }
+.phone-ui [popover].phone-ghost.phone-ghost::backdrop { opacity: 0; animation: phone-scrim-out 250ms ease; pointer-events: none; }
+@keyframes phone-scrim-out { from { opacity: 1; } }
 
-/* ---- Phone-First Chat Header & Sheets (Fig 3, Fig 4b, Fig 5a–c) ---------------------------------------------------- */
-.shell.phone-ui.mobile-view-chat .mc-header {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-height: calc(52px + env(safe-area-inset-top, 0px));
-  padding: env(safe-area-inset-top, 0px) var(--space-1) 4px var(--space-1);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
-}
-.shell.phone-ui .mc-back-btn,
-.shell.phone-ui .mc-more-btn {
-  min-width: 44px;
-  min-height: 44px;
-  color: var(--fg);
-}
-.shell.phone-ui .mc-agent-host {
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  width: 20px;
-  height: 20px;
-}
-.shell.phone-ui .mc-title-wrap {
-  flex: 1 1 auto;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  padding-right: 4px;
-}
-.shell.phone-ui .mc-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-strong);
-  font-size: var(--text-base);
-  font-weight: var(--weight-bold);
-  line-height: 18px;
-}
-.shell.phone-ui .mc-sub {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-muted);
-  font-size: var(--text-sm);
-  line-height: 16px;
-}
-.shell.phone-ui .mc-sub[data-tone="warn"] { color: var(--warn); font-weight: var(--weight-medium); }
-.shell.phone-ui .mc-sub[data-tone="danger"] { color: var(--danger); font-weight: var(--weight-medium); }
-.shell.phone-ui .mc-sub-spinner { width: 11px; height: 11px; }
+.phone-ui .dialog-form { gap: 12px; }
+.phone-ui .dialog-title { padding: 2px 0 4px; font-size: var(--text-lg); line-height: 1.35; text-align: center; }
+.phone-ui .dialog-body { font-size: var(--text-base); line-height: 1.45; text-align: center; }
+/* The buttons stay at the sheet's foot while what is over them scrolls. */
+.phone-ui dialog { --foot: max(16px, calc(var(--safe-bottom) + 8px)); }
+.phone-ui .dialog-actions { position: sticky; bottom: calc(-1 * var(--foot)); z-index: 2; gap: 10px; margin: 0 0 calc(-1 * var(--foot)); padding: 8px 0 var(--foot); background: var(--overlay-bg); }
+.phone-ui .dialog-actions > .spacer { display: none; }
+.phone-ui .dialog-actions > .btn { flex: 1 1 0; height: 48px; border-radius: 12px; font-size: var(--text-base); font-weight: var(--weight-bold); }
+.phone-ui :is(.dialog-wide, .dialog-wide .dialog-form, .clone-dialog .dialog-form, .pr-dialog .dialog-form) { max-height: none; }
+.phone-ui .dialog-scroll { max-height: none; overflow: visible; }
+.phone-ui .dialog .setting-hint { overflow-wrap: anywhere; }
+/* A folder's list scrolls by itself, so that what it is for stays in sight above it and under it. */
+.phone-ui .folder-browser .folder-list { max-height: 40dvh; overflow: hidden auto; overscroll-behavior: contain; }
 
-.shell.phone-ui .mc-tool-btn {
-  display: inline-flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 2px;
-  flex: none;
-  min-width: 44px;
-  min-height: 44px;
-  padding: 2px 6px;
-  border: 0;
-  border-radius: var(--radius-md);
-  background: transparent;
-  color: var(--fg-muted);
-  font-size: var(--text-sm);
-  line-height: 14px;
-}
-.shell.phone-ui .mc-tool-btn[aria-pressed="true"] {
-  background: var(--active);
-  color: var(--fg-strong);
-}
-.shell.phone-ui .mc-tool-btn .icon {
-  width: 16px;
-  height: 16px;
-}
-.shell.phone-ui .mc-tool-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-}
-.shell.phone-ui .mc-tool-label {
-  font-size: var(--text-sm);
-}
-.shell.phone-ui .mc-tool-badge {
-  color: var(--fg-strong);
-  font-size: var(--text-xs);
-  font-weight: var(--weight-bold);
-  font-variant-numeric: tabular-nums;
-}
+/* ---- Controls shared by every screen ------------------------------------------------------------------------------------------ */
+.phone-ui .btn { min-height: 44px; justify-content: center; border-radius: 12px; font-size: var(--text-base); }
+.phone-ui .icon-btn { width: 44px; height: 44px; }
+.phone-ui .segmented { border-radius: 12px; }
+.phone-ui .segmented button { min-width: 44px; height: 44px; border-radius: 10px; }
+/* A finger needs no ring round a sheet's button; a field being typed in keeps its own. */
+@media (hover: none) { .phone-ui dialog .btn:focus-visible { outline: none; box-shadow: none; } }
+.phone-ui dialog :is(.picker-trigger, .composer-chip) { min-height: 44px; font-size: var(--text-base); }
+.phone-ui .icon-btn > .icon { width: 20px; height: 20px; }
+.phone-ui :is(.input, select) { min-height: 44px; border-radius: 12px; }
 
-/* Non-chat sheet header bar (Diff/File/Terminal tab active in `#panes`) */
-.shell.phone-ui.mobile-view-chat .mc-sheet-bar {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-height: 44px;
-  padding: 0 var(--space-2) 0 var(--space-4);
-  border-bottom: 1px solid var(--border);
-  background: var(--surface-raised);
-}
-.shell.phone-ui .mc-sheet-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--fg-strong);
-  font-size: var(--text-md);
-  font-weight: var(--weight-bold);
-}
-.shell.phone-ui .mc-sheet-action,
-.shell.phone-ui .mc-sheet-close {
-  min-width: 44px;
-  min-height: 44px;
-  color: var(--fg);
-}
+/* Choose project, from a new chat's chip: its rows a finger high; the sheet itself scrolls nothing but the list. */
+.phone-ui .project-picker:popover-open { overflow: hidden; }
+.phone-ui .project-picker .project-picker-head { padding: 0 0 8px; border: 0; }
+.phone-ui .project-picker .project-picker-field { height: 44px; padding: 0 14px; gap: 10px; border: 0; border-radius: 12px; background: var(--chip-bg); }
+.phone-ui .project-picker .project-picker-search { font-size: var(--text-field); }
+.phone-ui .project-picker .project-picker-list { max-height: none !important; padding: 0; }
+.phone-ui .project-picker .project-picker-section { top: 0; margin: 0; padding: 10px 8px 4px; font-size: var(--text-sm); }
+.phone-ui .project-picker :is(.project-picker-row, .project-picker-add) { align-items: center; min-height: 48px; gap: 12px; padding: 4px 8px; border-radius: 12px; font-size: var(--text-base); line-height: 1.35; }
+.phone-ui .project-picker .project-picker-row.active:not([data-current="true"]) { background: none; }
+.phone-ui .project-picker :is(.project-picker-row:enabled, .project-picker-add):active { background: var(--active); }
+.phone-ui .project-picker .project-picker-icon { width: 20px; height: 20px; }
+.phone-ui .project-picker :is(.project-picker-icon, .project-picker-check) > .icon { width: 18px; height: 18px; }
+.phone-ui .project-picker .project-picker-check { width: 18px; height: 18px; }
+.phone-ui .project-picker .project-picker-foot { padding: 4px 0 0; }
 
-/* Right-panel full-screen sheet (Fig 5a & 5b) */
-.shell.phone-ui #panel-right {
-  position: fixed;
-  inset: 0;
-  width: 100vw;
-  max-width: 100vw;
-  z-index: 68;
-  background: var(--bg);
-}
-.shell.phone-ui.workspace-full #panel-right {
-  display: flex;
-}
-.shell.phone-ui #panel-right > .panel-head {
-  padding-top: env(safe-area-inset-top, 0px);
-  padding-right: var(--space-2);
-  height: calc(52px + env(safe-area-inset-top, 0px));
-}
-.shell.phone-ui .mc-panel-close {
-  display: inline-grid;
-  min-width: 44px;
-  min-height: 44px;
-  margin-left: auto;
-  color: var(--fg);
-}
+/* The filter: the sidebar's field and its State, Agent, Tags and Scope, in one sheet. */
+.phone-ui .filter-pop:popover-open { gap: 12px; }
+.phone-ui #sidebar .filter-pop .filter-box { display: flex; align-items: center; gap: 8px; flex: none; height: 44px; margin: 0; border: 0; padding: 0 4px 0 14px; border-radius: 12px; background: var(--chip-bg); color: var(--fg-muted); }
+.phone-ui #sidebar .filter-pop .filter-box > .icon { flex: none; width: 18px; height: 18px; }
+.phone-ui #sidebar .filter-pop .filter-input { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; outline: none; background: transparent; color: var(--fg); }
+.phone-ui #sidebar .filter-pop .filter-input::-webkit-search-cancel-button { -webkit-appearance: none; appearance: none; }
+.phone-ui .filter-pop-body { gap: 14px; }
+.phone-ui .filter-pop-heading { font-size: var(--text-sm); font-weight: var(--weight-bold); }
+.phone-ui .filter-pop-pills { gap: 8px; }
+.phone-ui .filter-pill { height: auto; min-height: 44px; padding: 0 14px; border-radius: 22px; font-size: var(--text-sm); }
+.phone-ui .filter-pop :is(.filter-pop-action, .filter-pop-clear) { height: 44px; padding: 0 12px; font-size: var(--text-sm); }
+.phone-ui .filter-pop-head { min-height: 20px; }
+.phone-ui .filter-pop-head .filter-pop-action { margin: -12px -12px -12px 0; }
 
-/* Non-resizing terminal sheet (Fig 5c) */
-.shell.phone-ui.mobile-view-chat .mc-term-status {
-  flex: none;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: 6px var(--space-3);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-sunken);
-}
-.shell.phone-ui .mc-term-pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 10px;
-  border-radius: 9999px;
-  background: var(--chip-bg);
-  color: var(--fg-muted);
-  font-size: var(--text-sm);
-}
-.shell.phone-ui .mc-term-size-badge {
-  color: var(--fg-muted);
-  font-family: var(--mono);
-  font-size: var(--text-xs);
-  font-variant-numeric: tabular-nums;
-}
-.shell.phone-ui .wb-term-host {
-  overflow: auto;
-  -webkit-overflow-scrolling: touch;
-}
-.shell.phone-ui .wb-term-host .xterm {
-  width: max-content;
-  min-width: 100%;
-  height: max-content;
-  min-height: 100%;
-}
-.shell.phone-ui.mobile-view-chat .mc-term-keys {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px var(--space-3) calc(8px + env(safe-area-inset-bottom, 0px) + var(--vv-keyboard, 0px));
-  border-top: 1px solid var(--border);
-  background: var(--bg-sunken);
-}
-.shell.phone-ui .mc-term-key {
-  flex: 1 1 0;
-  min-width: 0;
-  min-height: 44px;
-  padding: 0 6px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-md);
-  background: var(--surface-raised);
-  color: var(--fg-strong);
-  font-family: var(--mono);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-medium);
-}
+/* The command menu (⌘K): the screen's height, its results over the keyboard. */
+.phone-ui .palette { height: 100% !important; padding: 0; overflow: hidden; }
+.phone-ui .palette-foot { display: none; }
+.phone-ui .palette-search { flex: none; height: 44px; margin: 0; padding: 0 14px; border: 0; border-radius: 12px; background: var(--chip-bg); }
+.phone-ui .palette-field { height: 100%; }
+.phone-ui .palette-scopes { padding: 8px 0; }
+.phone-ui .palette-tab { min-width: 44px; height: 44px; padding: 0 9px; font-size: var(--text-sm); }
+.phone-ui .palette-list { margin: 0 -8px; padding: 0 0 max(16px, var(--safe-bottom)); }
+.phone-ui .palette-row { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-content: center; align-items: center; gap: 0 10px; height: auto; min-height: 48px; padding: 7px 8px; font-size: var(--text-base); text-align: left; }
+.phone-ui .palette-row > .palette-mark { grid-area: 1 / 1; }
+.phone-ui .palette-row > .side-label { grid-area: 1 / 2; line-height: 1.3; }
+.phone-ui .palette-row > .palette-detail { grid-area: 2 / 2 / 3 / -1; max-width: none; overflow: hidden; font-size: var(--text-sm); line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
+.phone-ui .palette-row > .palette-end { grid-area: 1 / 3; }
+.phone-ui .palette-group { padding: 14px 8px 4px; color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-bold); line-height: 20px; }
+.phone-ui .palette-field { text-overflow: ellipsis; }
+.phone-ui .palette-row.active:not(:active) { background: transparent; }
+.phone-ui .palette-row .menu-key { display: none; }
 
-/* Sticky "Approval waiting · Jump ↓" pill (Fig 4b) */
-.shell.phone-ui.mobile-view-chat .mc-jump-pill {
-  position: absolute;
-  left: 50%;
-  bottom: calc(112px + env(safe-area-inset-bottom, 0px) + var(--vv-keyboard, 0px));
-  transform: translateX(-50%);
-  z-index: 30;
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-height: 40px;
-  padding: 0 var(--space-4);
-  border: 1px solid var(--warning-border);
-  border-radius: 9999px;
-  background: var(--surface-raised);
-  color: var(--warn);
-  box-shadow: var(--shadow-lg);
-  font-size: var(--text-sm);
-  font-weight: var(--weight-bold);
-  white-space: nowrap;
-}
-.shell.phone-ui.mobile-view-chat .mc-jump-pill .icon {
-  width: 15px;
-  height: 15px;
-}
+/* ---- History, a page over Home (`final-sidebar/history.js`) ------------------------------------------------------------------- */
+.phone-ui #sidebar .history { display: flex; flex-direction: column; }
+.phone-ui #sidebar .history[hidden] { display: none; }
+.phone-ui #sidebar .history-away { display: flex !important; }
+.phone-ui #sidebar .history-head { gap: 6px; height: calc(60px + var(--safe-top)); margin: 0; padding: var(--safe-top) calc(4px + var(--safe-right)) 0 calc(8px + var(--safe-left)); }
+.phone-ui #sidebar .history-head > .icon-btn { width: 44px; height: 44px; }
+.phone-ui #sidebar .history-head > .icon-btn:first-child { border: 1px solid var(--border); border-radius: 50%; background: var(--chip-bg); color: var(--fg-strong); box-shadow: var(--shadow-sm); }
+.phone-ui #sidebar .history-head > .icon-btn:last-child { display: none; }
+.phone-ui #sidebar .history-field { height: 44px; padding: 0 14px; border: 0; border-radius: 22px; background: var(--chip-bg); }
+.phone-ui #sidebar .history-bar { padding: 4px calc(16px + var(--safe-right)) 4px calc(16px + var(--safe-left)); }
+.phone-ui #sidebar .history-scopes { padding: 0; border-radius: 12px; }
+.phone-ui #sidebar .history-scope { height: 44px; border-radius: 12px; font-size: var(--text-sm); }
+.phone-ui #sidebar .history-list-bar { height: 44px; padding: 0 calc(8px + var(--safe-right)) 0 calc(16px + var(--safe-left)); }
+.phone-ui #sidebar .history-sort { height: 44px; padding: 0 8px; font-size: var(--text-sm); }
+.phone-ui #sidebar .history-list { padding: 0 0 max(16px, var(--safe-bottom)); overscroll-behavior: contain; }
+.phone-ui #sidebar :is(.hist-row, .hist-sub) { grid-template-rows: minmax(24px, auto) minmax(22px, auto); padding-block: 6px; padding-right: calc(16px + var(--safe-right)); border-radius: 0; }
+.phone-ui #sidebar .hist-row { padding-left: calc(42px + var(--safe-left)); }
+.phone-ui #sidebar .hist-row > .chat-mark { left: calc(16px + var(--safe-left)); top: 18px; transform: translateY(-50%); }
+.phone-ui #sidebar .hist-item:not(.nested) > .hist-open { padding-left: calc(42px + var(--safe-left)); padding-right: 16px; }
+.phone-ui #sidebar .hist-facts { gap: 6px 12px; line-height: 1.35; }
+.phone-ui #sidebar .hist-facts dd { overflow: visible; overflow-wrap: anywhere; white-space: normal; }
+.phone-ui #sidebar .hist-group { margin: 0; padding: 14px 16px 4px; color: var(--fg-muted); font-size: var(--text-sm); }
 
-/* Phone approval cards & composer polish (Fig 3 & Fig 4a–c) */
-.shell.phone-ui :where(.conversation) .chat-scroll {
-  padding: var(--space-3) var(--space-3) var(--space-4);
-}
-.shell.phone-ui :where(.conversation) .approval-card .card-actions {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: var(--space-2);
-}
-.shell.phone-ui :where(.conversation) .approval-card .card-actions > .spacer {
-  display: none;
-}
-.shell.phone-ui :where(.conversation) .approval-card .card-actions > .card-note-open,
-.shell.phone-ui :where(.conversation) .approval-card .card-actions > .card-note {
-  grid-column: 1 / -1;
-  width: 100%;
-  min-height: 44px;
-}
-.shell.phone-ui :where(.conversation) .approval-card .card-actions > .btn {
-  min-height: 46px;
-  width: 100%;
-  font-size: var(--text-md);
-  font-weight: var(--weight-bold);
-}
-.shell.phone-ui :where(.conversation) .key-hint {
-  display: none;
-}
-.shell.phone-ui :where(.composer-place) .composer {
-  padding: 0 var(--space-3) calc(var(--space-2) + env(safe-area-inset-bottom, 0px) + var(--vv-keyboard, 0px));
-}
-.shell.phone-ui :where(.composer-place) .composer-input,
-.shell.phone-ui :where(.conversation) .card-note,
-.shell.phone-ui :where(.conversation) .question-own {
-  font-size: var(--text-lg);
-}
-.shell.phone-ui :where(.composer-place) .usage-figure {
-  display: none;
-}
-.shell.phone-ui :where(.composer-place) .round-btn {
-  min-width: 44px;
-  min-height: 44px;
-  width: 44px;
-  height: 44px;
-}
-.shell.phone-ui :where(.composer-place) .composer-bar .icon-btn,
-.shell.phone-ui :where(.composer-place) .composer-chip,
-.shell.phone-ui :where(.composer-place) .picker-trigger {
-  min-height: 40px;
-}
+/* ---- The chat (F2) -------------------------------------------------------------------------------------------------------------
+   The desktop's conversation at reading size. What the desktop shows under the pointer is always shown. */
+.phone-ui .conversation { flex: 1 1 0; min-height: 96px; }
+.phone-ui .conversation .chat-scroll { padding: 12px calc(16px + var(--safe-right)) 16px calc(16px + var(--safe-left)); overscroll-behavior: contain; scrollbar-gutter: auto; }
+.phone-ui .conversation .prompt-pin { padding-top: 0; }
+.phone-ui .conversation .message-user { max-width: 82%; }
+.phone-ui .conversation .message-bubble { padding: 10px 14px; border-radius: 20px; line-height: var(--reading-line-close); }
+.phone-ui .conversation :is(.message-actions, .turn-fold .message-actions) { position: static; gap: 0; height: 28px; margin: 0; padding: 0; background: none; opacity: 1; }
+.phone-ui .conversation .message-reply > .message-actions { margin: 0 0 0 -14px; }
+.phone-ui .conversation .message-actions > time { padding: 0 6px 0 14px; }
+.phone-ui .conversation :is(.copy-btn, .step-cua-btn) { width: 44px; height: 44px; margin: -8px 0; border-radius: 12px; opacity: 1; }
+.phone-ui .conversation :is(.copy-btn, .step-cua-btn) .icon { width: 16px; height: 16px; }
+.phone-ui .conversation .code-head { height: 44px; }
+.phone-ui .conversation .code-head .copy-btn { margin: 0; }
+.phone-ui .conversation .code-actions { gap: 0; margin-right: -4px; }
+.phone-ui .conversation .turn-fold > summary { min-height: 44px; margin: -8px 0; }
+.phone-ui .conversation .turn.turn-live > .turn-fold > summary { min-height: calc(40px + var(--space-4)); margin-top: calc(-1 * var(--space-4)); }
+.phone-ui .conversation .step-line { min-height: 44px; padding-right: 44px; }
+.phone-ui .conversation .step > :is(.copy-btn, .step-cua-btn) { margin: 0; right: -14px; }
+.phone-ui .conversation .step > .step-cua-btn { right: 30px; }
+.phone-ui .conversation .step:has(> .step-cua-btn) > .step-line { padding-right: 88px; }
+.phone-ui .conversation .agent-step { min-height: 44px; }
+.phone-ui .conversation .switch-line { height: 44px; margin: -7px 0; }
+.phone-ui .conversation .switch-words { height: 30px; }
+.phone-ui .conversation .turn-files { padding: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 14px; }
+.phone-ui .conversation .turn-files-top { min-height: 50px; }
+.phone-ui .conversation .turn-files-head { min-height: 50px; padding-left: 44px; border-radius: 0; font-size: var(--text-sm); }
+.phone-ui .conversation .turn-files-fold { width: 44px; }
+.phone-ui .conversation .turn-files-top > .btn, .phone-ui .conversation .turn-files-top > button:not(.turn-files-head, .turn-files-fold) { min-height: 44px; padding: 0 16px; border: 0; background: none; color: var(--link); font-size: var(--text-sm); }
+.phone-ui .conversation .turn-file { min-height: 44px; padding: 0 14px; border-top: 1px solid var(--border); border-radius: 0; font-size: var(--text-sm); }
+.phone-ui .conversation .to-bottom { bottom: 10px; width: 44px; height: 44px; background: var(--overlay-bg); box-shadow: var(--shadow-lg); }
+.phone-ui .conversation .to-bottom .icon { width: 20px; height: 20px; }
+.phone-ui .message-rail { display: none; }
+.phone-ui .conversation .find-bar { width: auto; margin: 0 8px 8px; padding: 0 0 0 14px; border-radius: 12px; }
+.phone-ui .conversation .find-input { height: 44px; font-size: var(--text-field); }
 
-/* Bottom-sheet presentation for harness/model switcher popover on phones (Fig 4a) */
-body.phone-ui-active .picker-popover:popover-open {
-  position: fixed;
-  inset: auto 0 0 0 !important;
-  top: auto !important;
-  left: 0 !important;
-  right: 0 !important;
-  bottom: 0 !important;
-  width: 100vw !important;
-  max-width: 100vw !important;
-  max-height: 78dvh !important;
-  margin: 0 !important;
-  border-radius: var(--radius-2xl) var(--radius-2xl) 0 0 !important;
-  border-bottom: 0 !important;
-  padding-bottom: env(safe-area-inset-bottom, 0px) !important;
-}
+/* Trace View: its header against the screen's top, its filters on one line that scrolls, every chip and row 44 pt to the finger. */
+.phone-ui .conversation .trace-bar { top: -12px; border-radius: 14px; }
+.phone-ui .conversation .trace-bar-controls { flex-wrap: nowrap; }
+.phone-ui .conversation .trace-filters { flex: 1 1 auto; flex-wrap: nowrap; min-width: 0; padding: 0; border-radius: 12px; overflow-x: auto; scrollbar-width: none; }
+.phone-ui .conversation .trace-filter { flex: 0 0 auto; min-width: 44px; height: 44px; padding: 0 12px; border-radius: 12px; }
+.phone-ui .conversation .trace-bar-controls > .btn { flex: none; }
+.phone-ui .conversation .trace-head-btn { width: 44px; height: 44px; margin: -9px -9px -9px 0; }
+.phone-ui .conversation .trace-step-row { min-height: 44px; padding-block: 0; }
+.phone-ui .conversation .trace-step-toggle { min-height: 44px; }
+.phone-ui .conversation .trace-chips { gap: 14px 6px; padding: 8px 0; }
+.phone-ui .conversation .trace-chips > :is(.trace-chip, button), .phone-ui .conversation :is(.trace-stat-badge, .trace-switch-badge, .trace-pin-badge) { position: relative; height: 30px; min-width: 44px; }
+.phone-ui .conversation :is(.trace-chips > *, .trace-stat-badge, .trace-switch-badge, .trace-pin-badge)::after { content: ""; position: absolute; inset: -8px 0; }
+.phone-ui .conversation .trace-reply-head { min-height: 44px; }
+.phone-ui .conversation .link-btn { min-width: 44px; min-height: 44px; }
+.phone-ui .conversation .sending-cancel { position: relative; min-height: 0; height: 28px; margin: 0 14px 0 8px; }
+.phone-ui .conversation .sending-cancel::after { content: ""; position: absolute; inset: -8px 0; }
+.phone-ui .conversation .step-file { align-items: center; min-height: 44px; }
+
+/* ---- Cards (F3), over the message box: what waits for the person stays in sight, and scrolls by itself where it is tall. */
+.phone-ui .tab-chat > .composer-place { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 0; }
+.phone-ui .composer-place .composer { flex: 0 1 auto; min-height: 0; }
+.phone-ui .composer > :not(.cards) { flex: none; }
+.phone-ui .composer > .cards { flex: 0 1 auto; min-height: 120px; gap: 10px; margin: 0 -12px; padding: 0 12px; overflow-y: auto; overscroll-behavior: contain; }
+.phone-ui .composer > .cards:empty { display: none; }
+.phone-ui .cards > .card { flex: none; gap: 10px; padding: 14px; border: 1px solid var(--border-strong); border-radius: 18px; }
+.phone-ui .card-title { font-size: var(--text-base); font-weight: var(--weight-bold); }
+.phone-ui :is(.card .key-hint, .poly-cua-kbd) { display: none; }
+.phone-ui .card :is(.card-command, .card-diff, .card-full pre) { padding: 10px 12px; border-radius: 10px; font-size: var(--code-size); line-height: 1.45; }
+.phone-ui .card .card-diff { padding-inline: 0; }
+.phone-ui .card .card-full > summary { display: flex; align-items: center; gap: 10px; min-height: 44px; margin: -8px 0; padding: 0 12px 0 3px; font-size: var(--text-sm); }
+.phone-ui .card > details > summary::before, .phone-ui .card .card-full > summary::before { content: ""; flex: none; width: 7px; height: 7px; border: solid currentColor; border-width: 1.5px 1.5px 0 0; rotate: 45deg; transition: rotate 200ms ease; }
+.phone-ui .card > details[open] > summary::before, .phone-ui .card .card-full[open] > summary::before { rotate: 135deg; }
+/* Hooks to allow, a row each: a row's check is a target of its own, apart from its details. */
+.phone-ui .card > details:not(.card-full) > summary { display: flex; align-items: center; gap: 10px; min-height: 44px; padding-left: 3px; font-size: var(--text-base); font-weight: var(--weight-bold); }
+.phone-ui .card .card-full:has(> summary > .card-check) > summary { width: auto; margin: 0; padding-right: 0; }
+.phone-ui .card .card-check { order: 1; display: grid; place-items: center; flex: none; width: 44px; height: 44px; margin-left: auto; }
+.phone-ui .card .card-check > input { width: 22px; height: 22px; margin: 0; accent-color: var(--accent); }
+.phone-ui .card .card-choices { gap: 8px; }
+.phone-ui .card .card-choice { min-height: 48px; padding: 10px 14px; border: 1px solid var(--border-strong); border-radius: 12px; background: transparent; font-size: var(--text-base); line-height: 1.4; }
+.phone-ui .card .card-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.phone-ui .card .card-actions > .spacer { display: none; }
+.phone-ui .card .card-actions > .btn { min-height: 48px; height: auto; padding: 8px 12px; border-radius: 12px; font-size: var(--text-base); font-weight: var(--weight-bold); white-space: normal; }
+.phone-ui .card .card-actions > .btn:not(.btn-primary) { border: 1px solid var(--border-strong); }
+.phone-ui .card .card-actions > :is(.card-note, .card-note-open) { grid-column: 1 / -1; }
+.phone-ui .card .card-actions > .btn:only-child, .phone-ui .card .card-actions > .spacer + .btn:last-child { grid-column: 1 / -1; }
+.phone-ui .card .card-actions > [hidden] { display: none; }
+.phone-ui .card :is(.card-note, .question-own) { min-height: 48px; padding: 12px 14px; border-radius: 12px; font-size: var(--text-field); line-height: 1.375; }
+.phone-ui .card .question-own[placeholder^="Your answer, or"]:placeholder-shown { min-height: calc(26px + 2.75em); }
+.phone-ui .card .question-option { min-height: 46px; gap: 12px; padding: 8px 0; border-radius: 0; font-size: var(--text-base); }
+.phone-ui .card .question-option + .question-option { border-top: 1px solid var(--border); }
+.phone-ui .card .question-option:hover { background: none; }
+.phone-ui .card .question-option input { flex: none; width: 22px; height: 22px; margin: 0 1px; }
+.phone-ui .card .question-option-words { flex-flow: row wrap; align-items: baseline; gap: 2px 8px; }
+.phone-ui .card .question-option-description { flex: 1 0 100%; }
+.phone-ui .card .question-recommended { padding: 2px 6px; border-radius: 6px; font-size: var(--text-caption); }
+.phone-ui .card .question-tab { height: 44px; padding: 0 14px; border-radius: 12px; font-size: var(--text-sm); }
+
+/* Queued messages over the box: their words in full, their buttons 44 pt. */
+.phone-ui .follow-up-row { height: auto; min-height: 44px; gap: 0; padding: 0 0 0 10px; }
+.phone-ui .follow-up-text { padding: 8px 0; line-height: 1.35; }
+.phone-ui .follow-up-paused { flex-wrap: wrap; }
+.phone-ui .follow-up-paused .follow-up-text { flex: 1 1 160px; white-space: normal; }
+.phone-ui .follow-up-resume { min-width: 44px; height: 44px; padding: 0 12px; }
+
+/* A notice is taller than its 44 pt buttons. */
+.phone-ui .notice { height: auto; min-height: 44px; padding-block: 4px; }
+
+/* ---- The message box (F2), `mobile-box.js` -------------------------------------------------------------------------------------- */
+.phone-ui .composer-place { max-width: none; padding: 0 !important; }
+.phone-ui .toasts .notice .btn, .phone-ui .toasts .notice .icon-btn { min-width: 44px; height: 44px; }
+.phone-ui .toasts { margin-bottom: var(--vv-keyboard, 0px); transition: margin-bottom var(--keys); }
+.phone-ui .composer .mention-row { height: 44px; padding: 0 12px; font-size: var(--text-base); }
+.phone-ui .composer .mention-heading { padding: 8px 12px 2px; }
+.phone-ui .composer .mention-note { padding: 10px 12px; }
+.phone-ui .composer-place .composer { transition: padding-bottom var(--keys); gap: 6px; padding: 4px calc(12px + var(--safe-right)) max(12px, calc(var(--safe-bottom) + 6px - var(--vv-keyboard, 0px))) calc(12px + var(--safe-left)) !important; }
+.phone-ui .composer-place .composer-box { gap: 0; padding: 0; border: 1px solid var(--input-border); border-radius: 24px; background: var(--input-bg); }
+/* A side chat's page: under its box, where it runs and its way to a chat of its own. */
+.phone-ui .side-conversation-tab .side-foot { min-height: 44px; margin: 0; padding: 0 4px; }
+.phone-ui .side-conversation-tab .side-foot > .side-where { height: 44px; max-width: none; font-size: var(--text-sm); }
+.phone-ui .side-conversation-tab .side-foot :is(.session-who, .session-of, [aria-label="Open side by side"]) { display: none; }
+.phone-ui .side-conversation-tab .side-foot .session-tools { margin-left: auto; }
+/* A turn that failed: its words the width of the chat, what can be done under them where there is no room beside. */
+.phone-ui .note-error { flex-wrap: wrap; align-items: flex-start; }
+.phone-ui .note-error > .icon { margin-top: 4px; }
+.phone-ui .note-error > span { flex: 1 1 auto; max-width: calc(100% - 26px); overflow-wrap: anywhere; }
+.phone-ui .note-error > button { min-height: 44px; }
+.phone-ui .note-error > .icon + span:not(:last-child) { margin-block: auto; }
+.phone-ui .continue .split > .continue-choose { min-width: 44px; justify-content: center; }
+/* A comparison's line at the top of each of its chats, and whether its box writes to all of them, among Chat options. */
+.phone-ui .phone-rows .compare-broadcast-wrap:not([hidden]) { display: block; flex: 1 1 100%; }
+.phone-ui .phone-rows .compare-broadcast-chip .compare-broadcast-full { display: inline; }
+.phone-ui .phone-rows .compare-broadcast-chip .compare-broadcast-short { display: none; }
+.phone-ui .phone-rows .compare-broadcast-chip.is-on::after { content: "✓"; margin-left: auto; color: var(--fg-strong); }
+.phone-ui .compare-banner { gap: 4px; min-height: 44px; padding: 0 4px 0 calc(16px + var(--safe-left)); }
+.phone-ui .compare-banner :is(.compare-status-btn, .compare-keep-btn) { position: relative; height: 32px; padding: 0 12px; border-radius: 10px; line-height: 32px; overflow: visible; }
+.phone-ui .compare-banner .compare-status { overflow: visible; }
+.phone-ui .compare-banner :is(.compare-status-btn, .compare-keep-btn)::after { content: ""; position: absolute; inset: -6px 0; }
+.phone-ui .compare-banner .compare-more-btn { width: 44px; height: 44px; }
+/* What the box asks or says above its text (trust this folder, full access): its words whole, its buttons under them. */
+.phone-ui .composer-place :is(.trust-bar, .access-bar) .notice { flex-wrap: wrap; gap: 10px 8px; height: auto; margin: 0; padding: 12px 14px; }
+.phone-ui .composer-place :is(.trust-bar, .access-bar) .notice-text { display: block; flex: 1 1 100%; height: auto; font-size: var(--text-sm); line-height: 1.4; white-space: normal; }
+.phone-ui .composer-place :is(.trust-bar, .access-bar) .notice-title { display: block; margin-bottom: 2px; color: var(--fg-strong); font-size: var(--text-base); }
+.phone-ui .composer-place :is(.trust-bar, .access-bar) .notice > .btn { order: 2; flex: 1 1 0; }
+.phone-ui .composer-place .access-bar .notice:has(> .icon-btn) > .notice-text { flex-basis: calc(100% - 60px); }
+.phone-ui .composer-place .access-bar .notice > .icon-btn { order: 1; align-self: flex-start; margin: -8px -8px 0 0; }
+.phone-ui .composer-place :is(.composer-input, .composer-rich) { min-height: 37px; max-height: calc((100dvh - var(--vv-top, 0px) - var(--vv-keyboard, 0px)) * .4); padding: 13px 16px 2px; font-size: var(--text-field); line-height: 1.375; }
+.phone-ui .composer-place .composer-rich[data-empty]::before { left: 16px; right: 16px; }
+.phone-ui .composer-place .composer-attachments { padding: 12px 14px 0; }
+.phone-ui .composer-place .attachment:not(:has(> img)) { max-width: 100%; height: 44px; padding: 0 0 0 14px; border-radius: 12px; }
+.phone-ui .composer-place .attachment:not(:has(> img)) > .attachment-name { height: 44px; line-height: 44px; }
+.phone-ui .composer-place .attachment:not(:has(> img)) > :is(.attachment-remove, .icon-btn) { width: 44px; height: 44px; }
+.phone-ui .composer-place .attachment:has(> img), .phone-ui .composer-place .attachment > img { width: 72px; height: 72px; }
+.phone-ui .composer-place .attachment:has(> img) > .attachment-remove::after { inset: -5px -7px -21px -23px; }
+/* A file attached, in the message: a line of its own, as tall as a finger. */
+.phone-ui .message-user .md-file:is([title*="/staged"], [title*="/.poly/drops/"]) { display: inline-flex; align-items: center; min-height: 44px; }
+.phone-ui .composer-place .composer-bar { gap: 2px; padding: 0 4px 2px 2px; }
+.phone-ui .composer-place .composer-controls { gap: 2px; margin: 0; padding: 0; overflow: visible; }
+/* One row always: the button's words give way, not the row (`composer.js` `fitBar`). */
+.phone-ui .composer-place .composer-bar.wrap { flex-wrap: nowrap; gap: 2px; }
+.phone-ui .composer-place .composer-bar.wrap .composer-controls { display: flex; }
+.phone-ui .composer-place .composer-bar.wrap .composer-controls > :first-child { margin-left: 0; }
+.phone-ui .composer-place .composer-controls:has(> .phone-pill) > :not(.icon-btn:first-child, .phone-pill) { display: none; }
+.phone-ui .composer-place .composer-controls > .icon-btn:first-child { width: 44px; height: 44px; margin: 0; color: var(--fg-strong); }
+.phone-ui .composer-place .composer-controls > .icon-btn:first-child .icon { width: 22px; height: 22px; }
+.phone-ui .composer-place .composer-controls > .phone-pill { flex: 0 1 auto; }
+.phone-pill { display: flex; align-items: center; flex: 0 1 auto; min-width: 44px; height: 44px; padding: 0; border: 0; background: transparent; color: var(--fg-strong); }
+.phone-pill > span { display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 34px; padding: 2px 3px; border-radius: 17px; font-size: var(--text-sm); font-weight: var(--weight-medium); white-space: nowrap; pointer-events: none; }
+.phone-pill:active:enabled > span { background: var(--chip-bg); }
+.phone-pill .phone-pill-words { flex: 0 1 auto; min-width: 0; max-height: 2.4em; overflow: hidden; line-height: 1.2; text-align: left; white-space: normal; }
+.phone-pill .phone-pill-words > span { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; white-space: nowrap; }
+.phone-pill :is(.agent-mark, .agent-logo) { flex: none; width: 16px; height: 16px; }
+.phone-ui .composer-bar .phone-pill .icon { display: block; flex: none; width: 14px; height: 14px; color: var(--fg-muted); }
+.phone-ui .composer-place .composer-actions { gap: 0; }
+.phone-ui .composer-place .composer-actions > :is(.context-ring, .usage-ring, .usage-figure) { display: none; }
+.phone-ui .composer-place .media-dictate { width: 44px; height: 44px; }
+.phone-ui .composer-place .media-dictate:not([data-state="recording"]) { color: var(--fg-strong); }
+.phone-ui .composer-place .media-dictate .icon { width: 21px; height: 21px; }
+/* Send and Stop: a disc of 36 px in a target of 44. */
+.phone-ui .composer-place .round-btn { display: grid; place-items: center; flex: none; width: 44px; height: 44px; min-width: 44px; min-height: 44px; padding: 0; border: 0; border-radius: 50%; background: radial-gradient(circle, var(--primary) 18px, transparent 18.5px); color: var(--on-primary); box-shadow: none; }
+.phone-ui .composer-place .round-btn[hidden] { display: none; }
+.phone-ui .composer-place .round-btn .icon { width: 18px; height: 18px; }
+.phone-ui .composer-place .round-btn:disabled { opacity: .35; }
+.phone-ui .composer-place .round-btn:active:enabled { opacity: .55; }
+/* A turn runs: Stop alone; with words typed, Stop beside Send and the button down to the agent's mark. */
+.phone-ui .composer-place .composer-actions:has(> .stop-btn:not([hidden])) > .round-btn:not(.stop-btn):disabled { display: none; }
+.phone-ui .composer-place .composer-actions:has(> .round-btn:not(.stop-btn):enabled) > .stop-btn { background: radial-gradient(circle, var(--chip-bg) 18px, transparent 18.5px); color: var(--fg-strong); }
+.phone-ui .composer-bar:is(:has(.stop-btn:not([hidden]) + .round-btn:enabled), :has(.media-level, .media-cleaning)) .phone-pill-words { display: none; }
+/* Dictating: the words heard so far stand where they will be written, the last of them always in sight. */
+.phone-ui .composer-place .media-dictate[data-state="recording"] { background: radial-gradient(circle, var(--chip-bg) 18px, transparent 18.5px); }
+.phone-ui .composer-place .composer-bar .media-level > i { display: block; }
+.phone-ui .composer-place .media-preview-live { display: flex; flex-direction: column-reverse; align-self: stretch; flex: none; max-height: calc(1.375em * 5); padding: 0; margin: 0 16px 2px; border-radius: 0; background: none; color: var(--fg-muted); font-size: var(--text-field); line-height: 1.375; white-space: normal; }
+.phone-ui .composer-place .composer-box:has(> .media-preview-live) :is(.composer-rich[data-empty], .composer-input:placeholder-shown) { margin-bottom: calc(-1.375em - 2px); caret-color: transparent; }
+.phone-ui .composer-place .composer-box:has(> .media-preview-live) .composer-rich[data-empty]::before { content: none; }
+.phone-ui .composer-place .composer-box:has(> .media-preview-live) .composer-input::placeholder { color: transparent; }
+.phone-ui .composer-place .media-cleaning { height: 44px; gap: 8px; margin-right: 4px; padding: 0; border: 0; background: none; overflow: visible; }
+.phone-ui .composer-place .media-skip-btn { position: relative; height: 34px; padding: 0 14px; overflow: visible; }
+.phone-ui .composer-place .media-skip-btn::after { content: ""; position: absolute; inset: -5px 0; }
+
+/* Chat options (F3): rows in groups, the desktop's own controls among them as rows. */
+.phone-ui .phone-options { padding-inline: calc(12px + var(--safe-left)) calc(12px + var(--safe-right)); background: var(--overlay-bg); }
+.phone-rows-name { margin: 0; padding: 10px 8px 6px; color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight-bold); line-height: 20px; }
+.phone-rows-name:first-child { padding-top: 2px; }
+.phone-rows { overflow: hidden; margin: 0 0 14px; border: 1px solid var(--border); border-radius: 14px; background: var(--bg); }
+.phone-rows:not(:has(> :not([hidden], :empty))), .phone-rows[hidden] { display: none; }
+.phone-row, .phone-ui .phone-rows .composer-chip { display: flex; max-width: none; align-items: center; gap: 12px; width: 100%; min-height: 50px; height: auto; margin: 0; padding: 8px 14px; border: 0; border-radius: 0; background: transparent; color: var(--fg-strong); font-size: var(--text-base); font-weight: var(--weight); line-height: 1.3; text-align: left; white-space: normal; }
+:is(.phone-row, .phone-rows .composer-chip)[hidden] { display: none !important; }
+.phone-rows > :not([hidden], :empty) ~ :not([hidden], :empty, .composer-footer, .composer-selectors), .phone-rows :is(.composer-footer, .composer-selectors) > :not([hidden]) ~ :not([hidden]) { box-shadow: inset 0 1px 0 var(--border); }
+.phone-row-name { flex: 1 1 auto; min-width: 0; }
+.phone-row-unmet { display: block; color: var(--warning); font-size: var(--text-sm); line-height: 1.35; }
+.phone-row-unmet:empty { display: none; }
+.phone-row-value { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--fg-muted); text-overflow: ellipsis; white-space: nowrap; }
+.phone-row > .icon, .phone-ui .phone-rows .composer-chip > .icon-chevron-down { flex: none; width: 16px; height: 16px; margin: 0; color: var(--fg-muted); }
+.phone-row > .icon-check { width: 18px; height: 18px; color: var(--fg-strong); }
+.phone-row > .agent-mark { flex: none; width: 18px; height: 18px; }
+.phone-row[aria-checked="true"] { background: var(--list-active); }
+button.phone-row:active:enabled, .phone-ui .phone-rows .composer-chip:active:enabled { background: var(--active); }
+.phone-row:disabled { opacity: .5; }
+.phone-ui .phone-rows .composer-footer { display: block; margin: 0; padding: 0; }
+.phone-ui .phone-rows .composer-footer[hidden] { display: none; }
+.phone-ui .phone-rows .permissions > .icon-approval { display: none; }
+.phone-ui .phone-rows .permissions::before { content: "Permissions"; flex: 1 1 auto; }
+.phone-ui .phone-rows .permissions > :is(.permission-word, .permission-now) { display: inline; flex: 0 1 auto; color: var(--fg-muted); }
+.phone-ui .phone-rows .permissions.full > .permission-word { color: var(--warning); }
+.phone-ui .phone-rows .where > .icon-folder { display: none; }
+.phone-ui .phone-rows .composer-footer .composer-chip > span { flex: 1 1 auto; min-width: 0; max-width: none; overflow: hidden; text-overflow: ellipsis; }
+.phone-ui .phone-rows .composer-footer .composer-chip > .icon { width: 18px; height: 18px; }
+.phone-ui .phone-rows .composer-selectors > .composer-chip > span { flex: 1 1 auto; }
+/* The page's switch, as large as the iPhone's. */
+.phone-ui .toggle { width: 51px; height: 31px; }
+.phone-ui .toggle::before { inset: -7px 0; }
+.phone-ui .toggle::after { width: 27px; height: 27px; }
+.phone-ui .toggle:checked::after { translate: 20px 0; }
+
+/* A new chat (F2): a sheet over Home with the box alone, its project, place and branch over it. */
+.phone-ui #shell .center.phone-fresh { top: auto; height: auto; max-height: 100%; border-radius: 20px 20px 0 0; box-shadow: var(--shadow-lg); }
+.phone-ui .center.phone-fresh::before { content: ""; flex: none; width: 36px; height: 5px; margin: 8px auto 10px; border-radius: 3px; background: var(--border-strong); }
+.phone-ui .phone-fresh > .phone-bar, .phone-ui .phone-fresh .conversation { display: none; }
+.phone-ui .phone-fresh :is(.panes, .pane, .pane-bodies, .tab-body.tab-chat) { position: static; display: block; height: auto !important; overflow: visible; }
+.phone-places { display: flex; gap: 8px; margin: -5px 0; padding: 5px 2px 11px; overflow-x: auto; scrollbar-width: none; }
+.phone-ui .center:not(.phone-fresh) .phone-places { display: none; }
+.phone-ui .phone-places .composer-footer { display: contents; }
+.phone-ui .phone-places .composer-chip { position: relative; isolation: isolate; flex: 0 0 auto; gap: 6px; height: 44px; max-width: 60vw; margin: -5px 0; padding: 0 12px; background: none; color: var(--fg-strong); font-size: var(--text-sm); font-weight: var(--weight-medium); }
+.phone-ui .phone-places .composer-chip::before { content: ""; position: absolute; inset: 5px 0; z-index: -1; border-radius: 17px; background: var(--chip-bg); }
+.phone-ui .phone-places .composer-chip[hidden] { display: none; }
+.phone-ui .phone-places .composer-chip .icon { color: var(--fg-muted); }
+.phone-ui .phone-places .where > .icon-folder { display: none; }
+
+/* The model menu (F3), a page over Chat options (`mobile-box.js`): its search, the agents in a row, Compare agents, the
+   models, and its foot. */
+@keyframes phone-page-in { from { transform: translate3d(100%, 0, 0); } }
+.phone-ui .picker-popover.model-control { inset: var(--vv-top, 0px) 0 var(--vv-keyboard, 0px) !important; height: auto !important; max-height: none !important; padding: var(--safe-top) calc(12px + var(--safe-right)) var(--safe-bottom) calc(12px + var(--safe-left)); border-radius: 0; background: var(--bg); overflow: hidden; }
+.phone-ui .picker-popover.model-control::before { display: none; }
+.phone-ui .picker-popover.model-control:popover-open { display: flex; flex-direction: column; animation: phone-page-in 350ms cubic-bezier(.32, .72, 0, 1); }
+.phone-ui .model-control > .picker-body { display: contents; }
+.phone-ui .model-control .picker-head { order: 1; gap: 4px; margin: 0 -4px 0 0; }
+.phone-ui .model-control .picker-search { height: 44px; padding: 0 14px; border: 0; border-radius: 12px; background: var(--chip-bg); font-size: var(--text-field); }
+.phone-ui .model-control .picker-refresh { width: 44px; height: 44px; color: var(--fg-strong); }
+.phone-ui .model-control > .picker-rail { order: 2; flex-direction: row; gap: 4px; width: auto; height: auto; margin: 8px 0 4px; padding: 0; overflow-x: auto; border: 0; background: none; scrollbar-width: none; }
+.phone-ui .model-control > .picker-rail[hidden] { display: none; }
+.phone-ui .model-control .picker-rail-agent { flex: none; width: 52px; height: 44px; aspect-ratio: auto; border-radius: 12px; }
+.phone-ui .model-control .picker-rail-agent::after { display: none; }
+.phone-ui .model-control .picker-switch { order: 3; min-height: 50px; margin: 6px 0 0; padding: 0 14px; border: 1px solid var(--border); border-radius: 14px; font-size: var(--text-base); }
+.phone-ui .model-control .picker-switch[hidden] { display: none; }
+.phone-ui .model-control .picker-status { order: 4; }
+.phone-ui .model-control .picker-body > .picker-list { order: 5; flex: 0 1 auto; max-height: none; margin: 12px 0; border: 1px solid var(--border); border-radius: 14px; overscroll-behavior: contain; }
+.phone-ui .model-control :is(.picker-section, .picker-group) { height: auto; min-height: 32px; padding: 6px 14px; background: var(--bg); font-size: var(--text-sm); font-weight: var(--weight-bold); }
+.phone-ui .model-control .picker-row { min-height: 48px; padding: 6px 14px; border-radius: 0; font-size: var(--text-base); }
+.phone-ui .model-control .picker-list > .picker-row { border-top: 1px solid var(--border); }
+.phone-ui .model-control .picker-row.active { background: none; }
+.phone-ui .model-control .picker-row:active:enabled { background: var(--active); }
+.phone-ui .model-control .picker-row > .icon-check { order: 9; width: 18px; height: 18px; margin-left: 4px; color: var(--fg-strong); }
+.phone-ui .model-control .picker-row-name { flex: 1 1 auto; }
+.phone-ui .model-control .picker-body > .picker-foot { order: 6; margin: 0 0 12px; border: 1px solid var(--border); border-radius: 14px; color: var(--fg-strong); }
+.phone-ui .model-control .picker-body > .picker-foot[hidden] { display: none; }
+.phone-ui .model-control .picker-custom { order: 7; margin: 0 0 12px; padding: 0; }
+.phone-ui .model-control .picker-custom[hidden] { display: none; }
+.phone-ui .model-control .picker-custom-id { height: 44px; padding: 0 14px; border-radius: 12px; font-size: var(--text-field); }
+
+/* The chat's menu, over its title. */
+.phone-ui .menu.phone-chat-menu { inset: max(4px, var(--safe-top)) auto auto calc(44px + var(--safe-left)) !important; width: min(290px, calc(100vw - 60px)); max-height: none !important; }
+.phone-ui .phone-chat-menu > .menu-scroll { max-height: calc(100dvh - max(4px, var(--safe-top)) - max(12px, var(--safe-bottom))) !important; }
+.phone-ui .phone-chat-menu .menu-separator { height: 1px; margin: 4px 0; background: var(--border-strong); }
+.phone-ui .menu-value ~ .menu-icon, .phone-ui .menu-value ~ .menu-more { margin-left: 4px; }
+
+
+/* ---- Pages over a chat (F4), `mobile-pages.js` ------------------------------------------------------------------------------
+   One bar over the desktop's own parts: Back, the name over where it is, and the page's tools. */
+.phone-ui #shell .tab-body.phone-page { position: fixed; inset: var(--vv-top, 0px) 0 var(--vv-keyboard, 0px); display: flex; flex-direction: column; }
+.phone-ui #shell .tab-body.phone-page > :not(.phone-page-bar, .phone-keys) { flex: 1 1 0; min-height: 0; }
+.phone-page-bar, .phone-keys { display: none; }
+.phone-ui .phone-page-bar { display: grid; grid-template-columns: minmax(44px, 1fr) minmax(0, auto) minmax(44px, 1fr); align-items: center; gap: 6px; flex: none; height: calc(60px + var(--safe-top)); padding: var(--safe-top) calc(8px + var(--safe-right)) 0 calc(8px + var(--safe-left)); background: var(--bg); }
+.phone-ui .phone-page-bar > .phone-back { justify-self: start; }
+.phone-page-bar > h1 { margin: 0; color: var(--fg-strong); font-size: var(--text-md); font-weight: var(--weight-bold); }
+.phone-ui .model-control > .phone-page-bar { padding-inline: 0; }
+.phone-page-name { display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 0; max-width: 100%; height: 48px; padding: 0 6px; border: 0; background: none; color: var(--fg-strong); opacity: 1; }
+.phone-page-name > span:first-child { display: flex; align-items: center; gap: 6px; max-width: 100%; font-size: var(--text-md); font-weight: var(--weight-bold); line-height: 1.24; }
+.phone-page-words { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-page-name .icon { flex: none; width: 15px; height: 15px; color: var(--fg-muted); }
+.phone-page-name:is(:disabled, .plain) .icon { display: none; }
+.phone-page-where { max-width: 100%; overflow: hidden; color: var(--fg-muted); font-size: var(--text-caption); line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; }
+.phone-page-where[hidden] { display: none; }
+.phone-page-name:active:enabled:not(.plain) { opacity: .55; }
+.phone-page-bar.unsaved .phone-page-words::after { content: " •"; color: var(--fg-muted); }
+.phone-page-tools { display: flex; justify-content: flex-end; }
+.phone-page-tools[hidden] { display: none; }
+
+.phone-ui #shell #panel-right { position: absolute; display: flex; flex-direction: column; z-index: 20; }
+.phone-ui #panel-right > :is(.panel-head, .panel-foot, .divider) { display: none; }
+.phone-ui #panel-right .panel-bodies { flex: 1 1 0; min-height: 0; }
+
+/* Changes */
+.phone-ui .wb-changes-head { min-height: 0; padding: 0 20px 6px; border: 0; }
+.phone-ui :is(.wb-changes-head, .wb-files-head) > [aria-label="Refresh"] { display: none; }
+.phone-ui .wb-head-count, .phone-ui .wb-changes .wb-counts { font-size: var(--text-sm); }
+.phone-ui .wb-sync-bar { flex-wrap: nowrap; gap: 6px; padding: 0 0 6px 16px; border: 0; overflow-x: auto; scrollbar-width: none; }
+.phone-ui .wb-sync-bar .spacer { flex: 1 0 0; }
+.phone-ui .wb-sync-btn { position: relative; flex: none; height: 34px; margin: 5px 0; padding: 0 9px; border-radius: 10px; background: var(--chip-bg); }
+.phone-ui .wb-sync-btn::after { content: ""; position: absolute; inset: -6px 0; }
+.phone-ui .wb-sync-btn > .icon { width: 16px; height: 16px; }
+.phone-ui .wb-sync-more { position: sticky; right: 0; z-index: 1; width: 44px; height: 44px; border-radius: 0; background: var(--bg); }
+.phone-ui .wb-changes-under { padding: 0 16px 6px 20px; border: 0; }
+.phone-ui .wb-changes-under .row { min-height: 44px; }
+.phone-ui .wb-changes-under .btn-small { position: relative; height: 34px; min-height: 34px; padding: 0 14px; border-radius: 10px; font-size: var(--text-sm); }
+.phone-ui .wb-changes-under .btn-small::after { content: ""; position: absolute; inset: -6px 0; }
+.phone-ui .wb-operation { min-height: 44px; padding: 0; font-size: var(--text-sm); }
+.phone-ui .wb-operation-words { white-space: normal; }
+.phone-ui .wb-base { height: 44px; padding: 0; font-size: var(--text-sm); }
+.phone-ui .wb-segments { gap: 0; margin: 0 16px 8px; padding: 0; border-radius: 12px; background: var(--chip-bg); }
+.phone-ui .wb-segment { flex: 1 1 0; height: 44px; padding: 0 6px; border-radius: 12px; }
+.phone-ui .wb-segment[aria-selected="true"] { background: var(--overlay-bg); color: var(--fg-strong); box-shadow: inset 0 0 0 3px var(--chip-bg); font-weight: var(--weight-bold); }
+.phone-ui[data-theme="dark"] .wb-segment[aria-selected="true"] { background: var(--surface-strong); }
+.phone-ui .wb-changes .wb-scroll { padding: 0 0 12px; overscroll-behavior: contain; }
+.phone-ui .wb-changes .wb-section { min-height: 44px; margin: 0; padding: 0 8px 0 20px; }
+.phone-ui .wb-changes .wb-section-title { font-size: var(--text-sm); }
+.phone-ui .wb-changes .wb-count { padding: 0; background: none; color: var(--fg-muted); font-size: var(--text-sm); }
+.phone-ui .wb-section-tools { visibility: inherit; gap: 0; opacity: 1; }
+.phone-ui .wb-section-tools .icon-btn { width: 44px; height: 44px; }
+.phone-ui .wb-section-tools .icon-btn .icon { width: 20px; height: 20px; }
+.phone-ui .wb-change { position: relative; height: auto; min-height: 62px; padding: 0; border-radius: 0; overflow: hidden; touch-action: pan-y; }
+.phone-ui .wb-change > :is(.wb-change-open, .wb-code) { translate: calc(-1 * var(--out, 0px)) 0; }
+.phone-ui .wb-change.phone-settling > * { transition: translate 220ms cubic-bezier(.32, .72, 0, 1); }
+.phone-ui .wb-change-open { align-self: stretch; gap: 12px; height: auto; padding: 8px 52px 8px 18px; }
+.phone-ui .wb-change-open > .file-icon { width: 20px; height: 20px; }
+.phone-ui .wb-change .wb-path { flex-direction: column; align-items: stretch; gap: 1px; font-size: var(--text-base); line-height: 1.3; }
+.phone-ui .wb-change .wb-path .wb-name { max-width: none; }
+.phone-ui .wb-change .wb-path .wb-dir { margin: 0; font-size: var(--text-sm); }
+.phone-ui .wb-change .wb-counts { display: flex !important; }
+.phone-ui .wb-change > .wb-code { position: absolute; top: 0; right: 14px; display: flex; align-items: center; gap: 12px; width: auto; height: 100%; font-size: var(--text-caption); pointer-events: none; }
+.phone-ui .wb-change > .wb-code::after { content: ""; width: 7px; height: 7px; border: solid var(--fg-muted); border-width: 1.6px 1.6px 0 0; rotate: 45deg; }
+.phone-ui .wb-change-tools { position: absolute; top: 0; right: 0; bottom: 0; display: flex; align-items: stretch; gap: 0; translate: calc(100% - var(--out, 0px)) 0; }
+.phone-ui .wb-change-tools .icon-btn { display: grid; place-items: center; width: 76px; height: 100%; padding: 0 4px; border-radius: 0; background: color-mix(in srgb, var(--muted) 45%, var(--bg-raised)); color: var(--fg-strong); font-size: var(--text-sm); font-weight: var(--weight-bold); line-height: 1.2; text-align: center; }
+.phone-ui .wb-change-tools .icon-btn > .icon { display: none; }
+.phone-ui .wb-change-tools .icon-btn::after { content: attr(aria-label); }
+.phone-ui .wb-change-tools .icon-btn[aria-label="Discard changes"] { background: var(--danger); color: var(--bg); }
+.phone-ui .wb-change-tools .icon-btn:is([aria-label="Stage"], [aria-label="Mark resolved"]) { background: var(--success); color: var(--bg); }
+.phone-ui .wb-commit { flex-direction: row; align-items: flex-end; gap: 10px; padding: 10px calc(16px + var(--safe-right)) max(12px, calc(var(--safe-bottom) + 6px - var(--vv-keyboard, 0px))) calc(16px + var(--safe-left)); }
+.phone-ui .wb-message { flex: 1 1 0; min-width: 0; min-height: 48px; padding: 12px 14px; border-radius: 12px; font-size: var(--text-field); line-height: 1.375; }
+.phone-ui .wb-commit-actions { flex: 0 0 auto; gap: 8px; }
+.phone-ui .wb-commit-actions > .btn { min-height: 48px; border: 0 !important; border-radius: 12px !important; font-weight: var(--weight-bold); }
+.phone-ui .wb-commit-actions > .wb-commit-main { padding: 0 16px; }
+.phone-ui .wb-commit-actions > .wb-commit-more { width: 44px; }
+
+/* A diff: one number before each line, the block's buttons in reach at its right. */
+.phone-ui .wb-diff-bar { min-height: 46px; padding: 0 8px 0 16px; }
+.phone-ui .wb-diff-bar > .wb-foot-facts { display: none; }
+.phone-ui .wb-diff-tools { flex: 1; gap: 0; }
+.phone-ui .wb-diff-tools label { gap: 12px; min-height: 44px; margin: 0 auto 0 -12px; padding: 0 12px; font-size: var(--text-sm); }
+.phone-ui .wb-diff-tools label input { width: 20px; height: 20px; margin: 0; }
+.phone-ui .wb-diff-tools .icon-btn { width: 44px; height: 44px; }
+.phone-ui .wb-diff-tools .icon-btn .icon { width: 20px; height: 20px; }
+.phone-ui .wb-diff-line { grid-template-columns: 40px 18px minmax(0, 1fr); }
+.phone-ui .wb-diff-line > .wb-diff-number { font-size: var(--text-caption); }
+.phone-ui .wb-diff-line > .wb-diff-comment { display: none; }
+.phone-ui .wb-diff-line.phone-tapped > .wb-diff-number { visibility: hidden; }
+.phone-ui .wb-diff-line.phone-tapped > .wb-diff-comment { position: sticky; z-index: 1; left: 6px; display: block; grid-area: 1 / 1; width: 28px; height: 28px; margin: -3px 0 -3px 6px; border-radius: 14px; background: var(--accent); color: var(--on-accent); font-size: var(--text-lg); line-height: 26px; opacity: 1; }
+.phone-ui .wb-diff-line.phone-tapped > .wb-diff-comment ~ .wb-diff-number { grid-area: 1 / 1; }
+.phone-ui .wb-diff-line.phone-tapped > .wb-diff-comment::after { content: ""; position: absolute; inset: -8px -12px -8px -8px; }
+.phone-ui .wb-diff-form { position: sticky; left: 12px; box-sizing: border-box; width: calc(100vw - 24px); margin: 8px 12px; }
+.phone-ui .wb-diff-form textarea { font-size: var(--text-field); line-height: 1.375; resize: none; }
+.phone-ui .wb-diff-line > .wb-diff-comment + .wb-diff-number { display: none; }
+.phone-ui .wb-diff-line.hunk { display: flex; align-items: center; margin: 6px 0; padding-left: 12px; color: var(--fg-muted); }
+.phone-ui .wb-diff-line.hunk > :not(.wb-diff-text) { display: none; }
+.phone-ui .wb-diff-line.hunk > .wb-diff-text { display: flex; flex: 1; align-items: center; padding: 0; }
+.phone-ui .wb-hunk-actions { position: sticky; right: 0; gap: 0; margin: 0 0 0 auto; padding-right: 4px; background: linear-gradient(var(--chip-bg), var(--chip-bg)) var(--code-bg); }
+.phone-ui :is(.wb-diff-gap, .wb-diff-lines > .wb-link) { min-height: 44px; }
+.phone-ui .wb-diff-lines > .wb-link { padding: 0 12px; font-size: var(--text-sm); }
+.phone-ui .wb-hunk-action { position: relative; height: 22px; padding: 0 10px; color: var(--link); font-weight: var(--weight); font-size: var(--text-sm); line-height: 22px; }
+.phone-ui .wb-hunk-action::after { content: ""; position: absolute; inset: -11px 0; }
+/* The card of Agents' sessions that are over. */
+.phone-ui .wb-agents-fold { height: 44px; }
+.phone-ui .wb-diff-lines { line-height: calc(var(--code-size) * 22 / 14); }
+
+.phone-ui .wb-ports-head { display: none; }
+.phone-ui .wb-commit-row { gap: 2px 8px; padding: 8px 16px 8px 20px; border-radius: 0; font-size: var(--text-sm); }
+.phone-ui .wb-commit-row .wb-commit-subject { min-height: 28px; font-size: var(--text-base); }
+.phone-ui .wb-commit-row :is(.wb-commit-subject, .wb-hash) { position: relative; }
+.phone-ui .wb-commit-row .wb-commit-subject::after { content: ""; position: absolute; inset: -8px 0; }
+.phone-ui .wb-commit-row .wb-hash { min-width: 44px; min-height: 28px; text-align: right; font-size: var(--text-sm); }
+.phone-ui .wb-commit-row .wb-hash::after { content: ""; position: absolute; inset: -4px -8px -12px; }
+.phone-ui .wb-changes .wb-scroll :is(.wb-branch, .wb-link) { min-width: 44px; height: 44px; }
+.phone-ui .wb-found .wb-row { height: auto; min-height: 44px; padding-right: 16px; border-radius: 0; }
+
+/* Files */
+.phone-ui .wb-files { position: relative; }
+.phone-ui .wb-files-head { position: absolute; top: 0; right: calc(8px + var(--safe-right)); z-index: 1; width: 44px; min-height: 44px; padding: 0; border: 0; }
+.phone-ui .wb-files-head > .wb-switch { display: none; }
+.phone-ui .phone-search-in.on { color: var(--accent); }
+.phone-ui .wb-files > .wb-bar:not(.wb-files-head) { min-height: 44px; margin-bottom: 8px; padding: 0 60px 0 16px; border: 0; }
+.phone-ui .wb-files .wb-field { height: 44px; padding: 0 14px; border: 0; border-radius: 12px; background: var(--chip-bg); }
+.phone-ui .wb-files .wb-scroll { padding: 0 0 max(16px, var(--safe-bottom)); overscroll-behavior: contain; }
+.phone-ui .wb-tree .wb-row { height: auto; min-height: 44px; gap: 10px; padding: 0 12px 0 calc(16px + var(--depth, 0) * 22px); border-radius: 0; font-size: var(--text-base); }
+.phone-ui .wb-tree .wb-row + .wb-row { border-top: 1px solid var(--border); }
+
+/* A file */
+.phone-ui .wb-doc-crumb { display: none; }
+.phone-ui .wb-doc-head { padding: 4px calc(8px + var(--safe-right)) 4px calc(16px + var(--safe-left)); }
+.phone-ui .wb-doc-head:not(:has(.wb-doc-actions > :not([hidden]))) { display: none; }
+.phone-ui .wb-doc-actions { flex: 1; justify-content: flex-start; min-width: 0; margin: 0; }
+.phone-ui .wb-doc-actions > .icon-btn { width: 44px; height: 44px; }
+.phone-ui .wb-doc-actions > .icon-btn:last-child { margin-left: auto; }
+.phone-ui .wb-doc-seg { flex: 0 1 auto; height: 44px; padding: 0; border: 0; border-radius: 12px; background: var(--chip-bg); overflow-x: auto; scrollbar-width: none; }
+.phone-ui .wb-doc-seg > button { min-width: 44px; height: 44px; padding: 0 11px; border-radius: 12px; font-size: var(--text-sm); }
+.phone-ui .wb-foot { flex-wrap: nowrap; gap: 2px; min-height: 48px; padding: 2px calc(4px + var(--safe-right)) max(2px, calc(var(--safe-bottom) - 12px - var(--vv-keyboard, 0px))) calc(16px + var(--safe-left)); }
+.phone-ui .wb-foot .wb-foot-facts { overflow: visible; line-height: 1.25; white-space: normal; }
+.phone-ui .wb-foot .wb-link { min-width: 44px; height: 44px; }
+.phone-ui .wb-find { min-height: 44px; gap: 0; }
+.phone-ui .wb-find .wb-option { width: 44px; height: 44px; margin: 0; }
+
+/* A terminal: the Mac's size, the keys a phone has not. */
+.phone-ui .wb-term-host { overflow: auto; overscroll-behavior: contain; scrollbar-width: none; }
+.phone-ui .phone-keys { display: flex; flex: none; gap: 6px; padding: 8px calc(8px + var(--safe-right)) max(8px, calc(var(--safe-bottom) - var(--vv-keyboard, 0px))) calc(8px + var(--safe-left)); border-top: 1px solid var(--border); background: var(--sidebar); overflow-x: auto; scrollbar-width: none; }
+.phone-key { flex: none; min-width: 44px; height: 44px; padding: 0 10px; border: 0; border-radius: 8px; background: var(--surface-strong); color: var(--fg-strong); font-size: var(--text-base); }
+.phone-key:active { opacity: .55; }
+.phone-key[aria-pressed="true"] { background: var(--primary); color: var(--on-primary); }
+
+/* ---- Settings (F5): the desktop's list of pages as one screen, the page chosen over it ------------------------------------------ */
+.phone-ui .settings-page { inset: var(--vv-top, 0px) 0 var(--vv-keyboard, 0px) !important; display: block; background: var(--sidebar); box-shadow: 0 48px 0 var(--sidebar) !important; transition: bottom var(--keys); }
+.phone-ui .settings-page > :is(.settings-nav, .settings-main) { position: absolute; inset: 0; display: flex; flex-direction: column; padding: 0; border: 0; background: var(--sidebar); }
+.phone-ui .settings-page[data-away], .phone-ui .settings-page > [data-away] { visibility: hidden; }
+.phone-ui .settings-page :is(.settings-top, .settings-main-top) { display: none; }
+.phone-ui .settings-page .phone-page-bar { background: none; }
+.phone-ui .settings-nav { overflow-y: auto; overscroll-behavior: contain; }
+.phone-ui .settings-nav > .phone-page-bar { position: sticky; top: 0; z-index: 1; background: var(--sidebar); }
+.phone-large-title { flex: none; margin: 0; padding: 4px 20px 10px; color: var(--fg-strong); font-size: var(--text-title); font-weight: 700; letter-spacing: -.01em; line-height: 1.2; }
+.phone-ui .settings-search-row { flex: none; padding: 0 16px 14px; }
+.phone-ui .settings-search { height: 44px; margin: 0; padding: 0 14px; border: 0; border-radius: 12px; background: var(--chip-bg); }
+.phone-ui .settings-scope-wrap { flex: none; margin: 0; padding: 0 16px 14px; }
+.phone-ui .settings-scope-trigger { min-height: 44px; }
+.phone-ui .settings-navigation { flex: none; min-height: 0; overflow: visible; }
+.phone-ui .settings-page .settings-page-list { display: block; padding: 0 0 max(24px, calc(var(--safe-bottom) + 12px)); }
+.phone-ui .settings-page .settings-page-list > section { display: block; margin: 0 16px 22px; border-radius: 12px; }
+.phone-ui .settings-page .settings-nav-heading { display: block; height: auto; margin: 0; padding: 0 16px 7px; color: var(--fg-muted); font-size: var(--text-sm); font-weight: var(--weight); line-height: 1.3; }
+.phone-ui .settings-page .settings-page-list .side-row { display: flex; align-items: center; gap: 12px; width: 100%; height: auto; min-height: 48px; margin: 0; padding: 8px 16px; border-radius: 0; background: var(--overlay-bg); color: var(--fg-strong); font-size: var(--text-base); }
+.phone-ui .settings-page .settings-page-list .settings-nav-heading + .side-row { border-radius: 12px 12px 0 0; }
+.phone-ui .settings-page .settings-page-list .side-row:last-child { border-radius: 0 0 12px 12px; }
+.phone-ui .settings-page .settings-page-list .settings-nav-heading + .side-row:last-child { border-radius: 12px; }
+.phone-ui .settings-page .settings-page-list .side-row + .side-row { background: linear-gradient(var(--border), var(--border)) 16px 0 / 100% 1px no-repeat var(--overlay-bg); }
+.phone-ui .settings-page .settings-page-list .side-row > .side-label { flex: 1 1 auto; color: inherit; }
+.phone-ui .settings-page .settings-page-list .side-row > .icon { flex: none; width: 16px; height: 16px; color: var(--fg-muted); }
+/* Searching, what is found takes the list's place under the field. */
+.phone-ui .settings-page:has(.settings-search:not(:placeholder-shown)) { display: flex; flex-direction: column; }
+.phone-ui .settings-page:has(.settings-search:not(:placeholder-shown)) > :is(.settings-nav, .settings-main) { position: static; visibility: visible; transform: none; }
+.phone-ui .settings-page:has(.settings-search:not(:placeholder-shown)) > .settings-main { flex: 1 1 0; min-height: 0; }
+.phone-ui .settings-page:has(.settings-search:not(:placeholder-shown)) > .settings-main > .phone-page-bar, .phone-ui .settings-page:has(.settings-search:not(:placeholder-shown)) :is(.settings-navigation, .phone-large-title) { display: none; }
+.phone-ui .settings-page .settings-content { padding: 4px calc(16px + var(--safe-right)) calc(24px + var(--safe-bottom)) calc(16px + var(--safe-left)); overscroll-behavior: contain; }
+.phone-ui .settings-inner > .settings-title { display: none; }
+/* A page's rows, as groups on the sheet's ground. A control sits at its row's right while it fits beside the name, else under it. */
+.phone-ui .settings-page .settings-rows { border: 0; border-radius: 12px; background: var(--overlay-bg); }
+.phone-ui .settings-page .setting { flex-wrap: wrap; gap: 10px 12px; min-height: 52px; padding: 10px 16px; }
+.phone-ui .settings-page .setting-text { flex: 1 1 0; min-width: 42%; }
+.phone-ui .settings-page .setting-name { font-weight: var(--weight); line-height: 1.3; }
+.phone-ui .settings-page :is(.setting-hint, .setting-error) { line-height: 1.35; }
+.phone-ui .settings-page .setting-control { flex: 0 1 auto; max-width: 100%; }
+.phone-ui .settings-page .setting-control .select-box { width: auto; }
+.phone-ui .settings-page :is(.btn, .settings-choice-trigger, .settings-key, .picker-trigger, .composer-chip, .settings-font-btn) { min-width: 44px; height: auto; min-height: 44px; border-radius: 12px; font-size: var(--text-base); }
+.phone-ui .settings-page .segmented { gap: 2px; }
+.phone-ui .settings-page :is(.settings-ext-tabs, .settings-agent-tabs, .settings-customize-kinds) { display: flex; flex: 1 1 100%; flex-wrap: wrap; }
+.phone-ui .settings-page .segmented.settings-agent-tabs button { justify-content: center; gap: 4px; padding: 0 4px; }
+.phone-ui .settings-page .segmented button { flex: 1 1 auto; padding: 0 7px; }
+.phone-ui .settings-page .settings-keys-bar > .input { flex: 1 1 100%; }
+.phone-ui .settings-page .settings-number .input { width: 84px; }
+.phone-ui .settings-page summary { display: list-item; width: auto; font-size: var(--text-sm); line-height: 44px; }
+.phone-ui .settings-page label:has(> input[type="checkbox"]:not(.toggle)) { display: inline-flex; align-items: center; min-height: 44px; margin-left: -12px; }
+.phone-ui .settings-page label > input[type="checkbox"]:not(.toggle) { margin: 0 4px 0 12px; }
+.phone-ui .settings-page .cua-prereq { max-width: 100%; white-space: normal; }
+.phone-ui .settings-page .order-item { min-height: 44px; margin: 0 -12px; padding: 0 12px; }
+.phone-ui .settings-page .order-item .icon-btn { width: 44px; height: 44px; }
+.phone-ui :is(.settings-page, .settings-dialog) input[type="checkbox"]:not(.toggle) { width: 20px; height: 20px; }
+/* What Settings' pages open. */
+.phone-ui :is(.settings-model-row, .settings-models-head) { min-height: 48px; }
+.phone-ui :is(.settings-models-head, .settings-models-maker) { font-size: var(--text-base); }
+.phone-ui .settings-models-maker { min-height: 44px; }
+.phone-ui .settings-page .settings-customize-name { position: relative; z-index: 1; min-height: 44px; margin: -11px 0; }
+.phone-ui .settings-colors .segmented { flex: 1; }
+.phone-ui .settings-colors .segmented button { flex: 1; }
+.phone-ui :is(.settings-page, .settings-dialog) input[type="color"] { width: 44px; height: 44px; padding: 7px; }
+.phone-ui :is(.settings-page, .settings-dialog) input[type="range"] { height: 44px; }
+.phone-ui .schedule-editor .dialog-actions { flex-wrap: wrap; }
+.phone-ui .schedule-editor .schedule-name { min-height: 44px; font-size: var(--text-lg); }
+.phone-ui .schedule-editor .schedule-prompt { min-height: 132px; line-height: 1.4; resize: none; }
+.phone-ui .schedule-chips { flex: 1 1 100%; gap: 6px; }
+.phone-ui .schedule-chips :is(.schedule-chip, .picker-trigger, .composer-chip) { height: 44px; max-width: 100%; padding: 0 12px; border-radius: 12px; background: var(--chip-bg); font-size: var(--text-sm); }

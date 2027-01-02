@@ -1,7 +1,7 @@
 // Unified dictation (recorded in place and inserted at the composer caret with no dialog).
 // Supports local GPU/CPU engines, Apple Speech, cloud BYOK providers, custom commands,
 // streaming live preview, automatic IDE context biasing, and opt-in AI cleanup with instant Skip.
-import { poly, randomId, shell } from './core.js';
+import { attachedTexts, poly, randomId, shell } from './core.js';
 import { keepSteer } from './final-conversation/sending.js';
 import {
   mediaCapabilities, resolveDictationTarget, setCleanupSkip, setDictationLevel, setDictationPreview,
@@ -12,9 +12,9 @@ import { isSideChat, summaryOf } from './projects.js';
 const { el, toast } = poly.ui;
 const native = () => window.webkit?.messageHandlers?.media;
 const isAppleAvailable = () => Boolean(native() && mediaCapabilities().appleSpeech);
-const isRemoteClient = () => poly.state.remoteSession?.remote === true;
 const callNative = (action, extra = {}) => native().postMessage({ action, ...extra });
-const targetMatches = source => Boolean(source?.target?.same(source) && source.target.available());
+const onPage = actions => !shell.phone || Boolean(shell.phonePage && actions?.closest('.phone-page') === shell.phonePage.node);
+const targetMatches = source => Boolean(source?.target?.same(source) && source.target.available() && onPage(source.target.actions()));
 const NON_RETRYABLE = new Set([
   'The recording contains no audio.',
   'No recording is active.',
@@ -175,15 +175,20 @@ function int16ToBase64(int16) {
   return btoa(parts.join(''));
 }
 
-async function startBrowserRecorder({ deviceId, onLevel, onChunk }) {
+async function startBrowserRecorder({ deviceId, onLevel, onChunk, signal }) {
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: deviceId ? { deviceId: { exact: deviceId } } : true });
   } catch (error) {
+    signal?.throwIfAborted();
     if (deviceId && (error?.name === 'OverconstrainedError' || error?.name === 'NotFoundError')) {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     } else throw error;
   }
+  // Permission and loading the worklet can both outlast the page that asked for the microphone.
+  const stopTracks = () => stream.getTracks().forEach(track => track.stop());
+  if (signal?.aborted) { stopTracks(); signal.throwIfAborted(); }
+  signal?.addEventListener('abort', stopTracks, { once: true });
   // 16 kHz where the browser can take the microphone into such a context; else (Firefox refuses a microphone at another
   // rate than the device's) the device's rate, resampled to 16 kHz by the browser's own OfflineAudioContext.
   const open = async options => {
@@ -192,6 +197,7 @@ async function startBrowserRecorder({ deviceId, onLevel, onChunk }) {
       if (!ctx.audioWorklet) throw new Error('Browser audio capture requires AudioWorklet (HTTPS or localhost).');
       await ctx.resume().catch(() => {});
       await ctx.audioWorklet.addModule('/final-media/pcm-worklet.js');
+      signal?.throwIfAborted();
       const source = ctx.createMediaStreamSource(stream);
       // 'explicit' + 'speakers' mixes every input channel down to mono, as ScriptProcessorNode(…, 1, 1) did.
       const worklet = new AudioWorkletNode(ctx, 'poly-pcm-capture', {
@@ -212,10 +218,12 @@ async function startBrowserRecorder({ deviceId, onLevel, onChunk }) {
   let workletNode;
   try {
     ({ ctx: audioCtx, source: sourceNode, worklet: workletNode } = await open({ sampleRate: TARGET_SAMPLE_RATE })
-      .catch(() => open()));
+      .catch(() => { signal?.throwIfAborted(); return open(); }));
   } catch (error) {
-    stream.getTracks().forEach(track => track.stop());
+    stopTracks();
     throw error;
+  } finally {
+    signal?.removeEventListener('abort', stopTracks);
   }
 
   const capturedSampleRate = audioCtx.sampleRate;
@@ -287,7 +295,7 @@ async function startBrowserRecorder({ deviceId, onLevel, onChunk }) {
     try { workletNode.disconnect(); } catch { /* ignore */ }
     try { sourceNode.disconnect(); } catch { /* ignore */ }
     try { silentGain.disconnect(); } catch { /* ignore */ }
-    stream.getTracks().forEach(track => track.stop());
+    stopTracks();
     audioCtx.close().catch(() => {});
   };
 
@@ -415,9 +423,7 @@ function checkFirstRunAvailability(status) {
     if (settings.fallback === 'local' && hasInstalledLocal) return { ok: true };
     toast(
       'Apple Speech is only available in the Poly Mac app. Choose Local or Cloud in Settings › Voice.',
-      isRemoteClient()
-        ? { error: true }
-        : { error: true, action: 'Open Voice settings', run: () => poly.settings.open('voice') },
+      { error: true, action: 'Open Voice settings', run: () => poly.settings.open('voice') },
     );
     return { ok: false };
   }
@@ -429,9 +435,7 @@ function checkFirstRunAvailability(status) {
   }
   toast(
     'No local speech model is installed yet.',
-    isRemoteClient()
-      ? { error: true }
-      : { error: true, action: 'Open Voice settings', run: () => poly.settings.open('voice') },
+    { error: true, action: 'Open Voice settings', run: () => poly.settings.open('voice') },
   );
   return { ok: false };
 }
@@ -482,7 +486,7 @@ async function sendAwayDictation(source, key, text) {
   }
   const kept = main && key ? String(poly.store.get(key, '') || '') : '';
   const extraItems = main && key ? poly.store.get(`${key}:texts`, []) : [];
-  const extraTexts = Array.isArray(extraItems) ? extraItems.filter(item => typeof item?.text === 'string').map(item => item.text) : [];
+  const extraTexts = Array.isArray(extraItems) ? attachedTexts(extraItems) : [];
   const mergedInput = `${kept}${kept && !/\s$/.test(kept) ? ' ' : ''}${text}`;
   const promptText = [mergedInput, ...extraTexts].filter(Boolean).join('\n').trim();
   let targetChatId = source.chat || null;
@@ -554,7 +558,7 @@ async function deliverTranscript(transcript, source, { allowAutoSend = true } = 
   const shouldAutoSend = allowAutoSend && autoSendEnabled();
   if (main ? source.composer.exportDraft().key === key : source.target.live()) {
     const actionsEl = main ? source.actions : source.target.actions?.();
-    const visible = Boolean(actionsEl?.isConnected && !actionsEl.closest('[hidden], [inert]') && actionsEl.getClientRects().length > 0);
+    const visible = Boolean(actionsEl?.isConnected && onPage(actionsEl) && !actionsEl.closest('[hidden], [inert]') && actionsEl.getClientRects().length > 0);
     const typing = document.activeElement;
     const inSource = main
       ? Boolean(source.actions?.closest('.tab-chat')?.contains(typing))
@@ -640,8 +644,7 @@ async function retryDictation(source) {
 
 function wantsStreamingFor(status) {
   const activeModel = (status?.models || []).find(m => m.id === status?.settings?.localModelId);
-  return !isRemoteClient()
-    && status?.settings?.engine === 'local'
+  return status?.settings?.engine === 'local'
     && status?.settings?.streaming !== false
     && Boolean(activeModel?.installed && activeModel?.supportsStreaming);
 }
@@ -666,7 +669,7 @@ function refreshSpeechStatus() {
 }
 
 // ---- Reusable capture session (used by both composer dictation and Settings › Voice Test dictation) ------------------
-async function startCaptureSession({ context, onState, onLevel, onPreview, onRegisterSkip }) {
+async function startCaptureSession({ context, onState, onLevel, onPreview, onRegisterSkip, signal }) {
   // When cached speech status confirms dictation is configured, open the native mic immediately in parallel with
   // refreshing /api/speech/status so engine IPC never delays the first spoken words.
   const optimisticNative = Boolean(native() && canStartImmediately(cachedSpeechStatus));
@@ -687,8 +690,8 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
     }
     throw error;
   }
-  const preflight = checkFirstRunAvailability(status);
-  if (!preflight.ok) {
+  const preflight = signal?.aborted ? null : checkFirstRunAvailability(status);
+  if (!preflight?.ok) {
     if (recPromise) {
       await Promise.allSettled([callNative('cancel'), recPromise]);
     }
@@ -799,6 +802,7 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
       tick();
     } else {
       browserRecorder = await startBrowserRecorder({
+        signal,
         deviceId: microphoneId(),
         onLevel,
         onChunk: wantsStreaming ? enqueueChunk : null,
@@ -811,6 +815,7 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
       cancelStream(sessionId);
       sessionId = null;
     }
+    if (signal?.aborted) return null;
     throw error;
   }
 
@@ -897,7 +902,7 @@ async function startCaptureSession({ context, onState, onLevel, onPreview, onReg
 }
 
 // Inline test dictation for Settings › Voice (never touches any composer).
-export async function startTestDictation({ onState, onLevel, onPreview, onRegisterSkip } = {}) {
+export async function startTestDictation({ signal, onState, onLevel, onPreview, onRegisterSkip } = {}) {
   if (active) throw new Error('Another dictation is currently active.');
   active = true;
   setMediaBusy(true);
@@ -905,6 +910,7 @@ export async function startTestDictation({ onState, onLevel, onPreview, onRegist
   let session;
   try {
     session = await startCaptureSession({
+      signal,
       context: { projectName: '', files: [], draftBefore: '', draftSelection: '', draftAfter: '' },
       onState,
       onLevel,
@@ -960,6 +966,8 @@ let shown = null, landing = Promise.resolve();
 async function dictate(target, mode = 'toggle', gen = null, started = () => {}) {
   if (gen !== null && gen !== generation) return;
   const source = target.origin();
+  const signal = shell.phonePage?.signal;
+  source.signal = signal;
   let session = null;
   let context = null;
   let finished;
@@ -977,10 +985,12 @@ async function dictate(target, mode = 'toggle', gen = null, started = () => {}) 
     setDictationState('idle');
   };
 
+  const finishOnLeave = () => stop(true, { suppressAutoSend: true });
   const stop = async (keep, { suppressAutoSend = false } = {}) => {
     if (suppressAutoSend) autoSendSuppressed = true;
     if (stopping) return;
     stopping = true;
+    signal?.removeEventListener('abort', finishOnLeave);
     finishDictation = null;
     cancelDictation = null;
     if (!keep) {
@@ -1003,9 +1013,7 @@ async function dictate(target, mode = 'toggle', gen = null, started = () => {}) 
         notifiedAppleFallback = true;
         toast(
           'Transcribed with Apple Speech (no local model installed).',
-          isRemoteClient()
-            ? {}
-            : { action: 'Download local model', run: () => poly.settings.open('voice') },
+          { action: 'Download local model', run: () => poly.settings.open('voice') },
         );
       }
       if (warning) showRetryToast(warning, source);
@@ -1026,6 +1034,7 @@ async function dictate(target, mode = 'toggle', gen = null, started = () => {}) 
   try {
     context = collectContext(target);
     session = await startCaptureSession({
+      signal,
       context,
       onState: next => { show(next); if (next === 'cleaning') free(); },
       onLevel: rms => { if (!stopping) setDictationLevel(rms); },
@@ -1034,10 +1043,12 @@ async function dictate(target, mode = 'toggle', gen = null, started = () => {}) 
     });
     if (!session) return;
     source.take = session.take;
-    if (gen !== null && gen !== generation) {
+    if (signal?.aborted || (gen !== null && gen !== generation)) {
       await session.abort();
       return;
     }
+    // Leaving mid-sentence keeps the words for review, as Escape does.
+    signal?.addEventListener('abort', finishOnLeave, { once: true });
     finishDictation = opts => { stop(true, opts); return true; };
     cancelDictation = () => { stop(false); return true; };
     dictationStarting = false;
@@ -1058,7 +1069,7 @@ async function dictate(target, mode = 'toggle', gen = null, started = () => {}) 
   }
 }
 
-let queued = false;
+let queued = null;
 function toggleDictation(target = null) {
   if (finishDictation) {
     // Another chat's microphone, two side by side: this recording ends, and that chat's starts.
@@ -1066,11 +1077,18 @@ function toggleDictation(target = null) {
     finishDictation();
     if (!other) return true;
   }
-  if (dictationStarting) { finishWhenReady = true; return true; }
-  if (queued || !mediaCapabilities().dictation) return queued;
-  // Pressed while the last recording's words are being recognized: it starts right after.
-  queued = true;
-  const go = () => { queued = false; return run(resolved => dictate(resolved, 'toggle'), target); };
+  if (dictationStarting && !shown?.signal?.aborted) { finishWhenReady = true; return true; }
+  // A second tap waits for transcription, but cannot start after the user leaves and returns.
+  const page = shell.phonePage;
+  if (queued && queued.page === page) return true;
+  if (!mediaCapabilities().dictation) return false;
+  const request = { page };
+  queued = request;
+  const go = () => {
+    if (queued !== request) return false;
+    queued = null;
+    return run(resolved => dictate(resolved, 'toggle'), target, page);
+  };
   const result = ending.then(go, go);
   ending = result.catch(() => {});
   return result;
@@ -1091,7 +1109,8 @@ function begin(mode) {
   const listening = new Promise(resolve => { started = resolve; });
   Promise.all([listening, new Promise(resolve => setTimeout(resolve, mode === 'hold' ? TAP_MS : 0))])
     .then(() => { if (pendingGeneration === gen) pendingGeneration = null; });
-  const go = () => run(resolved => dictate(resolved, mode, gen, started)).finally(started);
+  const page = shell.phonePage;
+  const go = () => run(resolved => dictate(resolved, mode, gen, started), null, page).finally(started);
   const result = ending.then(go, go);
   ending = result.catch(() => {});
   return result;
@@ -1102,7 +1121,7 @@ function press(mode) {
   held = { mode: 'consumed', downAt: performance.now(), gen: 0 };
   if (mode === 'hold' && pendingGeneration !== null) return cancelPending();
   if (finishDictation) return dictationMode === 'toggle' || dictationMode === 'auto' ? finishDictation() : true;
-  if (dictationStarting) { finishWhenReady = true; return true; }
+  if (dictationStarting && !shown?.signal?.aborted) { finishWhenReady = true; return true; }
   if (!mediaCapabilities().dictation) return false;
   held.mode = mode;
   return begin(mode);
@@ -1132,9 +1151,11 @@ function release() {
   return true;
 }
 
-async function run(action, requestedTarget = null) {
+async function run(action, requestedTarget, page) {
+  if (page !== shell.phonePage) return false;
   const target = requestedTarget || resolveDictationTarget();
   if (active || !target || !target.available()) return false;
+  if (!onPage(target.actions())) return false;
   active = true;
   try { await action(target); }
   catch (error) {

@@ -3,7 +3,7 @@
 // Holds no chat state: delegates every API and static request to `server/routes.ts` and forwards
 // `EngineEvent`s over Server-Sent Events with 15 s named `ping` keepalives.
 import buffer from 'node:buffer';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -11,6 +11,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 import type { Engine, EngineEvent } from '../src/index.ts';
 import {
   isAllowedRemoteHost,
@@ -20,7 +22,7 @@ import {
   type RemoteAllowedHosts,
 } from '../src/services/remote-access.ts';
 import {
-  SECURITY_HEADERS, errorReply, fail, get, isPageFile, json, post, sanitizeConnectionForRemote,
+  SECURITY_HEADERS, errorReply, fail, get, isPageFile, json, post,
   type Body, type Reply, type RequestContext,
 } from './routes.ts';
 
@@ -114,6 +116,20 @@ function sendReply(res: ServerResponse, reply: Reply): void {
     return;
   }
   res.end(reply.body);
+}
+
+const gzip = promisify(zlib.gzip);
+/**
+ * One of the page's own files on its way to a phone: compressed, and kept there till it changes here, which each start asks.
+ * Only these are, as they hold nothing of the person's.
+ */
+async function pageFile(req: IncomingMessage, reply: Reply): Promise<Reply> {
+  if (reply.body instanceof Readable) return reply;
+  const etag = `"${createHash('sha256').update(reply.body).digest('base64url')}"`;
+  const headers = { ...reply.headers, 'Cache-Control': 'no-cache', ETag: etag, Vary: 'Accept-Encoding' };
+  if (req.headers['if-none-match']?.includes(etag)) return { status: 304, type: '', body: '', headers };
+  if (typeof reply.body !== 'string' || !/\bgzip\b/.test(String(req.headers['accept-encoding'] || ''))) return { ...reply, headers };
+  return { ...reply, body: await gzip(reply.body), headers: { ...headers, 'Content-Encoding': 'gzip' } };
 }
 
 /** Sends a structured error reply if headers have not been written; otherwise cuts the response cleanly. */
@@ -312,18 +328,10 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
     }
   };
 
+  // A phone is told what computer use does, and the page that shows it then reads the picture (`cua-viewer.js`). The
+  // picture some page's read took is not sent on: every phone would load it, and read again at each.
   const broadcastEvent = (event: EngineEvent) => {
-    if (options.mode === 'remote') {
-      if (event.type === 'cua' || event.type === 'speech') return;
-      if (
-        (event.type === 'terminal' || event.type === 'terminals' || event.type === 'terminal-reset' || event.type === 'terminal-wait')
-        && !event.chat
-      ) return;
-      if (event.type === 'connection') {
-        broadcastRaw(`event: connection\ndata: ${JSON.stringify({ type: 'connection', status: sanitizeConnectionForRemote(event.status) })}\n\n`);
-        return;
-      }
-    }
+    if (options.mode === 'remote' && event.type === 'cua' && event.frame) return;
     broadcastRaw(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
   };
 
@@ -436,7 +444,8 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
 
     // Public unauthenticated assets, pairing page, pairing claim, and SAS confirmation poll endpoints.
     if (req.method === 'GET' && (isPageFile(pathname) || pathname === '/pair' || pathname === '/favicon.ico')) {
-      return sendReply(res, await get(poly, url, asked));
+      const reply = await get(poly, url, asked);
+      return sendReply(res, isPageFile(pathname) ? await pageFile(req, reply) : reply);
     }
     if (req.method === 'POST' && pathname === '/api/remote-access/claim') {
       const body = await readJsonBody(req, AUTH_BODY_LIMIT);
@@ -478,7 +487,10 @@ export function createPolyHttpServer(options: PolyHttpServerOptions): PolyHttpSe
         const location = chat ? `/pair?chat=${encodeURIComponent(chat)}` : '/pair';
         return sendReply(res, { status: 302, type: '', body: '', headers: { Location: location } });
       }
-      return sendReply(res, json(401, { error: 'Pair this device from Poly on your Mac.' }));
+      // Only a session probe carrying a cookie can confirm that Poly no longer accepts that sign-in.
+      const code = req.method === 'GET' && pathname === '/api/remote-access/session' && rawToken
+        ? 'poly_device_revoked' : undefined;
+      return sendReply(res, json(401, { error: 'Pair this device from Poly on your Mac.', code }));
     }
 
     if (req.method === 'POST' && pathname === '/api/remote-access/sign-out') {

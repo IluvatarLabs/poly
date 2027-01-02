@@ -1,6 +1,6 @@
 // Interactive overlays loaded lazily on first use (`core.js` `hand`): modal dialogs, context menus, tab menus
 // (rename, pin, close all), pane + menus, tab drag helpers, and the ⌘/ shortcut sheet (`keys.js`).
-import { poly, shell, el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, closeOwnChat, canReopenTab, reopenTab, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats } from '../core.js';
+import { poly, shell, el, icon, keyLabel, place, viewRoom, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, closeOwnChat, canReopenTab, reopenTab, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats } from '../core.js';
 import { splitOpens } from '../settings.js';
 
 // Its look comes first: the module is handed out once its sheet has come (`hand.css`), so nothing it draws shows unstyled.
@@ -163,9 +163,9 @@ document.addEventListener('pointerdown', event => {
     openMenu.hidePopover();
   }
 }, true);
-export function menu(anchor, items, { whole = false } = {}) {
+export function menu(anchor, items, { whole = false, className = '' } = {}) {
   if (poly.ui.wasToggleDismissed(anchor)) return () => {};
-  const node = el('div', { class: `menu has-scroll${whole ? ' menu-whole' : ''}`, role: 'menu', popover: 'manual' });
+  const node = el('div', { class: `menu has-scroll${whole ? ' menu-whole' : ''}${className ? ` ${className}` : ''}`, role: 'menu', popover: 'manual' });
   // Where the focus goes back as it closes (`focusBefore`), and the element the browser itself gives it back to as the
   // popover hides (the one focused as it opened: a clicked ⋯ or row in Chromium).
   const home = focusBefore(node);
@@ -203,7 +203,10 @@ export function menu(anchor, items, { whole = false } = {}) {
     const size = box.getBoundingClientRect();
     let x = parent.right - 4;
     if (x + size.width > innerWidth - 8) x = Math.max(8, parent.left - size.width + 4);
-    const y = Math.max(8, Math.min(at.top - 5, innerHeight - size.height - 8));
+    const room = viewRoom();
+    const y = room.push + Math.max(room.top + 8, Math.min(at.top - 5, room.bottom - size.height - 8));
+    // On the phone, where neither side has room, over its menu from the item down.
+    if (shell.phone) x = Math.min(parent.left + 16, innerWidth - size.width - 8);
     box.style.setProperty('left', `${x}px`);
     box.style.setProperty('top', `${y}px`);
     if (focus) levels.get(box)?.find(button => !button.disabled)?.focus({ preventScroll: true });
@@ -238,7 +241,9 @@ export function menu(anchor, items, { whole = false } = {}) {
           node.hidePopover();
           item.run?.();
         },
-        onpointerenter: () => {
+        onpointerenter: event => {
+          // A finger opens a submenu by its tap alone: what comes up under it as it lands would take the tap.
+          if (event.pointerType === 'touch') return;
           if (nested && !item.disabled) openSubmenu(button, item.items, level + 1, false);
           else closeFrom(level + 1);
         },
@@ -247,7 +252,7 @@ export function menu(anchor, items, { whole = false } = {}) {
       el('span', { class: 'menu-label' }, el('span', { class: 'menu-name' }, item.label), item.detail || item.reason ? el('span', { class: 'menu-detail' }, item.reason || item.detail) : null),
       item.value ? el('span', { class: 'menu-key menu-value' }, item.value) : null,
       item.key ? el('kbd', { class: 'menu-key' }, keyLabel(item.key)) : null,
-      nested ? el('span', { class: 'menu-more' }, icon('chevron-right')) : null);
+      nested ? el('span', { class: 'menu-more' }, icon('chevron-right')) : item.icon ? el('span', { class: 'menu-icon' }, icon(item.icon)) : null);
       button.dataset.level = String(level);
       buttons.push(button);
       container.append(button);
@@ -328,7 +333,8 @@ export function menu(anchor, items, { whole = false } = {}) {
   return close;
 }
 
-export function tabMenu(event, id, { pane = false } = {}) {
+// `before`: items of a phone's page ahead of the tab's own (`mobile-pages.js`).
+export function tabMenu(event, id, { pane = false, before = [] } = {}) {
   if (poly.ui.wasToggleDismissed(event)) return;
   const record = tabRecords.get(id);
   const leaf = record && paneHolding(recordLayout(record), id);
@@ -336,7 +342,7 @@ export function tabMenu(event, id, { pane = false } = {}) {
   // Split (⌘\, ⌥⌘\): splitting a terminal or browser tab opens a fresh sibling pane; a multi-tab pane moves the tab into
   // a new pane; a 1-tab pane offers a submenu choosing what to open in the new split pane.
   const direct = Boolean(record.split || liveIn(leaf).length > 1);
-  const split = direct
+  const split = shell.phone ? [] : direct
     ? [
       { label: 'Split right', key: commands.keyLabel('tab.split-right'), run: () => splitTab(record.id, 'right') },
       { label: 'Split down', key: commands.keyLabel('tab.split-down'), run: () => splitTab(record.id, 'down') },
@@ -383,7 +389,7 @@ export function tabMenu(event, id, { pane = false } = {}) {
   Promise.resolve(own).catch(error => { fail(error); return []; }).then(items => {
     const mine = Array.isArray(items) ? items : [];
     // Tab-specific items first (e.g., file options and menu), then pane-level actions.
-    menu(event, [...(mine.length ? [...mine, '-'] : []), ...split, '-',
+    menu(event, [...before, ...(mine.length ? [...mine, '-'] : []), ...split, '-',
       ...(record.preview ? [{ label: 'Keep open', run: () => keepTab(record) }] : []),
       // A tab that renames its chat has the chat's own Rename chat… among its items.
       ...(record.rename ? [] : [{ label: 'Rename tab', run: () => renameInPlace(record) }]),
@@ -400,6 +406,13 @@ export function tabMenu(event, id, { pane = false } = {}) {
 // For a chat tab, renames the underlying chat (`projects.js` `setChatTitle`), keeping the existing title if cleared.
 export function renameInPlace(record) {
   if (record.renaming || tabRecords.get(record.id) !== record) return;
+  // A phone has no row of tabs to write in: the name is asked for in a sheet.
+  if (shell.phone) {
+    prompt({ title: 'Rename tab', value: shownTitle(record), placeholder: record.title }).then(name => {
+      if (typeof name === 'string' && tabRecords.get(record.id) === record) nameTab(record, name === record.title ? '' : name);
+    }, fail);
+    return;
+  }
   const chatId = record.kind === 'chat' ? chatOfTab(record) : null;
   if (record.kind === 'chat' && (!chatId || !chatRenameOf)) return;
   record.renaming = true;

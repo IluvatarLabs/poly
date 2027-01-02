@@ -142,6 +142,6 @@ export class ScheduleService {
   async scheduleReply(entry: ChatEntry, turn: string): Promise<string | null> {
     const index = await this.host.chatIndex(entry);
     const reply = index.facts.findLast(record => record.type === 'message' && record.role === 'assistant' && record.turn === turn);
-    return reply ? (index.one(reply.seq) as Of<'message'>).text : null;
+    return reply ? (await index.one(reply.seq) as Of<'message'>).text : null;
   }
 }

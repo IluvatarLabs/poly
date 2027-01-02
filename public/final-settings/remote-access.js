@@ -331,7 +331,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     rowOf(rowId)?.showError('');
     node.disabled = true;
     try {
-      if (poly.app.ios && typeof window.polyIOS?.registerPush === 'function') {
+      if (poly.app.ios) {
         if (checked) {
           const sub = await window.polyIOS.registerPush(session.vapidPublicKey);
           if (!sub?.endpoint || !sub?.keys?.p256dh || !sub?.keys?.auth) {
@@ -347,9 +347,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
           tell('Phone notifications enabled');
         } else {
           await poly.post('/api/push/unsubscribe', {});
-          if (typeof window.polyIOS?.unregisterPush === 'function') {
-            await Promise.resolve(window.polyIOS.unregisterPush()).catch(() => {});
-          }
+          await Promise.resolve(window.polyIOS.unregisterPush()).catch(() => {});
           localSubscribed = false;
           session = { ...session, subscribed: false };
           poly.state.remoteSession = session;
@@ -438,9 +436,10 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
   function remoteDeviceSections() {
     const iosNative = poly.app.ios;
     const iosNonStandalone = !iosNative && isIosBrowser() && !isStandaloneMode();
+    // The iPhone app offers alerts only once it has a relay to send them through; until then there is no row for them.
+    const offered = !iosNative || typeof window.polyIOS?.registerPush === 'function';
     const pushSupported = iosNative
-      ? typeof window.polyIOS?.registerPush === 'function'
-      : Boolean(window.isSecureContext && 'Notification' in window && 'serviceWorker' in navigator && 'PushManager' in window);
+      || Boolean(window.isSecureContext && 'Notification' in window && 'serviceWorker' in navigator && 'PushManager' in window);
     const permission = !iosNative && 'Notification' in window ? Notification.permission : 'granted';
     const subscribed = iosNative
       ? Boolean(session.subscribed)
@@ -453,9 +452,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
     } else if (iosNonStandalone) {
       pushHint = 'Add Poly to your Home Screen from Safari’s Share menu to enable lock-screen notifications.';
     } else if (!pushSupported) {
-      pushHint = iosNative
-        ? 'Push notifications are unavailable in this app build.'
-        : 'Requires HTTPS and a browser that supports Web Push.';
+      pushHint = 'Requires HTTPS and a browser that supports Web Push.';
     } else if (!iosNative && permission === 'denied') {
       pushHint = 'Notifications are blocked for this site. Allow them in your browser or system settings.';
     } else {
@@ -476,7 +473,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
             onclick: () => signOutDevice(),
           }, 'Sign out this device'),
         },
-        {
+        offered && {
           id: 'remote-device-push',
           title: 'Phone notifications',
           hint: pushHint,
@@ -485,7 +482,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
             ? toggle(subscribed, 'Phone notifications', (checked, node) => setRemotePush(checked, node))
             : el('span', { class: 'setting-hint' }, session.pushEnabled ? 'Unavailable' : 'Off on Mac')),
         },
-      ],
+      ].filter(Boolean),
     }];
   }
 
@@ -811,7 +808,7 @@ export function createRemoteAccess({ draw, tell, rowOf, toggle, select, addDispo
   }
 
   function page() {
-    if (session?.remote) return remoteDeviceSections();
+    if (session && !poly.offers('pairing')) return remoteDeviceSections();
     if (session && status) return macHostSections();
     return [{
       rows: [{

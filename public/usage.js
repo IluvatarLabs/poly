@@ -252,7 +252,7 @@ export const unreachable = (agent, connection = null) => {
   const fail = failures.get(keyOf(agent, connection));
   return fail ? { message: fail.message, detail: fail.detail } : null;
 };
-const runsOn = (agent, connection = null) => {
+export const runsOn = (agent, connection = null) => {
   const key = keyOf(agent, connection);
   const found = answers.get(key)?.runsOn || null;
   if (!found && !firstAsked.has(key) && connectionReady(connection)) {
@@ -822,43 +822,40 @@ function drawDetail() {
 
   const body = el('div', { class: 'usage-detail-body' }, bodyParts);
 
-  let actions = null;
-  if (!poly.state.remoteSession?.remote) {
-    const hasAuth = Boolean(info?.signIn?.command || (info?.installed && isPlanAgent));
-    const hasLogout = Boolean(info?.signIn?.logout || (info?.installed && isPlanAgent));
-    const buttons = [];
-    if (hasAuth) {
-      const primaryLabel = expired ? 'Log back in…' : signedOut ? 'Sign in…' : 'Switch account…';
-      buttons.push(el('button', {
-        type: 'button',
-        class: `btn usage-detail-btn${signedOut || expired ? ' btn-primary' : ''}`,
-        dataset: { action: 'signin' },
-        disabled: !hostReady,
-        title: hostReady ? '' : 'Host is not connected',
-        onclick: () => { detailPop.hidePopover(); poly.settings.signIn(agent, connection); },
-      }, primaryLabel));
-    }
-    if (hasLogout && !signedOut) {
-      buttons.push(el('button', {
-        type: 'button',
-        class: 'btn usage-detail-btn',
-        dataset: { action: 'signout' },
-        disabled: !hostReady,
-        title: hostReady ? '' : 'Host is not connected',
-        onclick: () => { detailPop.hidePopover(); poly.settings.signOut(agent, connection); },
-      }, 'Sign out'));
-    }
+  const signsHere = Boolean(connection) || poly.offers('sign-in');
+  const hasAuth = signsHere && Boolean(info?.signIn?.command || (info?.installed && isPlanAgent));
+  const hasLogout = signsHere && Boolean(info?.signIn?.logout || (info?.installed && isPlanAgent));
+  const buttons = [];
+  if (hasAuth) {
+    const primaryLabel = expired ? 'Log back in…' : signedOut ? 'Sign in…' : 'Switch account…';
+    buttons.push(el('button', {
+      type: 'button',
+      class: `btn usage-detail-btn${signedOut || expired ? ' btn-primary' : ''}`,
+      dataset: { action: 'signin' },
+      disabled: !hostReady,
+      title: hostReady ? '' : 'Host is not connected',
+      onclick: () => { detailPop.hidePopover(); poly.settings.signIn(agent, connection); },
+    }, primaryLabel));
+  }
+  if (hasLogout && !signedOut) {
     buttons.push(el('button', {
       type: 'button',
       class: 'btn usage-detail-btn',
-      dataset: { action: 'settings' },
-      onclick: () => { detailPop.hidePopover(); poly.settings.openAgent(agent, connection); },
-    }, 'Settings…'));
-    actions = el('div', { class: 'usage-detail-actions' }, buttons);
+      dataset: { action: 'signout' },
+      disabled: !hostReady,
+      title: hostReady ? '' : 'Host is not connected',
+      onclick: () => { detailPop.hidePopover(); poly.settings.signOut(agent, connection); },
+    }, 'Sign out'));
   }
+  buttons.push(el('button', {
+    type: 'button',
+    class: 'btn usage-detail-btn',
+    dataset: { action: 'settings' },
+    onclick: () => { detailPop.hidePopover(); poly.settings.openAgent(agent, connection); },
+  }, 'Settings…'));
 
   const scratch = document.createElement('div');
-  scratch.append(head, body, ...(actions ? [actions] : []));
+  scratch.append(head, body, el('div', { class: 'usage-detail-actions' }, buttons));
   const markup = scratch.innerHTML;
   if (drawnDetail === markup) {
     placeDetail();

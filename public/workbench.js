@@ -174,6 +174,7 @@ export function mount(poly) {
     openTabOf: path => tree.openTabOf(path),
     review: (options = {}) => changes.show(options),
     terminal: (options = {}) => shells.create(options),
+    terminalKeys: shells.keys,
     quickOpen: (options = {}) => tree.quickOpen(options),
     // A file's context menu wherever it is named (a changed file, a link in a reply, a step, the Brief): Open, Open
     // with, Reveal in Finder, Copy path, and the rest of Files' menu; returns a promise of the items, or null if the

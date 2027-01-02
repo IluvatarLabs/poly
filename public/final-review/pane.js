@@ -1,5 +1,5 @@
 // Changes implementation loaded lazily by `review.js` on first use or first Git read.
-import { keepSame, shell } from '../core.js';
+import { keepSame, preserveScroll, shell } from '../core.js';
 import { otherFolders, fileIcon } from '../files.js';
 import { createPullRequest } from '../checks.js';
 
@@ -88,6 +88,13 @@ export function review(poly, kit) {
   const chatFolders = new Map(); // a chat's folder, learned while the chat is on screen (`poly.review.reading`)
   const chosen = new Map(Object.entries(poly.store.get('review-bases', {}) || {}));
   const saveBases = () => poly.store.set('review-bases', Object.fromEntries(chosen));
+  // Chosen on another page (`core.js` `SHARED`).
+  poly.on('prefs', ({ key } = {}) => {
+    if (key !== 'review-bases') return;
+    chosen.clear();
+    for (const [where, ref] of Object.entries(poly.store.get('review-bases', {}) || {})) chosen.set(where, ref);
+    void read();
+  });
   let asks = 0;
   let reading = null;           // { folder, view, promise }
   let visible = false;
@@ -252,9 +259,7 @@ export function review(poly, kit) {
   let lastBodyScope = '';
   let lastTurnKey = null;
   function replaceBody(nodes, keepScroll = false) {
-    const top = keepScroll ? body.scrollTop : 0;
-    keepSame(body, nodes);
-    if (keepScroll && body.scrollTop !== top) body.scrollTop = top;
+    preserveScroll(body, () => keepSame(body, nodes), { keep: keepScroll });
   }
   // Whether the pane as last drawn ended in Last turn's list: a chat's event (each step of a turn) then draws that list
   // alone. The rest is drawn from Git's readings, which a chat's event does not change; drawn again, its Refresh and
@@ -1221,13 +1226,11 @@ export function review(poly, kit) {
   }
   // Redraw in place preserving scroll position; if Load full files is on, fetch full file contents for each file.
   function draw(tab, result) {
-    const top = tab.content.scrollTop;
-    const left = tab.content.scrollLeft;
-    (tab.source ? drawPatch : drawDiff)(tab, result);
-    if (result.wordsTruncated) tab.content.prepend(line('Word differences exceed the preview limit.'));
-    if (tab.ignoreWhitespace) tab.content.prepend(line('Show white space to stage or revert individual hunks.'));
-    tab.content.scrollTop = top;
-    tab.content.scrollLeft = left;
+    preserveScroll(tab.content, () => {
+      (tab.source ? drawPatch : drawDiff)(tab, result);
+      if (result.wordsTruncated) tab.content.prepend(line('Word differences exceed the preview limit.'));
+      if (tab.ignoreWhitespace) tab.content.prepend(line('Show white space to stage or revert individual hunks.'));
+    });
     const reveal = tab.reveal && tab.files.find(file => file.path === tab.reveal);
     tab.reveal = null;
     reveal?.section?.scrollIntoView({ block: 'start' });

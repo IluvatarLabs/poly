@@ -7,10 +7,13 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import { LineWriter } from '../src/final-machines/lines.ts';
 import type { Engine } from '../src/index.ts';
 import { removeTree } from '../src/log.ts';
 import { PIECE } from './explorer.ts';
 import { SECURITY_HEADERS, errorReply, get, json, post, type Body, type Reply, type RequestContext } from './routes.ts';
+
+export { LineWriter };
 
 export interface InflightEntry {
   cancelled: boolean;
@@ -26,84 +29,6 @@ export interface SmallReplyFrame {
 
 /** How much of a large answer's bytes one line carries: a click's answer waits behind at most one such line. */
 const FRAME = 256 * 1024;
-
-/** What a `LineWriter` writes to: the stream's own `write` (stdio.ts keeps the original of `process.stdout`'s), and the stream. */
-interface LineSink {
-  write(text: string): boolean;
-  stream: NodeJS.WritableStream & { writableNeedDrain?: boolean; destroyed?: boolean; writable?: boolean };
-}
-
-/** A large answer's next line, and the producer waiting for it to be written (true) or dropped (false). */
-interface Waiting {
-  dropped: () => boolean;
-  text: string;
-  written: (taken: boolean) => void;
-}
-
-/**
- * The lines of one pipe or socket. Small lines (one-line answers, events, an answer's head) are written at once; the
- * pieces of large answers wait, one line per answer, and take turns, each written only once what the stream already
- * buffers has drained. So what is ahead of a click's answer is never more than one piece, however many images are sent.
- */
-export class LineWriter {
-  private readonly sink: LineSink;
-  private readonly waiting: Waiting[] = [];
-  private pumping = false;
-  private gone = false;
-
-  constructor(sink: LineSink) {
-    this.sink = sink;
-    sink.stream.on('drain', () => this.pump());
-    const end = () => this.close();
-    sink.stream.on('close', end);
-    sink.stream.on('error', end);
-  }
-
-  /** A line that goes now, ahead of every piece still waiting. */
-  line(text: string): void {
-    if (!this.closed()) this.sink.write(text);
-  }
-
-  /**
-   * One large answer's next line, after the other answers' waiting lines: resolves once written (true), or dropped
-   * (false) when `dropped` says so (its asker gave up) or the stream has ended. Its producer pushes one line at a time.
-   */
-  piece(text: string, dropped: () => boolean): Promise<boolean> {
-    return new Promise<boolean>(written => {
-      if (this.closed() || dropped()) return written(false);
-      this.waiting.push({ dropped, text, written });
-      this.pump();
-    });
-  }
-
-  private closed(): boolean {
-    const { stream } = this.sink;
-    return this.gone || stream.destroyed === true || stream.writable === false;
-  }
-
-  private close(): void {
-    this.gone = true;
-    for (const item of this.waiting.splice(0)) item.written(false);
-  }
-
-  /** Writes waiting lines in turn while the stream takes them without buffering past its high-water mark. */
-  private pump(): void {
-    if (this.pumping) return;
-    this.pumping = true;
-    try {
-      while (this.waiting.length) {
-        if (this.closed()) return this.close();
-        if (this.sink.stream.writableNeedDrain) return;
-        const item = this.waiting.shift()!;
-        if (item.dropped()) { item.written(false); continue; }
-        this.sink.write(item.text);
-        item.written(true);
-      }
-    } finally {
-      this.pumping = false;
-    }
-  }
-}
 
 // ---- Slow requests and stalls ----------------------------------------------------------------------------------------
 // One line in the engine's log (the Mac's `engine.log`, another machine's `holder.log`) for each request answered in

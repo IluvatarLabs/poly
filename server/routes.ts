@@ -21,15 +21,16 @@ import {
 } from '../src/git.ts';
 import { PolyError, listModels, providerUsage } from '../src/index.ts';
 import type {
-  Agent, Answer, ChatState, ChatSummary, CloneRepoInput, ConnectionStatus, CuaControlInput, Editor, Engine, ErrorCode, HistoryAgent, Project, ProjectFolder, RelayReply,
+  Agent, Answer, ChatState, ChatSummary, CloneRepoInput, CuaControlInput, Editor, Engine, ErrorCode, HistoryAgent, Project, ProjectFolder, RelayReply,
   RemoteAccessSettings, SearchHit, Selection, SendInput, SettingsPatch, Terminals,
 } from '../src/index.ts';
 import type { CodexMemoriesInput, EditInput, FindOptions, FollowUpInput, GitPatchSource, GitView, HandoffInput, HunkInput, KeyAction, ReviewInput } from '../src/index.ts';
-import type { Readable } from 'node:stream';
+import { Readable } from 'node:stream';
 import {
-  cliFolders, copyEntry, createFile, fileLocation, findInFiles, importEntries, listFolder, makeFolder, openMedia, readAsset, readRaw, readText,
-  refusedPaths, renameEntry, searchFiles, trashEntry, verifyOpenable, writeText, type ConfineOptions, type ListSort, type OpenOptions,
+  antigravityCliHome, claudeHome, cliFolders, codexHome, copyEntry, createFile, fileLocation, findInFiles, importEntries, listFolder, makeFolder, openMedia, readAsset, readRaw, readText,
+  refusedPaths, renameEntry, searchFiles, trashEntry, verifyOpenable, writeText, type ListSort, type OpenOptions,
 } from './explorer.ts';
+import { isMasked, keptOnMac, mcpKept, withKept, withoutKeys, KEPT_ON_MAC } from './kept-on-mac.ts';
 
 export type Body = Record<string, unknown>;
 /**
@@ -86,7 +87,7 @@ const STATUS: Record<ErrorCode, number> = {
 const SEND_FIELDS = ['text', 'continue', 'requestId', 'agent', 'model', 'effort', 'access', 'approval', 'options', 'speed', 'plan', 'images', 'imageNames', 'clearContext'];
 // `POST /api/settings`: fields editable in Settings; `connections` is managed via `/api/connections`, and
 // `worktreeRootDefault` is read-only.
-const SETTINGS_FIELDS = ['order', 'atLimit', 'keepAwake', 'agents', 'start', 'programs', 'hidden', 'hiddenModels', 'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'largeFileMb', 'agentDefaults', 'worktreeRoot', 'upstreamRefresh', 'bypassNeverAsks', 'deleteAgentHistory', 'resumeOnRestart', 'continueEnabled', 'chatMessageLimit', 'notifications', 'provider', 'sitrep', 'claudeChrome', 'localOverrides', '_sharedSync', '_localOnly', '_markOverride', '_clearOverride'];
+const SETTINGS_FIELDS = ['order', 'atLimit', 'keepAwake', 'agents', 'start', 'programs', 'hidden', 'hiddenModels', 'tags', 'autoDeleteWorktrees', 'worktreesToKeep', 'largeFileMb', 'agentDefaults', 'worktreeRoot', 'upstreamRefresh', 'bypassNeverAsks', 'deleteAgentHistory', 'resumeOnRestart', 'continueEnabled', 'chatMessageLimit', 'notifications', 'page', 'provider', 'sitrep', 'claudeChrome', 'localOverrides', '_sharedSync', '_localOnly', '_markOverride', '_clearOverride'];
 const SELECTION_FIELDS = ['agent', 'model', 'effort', 'access', 'approval', 'options', 'speed', 'plan'];
 
 export function fail(message: string, status: number): never {
@@ -199,33 +200,20 @@ function place(poly: Engine, chatId: string | null, projectId: string | null, as
   return { where: named(folder), others: async () => [] };
 }
 // Files, Git and `/api/open` name it by `?chatId=`, else by `?projectId=`, and one of its folders by `&folder=`; Files'
-// requests and `/api/open`, which Files' menus send, also one of the CLIs' own folders (never for remote clients).
-const folderOf = (poly: Engine, url: URL, context?: RequestContext): Place => place(
+// requests and `/api/open`, which Files' menus send, also one of the CLIs' own folders.
+const folderOf = (poly: Engine, url: URL): Place => place(
   poly,
   url.searchParams.get('chatId'),
   url.searchParams.get('projectId'),
   url.searchParams.get('folder'),
-  !context?.remoteClient && /^\/api\/(?:files(?:\/|$)|open$)/.test(url.pathname),
+  /^\/api\/(?:files(?:\/|$)|open$)/.test(url.pathname),
 );
-
-function isSafeRemoteRelativePath(raw: string): boolean {
-  if (!raw) return true;
-  if (raw.includes('\0') || raw.startsWith('/') || raw === '~' || raw.startsWith('~/')) return false;
-  return !raw.split(/[/\\]/).includes('..');
-}
 
 // For `/api/files`, `/api/files/read`, `/api/files/raw`, `/api/files/asset`, and `/api/files/media`: when `path` is an explicit absolute
 // or `~/` path and no project/chat scope is provided (or the chat/project folder is unavailable), synthesize a local
 // folder handle so browsing/opening outside-project paths still works cleanly while `explorer.ts` enforces session-store
-// and existence checks. Remote clients are strictly confined to scoped chat/project folders.
-function fileRequestFolder(poly: Engine, url: URL, context?: RequestContext): Place {
-  if (context?.remoteClient) {
-    const query = url.searchParams;
-    if (!query.get('chatId') && !query.get('projectId')) {
-      fail('Remote file requests require a chat or project.', 403);
-    }
-    return folderOf(poly, url, context);
-  }
+// and existence checks.
+function fileRequestFolder(poly: Engine, url: URL): Place {
   const query = url.searchParams;
   const rawPath = query.get('path') || '';
   const isExternal = rawPath === '~' || rawPath.startsWith('~/') || rawPath.startsWith('/');
@@ -254,14 +242,9 @@ const FILE_WRITE_ROUTES = new Set([
   '/api/files/import',
 ]);
 
-// For `/api/files/{write,create,mkdir,rename,trash,copy,import}`: when `!context?.remoteClient`, allow local mutations
-// on explicit absolute or `~/` paths outside a project (or when the scoped folder is unavailable), matching
-// `fileRequestFolder`. `explorer.ts` `resolveInside(..., { change: true })` still strictly refuses CLI session stores.
-// Remote Access clients (`context?.remoteClient`) are always strictly confined via `folderOf(poly, url, context)`.
-function fileWriteFolder(poly: Engine, url: URL, body: Body, context?: RequestContext): Place {
-  if (context?.remoteClient) {
-    return folderOf(poly, url, context);
-  }
+// For `/api/files/{write,create,mkdir,rename,trash,copy,import}`: allow local mutations on explicit absolute or `~/`
+// paths outside a project (or when the scoped folder is unavailable), matching `fileRequestFolder`. `explorer.ts` `resolveInside(..., { change: true })` still strictly refuses CLI session stores.
+function fileWriteFolder(poly: Engine, url: URL, body: Body): Place {
   const where = url.pathname;
   const rawPath = where === '/api/files/import'
     ? (typeof body.to === 'string' ? body.to : '')
@@ -285,28 +268,9 @@ function fileWriteFolder(poly: Engine, url: URL, body: Body, context?: RequestCo
 
 // Lightweight file existence check for terminal path links (`GET /api/files/exists`). Resolves `path` against `cwd` or
 // the scoped chat/project folder, refusing CLI session stores and returning `{ exists: boolean }`.
-async function fileExists(poly: Engine, url: URL, context?: RequestContext): Promise<Reply> {
+async function fileExists(poly: Engine, url: URL): Promise<Reply> {
   const query = url.searchParams;
   const rawPath = (query.get('path') || '').trim();
-  if (context?.remoteClient) {
-    const chatId = query.get('chatId') || query.get('chat');
-    const projectId = query.get('projectId') || query.get('project');
-    if (!chatId && !projectId) return json(403, { error: 'Remote file requests require a chat or project.' });
-    if (!rawPath || !isSafeRemoteRelativePath(rawPath)) {
-      return json(403, { error: 'Remote clients may only access files inside the project folder.' });
-    }
-    const base = place(poly, chatId, projectId, query.get('folder'), false).where;
-    try {
-      const target = fileLocation(base, rawPath, { confine: true });
-      const real = await fs.promises.realpath(target);
-      if (refusedPaths([target, real]).length) return json(200, { exists: false });
-      const stat = await fs.promises.stat(real);
-      return json(200, { exists: stat.isFile() });
-    } catch (error) {
-      if ((error as { status?: number } | null)?.status === 403) return errorReply(error);
-      return json(200, { exists: false });
-    }
-  }
   if (!rawPath || rawPath.includes('\0')) return json(200, { exists: false });
   let target: string;
   if (rawPath === '~' || rawPath.startsWith('~/')) {
@@ -343,8 +307,8 @@ async function fileExists(poly: Engine, url: URL, context?: RequestContext): Pro
 
 // Mutating Git operations (branch switch, pull, sync, abort) require no agent at work in the target folder: a turn, or a
 // sub-agent at work after one (`working`); the chat's worktree, or the project folder shared by non-worktree chats.
-function idleIn(poly: Engine, url: URL, context?: RequestContext): void {
-  if (url.searchParams.has('folder')) return poly.reviewIdle(folderOf(poly, url, context).where);
+function idleIn(poly: Engine, url: URL): void {
+  if (url.searchParams.has('folder')) return poly.reviewIdle(folderOf(poly, url).where);
   const chatId = url.searchParams.get('chatId');
   const chat = chatId ? poly.chatFolder(chatId) : null;
   const running = chat?.worktree
@@ -496,10 +460,9 @@ function machineFor(poly: Engine, url: URL): string | null {
  * `&remote=1` marks a cross-machine read so the remote engine applies the lower remote confirmation threshold.
  */
 const OPENED = new Set(['/api/files/read', '/api/files/raw', '/api/files/media', '/api/files/asset']);
-const opening = (query: URLSearchParams, context?: RequestContext): OpenOptions => ({
+const opening = (query: URLSearchParams): OpenOptions => ({
   anyway: query.get('anyway') === '1',
   ...(query.get('remote') === '1' ? { confirmBytes: Number(query.get('limit')) * 1024 * 1024 } : {}),
-  ...(context?.remoteClient ? { confine: true } : {}),
 });
 
 /**
@@ -536,7 +499,7 @@ async function carried(poly: Engine, machine: string, url: URL, body?: Body, ask
 }
 
 /** Resolves local Mac `{ path }` entries in `body.images` to base64 payloads before forwarding a compare request over SSH. */
-async function resolveCompareImages(poly: Engine, remote: string, body: Body, context?: RequestContext): Promise<Body> {
+async function resolveCompareImages(poly: Engine, remote: string, body: Body): Promise<Body> {
   if (!Array.isArray(body.images) || !body.images.length) return body;
   const images = await Promise.all(body.images.map(async item => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
@@ -549,7 +512,6 @@ async function resolveCompareImages(poly: Engine, remote: string, body: Body, co
       return rest;
     }
     if (typeof entry.path === 'string' && entry.path.trim()) {
-      if (context?.remoteClient && !isRemoteStagedFile(poly, entry.path)) fail(REMOTE_STAGED_ERR, 403);
       const read = await readImageFile(entry.path);
       return {
         name: typeof entry.name === 'string' && entry.name.trim() ? entry.name.trim() : read.name,
@@ -829,12 +791,11 @@ async function withRemotes<T extends { repositories: { available: boolean; error
 }
 
 // Files and Git, read in the request's folder (`folderOf`); `others`, the project's other folders, where a read lists them.
-const READS: Record<string, (where: Folder, query: URLSearchParams, others: () => Promise<Folder[]>, context?: RequestContext) => unknown> = {
-  '/api/files': (where, query, _others, context) => {
+const READS: Record<string, (where: Folder, query: URLSearchParams, others: () => Promise<Folder[]>) => unknown> = {
+  '/api/files': (where, query) => {
     const rawSort = query.get('sort') || 'name';
     const sort: ListSort = rawSort === 'mtime' || rawSort === 'size' || rawSort === 'kind' ? rawSort : 'name';
     return listFolder(where, query.get('path') || '', Number(query.get('offset') || 0), {
-      confine: Boolean(context?.remoteClient),
       sort,
       order: query.get('order') === 'desc' ? 'desc' : 'asc',
       foldersFirst: query.get('foldersFirst') !== '0',
@@ -844,14 +805,13 @@ const READS: Record<string, (where: Folder, query: URLSearchParams, others: () =
   },
   // Searches the folder's file index on the engine (`searchFiles`), returning top matches across the folder and the
   // project's other folders. Supports `?query=`, `&limit=` (default 80), `&kind=file|directory`, and `&fuzzy=0`.
-  '/api/files/search': async (where, query, others, context) => {
+  '/api/files/search': async (where, query, others) => {
     const words = query.get('query') || '';
     const kind = query.get('kind');
     const options = {
       limit: Number(query.get('limit')) || undefined,
       kind: kind === 'file' || kind === 'directory' ? kind : undefined,
       fuzzy: query.get('fuzzy') !== '0',
-      ...(context?.remoteClient ? { confine: true } : {}),
     } as const;
     return { ...await searchFiles(where, words, options), others: await Promise.all((await others()).map(async folder => {
       try { return { folder: folder.path, name: folder.name, ...await searchFiles(folder, words, options) }; }
@@ -860,17 +820,16 @@ const READS: Record<string, (where: Folder, query: URLSearchParams, others: () =
   },
   // Searches file contents in the primary folder and each of the project's other folders; per-folder errors are reported
   // alongside that folder's entry without failing the whole request.
-  '/api/files/find': async (where, query, others, context) => {
+  '/api/files/find': async (where, query, others) => {
     const words = query.get('q') || '';
     // Optional `&include=` (comma-separated file-type globs) and `&dir=` (subdirectory) filters.
     const include = (query.get('include') || '').split(',').map(item => item.trim()).filter(Boolean);
     const dir = query.get('dir') || '';
-    const options: FindOptions & ConfineOptions = {
+    const options: FindOptions = {
       regex: query.get('regex') === '1',
       caseSensitive: query.get('case') === '1',
       ...(include.length ? { include } : {}),
       ...(dir ? { dir } : {}),
-      ...(context?.remoteClient ? { confine: true } : {}),
     };
     const found = await findInFiles(where, words, options);
     return {
@@ -909,23 +868,36 @@ const READS: Record<string, (where: Folder, query: URLSearchParams, others: () =
 };
 // Mutating file and Git routes using the user's own Git and `gh` CLI. Each returns `{}` unless the route returns
 // specific data (such as a saved file's mtime/hash or a created PR URL).
+function cliConfigAgent(filePath: string): 'codex' | 'claude' | 'antigravity' | null {
+  const candidates = [path.resolve(filePath)];
+  try { candidates.push(fs.realpathSync(filePath)); } catch { /* Missing or unreadable. */ }
+  const homeReal = (dir: string) => {
+    const resolved = path.resolve(dir);
+    try { return [resolved, fs.realpathSync(resolved)]; } catch { return [resolved]; }
+  };
+  const codexDirs = homeReal(codexHome());
+  const claudeDirs = homeReal(claudeHome());
+  const agyDirs = homeReal(antigravityCliHome());
+  for (const target of candidates) {
+    const dir = path.dirname(target);
+    const base = path.basename(target);
+    if (base === 'config.toml' && (codexDirs.includes(dir) || path.basename(dir) === '.codex')) return 'codex';
+    if (/^settings(?:\..+)?\.json$/.test(base) && (claudeDirs.includes(dir) || path.basename(dir) === '.claude')) return 'claude';
+    if (base === 'settings.json' && agyDirs.includes(dir)) return 'antigravity';
+  }
+  return null;
+}
+
 const done = async (work: unknown) => { await work; return {}; };
-const WRITES: Record<string, (where: Folder, body: Body, context?: RequestContext) => unknown> = {
+const WRITES: Record<string, (where: Folder, body: Body) => unknown> = {
   // `hash` (the file's SHA-256 from `readText`) avoids false conflicts when mtime changes without content changes.
-  '/api/files/write': (where, body, context) => writeText(
+  '/api/files/write': (where, body) => writeText(
     where, body.path as string, body.text as string, body.mtime as number | null | undefined, body.hash as string | null | undefined,
-    context?.remoteClient ? { confine: true } : {},
   ),
   // Move to Trash (`{ trashed, reason? }`, with `permanent` fallback), Duplicate/Paste (`{ path }`), and Finder drops (`{ paths }`).
-  '/api/files/trash': (where, body, context) => trashEntry(
-    where, body.path as string, body.permanent === true, context?.remoteClient ? { confine: true } : {},
-  ),
-  '/api/files/copy': (where, body, context) => copyEntry(
-    where, body.path as string, (body.to as string | undefined) ?? null, context?.remoteClient ? { confine: true } : {},
-  ),
-  '/api/files/import': (where, body, context) => importEntries(
-    where, body.paths as string[], (body.to as string | undefined) ?? '', context?.remoteClient ? { confine: true } : {},
-  ),
+  '/api/files/trash': (where, body) => trashEntry(where, body.path as string, body.permanent === true),
+  '/api/files/copy': (where, body) => copyEntry(where, body.path as string, (body.to as string | undefined) ?? null),
+  '/api/files/import': (where, body) => importEntries(where, body.paths as string[], (body.to as string | undefined) ?? ''),
   // Git fetch and non-interactive merge/rebase continue.
   '/api/git/fetch': where => done(gitFetch(where)),
   '/api/git/continue': (where, body) => {
@@ -960,9 +932,9 @@ const WRITES: Record<string, (where: Folder, body: Body, context?: RequestContex
     return made;
   },
   // File explorer mutations: create empty file, create directory, rename/move in place.
-  '/api/files/create': (where, body, context) => done(createFile(where, body.path as string, context?.remoteClient ? { confine: true } : {})),
-  '/api/files/mkdir': (where, body, context) => done(makeFolder(where, body.path as string, context?.remoteClient ? { confine: true } : {})),
-  '/api/files/rename': (where, body, context) => done(renameEntry(where, body.path as string, body.to as string, context?.remoteClient ? { confine: true } : {})),
+  '/api/files/create': (where, body) => done(createFile(where, body.path as string)),
+  '/api/files/mkdir': (where, body) => done(makeFolder(where, body.path as string)),
+  '/api/files/rename': (where, body) => done(renameEntry(where, body.path as string, body.to as string)),
 };
 
 // Validates a History session reference (`agent`, `id`, `folder`) against any agent known to the engine.
@@ -1058,237 +1030,45 @@ async function openSnippetsFolder(poly: Engine): Promise<{ dir: string; snippets
   return listSnippets(poly);
 }
 
-const REMOTE_ACCESS_ADMIN_MSG = 'Manage Remote Access from Poly on your Mac.';
-const REMOTE_STAGED_ERR = 'Remote uploads must use staged files.';
-
-function requireLocalAdmin(context?: RequestContext, message = 'This action is only available in Poly on your Mac.'): Reply | null {
-  return context?.remoteClient ? json(403, { error: message }) : null;
-}
-
-function isRemoteStagedFile(poly: Engine, rawPath: unknown): boolean {
-  if (typeof rawPath !== 'string' || !rawPath || rawPath.includes('\0') || !path.isAbsolute(rawPath)) return false;
-  const stagedRoot = path.join(poly.dataDir, 'staged-remote');
-  let stagedReal: string;
-  try {
-    stagedReal = fs.realpathSync(stagedRoot);
-    if (!fs.statSync(stagedReal).isDirectory()) return false;
-  } catch {
-    return false;
-  }
-  const prefix = stagedReal.endsWith(path.sep) ? stagedReal : `${stagedReal}${path.sep}`;
-  let fileReal: string;
-  try {
-    if (!fs.lstatSync(rawPath).isFile()) return false;
-    fileReal = fs.realpathSync(rawPath);
-  } catch {
-    return false;
-  }
-  if (!fileReal.startsWith(prefix)) return false;
-  try {
-    return fs.statSync(fileReal).isFile();
-  } catch {
-    return false;
-  }
-}
-
-function assertRemoteStagedPath(poly: Engine, rawPath: unknown, context?: RequestContext): Reply | null {
-  if (!context?.remoteClient) return null;
-  return isRemoteStagedFile(poly, rawPath) ? null : json(403, { error: REMOTE_STAGED_ERR });
-}
-
-function assertRemoteStagedPaths(poly: Engine, rawPaths: unknown, context?: RequestContext): Reply | null {
-  if (!context?.remoteClient) return null;
-  if (!Array.isArray(rawPaths)) return json(403, { error: REMOTE_STAGED_ERR });
-  for (const item of rawPaths) {
-    if (!isRemoteStagedFile(poly, item)) return json(403, { error: REMOTE_STAGED_ERR });
-  }
-  return null;
-}
-
-function assertRemoteCompareImages(poly: Engine, body: Body, context?: RequestContext): Reply | null {
-  if (!context?.remoteClient || !Array.isArray(body.images)) return null;
-  for (const item of body.images) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
-    const entry = item as Record<string, unknown>;
-    if (entry.path !== undefined) {
-      const blocked = assertRemoteStagedPath(poly, entry.path, context);
-      if (blocked) return blocked;
-    }
-  }
-  return null;
-}
-
-export function sanitizeConnectionForRemote(s: ConnectionStatus): Pick<ConnectionStatus, 'id' | 'name' | 'state' | 'on'> & { color?: string } {
-  return {
-    id: s.id,
-    name: s.name,
-    state: s.state,
-    on: s.on,
-    ...(s.color ? { color: s.color } : {}),
-  };
-}
-
-function sanitizeSpeechStatusForRemote(status: Awaited<ReturnType<Engine['speech']['status']>>) {
-  const { hardwareBackends: _hardwareBackends, ...rest } = status;
-  return {
-    ...rest,
-    settings: {
-      ...status.settings,
-      customCommand: '',
-      cloudBaseUrl: '',
-      cleanup: {
-        ...status.settings.cleanup,
-        customCommand: '',
-        cloudBaseUrl: '',
-      },
-    },
-    models: status.models.map(({ path: _path, reusedFrom: _reusedFrom, ...model }) => ({
-      ...model,
-      ...(model.custom ? { description: 'Linked local GGUF' } : {}),
-    })),
-    keys: {},
-  };
-}
-
-function sanitizeSettingsForRemote(raw: unknown): unknown {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
-  const {
-    worktreeRoot: _worktreeRoot,
-    worktreeRootDefault: _worktreeRootDefault,
-    projectlessFolder: _projectlessFolder,
-    programs: _programs,
-    connections,
-    ...rest
-  } = raw as Record<string, unknown>;
-  if (Array.isArray(connections)) {
-    return {
-      ...rest,
-      connections: connections.map(item => {
-        if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
-        const c = item as Record<string, unknown>;
-        return {
-          id: c.id,
-          name: c.name,
-          on: c.on,
-          ...(typeof c.color === 'string' && c.color ? { color: c.color } : {}),
-        };
-      }),
-    };
-  }
-  return rest;
-}
-
-function assertRemoteProjectFolder(poly: Engine, projectId: string, folder: unknown, context?: RequestContext): Reply | null {
-  if (!context?.remoteClient || folder === undefined) return null;
-  if (typeof folder !== 'string' || !folder) return requireLocalAdmin(context);
-  const project = poly.projects().find(item => item.id === projectId);
-  if (!project) return requireLocalAdmin(context);
-  const allowed = project.path === folder || project.folders.some(item => item.path === folder);
-  return allowed ? null : requireLocalAdmin(context);
-}
-
-function requireChatTerminal(poly: Engine, terminalId: string, context?: RequestContext): Reply | null {
-  if (!context?.remoteClient) return null;
-  const remoteHost = poly.remotes.machineOf({ terminal: terminalId });
-  if (remoteHost) {
-    const chat = poly.remotes.chatOfTerminal(terminalId);
-    return chat ? null : requireLocalAdmin(context);
-  }
-  try {
-    const info = poly.terminals.info(terminalId);
-    return info.chat ? null : requireLocalAdmin(context);
-  } catch {
-    return null;
-  }
-}
-
-function assertRemoteForwardedFileRequest(poly: Engine, remoteHost: string, url: URL, body: Body | undefined, context?: RequestContext): Reply | null {
-  if (!context?.remoteClient) return null;
-  const where = url.pathname;
-  if (where !== '/api/files' && !where.startsWith('/api/files/')) return null;
-  const query = url.searchParams;
-  const chatId = query.get('chatId') || query.get('chat');
-  const projectId = query.get('projectId') || query.get('project');
-  if (!chatId && !projectId) return json(403, { error: 'Remote file requests require a chat or project.' });
-  const askedFolder = query.get('folder');
-  if (askedFolder) {
-    if (projectId) {
-      const folderBlocked = assertRemoteProjectFolder(poly, projectId, askedFolder, context);
-      if (folderBlocked) return folderBlocked;
-    } else {
-      const allowed = poly.projects().some(p => p.connection === remoteHost && (p.path === askedFolder || p.folders.some(f => f.path === askedFolder)));
-      if (!allowed) return requireLocalAdmin(context);
-    }
-  }
-  if (!body) {
-    const qPath = query.get('path') || '';
-    const qDir = query.get('dir') || '';
-    if (!isSafeRemoteRelativePath(qPath) || !isSafeRemoteRelativePath(qDir)) {
-      return json(403, { error: 'Remote clients may only access files inside the project folder.' });
-    }
-    return null;
-  }
-  if (where === '/api/files/import') return requireLocalAdmin(context);
-  if (where === '/api/files/copy' || where === '/api/files/rename' || where === '/api/files/trash') {
-    const clean = typeof body.path === 'string' ? body.path.replace(/\/+$/, '') : '';
-    if (!clean || clean.split('/').every(part => !part || part === '.')) {
-      return json(403, { error: 'Remote clients may only access files inside the project folder.' });
-    }
-  }
-  if (body.path !== undefined && (typeof body.path !== 'string' || !isSafeRemoteRelativePath(body.path))) {
-    return json(403, { error: 'Remote clients may only access files inside the project folder.' });
-  }
-  if (body.to !== undefined && body.to !== null && (typeof body.to !== 'string' || !isSafeRemoteRelativePath(body.to))) {
-    return json(403, { error: 'Remote clients may only access files inside the project folder.' });
-  }
-  return null;
-}
-
-function hasNonEmptyTerminalOverride(value: unknown): boolean {
-  if (value === undefined || value === null) return false;
-  if (typeof value === 'string') return value.length > 0;
-  return true;
-}
-
-function resolveConfinedTerminalCwd(poly: Engine, chatId: string, body: Body, context: RequestContext): { cwd: string } | { blocked: Reply } {
-  let chatRoot: string;
-  try {
-    chatRoot = fs.realpathSync(place(poly, chatId, null, null).where.path);
-  } catch {
-    return { blocked: json(403, { error: 'The project folder is unavailable.' }) };
-  }
-  const hasCwd = body.cwd !== undefined && body.cwd !== null && body.cwd !== '';
-  const requested = hasCwd ? body.cwd : body.folder;
-  if (requested === undefined || requested === null || requested === '') return { cwd: chatRoot };
-  if (typeof requested !== 'string' || requested.includes('\0') || requested === '~' || requested.startsWith('~/')) {
-    return { blocked: requireLocalAdmin(context)! };
-  }
-  const trimmed = requested.trim();
-  if (!trimmed) return { cwd: chatRoot };
-  const candidate = path.isAbsolute(trimmed) ? path.resolve(trimmed) : path.resolve(chatRoot, trimmed);
-  let targetReal: string;
-  try {
-    targetReal = fs.realpathSync(candidate);
-  } catch {
-    return { blocked: requireLocalAdmin(context)! };
-  }
-  const fold = (value: string) => (process.platform === 'darwin' ? value.toLowerCase() : value);
-  const rootFold = fold(chatRoot);
-  const targetFold = fold(targetReal);
-  const rootPrefix = rootFold.endsWith(path.sep) ? rootFold : `${rootFold}${path.sep}`;
-  if (targetFold !== rootFold && !targetFold.startsWith(rootPrefix)) {
-    return { blocked: requireLocalAdmin(context)! };
-  }
-  try {
-    if (!fs.statSync(targetReal).isDirectory()) return { blocked: requireLocalAdmin(context)! };
-  } catch {
-    return { blocked: requireLocalAdmin(context)! };
-  }
-  return { cwd: targetReal };
-}
-
 /** Every GET but the event stream. */
-export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: RequestContext): Promise<Reply> {
+export const get = (poly: Engine, url: URL, asked: Asked = {}, context?: RequestContext): Promise<Reply> => (
+  context?.remoteClient ? forDevice(poly, url, undefined, () => reads(poly, url, asked, context)) : reads(poly, url, asked, context));
+export const post = (poly: Engine, url: URL, body: Body, context?: RequestContext): Promise<Reply> => (
+  context?.remoteClient ? forDevice(poly, url, body, given => writes(poly, url, given, context)) : writes(poly, url, body, context));
+
+/**
+ * A paired device's request, here or on the SSH host it was carried to: refused before anything else where it is of what
+ * stays on the Mac (`kept-on-mac.ts`), else answered from the same table as the Mac's own, with no key value in the answer.
+ */
+async function forDevice(poly: Engine, url: URL, body: Body | undefined, answer: (body: Body) => Promise<Reply>): Promise<Reply> {
+  const refused = keptOnMac(url.pathname, body);
+  if (refused) return json(refused.status, { error: refused.error });
+  let reply: Reply;
+  try {
+    // Settings go to a host by its `connection` alone (`writes`), whatever project or chat the address names.
+    const away = url.searchParams.get('connection') || (url.pathname !== '/api/settings' && machineFor(poly, url));
+    const given = body && !away ? await knownHere(poly, url, body) : body;
+    if (body && !given) return json(403, { error: KEPT_ON_MAC });
+    reply = await answer(given ?? {});
+  } catch (error) { reply = errorReply(error); }
+  if (!isMasked(url.pathname, reply.status) || !reply.type.startsWith('application/json')) return reply;
+  const text = reply.body instanceof Readable ? Buffer.concat(await reply.body.toArray()).toString('utf8') : reply.body.toString();
+  const { type, headers = {} } = reply;
+  const kept = Object.fromEntries(Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'content-length'));
+  let value: unknown;
+  try { value = JSON.parse(text); } catch { return json(502, { error: 'The engine answered with no reply Poly can read.' }); }
+  return { status: reply.status, type, body: JSON.stringify(withoutKeys(url.pathname, reply.status, value)), ...(Object.keys(kept).length ? { headers: kept } : {}) };
+}
+/** What only the engine that holds the settings can tell of a device's write: null where it would replace an MCP server or an agent whose values it was not sent. */
+async function knownHere(poly: Engine, url: URL, body: Body): Promise<Body | null> {
+  if (url.pathname === '/api/settings') return withKept(body, poly.settings());
+  if (url.pathname !== '/api/integrations' || body.kind !== 'mcp' || body.action !== 'save') return body;
+  const { value: _value, ...asked } = body;
+  const listed = await poly.integrations({ ...asked, action: 'list' } as unknown as Parameters<Engine['integrations']>[0], url.searchParams.get('projectId') || undefined, { fresh: true });
+  return mcpKept(listed, body.name) ? null : body;
+}
+
+async function reads(poly: Engine, url: URL, asked: Asked, context?: RequestContext): Promise<Reply> {
   if (url.pathname === '/api/schedules') return json(200, poly.schedules());
   const where = url.pathname;
   const query = url.searchParams;
@@ -1305,11 +1085,10 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
     return json(200, poly.remoteAccessSession(context?.remoteClient?.deviceId ?? null));
   }
   if (where === '/api/remote-access') {
-    return requireLocalAdmin(context, REMOTE_ACCESS_ADMIN_MSG) ?? json(200, await poly.remoteAccessStatus());
+    return json(200, await poly.remoteAccessStatus());
   }
   if (where === '/api/speech/status') {
-    const status = await poly.speech.status();
-    return json(200, context?.remoteClient ? sanitizeSpeechStatusForRemote(status) : status);
+    return json(200, await poly.speech.status());
   }
   if (where === '/api/unread') return json(200, { ids: poly.unreadIds() });
   // Merges local projects with live status and chats from connected remote machines (`listReply`).
@@ -1322,26 +1101,20 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
   if (where === '/api/native-config') {
     const remote = query.get('connection') || machineFor(poly, url);
     if (remote) return carried(poly, remote, url, undefined, {}, context);
-    return json(200, await poly.nativeConfig(query.has('chatId') || query.has('projectId') ? folderOf(poly, url, context).where.path : undefined));
+    return json(200, await poly.nativeConfig(query.has('chatId') || query.has('projectId') ? folderOf(poly, url).where.path : undefined));
   }
   // A provider's several keys by id, name and state, never a key (`src/final-machines/keys.ts`); `?connection=<id>`: that
   // machine's, kept by its engine in its own data folder.
   if (where === '/api/provider-keys') {
-    return requireLocalAdmin(context) ?? (query.get('connection') ? carried(poly, query.get('connection')!, url, undefined, {}, context) : json(200, poly.providerKeys()));
+    return query.get('connection') ? carried(poly, query.get('connection')!, url, undefined, {}, context) : json(200, poly.providerKeys());
   }
   // A key-carrying agent's key window (OpenCode, Kilo, Pi): `final-machines/agent-keys.ts`.
   if (where.startsWith('/api/agent-models/')) return query.get('connection') ? carried(poly, query.get('connection')!, url, undefined, {}, context) : json(200, await poly.agentModels({ agent: decodeURIComponent(where.slice('/api/agent-models/'.length)) }));
   if (where.startsWith('/api/agent-keys/')) {
-    return requireLocalAdmin(context) ?? (query.get('connection') ? carried(poly, query.get('connection')!, url, undefined, {}, context) : json(200, await poly.agentKeys(decodeURIComponent(where.slice('/api/agent-keys/'.length)))));
+    return query.get('connection') ? carried(poly, query.get('connection')!, url, undefined, {}, context) : json(200, await poly.agentKeys(decodeURIComponent(where.slice('/api/agent-keys/'.length))));
   }
   if (where === '/api/settings') {
-    if (query.get('connection')) {
-      const reply = await carried(poly, query.get('connection')!, url, undefined, {}, context);
-      if (!context?.remoteClient || reply.status >= 300) return reply;
-      return json(reply.status, sanitizeSettingsForRemote(answerOf(reply)));
-    }
-    const settings = poly.settings();
-    return json(200, context?.remoteClient ? sanitizeSettingsForRemote(settings) : settings);
+    return query.get('connection') ? carried(poly, query.get('connection')!, url, undefined, {}, context) : json(200, poly.settings());
   }
   if (where === '/api/appearance/snippets') return json(200, listSnippets(poly));
   if (where.startsWith('/api/appearance/snippets/')) return readSnippet(poly, where.slice('/api/appearance/snippets/'.length));
@@ -1350,12 +1123,10 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
   // machine's engine.
   const machine = query.get('connection');
   // Live computer-use viewer endpoints.
-  if (where === '/api/cua/status') return requireLocalAdmin(context) ?? (machine ? carried(poly, machine, url, undefined, {}, context) : json(200, await poly.cuaStatus()));
-  if (where === '/api/cua/frame') return requireLocalAdmin(context) ?? (machine ? carried(poly, machine, url, undefined, {}, context) : json(200, await poly.cuaFrame()));
+  if (where === '/api/cua/status') return machine ? carried(poly, machine, url, undefined, {}, context) : json(200, await poly.cuaStatus());
+  if (where === '/api/cua/frame') return machine ? carried(poly, machine, url, undefined, {}, context) : json(200, await poly.cuaFrame());
   // One group alone with `?from=`, so that each shows or fails as its own read ends.
   if (where === '/api/import') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     if (machine) return carried(poly, machine, url, undefined, {}, context);
     const sources = await poly.importSources((query.get('from') || undefined) as Parameters<Engine['importSources']>[0]);
     // Annotate Codex remote projects with matching local connection ids by SSH host alias.
@@ -1371,16 +1142,11 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
   if (where === '/api/search') return search(poly, url, context);
   // `Editor[]`: installed editors and terminals on this machine.
   if (where === '/api/editors') return json(200, availableEditors());
-  // `ConnectionStatus[]`: configured remote SSH connections (sanitized for paired remote clients).
-  if (where === '/api/connections') {
-    const list = poly.remotes.list();
-    return json(200, context?.remoteClient ? list.map(sanitizeConnectionForRemote) : list);
-  }
+  // `ConnectionStatus[]`: configured remote SSH connections.
+  if (where === '/api/connections') return json(200, poly.remotes.list());
   // Internal local-only mailbox endpoints used by the Mac engine over SSH to reach this machine's chats without recursion.
-  if (where === '/api/mailbox/chats') return requireLocalAdmin(context) ?? json(200, poly.localMailboxChats());
+  if (where === '/api/mailbox/chats') return json(200, poly.localMailboxChats());
   if (where === '/api/mailbox/messages') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const chatId = query.get('chat') || '';
     if (!chatId) throw invalid('Name the chat by its id.');
     return json(200, await poly.localMailboxMessages(chatId));
@@ -1419,39 +1185,22 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
     return json(200, await poly.listGithubRepos(query.has('limit') ? Number(query.get('limit')) : undefined));
   }
   if (where === '/api/integrations') {
-    if (context?.remoteClient && query.get('kind') !== 'provider') {
-      return requireLocalAdmin(context)!;
-    }
     const host = machine || machineFor(poly, url);
-    if (host) {
-      const reply = await carried(poly, host, url, undefined, {}, context);
-      if (!context?.remoteClient || reply.status >= 300) return reply;
-      const data = answerOf<Record<string, unknown>>(reply);
-      if (data && typeof data === 'object' && !Array.isArray(data)) {
-        const { file: _ignoredFile, ...safe } = data;
-        return json(reply.status, safe);
-      }
-      return reply;
-    }
-    const result = await poly.integrations(
+    if (host) return carried(poly, host, url, undefined, {}, context);
+    return json(200, await poly.integrations(
       { kind: query.get('kind'), agent: query.get('agent') || 'codex', action: 'list' } as Parameters<Engine['integrations']>[0],
       query.get('projectId') || undefined,
       { fresh: query.get('fresh') === '1' },
-    );
-    if (context?.remoteClient && result && typeof result === 'object' && !Array.isArray(result)) {
-      const { file: _ignoredFile, ...safe } = result as Record<string, unknown>;
-      return json(200, safe);
-    }
-    return json(200, result);
+    ));
   }
   if (where === '/api/project-ports') {
     const host = machineFor(poly, url);
     return host ? carried(poly, host, url, undefined, {}, context) : json(200, await poly.projectPorts(query.get('projectId') || ''));
   }
-  if (where === '/api/ssh-hosts') return requireLocalAdmin(context) ?? json(200, await poly.discoverHosts());
+  if (where === '/api/ssh-hosts') return json(200, await poly.discoverHosts());
   if (machine && where.startsWith('/api/providers/')) return carried(poly, machine, url, undefined, {}, context);
   if (where === '/api/host-agents') return machine ? carried(poly, machine, url, undefined, {}, context) : json(200, await poly.hostAgents());
-  if (where === '/api/folders') return requireLocalAdmin(context) ?? (machine ? carried(poly, machine, url, undefined, {}, context) : json(200, await poly.listFolders(query.get('path') || '~')));
+  if (where === '/api/folders') return machine ? carried(poly, machine, url, undefined, {}, context) : json(200, await poly.listFolders(query.get('path') || '~'));
   if (where === '/api/unreadable-chats') {
     const host = query.get('connection');
     return host ? carried(poly, host, url, undefined, {}, context) : json(200, poly.unreadableChats());
@@ -1463,88 +1212,61 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
     const host = machine || machineFor(poly, url);
     if (host) return carried(poly, host, url, undefined, {}, context);
     const chatId = query.get('chatId') || undefined;
-    if (chatId) folderOf(poly, url, context);
+    if (chatId) folderOf(poly, url);
     return json(200, await poly.integrations({ kind: 'permissions', agent, action: 'list', ...(chatId ? { chatId } : {}) } as unknown as Parameters<Engine['integrations']>[0], query.get('projectId') || undefined));
   }
-  if (where === '/api/files/cli-folders') return requireLocalAdmin(context) ?? json(200, cliFolders());
+  if (where === '/api/files/cli-folders') return json(200, cliFolders());
   if (where === '/api/files/exists') {
-    const remote = (!context?.remoteClient ? machine : null)
+    const remote = machine
       || machineFor(poly, url)
       || (query.get('chat') ? poly.remotes.machineOf({ chat: query.get('chat')! }) : null)
       || (query.get('project') ? poly.projects().find(item => item.id === query.get('project'))?.connection ?? null : null);
-    if (remote) {
-      if (context?.remoteClient) {
-        const blocked = assertRemoteForwardedFileRequest(poly, remote, url, undefined, context);
-        if (blocked) return blocked;
-        const cleanUrl = new URL(url.href);
-        cleanUrl.searchParams.delete('cwd');
-        return carried(poly, remote, cleanUrl, undefined, {}, context);
-      }
-      return carried(poly, remote, url, undefined, {}, context);
-    }
-    return fileExists(poly, url, context);
+    return remote ? carried(poly, remote, url, undefined, {}, context) : fileExists(poly, url);
   }
-  if (context?.remoteClient && (where === '/api/history/resume-command' || /^\/api\/chats\/[^/]+\/subagents\/[^/]+\/resume-command$/.test(where))) {
-    return requireLocalAdmin(context)!;
-  }
-  const terminalGet = /^\/api\/terminals\/([^/]+)$/.exec(where);
-  if (terminalGet) {
-    const blocked = requireChatTerminal(poly, segment(terminalGet[1]), context);
-    if (blocked) return blocked;
-  }
-  const there = machineFor(poly, url) || (!context?.remoteClient && machine && (where === '/api/files' || OPENED.has(where)) ? machine : null);
+  const there = machineFor(poly, url) || (machine && (where === '/api/files' || OPENED.has(where)) ? machine : null);
   if (where === '/api/files/raw') {
     // The PDF iframe must be able to read refusals too. It cannot see HTTP status, so include it in
     // the JSON even when an older remote sent only an error message. Leave successful streams intact.
     try {
       if (there) {
-        const blocked = assertRemoteForwardedFileRequest(poly, there, url, undefined, context);
-        if (blocked) return blocked;
         const reply = await carried(poly, there, url, undefined, asked, context);
         if (reply.status >= 400 && reply.type.startsWith('application/json')) answerOf(reply);
         return reply;
       }
-      const file = await readRaw(fileRequestFolder(poly, url, context).where, query.get('path') || '', opening(query, context));
+      const file = await readRaw(fileRequestFolder(poly, url).where, query.get('path') || '', opening(query));
       return file.type === 'application/pdf' ? { ...bytes(file), headers: PDF_HEADERS } : bytes(file);
     } catch (error) {
       return { ...errorReply(error, true), headers: PDF_HEADERS };
     }
   }
   // Forward all remaining project-, chat-, and terminal-scoped GET requests to their owning remote machine.
-  if (there) {
-    const blocked = assertRemoteForwardedFileRequest(poly, there, url, undefined, context);
-    if (blocked) return blocked;
-    const forwardUrl = context?.remoteClient && where === '/api/files/asset'
-      ? (() => { const next = new URL(url.href); next.searchParams.delete('root'); return next; })()
-      : url;
-    return carried(poly, there, forwardUrl, undefined, asked, context);
-  }
+  if (there) return carried(poly, there, url, undefined, asked, context);
   // `{ reading: ChecksReading | null }`; `&refresh=1` refreshes via the user's `gh` or `glab` CLI.
-  if (where === '/api/checks') return json(200, { reading: await poly.checksReading(folderOf(poly, url, context).where, query.get('chatId'), query.get('refresh') === '1') });
+  if (where === '/api/checks') return json(200, { reading: await poly.checksReading(folderOf(poly, url).where, query.get('chatId'), query.get('refresh') === '1') });
   const hooks = /^\/api\/chats\/([^/]+)\/hooks$/.exec(where);
   if (hooks) return json(200, await poly.reviewHooks(segment(hooks[1])));
   // Returns raw file bytes directly with metadata headers (`X-Poly-Mtime`, `X-Poly-Hash`, `X-Poly-Encoding`).
   if (where === '/api/files/read') {
-    const file = await readText(fileRequestFolder(poly, url, context).where, query.get('path') || '', opening(query, context));
+    const file = await readText(fileRequestFolder(poly, url).where, query.get('path') || '', opening(query));
     return { status: 200, type: 'application/octet-stream', body: file.bytes, headers: {
       'Content-Length': String(file.size), 'X-Poly-Mtime': String(file.mtime), 'X-Poly-Hash': file.hash, 'X-Poly-Encoding': file.encoding,
     } };
   }
   if (Object.hasOwn(READS, where)) {
-    const { where: folder, others } = where === '/api/files' ? fileRequestFolder(poly, url, context) : folderOf(poly, url, context);
-    return json(200, await READS[where](folder, query, others, context));
+    const { where: folder, others } = where === '/api/files' ? fileRequestFolder(poly, url) : folderOf(poly, url);
+    return json(200, await READS[where](folder, query, others));
   }
   // `?chatId=&source=unstaged|staged|base|commit|turn[&ref=...]`: `GitPatch`.
   if (where === '/api/review/worktrees') return machine ? carried(poly, machine, url, undefined, {}, context) : json(200, await poly.reviewWorktrees());
-  if (where === '/api/git/review-display') return json(200, await poly.gitReviewDisplay(folderOf(poly, url, context).where, {
+  if (where === '/api/git/review-display') return json(200, await poly.gitReviewDisplay(folderOf(poly, url).where, {
     source: query.get('source') as GitPatchSource, ref: query.get('ref') || undefined, path: query.get('path') || undefined,
     ignoreWhitespace: query.get('ignoreWhitespace') === '1', words: query.get('words') === '1',
   }));
-  if (where === '/api/git/apply-command') return json(200, await poly.gitApplyCommand(folderOf(poly, url, context).where, {
+  if (where === '/api/git/apply-command') return json(200, await poly.gitApplyCommand(folderOf(poly, url).where, {
     source: query.get('source') as GitPatchSource, ref: query.get('ref') || undefined,
   }));
   if (where === '/api/git/pdf') {
-    const data = await poly.gitReviewPdf(folderOf(poly, url, context).where, {
+    const data = await poly.gitReviewPdf(folderOf(poly, url).where, {
       path: query.get('path') || '', oldPath: query.get('oldPath') || undefined,
       source: query.get('source') as GitPatchSource, ref: query.get('ref') || undefined, side: query.get('side') as 'old' | 'new',
     });
@@ -1552,44 +1274,29 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
     return data ? { ...bytes({ type: 'application/pdf', data }), headers: PDF_HEADERS } : { status: 204, type: '', body: '' };
   }
   if (where === '/api/git/patch') {
-    return json(200, await poly.gitPatch(folderOf(poly, url, context).where, { source: query.get('source') as GitPatchSource, ref: query.get('ref') || undefined }));
+    return json(200, await poly.gitPatch(folderOf(poly, url).where, { source: query.get('source') as GitPatchSource, ref: query.get('ref') || undefined }));
   }
   // `?chatId=&path=[&oldPath=]&source=[&ref=]`: `GitContents`.
   if (where === '/api/git/contents') {
     const asked = { path: query.get('path') || '', oldPath: query.get('oldPath') || undefined, source: query.get('source') as GitPatchSource, ref: query.get('ref') || undefined };
-    return json(200, await poly.gitContents(folderOf(poly, url, context).where, asked));
+    return json(200, await poly.gitContents(folderOf(poly, url).where, asked));
   }
   // `?chatId=`: `{ comments: PrComment[] }`.
-  if (where === '/api/checks/comments') return json(200, await poly.linkedPrComments(folderOf(poly, url, context).where, query.get('chatId')));
-  if (where === '/api/checks/context') return json(200, await poly.prContext(folderOf(poly, url, context).where, query.get('url') || ''));
-  if (where === '/api/checks/detail') return json(200, await poly.reviewDetail(folderOf(poly, url, context).where, query.get('url') || ''));
-  if (where === '/api/checks/bases') return json(200, await poly.prBases(folderOf(poly, url, context).where));
+  if (where === '/api/checks/comments') return json(200, await poly.linkedPrComments(folderOf(poly, url).where, query.get('chatId')));
+  if (where === '/api/checks/context') return json(200, await poly.prContext(folderOf(poly, url).where, query.get('url') || ''));
+  if (where === '/api/checks/detail') return json(200, await poly.reviewDetail(folderOf(poly, url).where, query.get('url') || ''));
+  if (where === '/api/checks/bases') return json(200, await poly.prBases(folderOf(poly, url).where));
   if (where === '/api/checks/instructions') return json(200, { text: poly.reviewInstructions() });
   if (where === '/api/files/asset') {
-    const root = context?.remoteClient ? undefined : (query.get('root') || undefined);
-    const file = await readAsset(fileRequestFolder(poly, url, context).where, query.get('path') || '', { ...opening(query, context), ...(root ? { root } : {}) });
+    const root = query.get('root') || undefined;
+    const file = await readAsset(fileRequestFolder(poly, url).where, query.get('path') || '', { ...opening(query), ...(root ? { root } : {}) });
     return { ...bytes(file), headers: ASSET_HEADERS };
   }
   // Session listing and preview live under `/api/history/*`, scoped by the session's folder.
-  if (where === '/api/files/media') return media(await openMedia(fileRequestFolder(poly, url, context).where, query.get('path') || '', opening(query, context)), asked.range);
-  if (where === '/api/files/blame') {
-    const folder = folderOf(poly, url, context).where;
-    const rel = query.get('path') || '';
-    if (context?.remoteClient) fileLocation(folder, rel, { confine: true });
-    return json(200, await poly.fileBlame(folder, rel));
-  }
-  if (where === '/api/files/github') {
-    const folder = folderOf(poly, url, context).where;
-    const rel = query.get('path') || '';
-    if (context?.remoteClient) fileLocation(folder, rel, { confine: true });
-    return json(200, { url: await poly.fileGithub(folder, rel) });
-  }
-  if (where === '/api/files/repository-path') {
-    const folder = folderOf(poly, url, context).where;
-    const rel = query.get('path') || '';
-    if (context?.remoteClient) fileLocation(folder, rel, { confine: true });
-    return json(200, { path: await poly.fileRepositoryPath(folder, rel) });
-  }
+  if (where === '/api/files/media') return media(await openMedia(fileRequestFolder(poly, url).where, query.get('path') || '', opening(query)), asked.range);
+  if (where === '/api/files/blame') return json(200, await poly.fileBlame(folderOf(poly, url).where, query.get('path') || ''));
+  if (where === '/api/files/github') return json(200, { url: await poly.fileGithub(folderOf(poly, url).where, query.get('path') || '') });
+  if (where === '/api/files/repository-path') return json(200, { path: await poly.fileRepositoryPath(folderOf(poly, url).where, query.get('path') || '') });
   if (where === '/api/terminal-shells') return machine ? carried(poly, machine, url, undefined, {}, context) : json(200, poly.terminalShells());
   const project = /^\/api\/projects\/([^/]+)\/chats$/.exec(where);
   if (project) return json(200, poly.chats(segment(project[1]), { archived: query.get('archived') === '1' }));
@@ -1616,8 +1323,6 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
   const locations = /^\/api\/chats\/([^/]+)\/locations$/.exec(where);
   if (locations) return json(200, poly.chatLocations(segment(locations[1])));
   if (where === '/api/history/resume-command') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     if (machine) return resumeThere(poly, machine, url, undefined, context);
     const asked = sessionOf(poly, { agent: query.get('agent'), id: query.get('id'), folder: query.get('folder') });
     return json(200, await poly.historyResume(asked));
@@ -1625,9 +1330,9 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
   if (where === '/api/issue' || where === '/api/git/reference') {
     const ref = where === '/api/issue' ? query.get('ref') || '' : `${query.get('kind') === 'merge' ? '!' : '#'}${query.get('number') || ''}`;
     if (!/^[#!]\d{1,10}$/.test(ref)) throw invalid('Name an issue or a pull request by its number, as #123 or !123.');
-    return json(200, await issueContext(folderOf(poly, url, context).where, ref));
+    return json(200, await issueContext(folderOf(poly, url).where, ref));
   }
-  if (where === '/api/git/references') return json(200, await listReferences(folderOf(poly, url, context).where, query.get('query') || ''));
+  if (where === '/api/git/references') return json(200, await listReferences(folderOf(poly, url).where, query.get('query') || ''));
   const trees = /^\/api\/projects\/([^/]+)\/trees$/.exec(where);
   if (trees) return json(200, await poly.projectTrees(segment(trees[1])));
   const engineChat = /^\/api\/chats\/([^/]+)\/(checkpoints|sessions|notes|brief-pins|sitrep|subagents\/([^/]+)\/resume-command)$/.exec(where);
@@ -1638,7 +1343,7 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
     if (engineChat[2] === 'notes') return json(200, await poly.chatNotes(id));
     if (engineChat[2] === 'brief-pins') return json(200, await poly.briefPins(id));
     if (engineChat[2] === 'sitrep') return json(200, await poly.chatSitrep(id));
-    return requireLocalAdmin(context) ?? json(200, await poly.subagentResumeCommand(id, segment(engineChat[3])));
+    return json(200, await poly.subagentResumeCommand(id, segment(engineChat[3])));
   }
   const chat = /^\/api\/chats\/([^/]+)(\/brief|\/terminals|\/mcp|\/worktree|\/commands|\/output)?$/.exec(where);
   if (chat) {
@@ -1716,34 +1421,34 @@ export async function get(poly: Engine, url: URL, asked: Asked = {}, context?: R
   return json(404, { error: 'Not found.' });
 }
 
-export async function post(poly: Engine, url: URL, body: Body, context?: RequestContext): Promise<Reply> {
+async function writes(poly: Engine, url: URL, body: Body, context?: RequestContext): Promise<Reply> {
   const where = url.pathname;
   if (where === '/api/remote-access/settings') {
-    return requireLocalAdmin(context, REMOTE_ACCESS_ADMIN_MSG) ?? json(200, await poly.updateRemoteAccessSettings(
+    return json(200, await poly.updateRemoteAccessSettings(
       pick(body, ['enabled', 'port', 'tailscale', 'tunnelHost', 'pushEnabled', 'keepAwake']) as Partial<RemoteAccessSettings>,
     ));
   }
   if (where === '/api/remote-access/tailscale') {
-    return requireLocalAdmin(context, REMOTE_ACCESS_ADMIN_MSG) ?? json(200, await poly.setRemoteAccessTailscale(body.on as boolean));
+    return json(200, await poly.setRemoteAccessTailscale(body.on as boolean));
   }
   if (where === '/api/remote-access/pair') {
-    return requireLocalAdmin(context, REMOTE_ACCESS_ADMIN_MSG) ?? json(200, await poly.createRemoteAccessPairing(body.baseUrl as string | undefined));
+    return json(200, await poly.createRemoteAccessPairing(body.baseUrl as string | undefined));
   }
   if (where === '/api/remote-access/pair/cancel') {
-    return requireLocalAdmin(context, REMOTE_ACCESS_ADMIN_MSG) ?? json(200, await poly.cancelRemoteAccessPairing());
+    return json(200, await poly.cancelRemoteAccessPairing());
   }
   if (where === '/api/remote-access/pair/approve') {
-    return requireLocalAdmin(context, REMOTE_ACCESS_ADMIN_MSG) ?? json(200, await poly.approveRemoteAccessPairing(body.claimId as string));
+    return json(200, await poly.approveRemoteAccessPairing(body.claimId as string));
   }
   if (where === '/api/remote-access/pair/deny') {
-    return requireLocalAdmin(context, REMOTE_ACCESS_ADMIN_MSG) ?? json(200, await poly.denyRemoteAccessPairing(body.claimId as string));
+    return json(200, await poly.denyRemoteAccessPairing(body.claimId as string));
   }
   if (where === '/api/remote-access/devices/revoke-all') {
-    return requireLocalAdmin(context, REMOTE_ACCESS_ADMIN_MSG) ?? json(200, await poly.revokeAllRemoteAccessDevices());
+    return json(200, await poly.revokeAllRemoteAccessDevices());
   }
   const revokeDevice = /^\/api\/remote-access\/devices\/([^/]+)\/revoke$/.exec(where);
   if (revokeDevice) {
-    return requireLocalAdmin(context, REMOTE_ACCESS_ADMIN_MSG) ?? json(200, await poly.revokeRemoteAccessDevice(segment(revokeDevice[1])));
+    return json(200, await poly.revokeRemoteAccessDevice(segment(revokeDevice[1])));
   }
   if (where === '/api/push/subscribe') {
     return json(200, poly.pushSubscribe(
@@ -1758,57 +1463,44 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     ));
   }
   if (where === '/api/push/test') {
-    return requireLocalAdmin(context, REMOTE_ACCESS_ADMIN_MSG) ?? json(200, await poly.pushTest());
+    return json(200, await poly.pushTest());
   }
   if (where === '/api/speech/settings') {
-    return requireLocalAdmin(context) ?? json(200, poly.speech.updateSettings(body as Parameters<Engine['speech']['updateSettings']>[0]));
+    return json(200, poly.speech.updateSettings(body as Parameters<Engine['speech']['updateSettings']>[0]));
   }
   if (where === '/api/speech/keys') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const provider = typeof body.provider === 'string' ? body.provider : '';
     const key = typeof body.key === 'string' ? body.key : null;
     return json(200, { keys: poly.speech.setKey(provider as Parameters<Engine['speech']['setKey']>[0], key) });
   }
   if (where === '/api/speech/models/download') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
     if (!modelId) throw invalid('Name the model to download.');
     return json(200, await poly.speech.downloadModel(modelId));
   }
+  if (where === '/api/speech/models/download-hf') {
+    const repo = typeof body.repo === 'string' ? body.repo.trim()
+      : (typeof body.url === 'string' ? body.url.trim() : '');
+    if (!repo) throw invalid('Enter a Hugging Face repo ID or URL.');
+    return json(200, await poly.speech.downloadHuggingFaceModel(repo));
+  }
   if (where === '/api/speech/models/cancel') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
     if (!modelId) throw invalid('Name the model download to cancel.');
     return json(200, poly.speech.cancelDownload(modelId));
   }
   if (where === '/api/speech/models/delete') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
     if (!modelId) throw invalid('Name the model to delete.');
     return json(200, poly.speech.deleteModel(modelId));
   }
   if (where === '/api/speech/models/link') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const targetPath = typeof body.path === 'string' ? body.path.trim() : '';
     if (!targetPath) throw invalid('Choose a .gguf model file or folder.');
     const modelId = typeof body.modelId === 'string' && body.modelId.trim() ? body.modelId.trim() : undefined;
     return json(200, { linked: await poly.speech.linkExternalModel(targetPath, modelId) });
   }
   if (where === '/api/speech/transcribe') {
-    if (context?.remoteClient) {
-      if (body.wavPath !== undefined && body.wavPath !== null) {
-        return json(403, { error: 'Remote clients cannot specify host audio file paths.' });
-      }
-      return json(200, await poly.speech.transcribe({
-        ...(body as Parameters<Engine['speech']['transcribe']>[0]),
-        appleAvailable: false,
-      }));
-    }
     return json(200, await poly.speech.transcribe(body as Parameters<Engine['speech']['transcribe']>[0]));
   }
   if (where === '/api/speech/cleanup') {
@@ -1816,23 +1508,18 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   }
   if (where === '/api/speech/cleanup/cancel') {
     const requestId = typeof body.requestId === 'string' && body.requestId.trim() ? body.requestId.trim() : undefined;
-    if (context?.remoteClient && !requestId) {
-      throw invalid('Name the cleanup request to cancel.');
-    }
     return json(200, poly.speech.cancelCleanup(requestId));
   }
   if (where === '/api/speech/stream/start') {
-    return requireLocalAdmin(context) ?? json(200, await poly.speech.streamStart(body as Parameters<Engine['speech']['streamStart']>[0]));
+    return json(200, await poly.speech.streamStart(body as Parameters<Engine['speech']['streamStart']>[0]));
   }
   if (where === '/api/speech/stream/chunk') {
-    return requireLocalAdmin(context) ?? json(200, await poly.speech.streamChunk(body as unknown as Parameters<Engine['speech']['streamChunk']>[0]));
+    return json(200, await poly.speech.streamChunk(body as unknown as Parameters<Engine['speech']['streamChunk']>[0]));
   }
   if (where === '/api/speech/stream/finish') {
-    return requireLocalAdmin(context) ?? json(200, await poly.speech.streamFinish(body as unknown as Parameters<Engine['speech']['streamFinish']>[0]));
+    return json(200, await poly.speech.streamFinish(body as unknown as Parameters<Engine['speech']['streamFinish']>[0]));
   }
   if (where === '/api/speech/stream/cancel') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : undefined;
     return json(200, await poly.speech.streamCancel(sessionId));
   }
@@ -1864,18 +1551,14 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     return json(200, { ok: true });
   }
   const connectionColor = /^\/api\/connections\/([^/]+)\/color$/.exec(where);
-  if (connectionColor) return requireLocalAdmin(context) ?? json(200, poly.setConnectionColor(segment(connectionColor[1]), body.color as string | null));
+  if (connectionColor) return json(200, poly.setConnectionColor(segment(connectionColor[1]), body.color as string | null));
   if (where === '/api/native-config') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const remote = url.searchParams.get('connection') || machineFor(poly, url);
     if (remote) return carried(poly, remote, url, body, {}, context);
     const cwd = url.searchParams.has('chatId') || url.searchParams.has('projectId') ? folderOf(poly, url).where.path : undefined;
     return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => poly.nativeConfig(cwd, body as unknown as Parameters<Engine['nativeConfig']>[1])));
   }
   if (where === '/api/integrations') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const host = url.searchParams.get('connection') || machineFor(poly, url);
     return host ? carried(poly, host, url, body, {}, context) : json(200, await poly.integrations(body as unknown as Parameters<Engine['integrations']>[0], url.searchParams.get('projectId') || undefined));
   }
@@ -1886,26 +1569,18 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     return host ? carried(poly, host, url, body, {}, context) : json(200, await poly.refreshAgents(typeof agent === 'string' ? agent : undefined, auth ? { auth: true } : undefined));
   }
   if (where === '/api/agent-models') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const host = url.searchParams.get('connection');
     return host ? carried(poly, host, url, body, {}, context) : json(200, await poly.agentModels(pick(body, ['agent', 'action', 'model', 'changes'])));
   }
   if (where === '/api/agent-keys') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const host = url.searchParams.get('connection');
     return host ? carried(poly, host, url, body, {}, context) : json(200, await poly.agentKeysAct(pick(body, ['agent', 'action', 'provider', 'key'])));
   }
   if (where === '/api/provider-keys') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const host = url.searchParams.get('connection');
     return host ? carried(poly, host, url, body, {}, context) : json(200, await poly.providerKeysAct(pick(body, ['action', 'group', 'id', 'cli', 'name', 'to']) as unknown as KeyAction));
   }
   if (where === '/api/cua/control') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const host = url.searchParams.get('connection');
     return host
       ? carried(poly, host, url, body, {}, context)
@@ -1922,12 +1597,10 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       ...(body.mode !== undefined ? { mode: body.mode as 'keep-folder' | 'switch-folder' } : {}),
     }));
   }
-  if (where === '/api/appearance/snippets/open') return requireLocalAdmin(context) ?? json(200, await openSnippetsFolder(poly));
+  if (where === '/api/appearance/snippets/open') return json(200, await openSnippetsFolder(poly));
   if (where === '/api/standalone-chat') return json(201, poly.createStandaloneChat());
   // Internal local-only mailbox delivery endpoint used over SSH for cross-machine `send_to_chat`.
   if (where === '/api/mailbox/deliver') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const sender = body.sender as Record<string, unknown> | undefined;
     const access = sender?.access as Record<string, unknown> | undefined;
     const target = typeof body.target === 'string' ? body.target : '';
@@ -1962,32 +1635,23 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     ));
   }
   if (where === '/api/compare') {
-    const blocked = assertRemoteCompareImages(poly, body, context);
-    if (blocked) return blocked;
     const projectId = typeof body.projectId === 'string' ? body.projectId.trim() : '';
     const sourceChatId = typeof body.sourceChatId === 'string' ? body.sourceChatId.trim() : '';
     const project = projectId ? poly.projects().find(p => p.id === projectId) ?? null : null;
-    if (context?.remoteClient && body.folder !== undefined) {
-      const folderBlocked = assertRemoteProjectFolder(poly, projectId, body.folder, context);
-      if (folderBlocked) return folderBlocked;
-    }
-    const safeBody = context?.remoteClient ? (({ setup: _ignored, ...rest }) => rest)(body) : body;
     const remote = url.searchParams.get('connection')
       || project?.connection
       || (sourceChatId ? poly.remotes.machineOf({ chat: sourceChatId }) : null)
       || machineFor(poly, url);
     if (remote) {
       const setup = project?.setup;
-      const resolved = await resolveCompareImages(poly, remote, safeBody, context);
+      const resolved = await resolveCompareImages(poly, remote, body);
       const { setup: _ignored, ...clean } = resolved;
       return carried(poly, remote, url, setup ? { ...clean, setup } : clean, {}, context);
     }
-    return json(201, await poly.createCompare(safeBody as unknown as Parameters<Engine['createCompare']>[0]));
+    return json(201, await poly.createCompare(body as unknown as Parameters<Engine['createCompare']>[0]));
   }
   const compareSend = /^\/api\/compare\/([^/]+)\/send$/.exec(where);
   if (compareSend) {
-    const blocked = assertRemoteCompareImages(poly, body, context);
-    if (blocked) return blocked;
     const group = segment(compareSend[1]);
     const sourceChatId = typeof body.sourceChatId === 'string' ? body.sourceChatId.trim() : '';
     const remote = url.searchParams.get('connection')
@@ -1995,7 +1659,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       || poly.remotes.machineOf({ group })
       || machineFor(poly, url);
     if (remote) {
-      const resolved = await resolveCompareImages(poly, remote, body, context);
+      const resolved = await resolveCompareImages(poly, remote, body);
       return carried(poly, remote, url, resolved, {}, context);
     }
     return json(200, await poly.sendCompare(group, body as unknown as Parameters<Engine['sendCompare']>[1]));
@@ -2023,8 +1687,6 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   }
   const environments = /^\/api\/projects\/([^/]+)\/environments$/.exec(where);
   if (environments) {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const id = segment(environments[1]);
     const machine = poly.projects().find(p => p.id === id)?.connection;
     if (machine) return carried(poly, machine, url, body, {}, context);
@@ -2033,24 +1695,18 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   }
   const environment = /^\/api\/projects\/([^/]+)\/environment$/.exec(where);
   if (environment) {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const id = segment(environment[1]);
     const machine = poly.projects().find(p => p.id === id)?.connection;
     if (machine) return carried(poly, machine, url, body, {}, context);
     return json(200, await poly.writeIn(null, () => poly.projectEnvironment(id, body.value)));
   }
   if (where === '/api/projects/clone') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     if (body.connection !== undefined) return addThere(poly, url, body, context);
     const input = pick(body, ['source', 'repository', 'url', 'destination', 'branch']) as unknown as CloneRepoInput;
     if (typeof input.destination === 'string') input.destination = homeExpanded(input.destination) as string;
     return json(201, await poly.cloneProject(input));
   }
   if (where === '/api/projects') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     if (body.restore !== undefined) {
       if (typeof body.restore !== 'string') throw invalid('Name the project to put back.');
       const out = takenOut.get(body.restore);
@@ -2077,8 +1733,6 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   }
   // Settings updates propagate to connected remote machines (`setSettings`); expand leading `~/` on folder paths.
   if (where === '/api/settings') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     if (url.searchParams.get('connection')) return carried(poly, url.searchParams.get('connection')!, url, body, {}, context);
     const patch = pick(body, [...SETTINGS_FIELDS, 'forcePush']);
     if (body.projectlessFolder !== undefined) patch.projectlessFolder = homeExpanded(body.projectlessFolder);
@@ -2092,11 +1746,9 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     return json(200, { dismissed: poly.dismissRestartCut(chatIds) });
   }
   // Opens a local or remote file/folder (remote files via `zed://ssh/...` or VS Code Remote-SSH).
-  if (where === '/api/open') return requireLocalAdmin(context) ?? open(poly, url, body);
+  if (where === '/api/open') return open(poly, url, body);
   // `{ host, name?, id?, on? }`: creates or restores a remote connection (`ConnectionStatus`, 201).
   if (where === '/api/connections') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const input = pick(body, ['host', 'name', 'id', 'on', 'port', 'identityFile']) as Parameters<Engine['addConnection']>[0];
     await notListed(poly, body.host, input);
     return json(201, poly.addConnection(input));
@@ -2105,8 +1757,6 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   // `restart` (where it does not; `{ update: true }`, Update now, where it is another version).
   const connection = /^\/api\/connections\/([^/]+)\/(update|remove|connect|reach|restart)$/.exec(where);
   if (connection) {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const id = segment(connection[1]);
     // Edits connection name, toggle state, host, port, and identity file.
     if (connection[2] === 'update') return json(200, await poly.updateConnection(id, pick(body, ['name', 'on', 'stop', 'host', 'port', 'identityFile']) as Parameters<Engine['updateConnection']>[1]));
@@ -2119,25 +1769,17 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   // `{ agent, id, folder }`: continues an external CLI session as a Poly chat (`ChatSummary`, 201), mirroring any
   // newly created remote project locally.
   if (where === '/api/history/continue') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     if (body.connection !== undefined) return continueThere(poly, url, body, context);
     const session = sessionOf(poly, { agent: body.agent, id: body.id, folder: body.folder });
     return json(201, await poly.continueSession(session));
   }
   if (where === '/api/history/open') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     if (body.connection !== undefined) return carried(poly, connectionIn(body), url, body, {}, context);
     const session = sessionOf(poly, { agent: body.agent, id: body.id, folder: body.folder });
     return json(201, await poly.openSession(session));
   }
   const history = /^\/api\/history\/(delete|archive|reveal-log)$/.exec(where);
   if (history) {
-    if (history[1] === 'reveal-log' || history[1] === 'delete') {
-      const blocked = requireLocalAdmin(context);
-      if (blocked) return blocked;
-    }
     if (body.connection !== undefined) {
       if (history[1] === 'reveal-log') throw invalid("Finder can't show a file on another machine.");
       return carried(poly, connectionIn(body), url, body, {}, context);
@@ -2150,17 +1792,11 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   }
   if (where === '/api/chats/new-in') {
     if (typeof body.project !== 'string' || typeof body.folder !== 'string') throw invalid('Name the project and the folder.');
-    if (context?.remoteClient) {
-      const folderBlocked = assertRemoteProjectFolder(poly, body.project, body.folder, context);
-      if (folderBlocked) return folderBlocked;
-    }
     const machine = poly.projects().find(item => item.id === body.project)?.connection;
     if (machine) return carried(poly, machine, url, body, {}, context);
-    return json(201, await poly.createChatIn(body.project, (context?.remoteClient ? body.folder : homeExpanded(body.folder)) as string));
+    return json(201, await poly.createChatIn(body.project, homeExpanded(body.folder) as string));
   }
   if (where === '/api/files/download') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const machine = machineFor(poly, url) || url.searchParams.get('connection');
     if (!machine) throw invalid('This file is on this Mac already.');
     if (typeof body.path !== 'string' || !body.path) throw invalid('Name the file.');
@@ -2190,8 +1826,6 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     return json(200, await poly.remotes.download(machine, full, downloadOptions));
   }
   if (where === '/api/files/upload') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const machine = machineFor(poly, url) || url.searchParams.get('connection');
     if (!machine) throw invalid('Use /api/files/import for local folders.');
     if (!Array.isArray(body.paths) || !body.paths.length || !body.paths.every(item => typeof item === 'string' && path.isAbsolute(item))) {
@@ -2221,23 +1855,17 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     }
   }
   if (where === '/api/files/terminal-editor') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const machine = machineFor(poly, url);
     if (machine) return carried(poly, machine, url, body, {}, context);
     return json(200, await poly.writeIn(url.searchParams.get('chatId'), async () => { await poly.fileTerminalEditor(folderOf(poly, url).where, body.path as string, body.app as string); return {}; }));
   }
   const upload = /^\/api\/connections\/([^/]+)\/upload$/.exec(where);
   if (upload) {
-    const blocked = assertRemoteStagedPaths(poly, body.paths, context);
-    if (blocked) return blocked;
     if (!Array.isArray(body.paths) || !body.paths.every(item => typeof item === 'string' && path.isAbsolute(item))) throw invalid('Name the files by their absolute paths.');
     const uploaded = await poly.remotes.upload(segment(upload[1]), body.paths as string[]);
     return json(200, { paths: uploaded.paths });
   }
   if (where === '/api/files/refused') {
-    const blocked = assertRemoteStagedPaths(poly, body.paths, context);
-    if (blocked) return blocked;
     return json(200, { refused: await refusedPaths(body.paths as string[]) });
   }
   const initInstructions = /^\/api\/chats\/([^/]+)\/init-instructions$/.exec(where);
@@ -2248,42 +1876,16 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   }
   const handoff = /^\/api\/chats\/([^/]+)\/handoff$/.exec(where);
   if (handoff) return json(200, await poly.handoff(segment(handoff[1]), pick(body, ['to', 'branch']) as unknown as HandoffInput));
-  // Guard chat/terminal admin routes BEFORE remote-machine forwarding so remote SSH hosts are equally protected.
-  if (context?.remoteClient && /^\/api\/chats\/[^/]+\/(?:hooks\/approve|trust|memories|remote-control|folder|resume-command)$/.test(where)) {
-    return requireLocalAdmin(context)!;
-  }
-  const terminalPostGuard = /^\/api\/terminals\/([^/]+)\/(write|resize|close|restart|rename)$/.exec(where);
-  if (terminalPostGuard) {
-    const blocked = requireChatTerminal(poly, segment(terminalPostGuard[1]), context);
-    if (blocked) return blocked;
-  }
-  const there = machineFor(poly, url) || (!context?.remoteClient && FILE_WRITE_ROUTES.has(where) ? url.searchParams.get('connection') : null);
+  const there = machineFor(poly, url) || (FILE_WRITE_ROUTES.has(where) ? url.searchParams.get('connection') : null);
   if (/^\/api\/chats\/[^/]+\/attach-side$/.test(where) && typeof body.parentId === 'string' && body.parentId.trim() && (poly.remotes.machineOf({ chat: body.parentId.trim() }) ?? null) !== (there ?? null)) throw invalid('Both chats must be on the same machine.');
   const project = /^\/api\/projects\/([^/]+)\/(update|remove|chats|pr-chat)$/.exec(where);
   if (there && project?.[2] !== 'update' && project?.[2] !== 'remove') {
-    const fileBlocked = assertRemoteForwardedFileRequest(poly, there, url, body, context);
-    if (fileBlocked) return fileBlocked;
-    const chat = /^\/api\/chats\/([^/]+)\/(images|terminals|resume-command)$/.exec(where);
-    if (chat?.[2] === 'images' && body.path !== undefined) {
-      const blocked = assertRemoteStagedPath(poly, body.path, context);
-      if (blocked) return blocked;
-      return carried(poly, there, url, await readImageFile(body.path as string), {}, context);
-    }
-    if (chat?.[2] === 'terminals' && context?.remoteClient) {
-      if (hasNonEmptyTerminalOverride(body.command) || hasNonEmptyTerminalOverride(body.shell)) {
-        return requireLocalAdmin(context)!;
-      }
-      return carried(poly, there, url, pick(body, ['cols', 'rows', 'cwd', 'folder']), {}, context);
-    }
+    const chat = /^\/api\/chats\/([^/]+)\/(images|resume-command)$/.exec(where);
+    if (chat?.[2] === 'images' && body.path !== undefined) return carried(poly, there, url, await readImageFile(body.path as string), {}, context);
     if (chat?.[2] === 'resume-command') return resumeThere(poly, there, url, {}, context);
     // Forward chat creation options (`folder`: a tree of that machine, expanded there) with the setup script kept here.
     if (project?.[2] === 'chats') {
-      const projId = segment(project[1]);
-      if (context?.remoteClient && body.folder !== undefined) {
-        const folderBlocked = assertRemoteProjectFolder(poly, projId, body.folder, context);
-        if (folderBlocked) return folderBlocked;
-      }
-      const { setup } = projectById(poly, projId);
+      const { setup } = projectById(poly, segment(project[1]));
       return carried(poly, there, url, { ...pick(body, ['worktree', 'folder', 'branch', 'carry', 'noSetup']), ...(setup ? { setup } : {}) }, {}, context);
     }
     if (project?.[2] === 'pr-chat') {
@@ -2295,7 +1897,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
   const turnPatch = /^\/api\/chats\/([^/]+)\/turn-patch$/.exec(where);
   if (turnPatch) return json(200, await poly.applyConversationPatch(segment(turnPatch[1]), body.turn as string, body.undo as boolean));
   const remote = /^\/api\/chats\/([^/]+)\/remote-control$/.exec(where);
-  if (remote) return requireLocalAdmin(context) ?? json(200, await poly.remoteControl(segment(remote[1]), body.on as boolean));
+  if (remote) return json(200, await poly.remoteControl(segment(remote[1]), body.on as boolean));
   const engineChat = /^\/api\/chats\/([^/]+)\/(brief|brief-pins|brief-unpin|notes|rewind|rewind-undo|continue-at-reset)$/.exec(where);
   if (engineChat) {
     const id = segment(engineChat[1]);
@@ -2326,54 +1928,51 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       : json(200, await done(poly.deleteReviewWorktree(body.id, body.safeOnly === true ? { safeOnly: true } : undefined)));
   }
   if (where === '/api/git/init') return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => {
-    idleIn(poly, url, context);
-    return done(poly.gitInit(folderOf(poly, url, context).where));
+    idleIn(poly, url);
+    return done(poly.gitInit(folderOf(poly, url).where));
   }));
   if (where === '/api/git/push' || where === '/api/git/sync') return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => {
-    if (where === '/api/git/sync') idleIn(poly, url, context);
-    return done(poly.gitReviewRemote(folderOf(poly, url, context).where, where === '/api/git/sync' ? 'sync' : 'push'));
+    if (where === '/api/git/sync') idleIn(poly, url);
+    return done(poly.gitReviewRemote(folderOf(poly, url).where, where === '/api/git/sync' ? 'sync' : 'push'));
   }));
   if (where === '/api/git/commit') return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => {
-    if (body.branch) idleIn(poly, url, context);
-    return poly.gitReviewCommit(folderOf(poly, url, context).where, pick(body, ['message', 'includeUnstaged', 'branch', 'push', 'amend']) as unknown as Parameters<Engine['gitReviewCommit']>[1]);
+    if (body.branch) idleIn(poly, url);
+    return poly.gitReviewCommit(folderOf(poly, url).where, pick(body, ['message', 'includeUnstaged', 'branch', 'push', 'amend']) as unknown as Parameters<Engine['gitReviewCommit']>[1]);
   }));
   if (Object.hasOwn(WRITES, where)) {
-    if (where === '/api/files/import' && context?.remoteClient) {
-      const blocked = assertRemoteStagedPaths(poly, body.paths, context);
-      if (blocked) return blocked;
-      if (refusedPaths(body.paths as string[]).length) return json(403, { error: REMOTE_STAGED_ERR });
-    }
-    return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => {
+    return json(200, await poly.writeIn(url.searchParams.get('chatId'), async () => {
       const into = FILE_WRITE_ROUTES.has(where)
-        ? fileWriteFolder(poly, url, body, context).where
-        : folderOf(poly, url, context).where;
-      if (IDLE_ONLY.has(where)) idleIn(poly, url, context);
-      return WRITES[where](into, body, context);
+        ? fileWriteFolder(poly, url, body).where
+        : folderOf(poly, url).where;
+      if (IDLE_ONLY.has(where)) idleIn(poly, url);
+      const written = await WRITES[where](into, body);
+      if (where === '/api/files/write' && typeof body.path === 'string') {
+        const agent = cliConfigAgent(fileLocation(into, body.path));
+        if (agent) poly.cliConfigChanged(agent);
+      }
+      return written;
     }));
   }
-  if (where === '/api/checks/write') return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => poly.writeReview(folderOf(poly, url, context).where,
+  if (where === '/api/checks/write') return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => poly.writeReview(folderOf(poly, url).where,
     pick(body, ['url', 'action', 'body', 'head', 'path', 'line', 'side', 'comment', 'thread', 'decision']) as unknown as Parameters<Engine['writeReview']>[1])));
   if (where === '/api/checks/instructions') { poly.saveReviewInstructions(body.text as string); return json(200, {}); }
-  if (where === '/api/checks/attach') return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => poly.attachPr(folderOf(poly, url, context).where, url.searchParams.get('chatId') || '', body.url as string | null)));
-  if (where === '/api/git/pr-action') return json(200, await poly.actPr(folderOf(poly, url, context).where,
+  if (where === '/api/checks/attach') return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => poly.attachPr(folderOf(poly, url).where, url.searchParams.get('chatId') || '', body.url as string | null)));
+  if (where === '/api/git/pr-action') return json(200, await poly.actPr(folderOf(poly, url).where,
     pick(body, ['action', 'number', 'method', 'head', 'deleteWorkspace', 'url']) as unknown as Parameters<Engine['actPr']>[1], url.searchParams.get('chatId')));
   if (where === '/api/checks/create') {
     return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => {
-      idleIn(poly, url, context);
-      return poly.createPr(folderOf(poly, url, context).where, pick(body, ['title', 'body', 'draft', 'base', 'includeLocal', 'message']) as unknown as Parameters<Engine['createPr']>[1]);
+      idleIn(poly, url);
+      return poly.createPr(folderOf(poly, url).where, pick(body, ['title', 'body', 'draft', 'base', 'includeLocal', 'message']) as unknown as Parameters<Engine['createPr']>[1]);
     }));
   }
   // Applies a single hunk action (`HunkInput`) inside `writeIn`.
   if (where === '/api/git/hunk') {
-    return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => done(poly.gitHunk(folderOf(poly, url, context).where, pick(body, ['path', 'patch', 'action']) as unknown as HunkInput))));
+    return json(200, await poly.writeIn(url.searchParams.get('chatId'), () => done(poly.gitHunk(folderOf(poly, url).where, pick(body, ['path', 'patch', 'action']) as unknown as HunkInput))));
   }
   if (project) {
     const id = segment(project[1]);
     switch (project[2]) {
       case 'update': {
-        if (context?.remoteClient && ['setup', 'actions', 'folders', 'primary'].some(key => Object.hasOwn(body, key))) {
-          return requireLocalAdmin(context)!;
-        }
         const patch = pick(body, ['name', 'pinned', 'order', 'actions', 'folders', 'primary', 'setup']);
         // For remote projects, forward `folders` and `primary` updates to the remote engine so it expands `~` and validates
         // paths there; update remaining project metadata locally.
@@ -2393,24 +1992,16 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       }
       // Creates a chat with optional worktree, folder, remote setup script, branch, carry, and noSetup options.
       case 'chats': {
-        if (context?.remoteClient && body.folder !== undefined) {
-          const folderBlocked = assertRemoteProjectFolder(poly, id, body.folder, context);
-          if (folderBlocked) return folderBlocked;
-        }
-        const fields = context?.remoteClient ? ['worktree', 'folder', 'branch', 'carry', 'noSetup'] : ['worktree', 'folder', 'setup', 'branch', 'carry', 'noSetup'];
-        const opts = pick(body, fields) as Parameters<Engine['createChat']>[1];
-        if (!context?.remoteClient && opts && typeof opts.folder === 'string') opts.folder = homeExpanded(opts.folder) as string;
+        const opts = pick(body, ['worktree', 'folder', 'setup', 'branch', 'carry', 'noSetup']) as Parameters<Engine['createChat']>[1];
+        if (opts && typeof opts.folder === 'string') opts.folder = homeExpanded(opts.folder) as string;
         return json(201, await poly.createChat(id, opts));
       }
       // Checks out a pull request into a dedicated worktree and opens a chat in it.
       case 'pr-chat': {
         if (typeof body.pr !== 'string' || !body.pr.trim()) throw invalid('Enter a pull request number or link.');
-        const fields = context?.remoteClient ? ['noSetup'] : ['setup', 'noSetup'];
-        return json(201, await poly.createPrChat(id, body.pr.trim(), pick(body, fields) as { setup?: string; noSetup?: boolean }));
+        return json(201, await poly.createPrChat(id, body.pr.trim(), pick(body, ['setup', 'noSetup']) as { setup?: string; noSetup?: boolean }));
       }
       default: {
-        const blocked = requireLocalAdmin(context);
-        if (blocked) return blocked;
         // Remove a remote project on its machine as well when connected, recording it in `takenOut` for Undo.
         const path = there ? projectById(poly, id).path : '';
         let reached = false;
@@ -2436,11 +2027,9 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     await poly.reconnectMcp(segment(reconnect[1]), body.name);
     return json(200, {});
   }
-  if (where === '/api/schedules') return requireLocalAdmin(context) ?? json(201, poly.saveSchedule(body as unknown as import('../src/schedules.ts').ScheduleInput));
+  if (where === '/api/schedules') return json(201, poly.saveSchedule(body as unknown as import('../src/schedules.ts').ScheduleInput));
   const schedule = /^\/api\/schedules\/([^/]+)\/(update|pause|resume|delete|run)$/.exec(where);
   if (schedule) {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const id = segment(schedule[1]);
     if (schedule[2] === 'update') return json(200, poly.saveSchedule(body as unknown as import('../src/schedules.ts').ScheduleInput, id));
     if (schedule[2] === 'run') return json(200, await poly.runSchedule(id));
@@ -2449,7 +2038,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     return json(200, {});
   }
   const hooks = /^\/api\/chats\/([^/]+)\/hooks\/approve$/.exec(where);
-  if (hooks) return requireLocalAdmin(context) ?? json(200, await poly.reviewHooks(segment(hooks[1]), body.selected as import('../src/contract.ts').HookTrust[]));
+  if (hooks) return json(200, await poly.reviewHooks(segment(hooks[1]), body.selected as import('../src/contract.ts').HookTrust[]));
   const subMessage = /^\/api\/chats\/([^/]+)\/subagents\/([^/]+)\/message$/.exec(where);
   if (subMessage) {
     await poly.messageSubagent(segment(subMessage[1]), segment(subMessage[2]), body.text as string, Array.isArray(body.images) ? body.images as string[] : []);
@@ -2470,8 +2059,6 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     return json(200, {});
   }
   if (where === '/api/terminals') {
-    const blocked = requireLocalAdmin(context);
-    if (blocked) return blocked;
     const host = url.searchParams.get('connection');
     return host ? carried(poly, host, url, body, {}, context) : json(201, poly.terminals.openHost(pick(body, ['cols', 'rows', 'command', 'shell', 'title']) as Parameters<Terminals['openHost']>[0]));
   }
@@ -2482,7 +2069,7 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       case 'restart': return json(200, poly.terminals.restart(id));
       case 'rename': return json(200, poly.terminals.rename(id, body.title as string));
       case 'write': poly.terminals.write(id, body.data as string); break;
-      case 'resize': poly.terminals.resize(id, body.cols as number, body.rows as number); break;
+      case 'resize': poly.terminals.resize(id, body.cols as number, body.rows as number, body.phone === true); break;
       // `removeChat`: removes an otherwise-empty terminal-only chat when its last terminal closes.
       default: poly.terminals.close(id, body.removeChat === true);
     }
@@ -2511,8 +2098,8 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
     const id = segment(chatWrite[1]);
     if (chatWrite[2] === 'edit') return json(202, await poly.editLast(id, pick(body, ['turn', ...SEND_FIELDS]) as unknown as EditInput));
     if (chatWrite[2] === 'review') return json(202, await poly.review(id, pick(body, ['target', 'delivery', ...SELECTION_FIELDS]) as unknown as ReviewInput));
-    if (chatWrite[2] === 'memories') return requireLocalAdmin(context) ?? json(200, await poly.setCodexMemories(id, pick(body, ['action', 'use', 'generate']) as unknown as CodexMemoriesInput));
-    return requireLocalAdmin(context) ?? json(200, await poly.trustFolder(id));
+    if (chatWrite[2] === 'memories') return json(200, await poly.setCodexMemories(id, pick(body, ['action', 'use', 'generate']) as unknown as CodexMemoriesInput));
+    return json(200, await poly.trustFolder(id));
   }
   const chat = /^\/api\/chats\/([^/]+)\/(send|stop|restart|answer|select|update|delete|images|terminals|resume-command|restore|folder|take-back|send-now|setup)$/.exec(where);
   if (!chat) return json(404, { error: 'Not found.' });
@@ -2539,27 +2126,14 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       }
       return json(200, await poly.restoreWorktree(id));
     case 'folder':
-      return requireLocalAdmin(context) ?? json(200, await poly.moveChatFolder(id, homeExpanded(body.folder) as string, { stop: body.stop === true }));
+      return json(200, await poly.moveChatFolder(id, homeExpanded(body.folder) as string, { stop: body.stop === true }));
     // Saves a pasted image by bytes, or reads an attached/dropped image from its path.
     case 'images': {
-      if (body.path !== undefined) {
-        const blocked = assertRemoteStagedPath(poly, body.path, context);
-        if (blocked) return blocked;
-      }
       const image = pick(body, body.path !== undefined ? ['path'] : ['name', 'type', 'data']) as Parameters<Engine['saveImage']>[1];
       return json(201, { file: await poly.saveImage(id, image) });
     }
     // Opens a shell in the chat's folder (worktree if present) or in any existing non-session-store directory via `cwd`/`folder`.
     case 'terminals': {
-      if (context?.remoteClient) {
-        if (hasNonEmptyTerminalOverride(body.command) || hasNonEmptyTerminalOverride(body.shell)) {
-          return requireLocalAdmin(context)!;
-        }
-        const resolved = resolveConfinedTerminalCwd(poly, id, body, context);
-        if ('blocked' in resolved) return resolved.blocked;
-        const options = { ...pick(body, ['cols', 'rows']), cwd: resolved.cwd } as Parameters<Terminals['open']>[1];
-        return json(201, poly.terminals.open(id, options));
-      }
       const requested = body.cwd !== undefined ? body.cwd : body.folder;
       if (requested !== undefined && typeof requested !== 'string') throw invalid('Name the folder by its path.');
       let cwd: string;
@@ -2570,11 +2144,11 @@ export async function post(poly: Engine, url: URL, body: Body, context?: Request
       } else {
         cwd = place(poly, id, null, null).where.path;
       }
-      const options = { ...pick(body, ['cols', 'rows', 'command', 'shell']), cwd } as Parameters<Terminals['open']>[1];
+      const options = { ...pick(body, ['cols', 'rows', 'command', 'shell', 'phone']), cwd } as Parameters<Terminals['open']>[1];
       return json(201, poly.terminals.open(id, options));
     }
     // Returns `{ command }` to resume the chat's CLI session in an external terminal.
-    case 'resume-command': return requireLocalAdmin(context) ?? json(200, await poly.resumeCommand(id));
+    case 'resume-command': return json(200, await poly.resumeCommand(id));
     case 'answer':
       poly.answer(id, body.requestId as string, body.answer as Answer);
       await poly.flushChat?.(id);

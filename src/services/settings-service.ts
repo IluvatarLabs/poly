@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { findCommand, NATIVE_NAMES, resolveBinary, setPrograms } from '../binaries.ts';
 import {
-  AGENTS, GLOBAL_HARNESS_SETTINGS_KEYS, PolyError, SHARED_SETTINGS_KEYS, type Agent, type AgentInfo, type AgentKeysView, type AgentSelector, type ChatSession, type ChatSitrep, type Connection, type CustomAgent,
+  AGENTS, GLOBAL_HARNESS_SETTINGS_KEYS, PAGE_SETTINGS_KEYS, PolyError, SHARED_SETTINGS_KEYS, type Agent, type AgentInfo, type AgentKeysView, type AgentSelector, type ChatSession, type ChatSitrep, type Connection, type CustomAgent,
   type AgentCommand, type HostAgent, type NativeConfigAction, type NativeConfigResult, type ServerAuth, type Settings, type SettingsAnswer,
   type SettingsPatch, type SitrepStatus, type SitrepTrace, type Tag,
 } from '../contract.ts';
@@ -37,6 +37,24 @@ const SHARED_KEYS = new Set<string>(SHARED_SETTINGS_KEYS);
 const GLOBAL_HARNESS_KEYS = new Set<string>(GLOBAL_HARNESS_SETTINGS_KEYS);
 const GLOBAL_HARNESS_BACKUP = 'settings-harness-overrides.json';
 const GLOBAL_HARNESS_MIGRATION = 'settings-harness-global.json';
+
+const validStuckMinutes = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && (value === 0 || (value >= 5 && value <= 1440));
+
+function cleanNotifications(
+  given: Settings['notifications'],
+  fallback?: Settings['notifications'],
+): Settings['notifications'] {
+  if (!given || typeof given !== 'object' || Array.isArray(given)) return given;
+  if (!Object.hasOwn(given, 'stuckMinutes')) {
+    return validStuckMinutes(fallback?.stuckMinutes) ? { ...given, stuckMinutes: fallback.stuckMinutes } : given;
+  }
+  if (validStuckMinutes(given.stuckMinutes)) return given;
+  const cleaned = { ...given };
+  if (validStuckMinutes(fallback?.stuckMinutes)) cleaned.stuckMinutes = fallback.stuckMinutes;
+  else delete cleaned.stuckMinutes;
+  return cleaned;
+}
 
 /** Validates `settings.json`; with `known`, also checks that `order` names agents in the supplied runtime or catalogue. */
 export function checkSettings(settings: Settings, known: Set<Agent> | null): void {
@@ -94,7 +112,10 @@ export function checkSettings(settings: Settings, known: Set<Agent> | null): voi
   if (settings.chatMessageLimit !== undefined && (!Number.isSafeInteger(settings.chatMessageLimit) || settings.chatMessageLimit < 0 || settings.chatMessageLimit > 100_000)) throw invalid('Stop chats messaging each other after 1 to 100,000 messages, or 0 for never.');
   const told = settings.notifications;
   if (told !== undefined && (!plain(told) || !['never', 'background', 'always'].includes(told.finished)
-    || [told.approvals, told.questions, told.problems].some(on => typeof on !== 'boolean'))) throw invalid('Notifications are finished: never, background or always, and approvals, questions and problems on or off.');
+    || [told.approvals, told.questions, told.problems].some(on => typeof on !== 'boolean')
+    || (told.stuckMinutes !== undefined && !validStuckMinutes(told.stuckMinutes)))) {
+    throw invalid('Notifications are finished: never, background or always, approvals, questions and problems on or off, and stuckMinutes 0 or 5 to 1440.');
+  }
   if (settings.bypassNeverAsks !== undefined && typeof settings.bypassNeverAsks !== 'boolean') throw invalid('Never ask in Bypass permissions is on or off.');
   const provider = settings.provider;
   if (provider !== undefined && (!plain(provider)
@@ -115,6 +136,16 @@ export function checkSettings(settings: Settings, known: Set<Agent> | null): voi
       throw invalid('Local overrides are a list of shared setting names.');
     }
   }
+}
+
+/** What the page keeps (`Settings.page`), with the names a patch gives set, or cleared by null. */
+function pagePatch(now: Settings['page'], patch: unknown): Settings['page'] {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch) || !Object.keys(patch).every(key => (PAGE_SETTINGS_KEYS as readonly string[]).includes(key))) {
+    throw invalid('The page\'s choices are given by their names.');
+  }
+  const next = Object.fromEntries(Object.entries({ ...now, ...patch }).filter(([, value]) => value !== null && value !== undefined));
+  if (JSON.stringify(next).length > 1_000_000) throw invalid('The page\'s choices are too long to keep.');
+  return next;
 }
 
 /** Claude Code's global config, read whole; refused, never taken as empty, where it is there and is not a JSON object. */
@@ -247,6 +278,7 @@ export interface SettingsHost {
   onAwake: () => void;
   onIndex: () => void;
   onWorktreeSettingsChanged: () => void;
+  onNotificationsChanged: () => void;
   /** An agent's lists changed (its models, providers, modes, commands or what its `initialize` said): every open view reads them again. */
   onLists: (agent: Agent) => void;
 }
@@ -321,6 +353,7 @@ export class SettingsService {
       : rawOverrides;
     const loaded: Settings = {
       ...DEFAULT_SETTINGS, ...own,
+      ...(own.notifications !== undefined ? { notifications: cleanNotifications(own.notifications) } : {}),
       start: own.start ?? { agent: (own.order ?? DEFAULT_SETTINGS.order)[0], model: null, effort: null },
     };
     if (Array.isArray(cleanedOverrides)) {
@@ -847,7 +880,13 @@ export class SettingsService {
       ...(given('resumeOnRestart') ? { resumeOnRestart: effective.resumeOnRestart } : {}),
       ...(given('continueEnabled') ? { continueEnabled: effective.continueEnabled } : {}),
       ...(given('chatMessageLimit') ? { chatMessageLimit: effective.chatMessageLimit } : {}),
-      ...(given('notifications') ? { notifications: effective.notifications } : {}),
+      ...(given('notifications') ? {
+        notifications: effective.notifications && typeof effective.notifications === 'object' && !Array.isArray(effective.notifications)
+          && !Object.hasOwn(effective.notifications, 'stuckMinutes') && !sharedSync && validStuckMinutes(this.currentValue.notifications?.stuckMinutes)
+          ? { ...effective.notifications, stuckMinutes: this.currentValue.notifications.stuckMinutes }
+          : effective.notifications,
+      } : {}),
+      ...(given('page') ? { page: pagePatch(this.currentValue.page, effective.page) } : {}),
       ...(given('provider') ? { provider: effective.provider } : {}),
       ...(given('sitrep') ? { sitrep: effective.sitrep && typeof effective.sitrep === 'object' ? { on: effective.sitrep.on, url: typeof effective.sitrep.url === 'string' ? effective.sitrep.url.trim() : effective.sitrep.url } : effective.sitrep } : {}),
     };
@@ -903,6 +942,9 @@ export class SettingsService {
     if (next.autoDeleteWorktrees !== before.autoDeleteWorktrees || next.worktreesToKeep !== before.worktreesToKeep) {
       host.onWorktreeSettingsChanged();
     }
+    if (next.notifications?.stuckMinutes !== before.notifications?.stuckMinutes) {
+      host.onNotificationsChanged();
+    }
     return this.settings();
   }
 
@@ -948,6 +990,8 @@ export class SettingsService {
       host.reader.invalidateReadCache('integrations:');
       await this.clearPluginDiskCache();
       invalidateCodexModels();
+      host.reader.retireIfIdle();
+      host.onLists('codex');
     }
     return result;
   }

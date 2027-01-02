@@ -340,7 +340,7 @@ async function runProcess(config: WorkerConfig): Promise<void> {
     tasks: list => send({ type: 'tasks', list }),
     controls: handlers => { controls = handlers; opened(); },
     mode: mode => send({ type: 'mode', mode }),
-    holds: (choice, mode, taken) => send({ type: 'holds', choice, mode, taken }),
+    holds: (choice, mode, taken, ownFrom) => send({ type: 'holds', choice, mode, taken, ...(ownFrom !== undefined ? { ownFrom } : {}) }),
     refused: () => send({ type: 'refused' }),
     selectors: (list, opened) => send({ type: 'selectors', list, ...(opened ? { opened: true as const } : {}) }),
     usage: reading => send({ type: 'usage', reading }),

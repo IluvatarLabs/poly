@@ -26,7 +26,7 @@ import {
 
 export type { TerminalProgramStatus, TerminalWait };
 
-export type TerminalEvent = Extract<EngineEvent, { type: 'terminal' | 'terminals' | 'terminal-wait' | 'terminal-reset' }>;
+export type TerminalEvent = Extract<EngineEvent, { type: 'terminal' | 'terminals' | 'terminal-wait' | 'terminal-reset' | 'terminal-resized' }>;
 
 // Terminal tabs kept across a restart of Poly: each open shell's tab is saved by its id, chat, name, folder, last
 // observed working directory and shell in `<data folder>/terminals.json`. After a restart, a chat's tabs are opened
@@ -45,7 +45,7 @@ declare module './contract.ts' {
     keptCount(chatId: string): number;
   }
 }
-interface KeptTab { id: string; chat: string; title: string; cwd: string; lastCwd?: string; shell: string | null }
+interface KeptTab { id: string; chat: string; title: string; cwd: string; lastCwd?: string; shell: string | null; phone?: boolean }
 
 const require = createRequire(import.meta.url);
 // Output kept for each shell, how often output goes out, flood backlog cap, and how long a shell and its child processes are given to end.
@@ -401,10 +401,11 @@ interface Shell {
   open: boolean;
   /** The shell the user chose for it, else null (the login shell); a setup script's tab is not kept (`keep`). */
   chosen: string | null; script: boolean;
+  phone?: boolean;
 }
 
 /** How a new shell is opened: `command` typed into it, or `script` run by Bash in its place; `shell`, the one the user chose. */
-interface NewShell { cols: number; rows: number; command?: string; script?: string; env?: Record<string, string>; title?: string; shell?: string }
+interface NewShell { cols: number; rows: number; command?: string; script?: string; env?: Record<string, string>; title?: string; shell?: string; phone?: boolean }
 
 let loaded: typeof Pty | null = null;
 // node-pty loads when a first terminal opens. npm installs its helper without the execute bit, and no shell starts
@@ -483,6 +484,7 @@ class ShellTerminals implements Terminals {
       cwd: shell.cwd,
       ...(shell.lastCwd && shell.lastCwd !== shell.cwd ? { lastCwd: shell.lastCwd } : {}),
       shell: shell.chosen,
+      ...(shell.phone ? { phone: true } : {}),
     }));
     saveJson(this.file, { tabs: [...open, ...[...this.waiting.values()].flat()] });
   }
@@ -530,6 +532,7 @@ class ShellTerminals implements Terminals {
             chosen: tab.shell && program === tab.shell ? tab.shell : null,
             script: false,
           });
+          shell.phone = tab.phone === true;
           this.start(shell);
           this.shells.set(shell.id, shell);
         } catch (error) {
@@ -568,7 +571,7 @@ class ShellTerminals implements Terminals {
     return this.opened('', this.existingDir(os.homedir()) ?? os.homedir(), 'Sign in', how);
   }
 
-  private opened(chat: string, folder: string, name: string, { cols, rows, command, script, env, title, shell: chosen }: NewShell): TerminalInfo {
+  private opened(chat: string, folder: string, name: string, { cols, rows, command, script, env, title, shell: chosen, phone }: NewShell): TerminalInfo {
     if (this.closing) throw new PolyError('unavailable', 'Poly is stopping.');
     if (command !== undefined && typeof command !== 'string') throw new PolyError('invalid', 'A command is text.');
     if (script !== undefined && (typeof script !== 'string' || !script.trim())) throw new PolyError('invalid', 'A script is text.');
@@ -588,6 +591,7 @@ class ShellTerminals implements Terminals {
       chosen: script === undefined && chosen ? chosen : null,
       script: script !== undefined,
     });
+    shell.phone = phone === true;
     // A shell that cannot start throws, and no tab is kept for it.
     this.start(shell);
     this.shells.set(shell.id, shell);
@@ -617,10 +621,16 @@ class ShellTerminals implements Terminals {
     if (data && !VT_QUERY_REPLY.test(data)) this.scheduleForegroundCheck(shell);
   }
 
-  resize(id: string, cols: number, rows: number): void {
+  resize(id: string, cols: number, rows: number, phone = false): void {
     const shell = this.get(id);
     if (!Number.isInteger(cols) || !Number.isInteger(rows)) throw new PolyError('invalid', 'Give the terminal’s size in columns and rows.');
+    if (phone && !shell.phone) return;
+    const was = `${shell.cols}x${shell.rows}`;
     Object.assign(shell, this.size(cols, rows));
+    if (!phone) {
+      if (shell.phone) { shell.phone = false; this.keep(); }
+      if (shell.open && was !== `${shell.cols}x${shell.rows}`) this.emit({ type: 'terminal-resized', id, chat: shell.chat, cols: shell.cols, rows: shell.rows });
+    }
     if (shell.pty && shell.exited === null) {
       try { shell.pty.resize(shell.cols, shell.rows); } catch { /* The shell is ending. */ }
     }
@@ -1025,6 +1035,7 @@ class ShellTerminals implements Terminals {
       lastCwd: shell.lastCwd,
       cols: shell.cols,
       rows: shell.rows,
+      ...(shell.phone ? { phone: true } : {}),
       running,
       exited: shell.exited,
       programStatus: this.programStatusOf(shell),

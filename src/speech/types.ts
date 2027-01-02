@@ -5,9 +5,22 @@ export type SpeechFallbackKind = 'apple' | 'local' | 'none';
 export type SpeechCloudProvider = 'openai' | 'groq' | 'deepgram' | 'aqua' | 'gemini' | 'openrouter' | 'custom';
 export type SpeechHardware = 'auto' | 'gpu' | 'cpu';
 export type SpeechUnloadMinutes = 0 | 1 | 5 | 15;
-export type SpeechCleanupProvider = 'claude' | 'codex' | 'cloud' | 'command';
+export type SpeechCleanupProvider = 'claude' | 'codex' | 'cloud' | 'command' | `provider:${string}`;
+export type SpeechCleanupFallback = 'takeover' | 'none' | SpeechCleanupProvider[];
 export type SpeechCleanupCloudProvider = 'openai' | 'groq' | 'gemini' | 'anthropic' | 'openrouter' | 'custom';
 export type SpeechKeyProvider = SpeechCloudProvider | SpeechCleanupCloudProvider | 'custom-cleanup';
+
+export interface SpeechCleanupTarget {
+  id: SpeechCleanupProvider;
+  label: string;
+  source: 'cli' | 'providers' | 'cloud' | 'command';
+  protocol?: 'anthropic' | 'openai' | 'openai-responses' | 'gemini';
+  defaultModel: string;
+  models: string[];
+  available: boolean;
+  installed?: boolean;
+  hasKey?: boolean;
+}
 
 export interface DictionaryEntry {
   term: string;
@@ -18,6 +31,8 @@ export interface SpeechCleanupSettings {
   enabled: boolean;
   provider: SpeechCleanupProvider;
   model: string;
+  models?: Record<string, string>;
+  fallback?: SpeechCleanupFallback;
   cloudProvider: SpeechCleanupCloudProvider;
   cloudBaseUrl: string;
   customCommand: string;
@@ -73,6 +88,8 @@ export const DEFAULT_SPEECH_SETTINGS: SpeechSettings = {
     enabled: false,
     provider: 'claude',
     model: '',
+    models: {},
+    fallback: 'takeover',
     cloudProvider: 'groq',
     cloudBaseUrl: '',
     customCommand: '',
@@ -132,6 +149,7 @@ export interface SpeechCleanupResponse {
   text: string;
   cleaned: boolean;
   cleanupError?: string;
+  warning?: string;
   timings: {
     cleanupMs?: number;
     totalMs: number;
@@ -220,6 +238,7 @@ export interface SpeechStatus {
     size: number;
   };
   keys: Record<SpeechKeyProvider, boolean>;
+  cleanupTargets: SpeechCleanupTarget[];
   activeDownloads: SpeechDownloadProgress[];
   hardwareBackends: SpeechHardwareBackend[];
   defaultCleanupInstructions: string;
@@ -241,6 +260,7 @@ export interface SpeechEngine {
   updateSettings(patch: SpeechSettingsPatch): SpeechSettings;
   setKey(provider: SpeechKeyProvider, key: string | null): Record<SpeechKeyProvider, boolean>;
   downloadModel(modelId: string): Promise<SpeechModelState>;
+  downloadHuggingFaceModel(repoOrUrl: string): Promise<SpeechModelState>;
   cancelDownload(modelId: string): { cancelled: boolean };
   deleteModel(modelId: string): { deleted: boolean };
   linkExternalModel(targetPath: string, modelId?: string): Promise<SpeechModelState[]>;

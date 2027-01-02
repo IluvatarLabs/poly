@@ -105,11 +105,7 @@ const ALLOWLIST = {
   },
   'public/core.js': {
     patterns: ['fetch(', 'EventSource'],
-    reason: 'Page-to-engine API requests (`/api/...`) and SSE event stream (`/api/events`)',
-  },
-  'public/composer.js': {
-    patterns: ['fetch('],
-    reason: 'Page-to-engine file staging upload (`/api/files/stage`)',
+    reason: 'Page-to-engine API requests (`/api/...`), file staging upload (`/api/files/stage`) and SSE event stream (`/api/events`)',
   },
   'public/pair.js': {
     patterns: ['fetch('],

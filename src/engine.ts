@@ -85,7 +85,7 @@ import {
 import { sanitizeStepLine, sanitizeStepOutput, streamFilteredLog } from './final-conversation/step-sanitize.ts';
 import { polyPrompts } from './final-machines/prompts.ts';
 import { codexModel, makerListFile, makerOptionOf, providerName } from './final-machines/provider-catalogue.ts';
-import { antigravityPermissions, antigravityStarting, claudeAllowsBypass, claudeProvider, claudeStarting } from './final-machines/permissions.ts';
+import { antigravityPermissions, antigravityStarting, claudeAllowsBypass, claudeProvider, claudeStarting, claudeWantsBypass } from './final-machines/permissions.ts';
 import { antigravityFull, carried, profileOf, settled } from './permission-modes.ts';
 import { ProjectService } from './services/project-service.ts';
 import { ReaderPool } from './services/reader-pool.ts';
@@ -95,7 +95,7 @@ import { RewindService } from './services/rewind-service.ts';
 import { ScheduleService } from './services/schedule-service.ts';
 import { SettingsService } from './services/settings-service.ts';
 import { SubagentService } from './services/subagent-service.ts';
-import { askKind, chatState, endKind, isBusy, wanted } from './services/chat-state.ts';
+import { askKind, chatState, endKind, isBusy, NOTIFICATIONS, wanted } from './services/chat-state.ts';
 import { UnreadService } from './services/unread-service.ts';
 import { WorktreeService } from './services/worktree-service.ts';
 import { SpeechService } from './speech/service.ts';
@@ -117,10 +117,81 @@ const IDLE_MS: Record<string, number> = { claude: 65 * 60_000, codex: 30 * 60_00
 const STUCK_MS = 10_000;
 /** How long a chat that was at work has to stay at rest before it is told of (`settle`): an agent woken by its own work starts within it. */
 const SETTLE_MS = 5_000;
-/** How long a turn may say nothing before its chat is stuck (`watchSilence`): 15 minutes, or `POLY_SILENCE_MS` (5 s or more) for a try. */
-function silenceMs(): number {
+/** How long a turn may say nothing before its chat is stuck (`watchSilence`): `POLY_SILENCE_MS` (5 s or more) for a try, else `stuckMinutes` (0 = never, default 45 min). */
+function silenceMs(stuckMinutes?: number): number {
   const raw = Number(process.env.POLY_SILENCE_MS);
-  return Number.isFinite(raw) && raw >= 5_000 ? Math.floor(raw) : 15 * 60_000;
+  if (Number.isFinite(raw) && raw >= 5_000) return Math.floor(raw);
+  const minutes = stuckMinutes === undefined ? NOTIFICATIONS.stuckMinutes : stuckMinutes;
+  return minutes === 0 ? 0 : minutes * 60_000;
+}
+/** Parses macOS (`MM:SS.cc`, `HH:MM:SS`, `D-HH:MM:SS`) and Linux (`MM:SS`, `HH:MM:SS`, `D-HH:MM:SS`) `ps` `time=` values into seconds. */
+function parsePsCpuSeconds(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let days = 0;
+  let rest = trimmed;
+  const dash = rest.indexOf('-');
+  if (dash >= 0) {
+    const parsedDays = Number(rest.slice(0, dash));
+    if (!Number.isFinite(parsedDays) || parsedDays < 0) return null;
+    days = parsedDays;
+    rest = rest.slice(dash + 1);
+  }
+  const parts = rest.split(':');
+  if (parts.length !== 2 && parts.length !== 3) return null;
+  const nums = parts.map(Number);
+  if (nums.some(n => !Number.isFinite(n) || n < 0)) return null;
+  if (parts.length === 2) return days * 86_400 + nums[0] * 60 + nums[1];
+  return days * 86_400 + nums[0] * 3_600 + nums[1] * 60 + nums[2];
+}
+/**
+ * Samples cumulative CPU seconds of every live descendant process of `rootPid` using `/bin/ps` (zero new binaries).
+ * Returns `null` on error so silence detection fails open instead of crashing.
+ */
+function sampleDescendantCpu(rootPid: number): Promise<Map<number, number> | null> {
+  if (!Number.isInteger(rootPid) || rootPid <= 0) return Promise.resolve(null);
+  return new Promise(resolve => {
+    execFile('/bin/ps', ['-axo', 'pid=,ppid=,time='], { timeout: 3_000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8' }, (error, stdout) => {
+      if (error) return resolve(null);
+      const children = new Map<number, number[]>();
+      const cpuByPid = new Map<number, number>();
+      for (const line of String(stdout ?? '').split('\n')) {
+        const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(line);
+        if (!match) continue;
+        const pid = Number(match[1]);
+        const ppid = Number(match[2]);
+        if (!pid || !ppid) continue;
+        const seconds = parsePsCpuSeconds(match[3]);
+        if (seconds !== null) cpuByPid.set(pid, seconds);
+        const siblings = children.get(ppid);
+        if (siblings) siblings.push(pid);
+        else children.set(ppid, [pid]);
+      }
+      const result = new Map<number, number>();
+      const seen = new Set<number>([rootPid]);
+      const queue = [...(children.get(rootPid) ?? [])];
+      for (let i = 0; i < queue.length; i += 1) {
+        const pid = queue[i];
+        if (seen.has(pid)) continue;
+        seen.add(pid);
+        const seconds = cpuByPid.get(pid);
+        if (seconds !== null && seconds !== undefined) result.set(pid, seconds);
+        const below = children.get(pid);
+        if (below) queue.push(...below);
+      }
+      resolve(result);
+    });
+  });
+}
+/** CPU seconds consumed across `sample1 -> sample2` by continuing or newly spawned descendants. */
+function descendantCpuDelta(sample1: Map<number, number>, sample2: Map<number, number>): number {
+  let delta = 0;
+  for (const [pid, cpu2] of sample2) {
+    const cpu1 = sample1.get(pid);
+    if (cpu1 === undefined) delta += cpu2;
+    else if (cpu2 > cpu1) delta += cpu2 - cpu1;
+  }
+  return delta;
 }
 /** How long a send waits on a read of the reading child (`ReaderPool.readWithin`): a large session's record takes seconds. */
 const READ_MS = 30_000;
@@ -248,6 +319,7 @@ class PolyEngine implements Engine {
       dataDir: root,
       emit: event => this.emit(event),
       programs: () => this.current.programs,
+      order: () => this.current.order,
     });
     this.cuaStream = new CuaStreamService(event => this.emit(event), pids => this.chatOfProcesses(pids));
     this.projectService = new ProjectService({
@@ -430,6 +502,7 @@ class PolyEngine implements Engine {
       unarchivedEntry: id => this.unarchivedEntry(id),
       cwd: entry => this.cwd(entry),
       load: entry => this.load(entry),
+      chatIndex: entry => this.chatIndex(entry),
       append: (entry, body) => this.append(entry, body),
       touched: entry => this.touched(entry),
       writeIn: (chatId, write) => this.writeIn(chatId, write),
@@ -538,6 +611,7 @@ class PolyEngine implements Engine {
       onAwake: () => this.awake(),
       onIndex: () => this.index(),
       onWorktreeSettingsChanged: () => this.worktreeService.count(),
+      onNotificationsChanged: () => this.onNotificationsChanged(),
       onLists: agent => this.emit({ type: 'agent-lists', agent, stamp: new Date().toISOString() }),
     });
     // What an ACP agent's `initialize` said of it, wherever Poly started it: a settings read here, History's reading child,
@@ -1129,12 +1203,39 @@ class PolyEngine implements Engine {
     return (await this.chatIndex(entry)).navigation(entry, window, all, trace);
   }
 
-  /** Retires idle workers (marks busy ones for renewal) and idles readerPool; Claude's take a change with their next turn. */
+  /** Retires an idle Claude bypass process when bypass is no longer allowed, or steps down an active/holding one. */
+  private syncClaudeBypass(proc: Proc): void {
+    if (proc.agent !== 'claude' || proc.closing || !proc.bypass) return;
+    const entry = this.entries.get(proc.chat);
+    const workspace = entry ? this.cwd(entry) : null;
+    if (claudeWantsBypass(proc.selection.approval, workspace)) return;
+    if (!proc.run && !this.holding(proc)) {
+      this.retire(proc);
+      return;
+    }
+    proc.renew = true;
+    const start = claudeStarting(workspace);
+    const given = givenMode(proc.selection);
+    if (proc.child.connected && (proc.mode === null || proc.mode === 'bypassPermissions') && given !== 'plan' && (given === null || start.bypass === false)) {
+      const choice = start.bypass === false && given === 'bypassPermissions'
+        ? { mode: 'edit', approvalPolicy: 'manual', plan: false }
+        : { mode: proc.selection.access, approvalPolicy: proc.selection.approval, plan: proc.selection.plan === true };
+      void this.control(proc.chat, 'set-mode', { value: JSON.stringify(choice) }, 'claude').catch(error => {
+        console.error(`Claude did not step down from Bypass permissions for chat ${proc.chat}:`, (error as Error).message);
+      });
+    }
+  }
+
+  /** Retires idle workers (marks busy ones for renewal) and idles readerPool; Claude bypass workers retire or step down when bypass turns off. */
   private renew(agent: Agent): void {
-    if (agent !== 'claude') for (const proc of [...this.procs]) {
-      if (proc.agent !== agent || proc.closing) continue;
-      if (!proc.run && !this.holding(proc)) this.retire(proc);
-      else proc.renew = true;
+    if (agent === 'claude') {
+      for (const proc of [...this.procs]) this.syncClaudeBypass(proc);
+    } else {
+      for (const proc of [...this.procs]) {
+        if (proc.agent !== agent || proc.closing) continue;
+        if (!proc.run && !this.holding(proc)) this.retire(proc);
+        else proc.renew = true;
+      }
     }
     this.readerPool.retireIfIdle();
   }
@@ -1784,7 +1885,7 @@ class PolyEngine implements Engine {
       if (hit) return hit;
       if (!indexed) return null;
       parentIdx ??= await this.chatIndex(parent);
-      const target = parentIdx.one(seq);
+      const target = await parentIdx.one(seq);
       return scope.includes(target) ? target : null;
     };
     for (const pin of parentPins) {
@@ -3040,6 +3141,12 @@ class PolyEngine implements Engine {
     return error?.diagnosis === 'auth' ? 'auth' : error?.category === 'limit' || error?.diagnosis === 'quota_rate_limit' ? 'limit' : null;
   }
 
+  /** Whether a live Claude process's `--allow-dangerously-skip-permissions` flag mismatches the requested selection or disk settings. */
+  private claudeBypassMismatch(live: Proc, selection: Selection, workspace: string | null): boolean {
+    if (live.agent !== 'claude') return false;
+    return live.bypass !== claudeWantsBypass(selection.approval, workspace);
+  }
+
   /**
    * What of a live process lets `give` hand it a turn of `selection` on its own session: the folders it was started with,
    * Message other chats and the account as it started (or work it holds that an end would cut), the turn's settings taken in
@@ -3055,7 +3162,7 @@ class PolyEngine implements Engine {
       && (!live.renew || this.holding(live))
       && (!failed || (this.holding(live) && !(failed === 'auth' && live.agent === 'antigravity')))
       && !live.repick && live.child.connected && (live.agent !== 'antigravity' || live.launched === this.launched(selection) || this.holding(live))
-      && ((inPlace(live.selection, selection) && !(live.agent === 'claude' && !live.bypass && givenMode(selection) === null && claudeAllowsBypass(workspace)))
+      && ((inPlace(live.selection, selection) && !this.claudeBypassMismatch(live, selection, workspace))
         || (live.agent === 'claude' && holdsWork(live)));
   }
 
@@ -3098,8 +3205,11 @@ class PolyEngine implements Engine {
    * (`previewBrief`), so that what the tab shows is what goes.
    */
   private bareTakes(live: Proc, start: StartFields, selection: Selection): boolean {
+    const entry = this.entries.get(live.chat);
+    const workspace = entry ? this.cwd(entry) : null;
     return live.bare === true && live.bareStart === startsOn(start) && !live.run && !live.repick && live.child.connected
-      && live.folders.join('\0') === start.folders.join('\0') && live.provider === providerKey(start) && inPlace(live.selection, selection);
+      && live.folders.join('\0') === start.folders.join('\0') && live.provider === providerKey(start) && inPlace(live.selection, selection)
+      && !this.claudeBypassMismatch(live, selection, workspace);
   }
 
   /** The chat logs that could not be read at start. */
@@ -3575,7 +3685,7 @@ class PolyEngine implements Engine {
     const entry = this.entry(chatId);
     const missing = () => new PolyError('not-found', 'There is no such step in this chat.');
     if (!Number.isSafeInteger(seq) || seq < 1 || seq > entry.lastSeq) throw missing();
-    const found = (await this.chatIndex(entry)).one(seq);
+    const found = await (await this.chatIndex(entry)).one(seq);
     if (found?.type !== 'step' || found.seq !== seq) throw missing();
     return { output: sanitizeStepOutput(found.output) };
   }
@@ -3728,7 +3838,7 @@ class PolyEngine implements Engine {
     // last reported is no longer shown as in force (`shownMode`), as Claude Code shows the mode just chosen.
     if (picked) {
       for (const proc of this.procs) {
-        if (proc.chat !== entry.id || proc.agent !== selection.agent || proc.closing || proc.agent === 'claude' || (proc.agent === 'antigravity' && proc.run)) continue;
+        if (proc.chat !== entry.id || proc.agent !== selection.agent || proc.closing || proc.agent === 'claude' || ((proc.agent === 'antigravity' || proc.agent === 'codex') && proc.run)) continue;
         if (this.shownMode(entry, proc.agent, current)) {
           proc.repick = true;
           proc.mode = null;
@@ -3765,8 +3875,9 @@ class PolyEngine implements Engine {
         return false;
       });
       if (!tells) {
-        if (taken) proc.mode = null;
-        else proc.selection = before;
+        if (taken) {
+          if (selection.agent !== 'codex') proc.mode = null;
+        } else proc.selection = before;
       } else if (!taken && proc.selection === updated && proc.mode === null) {
         proc.selection = before;
         proc.mode = beforeMode;
@@ -4061,7 +4172,7 @@ class PolyEngine implements Engine {
       index = await this.chatIndex(scope.parent);
       last = index.facts.findLast(record => record.type === 'notes' && scope.includes(record))?.seq;
     }
-    const current = last ? (index.one(last) as Of<'notes'>).text : '';
+    const current = last ? (await index.one(last) as Of<'notes'>).text : '';
     if (text === undefined) return { text: current };
     if (typeof text !== 'string' || Buffer.byteLength(text) > 64_000) throw invalid('Notes are text of at most 64 KB.');
     if (current !== text) this.append(entry, { type: 'notes', text });
@@ -4092,7 +4203,7 @@ class PolyEngine implements Engine {
     const source = scope ? scope.parent : entry;
     if (recordSeq > source.lastSeq) throw new PolyError('not-found', 'That message is not in this chat.');
     const index = await this.chatIndex(source);
-    const target = index.one(recordSeq);
+    const target = await index.one(recordSeq);
     if (scope && !scope.includes(target)) throw new PolyError('not-found', 'That message is not in this chat.');
     const pinnable = (target.type === 'message' && !target.displayOnly && (!target.autoReview || target.autoReview.approved === true))
       || (target.type === 'step' && target.kind !== 'plan')
@@ -4459,7 +4570,7 @@ class PolyEngine implements Engine {
         if (entry.meta.followUps.some(each => each.id === requestId)) return { turn: '', duplicate: true, steered: false };
         const earlier = state.turns.find(info => info.rec.requestId && ids.includes(info.rec.requestId));
         if (earlier) {
-          const prompt = continuing ? null : index.prompt(earlier.rec.turn);
+          const prompt = continuing ? null : await index.prompt(earlier.rec.turn);
           // Sent again with no answer heard, a message can name an agent it did not before, and its pictures are kept anew.
           const same = continuing ? earlier.rec.cause === 'continue'
             : earlier.rec.cause === 'send' && prompt?.text === text && (prompt.images ?? []).length === images.length;
@@ -4500,7 +4611,7 @@ class PolyEngine implements Engine {
       const last = state.turns.at(-1);
       const refused = how.rewind === undefined && !continuing ? last : undefined;
       if (refused?.end?.status === 'failed' && (refused.end.error?.category === 'session-archived' || refused.end.error?.category === 'session-busy')
-        && refused.rec.agent === selection.agent && refused.rec.cause === 'send' && index.prompt(refused.rec.turn)?.text === text
+        && refused.rec.agent === selection.agent && refused.rec.cause === 'send' && (await index.prompt(refused.rec.turn))?.text === text
         && JSON.stringify(refused.images ?? []) === JSON.stringify(images)) {
         how = { ...how, rewind: refused.rec.turn };
       }
@@ -5475,7 +5586,7 @@ class PolyEngine implements Engine {
     if (agent === 'claude' || agent === 'codex') proc.key = this.processKey(entry, agent, config.modelProvider ?? null);
     if (agent === 'claude') {
       proc.ownFrom = proc.ownNow = claudeStarting(config.workspace).mode;
-      proc.bypass = selection.approval === 'full' || (selection.approval === 'cli' && claudeAllowsBypass(config.workspace));
+      proc.bypass = claudeWantsBypass(selection.approval, config.workspace);
     }
     if (agent === 'antigravity') {
       proc.ownFrom = proc.ownNow = antigravityStarting().mode;
@@ -5629,9 +5740,11 @@ class PolyEngine implements Engine {
           if (message.taken && givenMode(proc.selection) === null) {
             proc.own = message.mode;
             // Antigravity's own are those it started with (`launched`).
-            const own = proc.agent === 'claude' ? claudeStarting(this.cwd(entry)).mode : proc.ownFrom;
+            const own = proc.agent === 'claude' ? claudeStarting(this.cwd(entry)).mode
+              : proc.agent === 'codex' ? (message.ownFrom !== undefined ? message.ownFrom : message.mode)
+              : proc.ownFrom;
             // The menu names the ones before: it reads them again.
-            if (own !== proc.ownFrom) this.emit({ type: 'agent-lists', agent: proc.agent, stamp: new Date().toISOString() });
+            if (own !== proc.ownFrom && proc.ownFrom !== undefined) this.emit({ type: 'agent-lists', agent: proc.agent, stamp: new Date().toISOString() });
             proc.ownFrom = proc.ownNow = own;
           }
           proc.mode = message.mode;
@@ -5746,9 +5859,11 @@ class PolyEngine implements Engine {
             const procGiven = givenMode(proc.selection);
             const chosen = derive(this.warmFacts(entry)).selection;
             const chatGiven = chosen && chosen.agent === 'claude' ? givenMode(chosen) : procGiven;
+            const cwd = this.cwd(entry);
             const stillBypass = proc.agent === 'claude'
+              && claudeStarting(cwd).bypass !== false
               && (procGiven === 'bypassPermissions' ? (proc.mode === null || proc.mode === 'bypassPermissions') : procGiven === null && proc.mode === 'bypassPermissions')
-              && (chatGiven === 'bypassPermissions' || chatGiven === null);
+              && (chatGiven === 'bypassPermissions' || (chatGiven === null && claudeAllowsBypass(cwd)));
             if (!stillBypass) delete message.request.ownCheck;
             else if (this.settingsService.bypassNeverAsks()) {
               this.tell(proc, { type: 'approval-result', id, answer: { allow: true } });
@@ -6349,36 +6464,153 @@ class PolyEngine implements Engine {
     return `${stuck ? 'Force-stopped stuck' : 'Stopped'} factory worker chat ${child.id}.`;
   }
 
+  /** Clears stuck state immediately when the user raises `stuckMinutes` or sets it to `0` (`Never`). */
+  private onNotificationsChanged(): void {
+    const limit = silenceMs(this.current.notifications?.stuckMinutes);
+    const now = Date.now();
+    for (const entry of this.entries.values()) {
+      const run = entry.run;
+      if (!run || run.finished || run.ending || !run.silent) continue;
+      const quiet = now - (run.lastActivityAt ?? now);
+      if (limit === 0 || quiet < limit) {
+        run.silent = undefined;
+        this.touched(entry);
+      }
+    }
+  }
+
+  /** Whether `parentId` has any awaited spawned worker chat actively working and not itself marked stuck. */
+  private hasLiveAwaitedWorker(parentId: string, seen?: Set<string>): boolean {
+    const awaited = this.mailbox.awaited(parentId);
+    if (!awaited.length) return false;
+    const visited = seen ?? new Set<string>([parentId]);
+    for (const child of awaited) {
+      if (visited.has(child.id)) continue;
+      visited.add(child.id);
+      if (child.run && !child.run.finished && !child.run.silent) return true;
+      if (this.tasks(child).some(task => running(task) && task.kind === 'agent') || this.hasLiveAwaitedWorker(child.id, visited)) return true;
+    }
+    return false;
+  }
+
   /**
    * Watches a running turn for silence, once a minute: `silenceMs` without a word from its CLI marks the chat stuck until
    * the next one (`chatState`). The time a request waits for the person does not count, nor a setup script, nor a
-   * sub-agent at work, nor the Mac's sleep, which the watch finds by its own lateness. It never ends a turn: a quiet job may be making real progress. A factory worker's
+   * sub-agent or spawned worker chat at work, nor descendants actively burning CPU, nor the Mac's sleep, which the watch
+   * finds by its own lateness. It never ends a turn: a quiet job may be making real progress. A factory worker's
    * lead is told once per turn, to look into it and let it go on or call `stop_chat`.
    */
   private watchSilence(entry: ChatEntry, run: Run): void {
-    const limit = silenceMs();
-    const every = Math.min(60_000, limit / 3);
-    let last = run.lastActivityAt = Date.now();
-    const check = (): void => {
-      if (this.closed || run.finished || run.ending || !this.holds(entry) || run.userStopped) return;
+    const active = (): boolean => !this.closed && !run.finished && !run.ending && this.holds(entry) && !run.userStopped;
+    const isExempt = (): boolean =>
+      this.requests(entry).length > 0
+      || Boolean(entry.setup?.held)
+      || this.tasks(entry).some(task => running(task) && task.kind === 'agent')
+      || this.hasLiveAwaitedWorker(entry.id);
+    const intervalOf = (limit: number): number => (limit > 0 ? Math.min(60_000, Math.floor(limit / 3)) : 60_000);
+    const livePid = (): number | undefined =>
+      run.proc && !run.proc.exiting && run.proc.child.exitCode === null && run.proc.child.signalCode === null
+        ? run.proc.child.pid
+        : undefined;
+    const wait = (ms: number): Promise<void> => new Promise(resolve => {
+      run.stallTimer = setTimeout(resolve, ms).unref();
+    });
+
+    run.lastActivityAt = Date.now();
+    let expectedEvery = intervalOf(silenceMs(this.current.notifications?.stuckMinutes));
+    let scheduledAt = Date.now();
+
+    const schedule = (): void => {
+      if (!active()) return;
+      expectedEvery = intervalOf(silenceMs(this.current.notifications?.stuckMinutes));
+      scheduledAt = Date.now();
+      run.stallTimer = setTimeout(() => { void check(); }, expectedEvery).unref();
+    };
+
+    const check = async (): Promise<void> => {
+      if (!active()) return;
       const now = Date.now();
-      if (this.requests(entry).length > 0 || entry.setup?.held || this.tasks(entry).some(task => running(task) && task.kind === 'agent')) run.lastActivityAt = now;
-      else if (now - last > 2 * every) run.lastActivityAt = Math.min(now, run.lastActivityAt! + now - last - every);
-      last = now;
-      const quiet = now - run.lastActivityAt!;
-      if (quiet >= limit) {
-        if (!run.silent) {
-          run.silent = true;
+      if (isExempt()) run.lastActivityAt = now;
+      else if (now - scheduledAt > 2 * expectedEvery) run.lastActivityAt = Math.min(now, run.lastActivityAt! + now - scheduledAt - expectedEvery);
+
+      const limit = silenceMs(this.current.notifications?.stuckMinutes);
+      if (limit === 0) {
+        if (run.silent) {
+          run.silent = undefined;
           this.touched(entry);
         }
-        if (entry.meta.factoryWorker === true && !run.stallNotified) {
-          run.stallNotified = true;
-          void this.mailbox.notifyWorkerSuspectedStall(entry, run, Math.round(quiet / 1000)).then(delivered => { if (!delivered) run.stallNotified = false; });
+        schedule();
+        return;
+      }
+
+      const quiet = now - run.lastActivityAt!;
+      if (quiet < limit) {
+        if (run.silent) {
+          run.silent = undefined;
+          this.touched(entry);
+        }
+        schedule();
+        return;
+      }
+
+      // Only probe `/bin/ps` once silence reaches `limit`: take two samples 3 s apart so normal turns pay zero overhead
+      // while silent CPU-bound jobs (compiles, tests, training) stay `working`.
+      const pid = livePid();
+      if (pid) {
+        const activityAt = run.lastActivityAt;
+        const sample1 = await sampleDescendantCpu(pid);
+        if (!active()) return;
+        if (sample1) {
+          await wait(3_000);
+          if (!active()) return;
+          const pid2 = livePid();
+          if (run.lastActivityAt !== activityAt || isExempt()) {
+            if (isExempt()) run.lastActivityAt = Date.now();
+            if (run.silent) {
+              run.silent = undefined;
+              this.touched(entry);
+            }
+            schedule();
+            return;
+          }
+          const sample2 = pid2 === pid ? await sampleDescendantCpu(pid2) : null;
+          if (!active()) return;
+          if (sample2 && descendantCpuDelta(sample1, sample2) >= 0.5) {
+            run.lastActivityAt = Date.now();
+            if (run.silent) {
+              run.silent = undefined;
+              this.touched(entry);
+            }
+            schedule();
+            return;
+          }
         }
       }
-      run.stallTimer = setTimeout(check, every).unref();
+
+      const currentLimit = silenceMs(this.current.notifications?.stuckMinutes);
+      const currentQuiet = Date.now() - run.lastActivityAt!;
+      if (currentLimit === 0 || currentQuiet < currentLimit || isExempt()) {
+        if (isExempt()) run.lastActivityAt = Date.now();
+        if (run.silent) {
+          run.silent = undefined;
+          this.touched(entry);
+        }
+        schedule();
+        return;
+      }
+
+      if (!run.silent) {
+        run.silent = true;
+        this.touched(entry);
+      }
+      if (entry.meta.factoryWorker === true && !run.stallNotified) {
+        run.stallNotified = true;
+        void this.mailbox.notifyWorkerSuspectedStall(entry, run, Math.round(currentQuiet / 1000)).then(delivered => { if (!delivered) run.stallNotified = false; });
+      }
+      schedule();
     };
-    run.stallTimer = setTimeout(check, every).unref();
+
+    run.stallTimer = setTimeout(() => { void check(); }, expectedEvery).unref();
   }
 
   /**
@@ -6543,13 +6775,29 @@ class PolyEngine implements Engine {
     if (input.kind === 'permissions' && !['list', 'read'].includes(input.action)) {
       const agent = (input.agent ?? 'codex') as Agent;
       this.renew(agent);
+      if (agent === 'claude' || agent === 'codex' || agent === 'antigravity') {
+        const written = result as { mode: string | null; label?: string | null };
+        for (const proc of [...this.procs]) {
+          if (proc.agent !== agent || proc.closing) continue;
+          const entry = this.entries.get(proc.chat);
+          if (!entry) continue;
+          const nextOwn = agent === 'claude' ? claudeStarting(this.cwd(entry)).mode
+            : agent === 'codex' ? (written.mode === 'custom' ? written.label ?? 'custom' : written.mode)
+            : written.mode;
+          if (proc.ownNow !== nextOwn) { proc.ownNow = nextOwn; this.touched(entry); }
+        }
+      }
       this.emit({ type: 'agent-lists', agent, stamp: new Date().toISOString() });
     }
     // The menu names the mode the agent's settings give now; a process still on the one they gave before says so (`shownMode`).
-    if (input.kind === 'permissions' && input.action === 'list' && (input.agent === 'claude' || input.agent === 'antigravity') && input.chatId) {
+    if (input.kind === 'permissions' && input.action === 'list' && (input.agent === 'claude' || input.agent === 'codex' || input.agent === 'antigravity') && input.chatId) {
       const proc = [...this.procs].find(item => item.chat === input.chatId && item.agent === input.agent && !item.closing);
-      const { mode } = result as { mode: string | null };
-      if (proc && proc.ownNow !== mode) { proc.ownNow = mode; this.touched(this.entry(proc.chat)); }
+      if (proc) {
+        const listed = result as { mode: string | null; label?: string | null };
+        const nextOwn = input.agent === 'codex' ? (listed.mode === 'custom' ? listed.label ?? 'custom' : listed.mode) : listed.mode;
+        if (proc.ownNow !== nextOwn) { proc.ownNow = nextOwn; this.touched(this.entry(proc.chat)); }
+        if (input.agent === 'claude') this.syncClaudeBypass(proc);
+      }
     }
     if (input.kind === 'customize' && input.action === 'trust' && input.item?.key) {
       const failures = await this.reloadHooks([input.item.key]);
@@ -6575,6 +6823,12 @@ class PolyEngine implements Engine {
         .catch(error => { console.error('Poly could not read whether computer use is on:', (error as Error).message); });
     }
     return result;
+  }
+  /** Called after a CLI config file is written in the editor so caches, idle readers, bypass workers, and pickers refresh. */
+  cliConfigChanged(agent: 'claude' | 'codex' | 'antigravity'): void {
+    this.readerPool.invalidateReadCache('integrations:');
+    this.renew(agent);
+    this.emit({ type: 'agent-lists', agent, stamp: new Date().toISOString() });
   }
   discoverHosts(): Promise<{ hosts: string[]; warnings: string[] }> { return this.settingsService.discoverHosts(); }
   hostAgents(): Promise<HostAgent[]> { return this.settingsService.hostAgents(); }
@@ -6778,7 +7032,7 @@ class PolyEngine implements Engine {
     if (!this.closed && this.holds(entry)) {
       const idx = this.warmIndex(entry);
       const msg = idx?.facts.findLast(record => record.type === 'message' && record.role === 'assistant' && record.turn === run.id);
-      reply = msg ? (idx!.one(msg.seq) as Of<'message'>).text : null;
+      reply = msg ? (idx!.oneSync(msg.seq) as Of<'message'>).text : null;
     }
     this.awake();
     this.touched(entry);
@@ -7010,6 +7264,7 @@ class PolyEngine implements Engine {
       throw invalid('Harness defaults apply to every machine. Change them from Poly on the primary Mac.');
     }
     await this.settingsService.setSettings(patch);
+    if (this.remote === null) this.emit({ type: 'settings' });
     // Never ask in Bypass permissions, turned on with such an ask already on a card: that one is answered too.
     if (patch.bypassNeverAsks === true) {
       for (const entry of this.entries.values()) {
@@ -7124,12 +7379,21 @@ class PolyEngine implements Engine {
       ...offline,
       ...readers,
       this.terminals.endAll(),
-      endGit(),
       machines,
       remoteAccessClose,
       speechClose,
       settings,
     ]);
+    const listings = [...this.entries.values()].map(entry => entry.listing).filter((p): p is Promise<void> => Boolean(p));
+    if (listings.length) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        Promise.allSettled(listings),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, 3_000).unref(); }),
+      ]);
+      clearTimeout(timer);
+    }
+    await endGit();
     await flushAll();
     this.unlock();
   }

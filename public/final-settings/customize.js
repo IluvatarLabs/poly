@@ -1,6 +1,6 @@
 // Settings › Extensions › Customize: skills, commands, sub-agents, hooks and instructions of Claude, Codex, Antigravity,
 // OpenCode, Kilo and Pi.
-import { poly, shell } from '../core.js';
+import { poly, preserveScroll, shell } from '../core.js';
 import { agentMark } from '../marks.js';
 import { hooksApproved } from '../cards.js';
 import { button } from '../settings.js';
@@ -132,7 +132,7 @@ export function buildCustomizePanel({ initialTab = 'skills', onClose = null } = 
       type: 'button', class: 'icon-btn', title: 'More', 'aria-label': `More for ${item.name}`, 'aria-haspopup': 'menu',
       onclick: () => poly.ui.menu(more, [
         { label: 'Open in Poly', run: () => openFile(item) },
-        { label: 'Reveal in Finder', run: () => poly.post(address(), { kind: 'customize', action: 'reveal', item }).catch(failure => poly.ui.toast(failure.message)) },
+        ...(poly.offers('open') ? [{ label: 'Reveal in Finder', run: () => poly.post(address(), { kind: 'customize', action: 'reveal', item }).catch(failure => poly.ui.toast(failure.message)) }] : []),
         { label: 'Copy path', run: () => navigator.clipboard.writeText(item.path).then(() => poly.ui.toast('Copied'), failure => poly.ui.toast(failure.message)) },
       ]),
     }, icon('more'));
@@ -182,12 +182,14 @@ export function buildCustomizePanel({ initialTab = 'skills', onClose = null } = 
     scope.disabled = refreshBtn.disabled = newBtn.disabled = saving;
     refreshBtn.setAttribute('aria-busy', String(!data && !error));
     newBtn.hidden = !canCreate;
-    results.replaceChildren(...[
-      error ? el('p', { class: 'setting-error', role: 'alert' }, error, ' ', button('Retry', read)) : null,
-      ...(data?.warnings || []).map(line => el('p', { class: 'setting-hint', role: 'status' }, line)),
-      !data && !error ? el('p', { class: 'settings-empty' }, 'Reading…') : null,
-      data ? (rows.length ? el('div', { class: 'settings-rows' }, ...rows) : el('p', { class: 'settings-empty' }, words ? 'Nothing matches' : `No ${title.toLowerCase()} yet`)) : null,
-    ].filter(Boolean));
+    preserveScroll(results.closest('.settings-content') || results, () => {
+      results.replaceChildren(...[
+        error ? el('p', { class: 'setting-error', role: 'alert' }, error, ' ', button('Retry', read)) : null,
+        ...(data?.warnings || []).map(line => el('p', { class: 'setting-hint', role: 'status' }, line)),
+        !data && !error ? el('p', { class: 'settings-empty' }, 'Reading…') : null,
+        data ? (rows.length ? el('div', { class: 'settings-rows' }, ...rows) : el('p', { class: 'settings-empty' }, words ? 'Nothing matches' : `No ${title.toLowerCase()} yet`)) : null,
+      ].filter(Boolean));
+    });
   }
 
   scope.addEventListener('change', read);

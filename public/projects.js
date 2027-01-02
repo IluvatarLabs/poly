@@ -271,7 +271,7 @@ export async function projectMenu(anchor, projectId, extra = []) {
     { label: 'Local environment…', run: () => editActions(projectId) },
     '-',
     { label: 'Archive chats…', disabled: !(project.chats || []).length, run: () => archiveAll(projectId).catch(shell.fail) },
-    { label: 'Reveal in Finder', disabled: missing || remote, title: remote ? `On ${name}` : null, run: () => poly.open('finder', { path: '', projectId }).catch(shell.fail) },
+    ...(poly.offers('open') ? [{ label: 'Reveal in Finder', disabled: missing || remote, title: remote ? `On ${name}` : null, run: () => poly.open('finder', { path: '', projectId }).catch(shell.fail) }] : []),
     ...(openIn ? [openIn] : []),
     ...extra,
     '-',
@@ -480,7 +480,7 @@ export function sideChatMenu(anchor, chatId, parentId, extra = []) {
 // Side chats share the standard chat menu for actions that apply (Rename, Pin, Tag, Mark as unread when visible as a
 // row, Switch worktree, Move to main chat, Open in terminal, Copy, Delete side chat). Actions that do not apply to side
 // chats (Move to project, Fork, Deep link, Archive) and global shortcut labels are omitted.
-function chatMenuItems(anchor, chatId, extra, tail = []) {
+export function chatMenuItems(anchor, chatId, extra, tail = []) {
   const chat = summaryOf(chatId);
   if (!chat) return null;
   const side = isSideChat(chat);
@@ -645,7 +645,6 @@ export function copyResumeCommand(chatId) {
 // Open the chat's native CLI session directly in a Poly terminal tab (retiring any idle worker first).
 export async function openChatInTerminal(chatId) {
   if (!chatId) return false;
-  if (poly.state.remoteSession?.remote === true) { toast('Open in terminal is only available in Poly on your Mac.'); return false; }
   if (!poly.workbench?.terminal) { toast('Terminals are not available.', { error: true }); return false; }
   const chat = summaryOf(chatId) || (poly.state.chat?.id === chatId ? poly.state.chat : null);
   const why = chat ? resumeRefusal(chat) : null;
@@ -986,6 +985,8 @@ export async function deleteMany(ids, stop = false) {
 export async function leaveIfGone(chatId = poly.state.chatId, nextId = null) {
   if (!chatId || poly.state.chatId !== chatId || shell.chatSummary(chatId)) return;
   const target = nextId && nextId !== chatId && shell.chatSummary(nextId) ? nextId : null;
+  // The phone goes back to Home instead, its list of chats; the neighbour waits under it (`mobile-shell.js`).
+  shell.emit('chat-gone');
   if (target) { await poly.openChat(target, { reveal: false }); return; }
   const project = poly.state.project;
   if (project && shell.projectById(project.id)) await poly.newChat(project.id, { reveal: false });

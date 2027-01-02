@@ -17,13 +17,14 @@
 // Open in SITREP). Direct messaging uses each CLI's native path: Codex messages the sub-agent thread directly (`POST
 // …/subagents/:sub/message`), while Claude Code continues from the transcript in its own session (`POST
 // …/subagents/:sub/session`, `src/engine.ts` `subagentSession`), queuing messages sent while active.
-import { baseName as coreBaseName, isGenericAcp as coreIsGenericAcp, keepSame, poly as rootPoly, randomId, shell, takeTail, trimChatRecords } from '../core.js';
+import { asRead, attachedTexts, baseName as coreBaseName, isGenericAcp as coreIsGenericAcp, keepSame, poly as rootPoly, randomId, shell, takeTail, trimChatRecords } from '../core.js';
 import { createCards } from '../cards.js';
+import { createDraft, joined } from './sending.js';
 import {
-  autoResizeInput, computeModelSelectPatch, createContextRing, createIntake, createOnChip, createRichBinding, createTaskList, cycleAgentMode, fitBar, followUpMode, followUpRows, readAsUrl, renderAcpSelectors, sendsBy, settingsDefaultsFor, wentBack, whereTreeItems,
+  autoResizeInput, computeModelSelectPatch, createContextRing, createIntake, createOnChip, createRichBinding, createTaskList, cycleAgentMode, fitBar, followUpMode, followUpRows, putBackParts, readAsUrl, renderAcpSelectors, sendsBy, settingsDefaultsFor, wentBack, whereTreeItems,
 } from '../composer.js';
 import {
-  chosenWord, getCliPermissions, isCliFull, isNativePermissionAgent, modeRow, onCliPermissions, ownPlanPicked, permissionItems, refreshCliPermissions,
+  chosenWord, getCliPermissions, isCliFull, isCliPermissionsStale, isNativePermissionAgent, modeRow, onCliPermissions, ownPlanPicked, permissionItems, refreshCliPermissions,
 } from '../final-compose/permissions.js';
 import {
   anchorInLog, anchorScrollOffset, chatViews, copySelection, createRail, createSteps, createTurns, pageView, placeIn, preserveCompletingFolds, resolveTranscriptAnchor, sendsNow, transcriptAnchor,
@@ -103,7 +104,7 @@ export function restoreSides(view) {
   const listed = kept.filter(item => chat.sides.some(side => side.id === item.id));
   if (listed.length !== kept.length) poly.store.set(keptKey(parent), listed.length ? listed : undefined);
   for (const item of listed) {
-    if ([...panes.values()].some(pane => pane.id === item.id)) continue;
+    if ([...panes.values()].some(pane => pane.id === item.id && pane.parent === parent)) continue;
     const side = chat.sides.find(entry => entry.id === item.id);
     createPane(view, parent, item.id, side.title || item.title || 'Side chat', side.agent || item.agent || null, true, null, { front: false });
   }
@@ -132,8 +133,17 @@ export function sideAgents(chatId) {
   const view = [...chatViews].find(item => item.alive() && item.poly.state.chatId === chatId);
   return view ? view.sideAgents() : [];
 }
+// Placement when opening a side chat from a notification or thread link: reuse an existing non-main-chat split pane
+// ('other') if the parent chat is already split screen, otherwise split beside the main chat (honoring an explicit split
+// direction from Settings, defaulting to right) so the main chat and side chat appear together.
+function threadSidePlace(poly) {
+  const otherPane = poly.tabs.list().some(tab => tab.shown && !poly.tabs.inChatPane?.(tab.id));
+  if (otherPane) return 'other';
+  const preferred = sidePlace(poly);
+  return preferred === 'left' || preferred === 'down' || preferred === 'right' ? preferred : 'right';
+}
 // A side chat opened in `view`: a new one with `agent`, an open or kept one by `id`, or a queued message sent into one.
-export async function openSideIn(view, { send = null, images = [], take = null, agent = null, id = null, title: named = null, where = null } = {}) {
+export async function openSideIn(view, { send = null, images = [], take = null, agent = null, id = null, title: named = null, where = null, focus = true } = {}) {
   const { poly } = view;
   const parent = poly.state.chatId;
   if (!parent) return false;
@@ -142,15 +152,22 @@ export async function openSideIn(view, { send = null, images = [], take = null, 
   const items = images.length ? await imagesIn(view, parent, images) : [];
   if (id) {
     const open = [...panes.values()].find(pane => pane.id === id);
-    if (open) { poly.tabs.front(open.tab); open.focus(); return open; }
+    if (open) {
+      if (open.parent === parent && poly.tabs.has(open.tab)) {
+        poly.tabs.front(open.tab);
+        if (focus) open.focus();
+        return open;
+      }
+      await open.close();
+    }
   }
   const summary = id ? { id, agent, title: named } : await poly.post(view.chatPath(parent, 'side-conversation'), agent ? { agent } : {});
   if (!id && summary?.id) shell.applySummary(summary);
   const count = poly.tabs.list().filter(tab => tab.id.startsWith(`side:${parent}:`)).length + 1;
-  const title = String(send ?? '').trim() ? String(send).trim().split('\n')[0].slice(0, 80) : summary.title || named || (count === 1 ? 'Side chat' : `Side chat ${count}`);
+  const title = String(send ?? '').trim() ? asRead(String(send).trim()).split('\n')[0].slice(0, 80) : summary.title || named || (count === 1 ? 'Side chat' : `Side chat ${count}`);
   // Use the requested agent, or the side chat's own `selection.agent` (never the parent's), for its tab, heading, and box.
   const sideAgent = agent || summary.selection?.agent || summary.agent || view.chat()?.turn?.agent || view.chat()?.last?.agent || null;
-  const pane = createPane(view, parent, summary.id, title, sideAgent, Boolean(id), null, { where });
+  const pane = createPane(view, parent, summary.id, title, sideAgent, Boolean(id), null, { where, focus });
   // A queued message leaves the queue before it is sent here, so it is never in both (the app's `transfer`).
   if (take) await take();
   if (send || items.length) await pane.send(send || '', items);
@@ -166,33 +183,35 @@ async function imagesIn(view, chatId, images) {
   }));
 }
 
-// Reopen a saved side chat from History (or anywhere outside the active chat) cleanly:
-// opens the parent chat first if needed, then opens the side chat tab in its preferred placement.
-export async function reopenSideChat(poly, { parentId = null, sideId, agent = null, title = null }) {
+// Reopen a saved side chat from History, a notification, or anywhere outside the active chat cleanly:
+// opens the parent chat first if needed, restores kept side tabs synchronously to avoid races, and fronts or opens the
+// side chat tab in its preferred placement.
+export async function reopenSideChat(poly, { parentId = null, sideId, agent = null, title = null, where = null, focus = true }) {
   if (!sideId) return null;
-  const open = [...panes.values()].find(pane => pane.id === sideId);
-  if (open && poly.tabs.has(open.tab)) {
-    if (parentId && !poly.tabs.list().some(item => item.id === open.tab) && poly.state.chatId !== parentId) {
-      try { await poly.openChat(parentId, { reveal: true }); } catch { /* fall through to front */ }
-    }
-    poly.tabs.front(open.tab);
-    open.focus();
-    return open;
-  }
   if (parentId) {
     if (poly.state.chatId !== parentId) {
-      try { await poly.openChat(parentId, { reveal: true }); } catch { /* fall through to standalone session tab */ }
+      try { await poly.openChat(parentId, { reveal: true, focus: false }); } catch { /* fall through to standalone session tab */ }
     }
     let view = [...chatViews].find(item => item.alive() && item.poly.state.chatId === parentId);
     if (!view) {
       await new Promise(resolve => requestAnimationFrame(resolve));
       view = [...chatViews].find(item => item.alive() && item.poly.state.chatId === parentId);
     }
-    if (view) return openSideIn(view, { id: sideId, agent, title });
+    if (view) {
+      restoreSides(view);
+      const resolvedWhere = where === 'thread' ? { place: threadSidePlace(view.poly) } : where;
+      return openSideIn(view, { id: sideId, agent, title, where: resolvedWhere, focus });
+    }
+  }
+  const open = [...panes.values()].find(pane => pane.id === sideId);
+  if (open && poly.tabs.has(open.tab)) {
+    poly.tabs.front(open.tab);
+    if (focus) open.focus();
+    return open;
   }
   const session = { id: sideId, folder: '', connection: null, chat: null };
   const view = pageView(session);
-  return createPane(view, null, sideId, title || 'Side chat', agent, true, value => { session.chat = value; });
+  return createPane(view, null, sideId, title || 'Side chat', agent, true, value => { session.chat = value; }, { focus });
 }
 
 // Open a History entry directly as an interactive agent-session tab without importing it as a Poly chat (`POST
@@ -210,16 +229,14 @@ export async function openHistorySession(poly, { agent, id, folder, connection =
   session.id = summary.id;
   // Re-opening an already-open History session reveals it in the active workspace: tabs are scoped to the chat that was
   // active when opened (`core.js` `openTab`), so a tab parked under another chat is not visible; close the hidden tab and
-  // reopen it in the active pane while preserving any draft text in its composer.
+  // reopen it in the active pane, whose box opens with the draft it kept.
   const open = [...panes.values()].find(pane => pane.id === summary.id);
   if (open && view.poly.tabs.list().some(tab => tab.id === open.tab)) { view.poly.tabs.front(open.tab); open.focus(); return open; }
-  const draft = open?.draft || '';
   if (open) await open.close();
   const resolvedAgent = summary.selection?.agent || summary.agent || agent;
   const sessionTitle = summary.title || title || `${displayAgent(view, resolvedAgent) || 'Agent'} session`;
   const pane = createPane(view, null, summary.id, sessionTitle, resolvedAgent, true, value => { session.chat = value; });
   pane.session = { agent: resolvedAgent, id };
-  if (draft) pane.draft = draft;
   return pane;
 }
 
@@ -263,7 +280,6 @@ export function focusSideConversation(view) {
 // in a terminal tab of the chat (`options`: what it opens with), or copied where `here` is false, the session's machine
 // not the chat's.
 async function resumeInTerminal(poly, ask, { here = true, options = () => ({}) } = {}) {
-  if (poly.state.remoteSession?.remote === true) { poly.ui.toast('Open in terminal is only available in Poly on your Mac.'); return; }
   try {
     const answer = await ask();
     const command = String(answer?.terminalCommand || answer?.command || '').trim();
@@ -424,6 +440,7 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
     onHeightShrinkFollowing: () => {
       scroll.writeScroll(() => { scroller.scrollTop = scroll.endOffset(); });
     },
+    holdsEnd: () => shell.phone,
     onProgrammaticScroll: () => {
       if (!scroll.isRestoring() && shown) {
         place = placeNow();
@@ -627,8 +644,9 @@ function sessionLog(view, { steps, cards = null, placeKey = null, waiting = () =
 // text, items, upload, queue })` sends, or queues; the box empties once it has. `session`, the session's state
 // (`ChatState`), whose queue stands over the box as the chat's does over its own (`followUpRows`); while its turn runs
 // Return steers it or queues as Settings' "Follow-up behavior" says and Tab does the other, as in the chat's box; `waits`:
-// what is sent now waits whatever the setting (a sub-agent that runs).
-function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionChat = null, onSend, onStop = null, running = () => false, session = () => null, waits = () => false, withControls = false, onlyAgent = null, inProject = true, onAgentChange = null, drawsSending = false, waiting = () => [] }) {
+// what is sent now waits whatever the setting (a sub-agent that runs); `held`: its tab is sending something else, and the
+// box keeps what is in it till that has gone.
+function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionChat = null, onSend, onStop = null, running = () => false, session = () => null, waits = () => false, held = () => false, withControls = false, onlyAgent = null, inProject = true, onAgentChange = null, waiting = () => [], keepsDraft = false }) {
   const { poly, make, button, svg } = view;
   let attachments = [];
   let pending = false;
@@ -651,6 +669,14 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
   input.setAttribute('autocomplete', 'off');
   input.placeholder = placeholder;
   input.setAttribute('aria-label', label);
+  // What is in the box is kept as the chat's box keeps its own, and a message sent from it goes the same way (`sending.js`
+  // `createDraft`): through a tab closed, a page opened again, which a phone does by itself, and a side chat made a chat of
+  // its own. A sub-agent's box keeps none (`keepsDraft`): its words stay in it until they are taken.
+  const draft = keepsDraft ? createDraft({
+    store: poly.store, key: () => `draft:${chatOf()}`, text: () => input.value, items: () => attachments,
+    set(text, items) { attachments = items; intake.drawAttachments(); setText(text); },
+    restore: restoreAhead, records: () => poly.state.records, followUps: () => followUps(), done: answered,
+  }) : null;
   const files = make('input');
   Object.assign(files, { type: 'file', multiple: true, hidden: true });
   const attach = button('icon-btn', '', () => (poly.app.native ? intake.pickFiles() : files.click()));
@@ -699,6 +725,8 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
   let syncSelection = () => {};
   let offCliPerms = null;
   let destroyBarObserver = null;
+  // What the phone draws its own button and Chat options from (`mobile-box.js`), as the chat's box gives it.
+  let box = null;
   if (withControls) {
     offCliPerms = onCliPermissions(() => { picker?.update(); drawPerms(); });
     const cliScope = () => ({ connection: view.connection?.() || poly.state.project?.connection || null, projectId: poly.state.project?.id || null, chatId: chatOf() || null });
@@ -804,7 +832,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
         return;
       }
       const agent = sel.agent;
-      refreshCliPermissions(poly, agent, cliScope());
+      refreshCliPermissions(poly, agent, { ...cliScope(), force: true });
       const items = permissionItems(agent, { ...sel, approval: sel.approval || 'cli' }, {
         cli: cliPermissions(agent), agentName: displayAgent(view, agent) || 'CLI', fullShown: true,
         autoModel: agent === 'claude' ? picker?.autoMode(agent, sel.model) ?? null : null,
@@ -821,6 +849,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
       node,
       selection: () => sel,
       cliDefaults: targetAgent => cliPermissions(targetAgent),
+      cliScope,
       locked: () => pending || running(),
       off: () => false,
       selectModel(nextAgent, model) {
@@ -843,8 +872,37 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
     };
     picker = createPicker(view, pickerComposer, { only: onlyAgent, project: inProject });
     controls.append(picker.trigger, picker.effort, selectors, permissions, planMode);
+    box = {
+      ...pickerComposer, picker, parts: { form, permissions, planMode, selectors, action, context: context.node },
+      isRunning: running, setPlan: plan => saveSelection({ plan }), planOffered: () => sel.agent === 'codex',
+      tabWords: () => (tabs() ? (queues() ? 'Steer' : 'Queue') : ''), tabSend: () => submit(!queues()),
+    };
+    const drawControls = drawPerms;
+    drawPerms = () => { drawControls(); box.drawn?.(); };
+    let cycleGen = 0;
     cycleMode = () => {
       if (pending) return false;
+      const agent = sel.agent;
+      const scope = cliScope();
+      if ((agent === 'claude' || agent === 'antigravity') && !acpMode() && (!sel.approval || sel.approval === 'cli') && isCliPermissionsStale(agent, scope)) {
+        const gen = ++cycleGen;
+        const targetChat = chatOf() || null;
+        const targetApproval = sel.approval;
+        const targetPlan = Boolean(sel.plan);
+        Promise.resolve(refreshCliPermissions(poly, agent, scope)).then(fresh => {
+          if (gen !== cycleGen) return;
+          if ((chatOf() || null) !== targetChat || sel.agent !== agent || sel.approval !== targetApproval || Boolean(sel.plan) !== targetPlan) return;
+          if (pending) return;
+          cycleAgentMode({
+            view, poly, picker, sel, running, chat: session(), cli: fresh ?? cliPermissions(agent),
+            acpMode: acpMode(), fullModes: fullModesOf(agent),
+            pickMode: (own, value) => saveSelection({ options: { ...(sel.options || {}), [own.selector.id]: value } }),
+            savePatch: saveSelection, setPlan: plan => saveSelection({ plan }),
+          });
+        }).catch(() => {});
+        return true;
+      }
+      cycleGen += 1;
       return cycleAgentMode({
         view, poly, picker, sel, running, chat: session(), cli: cliPermissions(sel.agent),
         acpMode: acpMode(), fullModes: fullModesOf(sel.agent),
@@ -884,7 +942,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
   const act = name => item => {
     acts.load ||= import('../final-compose/dialogs.js').then(module => module.composerDialogs({
       view, poly, make, onFollowUp: (row, run) => onQueue(row.id, run), followUpPath: rowPath, focus: () => (rich || input).focus(),
-      backInto: (chatId, texts, items) => giveBack(texts.join('\n\n'), items),
+      backInto: (chatId, texts, items) => giveBack(texts, items),
       setKept: () => {}, keptOf: () => [],
     }));
     acts.load.then(parts => parts[name](item), error => { acts.load = null; say(error.message); });
@@ -893,7 +951,9 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
   function drawQueue() {
     tasks.draw();
     const now = session();
-    const list = followUps();
+    const list = [...followUps()];
+    // One on its way stands last, till the engine lists it.
+    if (flight?.row && list.length <= flight.row.after) list.push(flight.row);
     const paused = Boolean(now?.followUpsPaused) && list.length > 0;
     const pausedReason = paused ? (now?.followUpsPausedReason === 'restart' ? 'restart' : 'interrupted') : null;
     const isRunning = now?.status === 'running';
@@ -929,7 +989,8 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
     const other = tabs() ? ` · Tab to ${queues() ? 'steer' : 'queue'}` : '';
     action.title = pending ? 'Sending…' : `${queues() ? 'Queue' : 'Send'} ${command ? '⌘⏎' : '⏎'}${other}`;
     action.setAttribute('aria-label', action.title);
-    action.disabled = pending || !hasMessage();
+    action.disabled = pending || held() || !hasMessage();
+    box?.drawn?.();
     stopButton.hidden = !(cancels || turn);
     if (stopButton.hidden) {
       stopButton.classList.remove('armed');
@@ -958,12 +1019,13 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
     const at = before.length + words.length;
     input.setSelectionRange(at, at);
     if (focused) input.focus();
+    draft?.edited();
     resize();
     drawAction();
   }
   const intake = createIntake(view, {
-    items: () => attachments, setItems: list => { attachments = list; }, strip, form, dropHint, insert,
-    saveDraft: () => {}, drawAction, chatOf, agent: () => sel.agent,
+    items: () => attachments, setItems: list => { if (attachments.some(item => item.of && !list.includes(item))) draft?.renew(); attachments = list; }, strip, form, dropHint, insert,
+    saveDraft: () => draft?.save(), drawAction, chatOf, agent: () => sel.agent,
     // A file dropped into a remote-machine session uploads there first, matching the main composer.
     remoteOf: () => view.connection?.() || null,
   });
@@ -975,7 +1037,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
     event.preventDefault();
     (rich || input).focus();
   });
-  input.addEventListener('input', () => { resize(); drawAction(); say(''); });
+  input.addEventListener('input', () => { draft?.edited(); resize(); drawAction(); say(''); });
   const keys = event => {
     if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Tab' && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey && tabs()) { event.preventDefault(); submit(!queues()); return; }
@@ -1004,9 +1066,8 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
   // A send on its way, which its Cancel withdraws as the chat's box withdraws one (`composer.js`, `cancelSend`): before
   // it has gone, nothing is sent; once it has, the engine's `POST …/stop` with its request id takes back a send not yet
   // begun, a turn it began, or a message given to a running turn that Claude Code had not yet taken; one already given
-  // stays, and a toast says so. The Stop button is Cancel meanwhile, and Esc (`cancel`). The box keeps the words until
-  // the send is taken, so a send cancelled leaves them where they were. `sendTo` makes it cancellable: a queued message,
-  // or a Codex sub-agent's, is not a send the engine can withdraw.
+  // stays, and a toast says so. The Stop button is Cancel meanwhile, and Esc (`cancel`). `sendTo` makes it cancellable: a
+  // queued message, or a Codex sub-agent's, is not a send the engine can withdraw.
   let flight = null;
   async function cancel() {
     const now = flight;
@@ -1035,59 +1096,60 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
     const name = view.agentName(session()?.turn?.agent || sel.agent);
     poly.ui.toast(outcome === 'given' ? `Already given to ${name}, whose turn goes on.` : `Already sent. ${name} has finished.`);
   }
+  // A box without a draft (a sub-agent's) knows its last message that had no answer by what was in it.
   let unanswered = null;
   async function submit(queueing = queues()) {
-    if (pending) return;
+    if (pending || held()) return;
     if (!hasMessage()) return;
     const text = input.value;
-    const items = attachments;
+    const items = [...attachments];
+    const images = items.filter(item => typeof item.text !== 'string');
+    const words = [text, ...attachedTexts(items)].filter(Boolean).join('\n').trim();
     pending = true;
     let end = null;
-    // The same message pressed again after its answer was lost goes under the id it had, so the engine sends it once.
-    const key = JSON.stringify([text, items.map(item => item.text ?? item.path ?? item.url)]);
-    const id = unanswered?.key === key ? unanswered.id : randomId();
+    // The same message sent again after its answer was lost goes under the id it had, so the engine sends it once.
+    const key = draft ? null : JSON.stringify([text, items.map(item => item.text ?? item.path ?? item.url)]);
+    const again = draft ? draft.id() : unanswered?.key === key ? unanswered.id : null;
     unanswered = null;
-    const now = flight = { requestId: id, cancellable: false, posted: null, cancelling: false, gone: new Promise(resolve => { end = resolve; }), changed: () => { drawAction(); redraw(); } };
+    const now = flight = { requestId: again || randomId(), cancellable: false, posted: null, cancelling: false, gone: new Promise(resolve => { end = resolve; }), changed };
     now.end = () => end(GONE);
-    // As the main box sends (`composer.js` `send`, `takeOff`): the words leave the box at once and stand at the
-    // conversation's end as "Sending…", with Cancel, until the engine takes them (`showing`, drawn by `sessionLog`); refused
-    // or cancelled, they come back into the box ahead of what was typed since, with their pictures.
-    const words = [text, ...items.filter(item => typeof item.text === 'string').map(item => item.text)].filter(Boolean).join('\n').trim();
-    const shown = drawsSending && !queueing && words ? { text: words, after: lastSeq(), busy: running(), taken: false, id: null, cancelling: false, cancel: () => cancel() } : null;
-    if (shown) {
-      showing = shown;
-      now.shown = shown;
-      setText('');
-      attachments = [];
-      intake.drawAttachments();
-      redraw();
+    // As the main box sends (`composer.js` `send`, `queue`): the words leave the box at once and stand at the conversation's
+    // end as "Sending…", with Cancel, until the engine takes them (`showing`, drawn by `sessionLog`), or last in the queue;
+    // refused or cancelled, they come back into the box ahead of what was typed since, with their pictures.
+    let head = null;
+    if (draft) {
+      const names = images.map(item => item.name);
+      if (queueing) now.row = { text: words, images: names, going: true, after: followUps().length };
+      else showing = now.shown = { text: words, images: names, after: lastSeq(), busy: running(), taken: false, id: null, cancelling: false, cancel: () => now.cancel() };
+      now.cancel = cancel;
+      head = Object.assign(draft.takeOff(now.requestId), { flight: now });
     }
-    drawAction();
     say('');
-    try {
-      const answer = await onSend({ text, items, upload: chatId => intake.upload(chatId, items.filter(item => typeof item.text !== 'string')), queue: queueing, flight: now });
-      if (shown) {
-        // A message given to the running turn is kept until its record comes: one the turn ends without taking goes back
-        // into the box (`settle`), as the main box gives one back (`composer.js` `settleKept`).
-        if (answer?.steered && answer.message) {
-          kept.push({ id: answer.message, text: words, turn: answer.turn });
-          settle(view.poly.state.records);
-        }
-      } else {
-        if (input.value === text) setText('');
-        if (attachments === items) { attachments = []; intake.drawAttachments(); }
-      }
-    } catch (error) {
-      if (shown) giveBack(text, items);
-      if (error?.code !== 'cancelled') { unanswered = { key, id }; say(error.message); }
-    } finally {
-      if (flight === now) flight = null;
-      if (showing === shown && (!shown?.taken || shown.turnless)) showing = null;
-      pending = false;
-      drawAction();
-      redraw();
-    }
+    changed();
+    let answer = null;
+    let error = null;
+    try { answer = await onSend({ text, items, upload: chatId => intake.upload(chatId, images), queue: queueing, flight: now }); } catch (failed) { error = failed; }
+    if (head) { if (error) draft.giveBack(head, items, error); else draft.landed(head, answer); return; }
+    if (!error) {
+      if (input.value === text) setText('');
+      attachments = attachments.filter(item => !items.includes(item));
+      intake.drawAttachments();
+    } else if (error.code !== 'cancelled') unanswered = { key, id: now.requestId };
+    answered(answer, error);
   }
+  // The message on its way has its answer: this box's own, or one that went from its tab before it was closed and opened
+  // again. One given to the running turn is kept until its record comes: one the turn ends without taking goes back into
+  // the box (`settle`), as the main box gives one back (`composer.js` `settleKept`).
+  function answered(answer, error) {
+    if (answer?.steered && answer.message && (flight?.shown || flight?.row)?.text) kept.push({ id: answer.message, text: (flight.shown || flight.row).text, turn: answer.turn });
+    flight = null;
+    pending = false;
+    if (!showing?.taken || showing.turnless) showing = null;
+    if (error && error.code !== 'cancelled') say(error.message);
+    settle(poly.state.records);
+    changed();
+  }
+  const changed = () => { drawAction(); redraw(); };
   // The box's send on its way, as the conversation draws it (`sessionLog`, `waiting`): from its sending until the engine
   // has taken it and it is drawn as waiting or written.
   let showing = null;
@@ -1095,12 +1157,17 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
   const lastSeq = () => view.poly.state.records?.at(-1)?.seq ?? 0;
   const redraw = () => onShowing?.();
   let onShowing = null;
-  // Words that went out of the box and came back (a send refused or cancelled, a message taken back or never taken):
-  // ahead of what was typed since, with their pictures.
-  function giveBack(text, items = []) {
-    const typed = input.value;
-    setText([text, typed].filter(value => value && value.trim()).join('\n\n'));
-    if (items.length) { attachments = [...items, ...attachments]; intake.drawAttachments(); drawAction(); }
+  function restoreAhead(head, items) {
+    if (items.length) { attachments = [...items, ...attachments]; intake.drawAttachments(); }
+    if (head) setText(joined(head, input.value));
+    draft?.edited();
+    drawAction();
+  }
+  // Messages the engine held that came back (taken back, never taken, or edited in the queue): ahead of what was typed
+  // since, with their pictures and their files.
+  function giveBack(texts, items = []) {
+    const back = texts.map(putBackParts);
+    restoreAhead(back.map(message => message.text).filter(Boolean).join('\n'), [...back.flatMap(message => message.items), ...items]);
   }
   // Recall pending follow-ups in a Claude session: anything Claude Code still holds (`POST …/take-back`) returns to the
   // composer; messages already delivered stay in the conversation.
@@ -1116,13 +1183,15 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
       const taken = Array.isArray(result?.taken) ? result.taken : [];
       for (const item of taken) { const at = kept.findIndex(entry => entry.id === item?.id); if (at >= 0) kept.splice(at, 1); }
       const texts = taken.map(item => item?.text).filter(Boolean);
-      if (texts.length) { giveBack(texts.join('\n')); (rich || input).focus(); }
+      if (texts.length) { giveBack(texts); (rich || input).focus(); }
     } catch (error) { say(error.message); }
     finally { takingBack = false; }
   }
   // At a turn's end, reconcile each kept follow-up against its target turn: drop it if its record arrived, otherwise if
   // that turn finished without taking it, restore it to the composer and announce once.
   function settle(records) {
+    // Taken after all, its answer never heard: it leaves the box.
+    if (!pending && draft?.dropSent()) say('');
     if (!kept.length || takingBack) return;
     const written = new Set(records.filter(record => record.type === 'message').map(record => record.id));
     const ends = new Set(records.filter(record => record.type === 'turn-end').map(record => record.turn));
@@ -1133,7 +1202,7 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
       else if (ends.has(entry.turn) && !waitingNow.has(entry.id)) { kept.splice(kept.indexOf(entry), 1); back.push(entry.text); }
     }
     if (!back.length) return;
-    giveBack(back.join('\n\n'));
+    giveBack(back);
     poly.ui.toast(wentBack(back.length));
   }
   // Mount the rich ProseMirror editor over the textarea, matching `composer.js` (`createRichBinding`).
@@ -1158,11 +1227,21 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
     return true;
   };
   const unregisterDictation = registerDictationTarget({ actions, root: place, input, insert, submit: trySubmit, chat: sessionChat });
+  // Opened with its draft; a message that went from it before its tab was closed is still on its way.
+  if (draft) {
+    flight = draft.flight()?.flight || null;
+    if (flight) { Object.assign(flight, { changed, cancel }); showing = flight.shown || null; pending = true; }
+    const back = draft.open();
+    input.value = back.text;
+    attachments = [...back.texts, ...intake.draftImages(back.images)];
+    intake.drawAttachments();
+  }
   richMode();
   resize();
   drawAction();
+  if (box) shell.emit('side-box', box);
   return {
-    node: place, drawAction, insert, say, syncSelection, takeBack, settle,
+    node: place, drawAction, insert, say, syncSelection, takeBack, settle, giveBack,
     // What the conversation draws at its end of this box's own (`sessionLog`'s `waiting`), and its redrawing as it changes.
     sending: () => showing,
     awaitingDelivery: () => Boolean(showing || kept.length),
@@ -1174,12 +1253,10 @@ function sessionBox(view, { placeholder, label, agent = null, chatOf, sessionCha
     cancel: () => { if (!pending || !flight?.cancellable) return false; cancel(); return true; },
     dragOver: intake.dragOver, dragEnd: intake.dragEnd, drop: intake.drop,
     focus: () => (rich || input).focus(),
-    get draft() { return input.value; },
-    set draft(text) { setText(text); },
     owns: target => place.contains(target),
     hasFocus: () => place.contains(document.activeElement),
     blur: () => { (rich?.dom || input).blur?.(); },
-    destroy() { unregisterDictation(); offPrefs(); offCliPerms?.(); destroyBarObserver?.(); picker?.dispose(); richBinding.destroy(); },
+    destroy() { draft?.close(); unregisterDictation(); offPrefs(); offCliPerms?.(); destroyBarObserver?.(); box?.ended?.(); picker?.dispose(); richBinding.destroy(); },
   };
 }
 
@@ -1213,21 +1290,27 @@ async function sendTo(view, id, words, items, upload, queue, flight = null, extr
   const pictures = items.filter(item => typeof item.text !== 'string');
   const images = pictures.length && upload ? await or(upload(id)) : [];
   if (images === GONE) throw cancelled();
-  const text = [words, ...items.filter(item => typeof item.text === 'string').map(item => item.text)].filter(Boolean).join('\n');
+  const text = [words, ...attachedTexts(items)].filter(Boolean).join('\n');
   const body = { text, ...(images.length ? { images, imageNames: pictures.map(item => item.name) } : {}) };
-  if (queue) { await view.poly.post(view.chatPath(id, 'follow-ups'), body); return null; }
+  const requestId = flight?.requestId || randomId();
+  // Sent before with no answer heard, it was given to the running turn, and waits there as one sent to it does.
+  if (queue) {
+    const { given } = await view.poly.post(view.chatPath(id, 'follow-ups'), { ...body, requestId });
+    return given ? { steered: true, message: given.message, turn: given.turn } : null;
+  }
   if (sends) flight.posted = id;
-  const answer = await or(view.poly.post(view.chatPath(id, 'send'), { ...body, ...(extra || {}), requestId: flight?.requestId || randomId() }));
+  const answer = await or(view.poly.post(view.chatPath(id, 'send'), { ...body, ...(extra || {}), requestId }));
   if (answer === GONE) throw cancelled();
   // Taken: its "Sending…" is drawn on as the message the engine now holds, by its id where given to the running turn,
-  // until that message is drawn as waiting or written (`sessionLog`); one that starts no turn and joins none is let go.
-  if (flight?.shown) Object.assign(flight.shown, { taken: true, id: answer?.message || null, turnless: !answer?.steered && (!answer?.turn || flight.shown.busy) });
+  // until that message is drawn as waiting or written (`sessionLog`); one that starts no turn and joins none, or that it had
+  // already, maybe far above what is read here, is let go.
+  if (flight?.shown) Object.assign(flight.shown, { taken: true, id: answer?.message || null, turnless: Boolean(answer?.duplicate) || (!answer?.steered && (!answer?.turn || flight.shown.busy)) });
   return answer;
 }
 
 // `parent` null: a History session (`openHistorySession`), whose records are all its own, its past included; `onChat`,
 // told each state of it read, for the page's parts it is drawn with (`pageView`).
-function createPane(view, parent, first, title, agent, kept = false, onChat = null, { front = true, where = null } = {}) {
+function createPane(view, parent, first, title, agent, kept = false, onChat = null, { front = true, where = null, focus = front } = {}) {
   const { poly, make, button, svg } = view;
   const tab = parent ? `side:${parent}:${first}` : `side:session:${first}`;
   let id = first, currentAgent = agent, chat = null, pending = false, ended = false, asked = kept, unread = false;
@@ -1488,7 +1571,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   });
   const running = () => liveRunning;
   composer = sessionBox(sideView, {
-    drawsSending: true, waiting: queued,
+    waiting: queued, keepsDraft: true, held: () => pending,
     placeholder: !parent ? (agentLabelOf() ? `Message ${agentLabelOf()}` : 'Message session') : agentLabelOf() ? `Ask ${agentLabelOf()} a side question` : 'Ask a side question',
     label: parent ? 'Side chat message' : (agentLabelOf() ? `Message ${agentLabelOf()}` : 'Session message'),
     agent: currentAgent, chatOf: () => id, sessionChat: isRealSide ? () => id : null, running, session: () => chat,
@@ -1661,9 +1744,6 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
   const pane = {
     tab, parent,
     get id() { return id; },
-    // The words typed in its box, carried when its tab moves to the chat on screen (`openHistorySession`).
-    get draft() { return composer.draft; },
-    set draft(text) { composer.draft = text; },
     held: false,
     refresh,
     close: () => { teardown(); return poly.tabs.close(tab, { forget: true }); },
@@ -1673,7 +1753,7 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
     // A question given to it (`/side <question>`, a queued message with its images) and refused goes back into its box,
     // never lost. Its images are kept in the side chat by their bytes, as its box's pasted ones are (`createIntake`).
     send: (text, items = []) => send(text, items, items.length ? chatId => keepImages(view, chatId, items) : null).catch(error => {
-      if (!composer.draft.trim()) composer.draft = String(text ?? '');
+      composer.giveBack([String(text ?? '')]);
       composer.attach(items);
       composer.say(error.message);
     }),
@@ -1690,8 +1770,8 @@ function createPane(view, parent, first, title, agent, kept = false, onChat = nu
     mount(host) {
       host.append(box);
       drawSessionHead();
-      // One brought back behind its chat after a reload (`restoreSides`) leaves the focus where it is.
-      if (front) composer.focus();
+      // One brought back behind its chat after a reload (`restoreSides`) or opened for an approval card leaves focus where it is.
+      if (focus) composer.focus();
       return teardown;
     },
     focus: () => composer.focus(),
@@ -1988,7 +2068,7 @@ export function mountSubagent(context, host) {
       stopped.delete(activeId);
       const pictures = items.filter(item => typeof item.text !== 'string');
       const images = pictures.length && upload ? await upload(chatId) : [];
-      const body = [text, ...items.filter(item => typeof item.text === 'string').map(item => item.text)].filter(Boolean).join('\n');
+      const body = [text, ...attachedTexts(items)].filter(Boolean).join('\n');
       await poly.post(`${view.chatPath(chatId, 'subagents')}/${enc(activeId)}/message`, { text: body, ...(images.length ? { images } : {}) });
       conversation.toEnd();
       read();

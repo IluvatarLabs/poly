@@ -14,6 +14,8 @@ import { SILERO_VAD, SpeechCatalog } from './catalog.ts';
 import {
   DEFAULT_CLEANUP_INSTRUCTIONS,
   applyDictionaryAliases,
+  listCleanupTargets,
+  providerKeyForCloud,
   removeFillers,
   runAiCleanup,
   startClaude,
@@ -23,6 +25,7 @@ import {
   DEFAULT_SPEECH_SETTINGS,
   type DictionaryEntry,
   type SpeechCleanupCloudProvider,
+  type SpeechCleanupFallback,
   type SpeechCleanupProvider,
   type SpeechCleanupRequest,
   type SpeechCleanupResponse,
@@ -65,8 +68,43 @@ const VALID_FALLBACKS = new Set<SpeechFallbackKind>(['apple', 'local', 'none']);
 const VALID_CLOUD_PROVIDERS = new Set<SpeechCloudProvider>(['openai', 'groq', 'deepgram', 'aqua', 'gemini', 'openrouter', 'custom']);
 const VALID_HARDWARE = new Set<SpeechHardware>(['auto', 'gpu', 'cpu']);
 const VALID_UNLOAD = new Set<SpeechUnloadMinutes>([0, 1, 5, 15]);
-const VALID_CLEANUP_PROVIDERS = new Set<SpeechCleanupProvider>(['claude', 'codex', 'cloud', 'command']);
+const BUILTIN_CLEANUP_PROVIDERS = new Set<string>(['claude', 'codex', 'cloud', 'command']);
+const PROVIDER_TARGET_RE = /^provider:[a-zA-Z0-9._:@-]{1,120}$/;
 const VALID_CLEANUP_CLOUD = new Set<SpeechCleanupCloudProvider>(['openai', 'groq', 'gemini', 'anthropic', 'openrouter', 'custom']);
+
+function isValidCleanupProvider(value: unknown): value is SpeechCleanupProvider {
+  return typeof value === 'string' && (BUILTIN_CLEANUP_PROVIDERS.has(value) || PROVIDER_TARGET_RE.test(value));
+}
+
+function normalizeCleanupModels(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isValidCleanupProvider(key)) continue;
+    if (typeof value !== 'string') continue;
+    const trimmed = value.trim().slice(0, 200);
+    if (trimmed) out[key] = trimmed;
+    count += 1;
+    if (count >= 50) break;
+  }
+  return out;
+}
+
+function normalizeCleanupFallback(raw: unknown, fallback: SpeechCleanupFallback): SpeechCleanupFallback {
+  if (raw === 'takeover' || raw === 'none') return raw;
+  if (Array.isArray(raw)) {
+    const out: SpeechCleanupProvider[] = [];
+    for (const item of raw) {
+      if (isValidCleanupProvider(item) && !out.includes(item)) {
+        out.push(item);
+        if (out.length >= 10) break;
+      }
+    }
+    return out.length ? out : 'none';
+  }
+  return fallback;
+}
 
 function normalizeDictionary(raw: unknown): DictionaryEntry[] {
   if (!Array.isArray(raw)) return [];
@@ -99,6 +137,44 @@ function mergeSettings(base: SpeechSettings, raw: unknown): SpeechSettings {
     ? (src.cleanup as Record<string, unknown>)
     : {};
 
+  const nextCleanupProvider: SpeechCleanupProvider = isValidCleanupProvider(cleanupSrc.provider)
+    ? cleanupSrc.provider
+    : base.cleanup.provider;
+  const nextCloudProvider: SpeechCleanupCloudProvider = VALID_CLEANUP_CLOUD.has(cleanupSrc.cloudProvider as SpeechCleanupCloudProvider)
+    ? (cleanupSrc.cloudProvider as SpeechCleanupCloudProvider)
+    : base.cleanup.cloudProvider;
+
+  const nextModels: Record<string, string> = normalizeCleanupModels(base.cleanup.models);
+  if (base.cleanup.model.trim() && !nextModels[base.cleanup.provider]) {
+    nextModels[base.cleanup.provider] = base.cleanup.model.trim();
+  }
+  if (cleanupSrc.models && typeof cleanupSrc.models === 'object' && !Array.isArray(cleanupSrc.models)) {
+    for (const [key, value] of Object.entries(cleanupSrc.models as Record<string, unknown>)) {
+      if (!isValidCleanupProvider(key) || typeof value !== 'string') continue;
+      const trimmed = value.trim().slice(0, 200);
+      if (trimmed) nextModels[key] = trimmed;
+      else delete nextModels[key];
+    }
+  }
+  if (nextCloudProvider !== base.cleanup.cloudProvider && cleanupSrc.model === undefined && !(cleanupSrc.models && Object.hasOwn(cleanupSrc.models, 'cloud'))) {
+    delete nextModels.cloud;
+  }
+  if (typeof cleanupSrc.model === 'string') {
+    const trimmed = cleanupSrc.model.trim().slice(0, 200);
+    // Preserve per-provider override when an older caller sends `{ provider: next, model: '' }` on provider switch.
+    const switchingWithBlank = cleanupSrc.provider !== undefined && nextCleanupProvider !== base.cleanup.provider && trimmed === '' && cleanupSrc.models === undefined;
+    if (!switchingWithBlank) {
+      if (trimmed) nextModels[nextCleanupProvider] = trimmed;
+      else delete nextModels[nextCleanupProvider];
+    }
+  }
+  const cappedModels = normalizeCleanupModels(nextModels);
+  const syncedModel = cappedModels[nextCleanupProvider] ?? '';
+  const baseFallback: SpeechCleanupFallback = base.cleanup.fallback ?? 'takeover';
+  const nextFallback = cleanupSrc.fallback !== undefined
+    ? normalizeCleanupFallback(cleanupSrc.fallback, baseFallback)
+    : (Array.isArray(baseFallback) ? [...baseFallback] : baseFallback);
+
   const next: SpeechSettings = {
     engine: VALID_ENGINES.has(src.engine as SpeechEngineKind) ? (src.engine as SpeechEngineKind) : base.engine,
     fallback: VALID_FALLBACKS.has(src.fallback as SpeechFallbackKind) ? (src.fallback as SpeechFallbackKind) : base.fallback,
@@ -128,13 +204,11 @@ function mergeSettings(base: SpeechSettings, raw: unknown): SpeechSettings {
     dictionary: src.dictionary !== undefined ? normalizeDictionary(src.dictionary) : base.dictionary.map(d => ({ ...d, ...(d.aliases ? { aliases: [...d.aliases] } : {}) })),
     cleanup: {
       enabled: typeof cleanupSrc.enabled === 'boolean' ? cleanupSrc.enabled : base.cleanup.enabled,
-      provider: VALID_CLEANUP_PROVIDERS.has(cleanupSrc.provider as SpeechCleanupProvider)
-        ? (cleanupSrc.provider as SpeechCleanupProvider)
-        : base.cleanup.provider,
-      model: typeof cleanupSrc.model === 'string' ? cleanupSrc.model.trim().slice(0, 200) : base.cleanup.model,
-      cloudProvider: VALID_CLEANUP_CLOUD.has(cleanupSrc.cloudProvider as SpeechCleanupCloudProvider)
-        ? (cleanupSrc.cloudProvider as SpeechCleanupCloudProvider)
-        : base.cleanup.cloudProvider,
+      provider: nextCleanupProvider,
+      model: syncedModel,
+      models: cappedModels,
+      fallback: nextFallback,
+      cloudProvider: nextCloudProvider,
       cloudBaseUrl: typeof cleanupSrc.cloudBaseUrl === 'string'
         ? cleanupSrc.cloudBaseUrl.trim().slice(0, 500)
         : base.cleanup.cloudBaseUrl,
@@ -325,15 +399,20 @@ function buildLocalContextPrompt(terms: string[], context?: SpeechContext): stri
 }
 
 /** Dictated words after fillers, the dictionary and AI cleanup (`postProcess`). */
-interface Processed { rawText: string; filteredText: string; text: string; cleaned: boolean; cleanupError?: string; cleanupMs?: number }
+interface Processed { rawText: string; filteredText: string; text: string; cleaned: boolean; cleanupError?: string; cleanupWarning?: string; cleanupMs?: number }
 
 /** An answer of words; `warning` says why a fallback was used, where one was. */
 const answered = (
-  { cleanupMs, ...words }: Processed, engine: string, contextTerms: string[], since: number, transcribeMs: number, warning?: string,
-): SpeechTranscribeResponse => ({
-  ...words, engine, contextTerms, ...(warning ? { usedFallback: true, warning } : {}),
-  timings: { transcribeMs, ...(cleanupMs !== undefined ? { cleanupMs } : {}), totalMs: Math.round(performance.now() - since) },
-});
+  { cleanupMs, cleanupWarning, ...words }: Processed, engine: string, contextTerms: string[], since: number, transcribeMs: number, warning?: string,
+): SpeechTranscribeResponse => {
+  const combinedWarning = [warning, cleanupWarning].filter(Boolean).join(' ');
+  return {
+    ...words, engine, contextTerms,
+    ...(warning ? { usedFallback: true } : {}),
+    ...(combinedWarning ? { warning: combinedWarning } : {}),
+    timings: { transcribeMs, ...(cleanupMs !== undefined ? { cleanupMs } : {}), totalMs: Math.round(performance.now() - since) },
+  };
+};
 
 /** An answer that leaves the recording to Apple Speech, in the Mac app; `warning` where it is the fallback. */
 const toApple = (contextTerms: string[], since: number, transcribeMs: number, warning?: string): SpeechTranscribeResponse => ({
@@ -351,14 +430,17 @@ export interface SpeechServiceDeps {
   dataDir: string;
   emit: (event: SpeechEvent) => void;
   programs?: () => Record<string, string>;
+  order?: () => string[];
 }
 
 const running = (run: ReturnType<typeof startClaude>): boolean => run?.child.exitCode === null && run.child.signalCode === null;
 
 export class SpeechService implements SpeechEngine {
+  private readonly dataDir: string;
   private readonly settingsFile: string;
   private readonly emitEvent: (event: SpeechEvent) => void;
   private readonly getPrograms: () => Record<string, string>;
+  private readonly getOrder: () => string[];
   private readonly catalog: SpeechCatalog;
   private readonly keys: SpeechKeyStore;
   private currentSettings: SpeechSettings;
@@ -380,9 +462,11 @@ export class SpeechService implements SpeechEngine {
   private closed = false;
 
   constructor(deps: SpeechServiceDeps) {
+    this.dataDir = deps.dataDir;
     this.settingsFile = path.join(deps.dataDir, 'speech.json');
     this.emitEvent = deps.emit;
     this.getPrograms = deps.programs ?? (() => ({}));
+    this.getOrder = deps.order ?? (() => []);
     this.keys = new SpeechKeyStore(deps.dataDir);
     this.catalog = new SpeechCatalog(deps.dataDir, progress => {
       this.emitEvent({
@@ -411,7 +495,7 @@ export class SpeechService implements SpeechEngine {
 
   updateSettings(patch: SpeechSettingsPatch): SpeechSettings {
     const next = mergeSettings(this.currentSettings, patch);
-    if (next.cleanup.model.startsWith('-')) {
+    if (next.cleanup.model.startsWith('-') || Object.values(next.cleanup.models ?? {}).some(value => value.startsWith('-'))) {
       throw new PolyError('invalid', 'Cleanup model name cannot start with "-".');
     }
     if (next.cloudProvider === 'custom' && next.cloudBaseUrl) {
@@ -439,6 +523,7 @@ export class SpeechService implements SpeechEngine {
       models: this.catalog.listModels(),
       sileroVad: this.catalog.sileroVadStatus(),
       keys: this.keys.presence(),
+      cleanupTargets: listCleanupTargets(this.dataDir, this.currentSettings, this.keys, this.getPrograms()),
       activeDownloads: this.catalog.activeDownloads(),
       hardwareBackends: this.cachedBackends ?? [],
       defaultCleanupInstructions: DEFAULT_CLEANUP_INSTRUCTIONS,
@@ -449,6 +534,18 @@ export class SpeechService implements SpeechEngine {
     await this.catalog.downloadModel(modelId);
     const updated = this.catalog.listModels().find(item => item.id === modelId);
     if (!updated) throw new PolyError('not-found', `Unknown speech model: ${modelId}`);
+    if (modelId !== SILERO_VAD.id && this.catalog.resolveModelPath(this.currentSettings.localModelId) === null) {
+      this.currentSettings.localModelId = modelId;
+      writeJson(this.settingsFile, this.currentSettings);
+    }
+    this.emitEvent({ type: 'speech', kind: 'status' });
+    return updated;
+  }
+
+  async downloadHuggingFaceModel(repoOrUrl: string): Promise<SpeechModelState> {
+    const { modelId } = await this.catalog.downloadHuggingFaceModel(repoOrUrl);
+    const updated = this.catalog.listModels().find(item => item.id === modelId);
+    if (!updated) throw new PolyError('not-found', `Downloaded speech model not found: ${modelId}`);
     if (modelId !== SILERO_VAD.id && this.catalog.resolveModelPath(this.currentSettings.localModelId) === null) {
       this.currentSettings.localModelId = modelId;
       writeJson(this.settingsFile, this.currentSettings);
@@ -733,23 +830,28 @@ export class SpeechService implements SpeechEngine {
     const ready = running(this.claude) ? this.claude : null;
     this.claude = null;
     try {
-      const running = runAiCleanup(
+      const runningCleanup = runAiCleanup(
         filtered,
         this.currentSettings,
         opts.context,
         this.keys,
         controller.signal,
-        this.getPrograms(),
-        ready,
+        {
+          dataDir: this.dataDir,
+          programs: this.getPrograms(),
+          order: this.getOrder(),
+          ready,
+        },
       );
-      this.cleaning.add(running);
-      const cleanedText = await running.finally(() => this.cleaning.delete(running));
+      this.cleaning.add(runningCleanup);
+      const cleanedResult = await runningCleanup.finally(() => this.cleaning.delete(runningCleanup));
       const cleanupMs = Math.round(performance.now() - t0);
       return {
         rawText: raw,
         filteredText: filtered,
-        text: cleanedText,
+        text: cleanedResult.text,
         cleaned: true,
+        ...(cleanedResult.warning ? { cleanupWarning: cleanedResult.warning } : {}),
         cleanupMs,
       };
     } catch (error) {
@@ -825,17 +927,22 @@ export class SpeechService implements SpeechEngine {
         rawText = res.text;
         usedEngine = res.engine;
       } else if (engineChoice === 'cloud') {
+        const sttProvider = this.currentSettings.cloudProvider;
+        const sttKey = this.keys.get(sttProvider)
+          ?? (sttProvider === 'openrouter' || sttProvider === 'openai' || sttProvider === 'groq' || sttProvider === 'gemini'
+            ? providerKeyForCloud(this.dataDir, sttProvider)
+            : null);
         rawText = await transcribeCloud({
-          provider: this.currentSettings.cloudProvider,
+          provider: sttProvider,
           model: this.currentSettings.cloudModel,
           baseUrl: this.currentSettings.cloudBaseUrl,
-          apiKey: this.keys.get(this.currentSettings.cloudProvider),
+          apiKey: sttKey,
           wav,
           language: this.currentSettings.language,
           vocabulary: contextTerms,
           removeFillers: this.currentSettings.removeFillers,
         });
-        usedEngine = `cloud:${this.currentSettings.cloudProvider}`;
+        usedEngine = `cloud:${sttProvider}`;
       } else if (engineChoice === 'command') {
         const res = await this.runCommandTranscribe(wav, tempWavPath);
         rawText = res.text;
@@ -889,6 +996,7 @@ export class SpeechService implements SpeechEngine {
       text: processed.text,
       cleaned: processed.cleaned,
       ...(processed.cleanupError ? { cleanupError: processed.cleanupError } : {}),
+      ...(processed.cleanupWarning ? { warning: processed.cleanupWarning } : {}),
       timings: {
         ...(processed.cleanupMs !== undefined ? { cleanupMs: processed.cleanupMs } : {}),
         totalMs: Math.round(performance.now() - t0),

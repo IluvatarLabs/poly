@@ -190,7 +190,7 @@ export function cliEntry(answer, prev = null) {
 const CLI_REFRESH_TTL_MS = 10_000;
 const cliModes = new Map();
 const cliLatest = new Map();
-const cliPending = new Set();
+const cliPending = new Map();
 const cliListeners = new Set();
 const cliSubscribed = new WeakSet();
 let cliPoly = null;
@@ -210,20 +210,19 @@ export function onCliPermissions(fn) {
 const cliKeyOf = (conn, agent, { projectId = null, chatId = null } = {}) => `${conn}:${agent}:${chatId ? `c:${chatId}` : projectId || ''}`;
 
 function fetchCliPermissions(poly, agent, { connection = null, projectId = null, chatId = null } = {}) {
-  if (!isNativePermissionAgent(agent) || typeof poly?.get !== 'function') return;
+  if (!isNativePermissionAgent(agent) || typeof poly?.get !== 'function') return Promise.resolve(null);
   const conn = connection || 'local';
   const key = cliKeyOf(conn, agent, { projectId, chatId });
-  if (cliPending.has(key)) return;
-  cliPending.add(key);
+  if (cliPending.has(key)) return cliPending.get(key);
   const params = new URLSearchParams();
   if (chatId) params.set('chatId', chatId);
   else if (projectId) params.set('projectId', projectId);
   if (connection) params.set('connection', connection);
   const query = params.toString() ? `?${params}` : '';
-  poly.get(`/api/agents/${enc(agent)}/default-permissions${query}`)
+  const req = poly.get(`/api/agents/${enc(agent)}/default-permissions${query}`)
     .then(
       answer => {
-        cliPending.delete(key);
+        if (cliPending.get(key) === req) cliPending.delete(key);
         const value = cliEntry(answer);
         const now = Date.now();
         if (!cliModes.has(key) && cliModes.size >= 256) {
@@ -232,14 +231,27 @@ function fetchCliPermissions(poly, agent, { connection = null, projectId = null,
         cliModes.set(key, { value, fetchedAt: now, stale: false, failedAt: 0, agent, connection, projectId, chatId });
         if (!chatId && !projectId) cliLatest.set(`${conn}:${agent}`, value);
         notifyCliListeners();
+        return value;
       },
       error => {
-        cliPending.delete(key);
-        if (error?.status === 404 || /not found/i.test(error?.message || '')) { cliModes.delete(key); return; }
+        if (cliPending.get(key) === req) cliPending.delete(key);
+        if (error?.status === 404 || /not found/i.test(error?.message || '')) { cliModes.delete(key); return null; }
         const prev = cliModes.get(key);
         if (prev) cliModes.set(key, { ...prev, failedAt: Date.now() });
+        return prev?.value ?? null;
       },
     );
+  cliPending.set(key, req);
+  return req;
+}
+
+/** Whether a cached entry for this scope is missing, marked stale, past TTL, or currently fetching. */
+export function isCliPermissionsStale(agent, { connection = null, projectId = null, chatId = null } = {}) {
+  if (!isNativePermissionAgent(agent)) return false;
+  const key = cliKeyOf(connection || 'local', agent, { projectId, chatId });
+  if (cliPending.has(key)) return true;
+  const rec = cliModes.get(key);
+  return !rec || rec.stale || Date.now() - rec.fetchedAt >= CLI_REFRESH_TTL_MS;
 }
 
 /** Marks matching cached entries stale and notifies mounted composers so only active chats re-fetch on demand. */
@@ -267,21 +279,23 @@ export function invalidateCliPermissions(agent = null, connection = undefined) {
 export function refreshCliPermissions(poly, agent = null, { connection = null, projectId = null, chatId = null, force = false } = {}) {
   ensureCliSubscribed(poly);
   if (agent) {
-    if (!isNativePermissionAgent(agent)) return;
+    if (!isNativePermissionAgent(agent)) return Promise.resolve(null);
     const conn = connection || 'local';
     const key = cliKeyOf(conn, agent, { projectId, chatId });
+    if (cliPending.has(key)) return cliPending.get(key);
     const rec = cliModes.get(key);
     if (force || !rec || rec.stale || Date.now() - rec.fetchedAt >= CLI_REFRESH_TTL_MS) {
-      fetchCliPermissions(poly || cliPoly, agent, { connection, projectId, chatId });
+      return fetchCliPermissions(poly || cliPoly, agent, { connection, projectId, chatId });
     }
-    return;
+    return Promise.resolve(rec.value);
   }
   const connFilter = connection ? connection : null;
   const now = Date.now();
   markMatchingStale((key, rec) => {
     const [kConn] = key.split(':');
     return (!connFilter || kConn === connFilter) && (force || rec.stale || now - rec.fetchedAt >= CLI_REFRESH_TTL_MS);
-  });
+  }, force);
+  return Promise.resolve(null);
 }
 
 function ensureCliSubscribed(poly) {
@@ -314,8 +328,7 @@ function ensureCliSubscribed(poly) {
   if (!cliFocusBound && typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     cliFocusBound = true;
     window.addEventListener('focus', () => {
-      const now = Date.now();
-      markMatchingStale((_key, rec) => rec.stale || now - rec.fetchedAt >= CLI_REFRESH_TTL_MS);
+      markMatchingStale(() => true);
     });
   }
 }

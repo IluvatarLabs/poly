@@ -1,10 +1,10 @@
 // One validation pass over a chat. Keep line addresses and facts for the live state and navigation, never the
 // transcript. Like Orca's transcript reader, a window stops at a complete record, even if that record alone is large.
 import { isCompact } from '../brief.ts';
-import type { Agent, ConversationNavigation, FileChange, LogRecord, RecordPage, RecordRange } from '../contract.ts';
-import { logStamp, numberedLine, readLogAt, scanLogAsync, scanLogFrom } from '../log.ts';
+import type { Agent, Checkpoint, ConversationNavigation, FileChange, LogRecord, RecordPage, RecordRange } from '../contract.ts';
+import { logStamp, numberedLine, readLogAt, readLogAtAsync, scanLogAsync, scanLogFrom } from '../log.ts';
 import { invalid, isNative, ofSession, type ChatEntry, type Of } from './engine-types.ts';
-import { keptRecord, pinsOf, refuses, withdrawnOf } from './log-derive.ts';
+import { asRead, keptRecord, pinsOf, refuses, withdrawnOf } from './log-derive.ts';
 
 const WINDOW_BYTES = 1024 * 1024;
 
@@ -188,7 +188,7 @@ function fact(record: LogRecord): Fact | null {
       return { type, seq, at, id, requestId, turn, role, agent, steer, images, imageNames, generated, displayOnly, autoReview, findings, continued, text,
         ...(hook ? { hook: { ...hook, output: '' } } : {}),
         recall: role === 'user' && !steer && !record.from && !!record.text.trim(), asks: !!record.questions?.length, plan: record.plan,
-        preview: role === 'user' ? preview(record.from?.text ?? record.text) : role === 'assistant' && !displayOnly ? preview(record.text) : undefined };
+        preview: role === 'user' ? preview(asRead(record.from?.text ?? record.text)) : role === 'assistant' && !displayOnly ? preview(record.text) : undefined };
     }
     case 'brief': case 'notes': return { ...record, text: '' };
     case 'turn': return record.words === undefined ? record : { ...record, words: preview(record.words) };
@@ -215,6 +215,23 @@ export function sideRecords(entry: ChatEntry, records: LogRecord[], own = record
   if (!own || entry.meta.sideOwnHistory || ((!entry.meta.sideParent || ofSession(entry)) && !entry.meta.promotedFrom)) return records;
   return records.map(record => (record.seq < own && record.type === 'turn-end' && (record.totals || record.context || record.cache || record.spend)
     ? { ...record, totals: null, context: null, cache: null, spend: null } : record));
+}
+
+/** Lightweight per-turn checkpoint metadata maintained incrementally during indexing. */
+interface CheckpointTurn {
+  turn: string;
+  cause: Of<'turn'>['cause'];
+  agent: Agent;
+  at: string;
+  epoch: number;
+  seenOwn: boolean;
+  foundPrompt: boolean;
+  promptId: string | null;
+  promptText: string | null;
+  hasTrees: boolean;
+  hadTurnTrees: boolean;
+  gitFiles?: number;
+  stepFiles?: Set<string>;
 }
 
 /** A chat index's estimated heap footprint: offsets and traces by
@@ -245,6 +262,9 @@ export class ChatIndex {
   private tracing: Promise<void> | null = null;
   private changes?: { turn: string; seqs: number[] };
   private patchSeq = 0;
+  private hereEpoch = 0;
+  private followedFolder: string | null = null;
+  private readonly checkpointTurns = new Map<string, CheckpointTurn>();
   readonly facts: Fact[] = [];
 
   private constructor(file: string, trace: boolean) {
@@ -341,6 +361,61 @@ export class ChatIndex {
       const normalized = sideRecords(entry, this.facts, record.seq);
       if (normalized !== this.facts) normalized.forEach((r, i) => { this.facts[i] = r; });
     }
+    if (record.type === 'checkout') {
+      this.hereEpoch += 1;
+    } else if (record.type === 'meta') {
+      if (record.followed !== undefined && (record.followed?.folder ?? null) !== this.followedFolder) {
+        this.hereEpoch += 1;
+        this.followedFolder = record.followed?.folder ?? null;
+      }
+      if (record.turnFiles) {
+        const cp = this.checkpointTurns.get(record.turnFiles.turn);
+        if (cp) {
+          cp.gitFiles = record.turnFiles.files.length;
+          cp.stepFiles = undefined;
+        }
+      }
+    } else if (record.type === 'turn') {
+      this.checkpointTurns.set(record.turn, {
+        turn: record.turn,
+        cause: record.cause,
+        agent: record.agent,
+        at: record.at,
+        epoch: this.hereEpoch,
+        seenOwn: false,
+        foundPrompt: false,
+        promptId: null,
+        promptText: null,
+        hasTrees: false,
+        hadTurnTrees: false,
+      });
+    } else if (record.type === 'turn-trees') {
+      const cp = this.checkpointTurns.get(record.turn);
+      if (cp) {
+        cp.hadTurnTrees = true;
+        if (record.trees.length) cp.hasTrees = true;
+      }
+    } else if ((record.type === 'message' || record.type === 'step') && record.turn) {
+      const cp = this.checkpointTurns.get(record.turn);
+      if (cp) {
+        const isFirstOwn = !cp.seenOwn;
+        cp.seenOwn = true;
+        if (!cp.foundPrompt && record.type === 'message' && record.role === 'user' && !record.steer) {
+          cp.foundPrompt = true;
+          if (cp.cause === 'send' || isFirstOwn) {
+            cp.promptId = record.id;
+            const head = asRead(record.text).slice(0, 200);
+            const nl = head.indexOf('\n');
+            const line = nl < 0 ? head : head.slice(0, nl);
+            cp.promptText = Buffer.from(line, 'utf16le').toString('utf16le');
+          }
+        }
+        if (record.type === 'step' && cp.gitFiles === undefined && record.files?.length && (record.status === 'ok' || record.kind === 'agent')) {
+          const seen = cp.stepFiles ??= new Set();
+          for (const file of record.files) seen.add(file.to || file.path);
+        }
+      }
+    }
     if ('turn' in record && record.turn) {
       let trace = this.traces.get(record.turn);
       if (!trace) this.traces.set(record.turn, trace = { turn: record.turn });
@@ -390,9 +465,9 @@ export class ChatIndex {
         return true;
       });
       if (this.ends.length > seq) {
-        this.read(get => {
+        await this.readAsync(async get => {
           for (let at = seq + 1; at <= this.ends.length; at++) {
-            const record = get(at);
+            const record = await get(at);
             if ('turn' in record && record.turn) this.traceRecord(entry, this.traces.get(record.turn)!, record);
           }
         });
@@ -422,13 +497,47 @@ export class ChatIndex {
     }));
   }
 
-  one(seq: number): LogRecord {
+  private readAsync<T>(visit: (get: (seq: number) => Promise<LogRecord>) => Promise<T> | T): Promise<T> {
+    return readLogAtAsync(this.file, read => visit(async seq => {
+      const start = this.starts[seq - 1];
+      return numberedLine(this.file, await read(start, this.ends[seq - 1] - start - 1), seq);
+    }));
+  }
+
+  one(seq: number): Promise<LogRecord> {
+    return this.readAsync(get => get(seq));
+  }
+
+  oneSync(seq: number): LogRecord {
     return this.read(get => get(seq));
   }
 
-  prompt(turn: string): Of<'message'> | null {
+  async prompt(turn: string): Promise<Of<'message'> | null> {
     const row = this.facts.find(r => r.type === 'message' && r.turn === turn && r.role === 'user' && !r.steer);
-    return row ? this.one(row.seq) as Of<'message'> : null;
+    return row ? await this.one(row.seq) as Of<'message'> : null;
+  }
+
+  checkpoints(ready: boolean): Checkpoint[] {
+    const withdrawn = withdrawnOf(this.facts);
+    const out: Checkpoint[] = [];
+    for (const cp of this.checkpointTurns.values()) {
+      if (cp.cause === 'import' || withdrawn.has(cp.turn)) continue;
+      const files = cp.gitFiles !== undefined
+        ? cp.gitFiles
+        : (cp.hasTrees || (!cp.hadTurnTrees && cp.epoch === this.hereEpoch))
+          ? (cp.stepFiles?.size ?? 0)
+          : 0;
+      out.push({
+        turn: cp.turn,
+        message: cp.promptId,
+        text: cp.promptText !== null ? cp.promptText : (cp.cause === 'continue' ? 'Continue' : ''),
+        at: cp.at,
+        agent: cp.agent,
+        files,
+        ready,
+      });
+    }
+    return out;
   }
 
   hasNotice(text: string, withdrawn: Set<string>, records: LogRecord[] = this.facts): boolean {
@@ -463,7 +572,7 @@ export class ChatIndex {
     return { cardSeqs, patchSeq: this.patchSeq >= first ? this.patchSeq : 0, changesSeq: changesSeq >= first ? changesSeq : 0 };
   }
 
-  page(entry: ChatEntry, range: RecordRange): RecordPage {
+  async page(entry: ChatEntry, range: RecordRange): Promise<RecordPage> {
     const { after, before, limit = 200, window = false, messageId, turnId, briefs, prompts, history, changes } = range;
     const whole = (value: number) => Number.isSafeInteger(value) && value >= 0;
     if (!whole(limit) || limit < 1) throw invalid('A limit is a whole number of at least 1.');
@@ -500,11 +609,11 @@ export class ChatIndex {
     const forward = after !== undefined || (!!matches && !history);
     const count = matches?.length ?? Math.max(0, end - start + 1);
     const records: LogRecord[] = [];
-    if (count) this.read(get => {
+    if (count) await this.readAsync(async get => {
       let bytes = 2;
       for (let i = 0; i < count && i < limit; i++) {
         const seq = matches ? matches[forward ? i : count - i - 1] : forward ? start + i : end - i;
-        const record = window && changes === 'last' ? changeRecord(get(seq)) : keptRecord(get(seq));
+        const record = window && changes === 'last' ? changeRecord(await get(seq)) : keptRecord(await get(seq));
         if (window) {
           bytes += Buffer.byteLength(JSON.stringify(record)) + (records.length ? 1 : 0);
           if (records.length && bytes > WINDOW_BYTES) break;
@@ -600,10 +709,17 @@ export class ChatIndex {
       }
     }
     if (window || !rows.length) return rows;
-    return this.read(get => rows.map(({ seq, ...row }) => {
-      if (row.turnOnly) return row;
-      const prompt = get(seq!) as Of<'message'>;
-      return { ...row, text: prompt.from?.text ?? prompt.text };
-    }));
+    return this.readAsync(async get => {
+      const out: ConversationNavigation[] = [];
+      for (const { seq, ...row } of rows) {
+        if (row.turnOnly) {
+          out.push(row);
+          continue;
+        }
+        const prompt = await get(seq!) as Of<'message'>;
+        out.push({ ...row, text: prompt.from?.text ?? prompt.text });
+      }
+      return out;
+    });
   }
 }

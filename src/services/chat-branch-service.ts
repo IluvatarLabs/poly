@@ -15,7 +15,7 @@ import { readEnvironment } from '../final-projects/environments.ts';
 import {
   IMAGE_NAME, invalid, ofSession, type ChatEntry, type Meta, type Of, type Proc, type Run,
 } from './engine-types.ts';
-import { agentRecordFilter, carried, checkouts, derive, refuses, shown, stateOf, untold, type Derived, type TurnInfo } from './log-derive.ts';
+import { agentRecordFilter, asRead, carried, checkouts, derive, refuses, shown, stateOf, untold, type Derived, type TurnInfo } from './log-derive.ts';
 import { raised, type ReaderPool } from './reader-pool.ts';
 import type { SettingsService } from './settings-service.ts';
 import { codexModel } from '../final-machines/provider-catalogue.ts';
@@ -483,7 +483,7 @@ export class ChatBranchService {
       if (r.type === 'message' && r.role === 'user' && r.turn && !words.has(r.turn)) words.set(r.turn, r.from?.text ?? r.text);
     }
     return derive(all).turns.filter(t => t.end?.status === 'completed').map(t => ({
-      turn: t.rec.turn, agent: t.rec.agent, at: t.rec.at, text: (words.get(t.rec.turn) ?? t.rec.words ?? '').trim().slice(0, 300),
+      turn: t.rec.turn, agent: t.rec.agent, at: t.rec.at, text: asRead((words.get(t.rec.turn) ?? t.rec.words ?? '').trim()).slice(0, 300),
     }));
   }
 

@@ -144,25 +144,87 @@ export async function moveToTrash(target: string, trackChild: (child: ChildProce
 // ---- Listening TCP ports & process working directories --------------------------------------------------------------
 
 const DARWIN_LSOF = '/usr/sbin/lsof';
+const LSOF_TIMEOUT_MS = 30_000;
+const LSOF_MAX_BUFFER = 8 * 1024 * 1024;
+const LSOF_KILL_GRACE_MS = 1_000;
 
-function runLsof(
+export function runLsof(
   args: string[],
   options: { timeoutMs?: number; trackChild?: (child: ChildProcess) => void } = {},
 ): Promise<{ stdout: string; failed: string | null }> {
   return new Promise(resolve => {
-    const child = execFile(
-      DARWIN_LSOF,
-      ['-O', '-b', '-w', ...args],
-      { timeout: options.timeoutMs ?? 10_000, maxBuffer: 8 * 1024 * 1024, encoding: 'utf8' },
-      (error, stdout) => {
-        // lsof exits 1 when it finds no matching descriptors, which is not a failure.
-        resolve({
-          stdout: String(stdout ?? ''),
-          failed: error && typeof error.code !== 'number' ? error.message : error && error.code !== 1 ? `lsof ended with ${error.code}.` : null,
-        });
-      },
-    );
+    const timeoutMs = options.timeoutMs ?? LSOF_TIMEOUT_MS;
+    const child = spawn(DARWIN_LSOF, ['-O', '-b', '-w', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
     options.trackChild?.(child);
+
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let timedOut = false;
+    let overflowed = false;
+    let spawnError: Error | null = null;
+    let settled = false;
+    let killTimer: NodeJS.Timeout | null = null;
+
+    const terminate = () => {
+      if (killTimer || child.exitCode !== null || child.signalCode !== null) return;
+      try { child.kill('SIGTERM'); } catch { /* already gone */ }
+      killTimer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch { /* already gone */ }
+      }, LSOF_KILL_GRACE_MS);
+      killTimer.unref();
+    };
+
+    const timer = timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          terminate();
+        }, timeoutMs)
+      : null;
+    timer?.unref();
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (overflowed) return;
+      if (bytes + chunk.length > LSOF_MAX_BUFFER) {
+        const room = LSOF_MAX_BUFFER - bytes;
+        if (room > 0) {
+          chunks.push(chunk.subarray(0, room));
+          bytes += room;
+        }
+        overflowed = true;
+        terminate();
+        return;
+      }
+      chunks.push(chunk);
+      bytes += chunk.length;
+    });
+    // Drain stderr so a verbose warning never fills the pipe buffer and stalls lsof.
+    child.stderr.resume();
+
+    const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      let stdout = Buffer.concat(chunks, bytes).toString('utf8');
+      if (timedOut || overflowed) {
+        const lastNewline = stdout.lastIndexOf('\n');
+        stdout = lastNewline >= 0 ? stdout.slice(0, lastNewline + 1) : '';
+      }
+      // lsof exits 1 when it finds no matching descriptors, which is not a failure.
+      const failed = spawnError ? spawnError.message
+        : timedOut ? `lsof timed out after ${timeoutMs} ms.`
+        : overflowed ? `lsof output exceeded ${LSOF_MAX_BUFFER} bytes.`
+        : signal ? `lsof ended with ${signal}.`
+        : code !== null && code !== 0 && code !== 1 ? `lsof ended with ${code}.`
+        : null;
+      resolve({ stdout, failed });
+    };
+
+    child.on('error', error => {
+      spawnError = error;
+      finish(null, null);
+    });
+    child.on('close', (code, signal) => finish(code, signal));
   });
 }
 
@@ -173,7 +235,7 @@ export async function readProcessCwds(pids: number[], options: { timeoutMs?: num
   if (!valid.length) return { cwds, failed: null };
 
   if (process.platform === 'darwin') {
-    const found = await runLsof(['-a', '-p', valid.join(','), '-d', 'cwd', '-Fn'], {
+    const found = await runLsof(['-nP', '-l', '-a', '-p', valid.join(','), '-d', 'cwd', '-Fn'], {
       timeoutMs: options.timeoutMs,
       trackChild: options.trackChild,
     });
@@ -206,7 +268,13 @@ function parseAddressAndPort(name: string): { address: string; port: number } | 
 
 async function darwinListeningPorts(root: string, workers: ReadonlySet<number>, trackChild?: (child: ChildProcess) => void): Promise<PlatformPortsResult> {
   const warnings = new Set<string>();
-  const listening = await runLsof(['-nP', '-iTCP', '-sTCP:LISTEN', '-F', 'pcnR'], { trackChild });
+  const uid = process.getuid?.();
+  const listening = await runLsof(
+    uid !== undefined
+      ? ['-nP', '-l', '-a', '-u', String(uid), '-iTCP', '-sTCP:LISTEN', '-F', 'pcnR']
+      : ['-nP', '-l', '-iTCP', '-sTCP:LISTEN', '-F', 'pcnR'],
+    { trackChild },
+  );
   if (listening.failed) warnings.add(`Some listening ports could not be read (${listening.failed}). The list may be incomplete.`);
   const sockets: { pid: number; process: string; address: string; port: number }[] = [];
   let pid = 0;

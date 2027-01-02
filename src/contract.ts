@@ -262,9 +262,16 @@ export interface Settings {
   continueEnabled?: boolean;
   /**
    * What the person is told of, on this Mac and a paired phone alike: a chat that finished (`background`: only while Poly is
-   * not in front), one that needs an approval, asks a question, or failed or is stuck. Absent: `NOTIFICATIONS`.
+   * not in front), one that needs an approval, asks a question, or failed or is stuck, and how many minutes of silence
+   * mark a running turn stuck (`stuckMinutes`: 0 for never; absent: 45). Absent: `NOTIFICATIONS`.
    */
-  notifications?: { finished: 'never' | 'background' | 'always'; approvals: boolean; questions: boolean; problems: boolean };
+  notifications?: { finished: 'never' | 'background' | 'always'; approvals: boolean; questions: boolean; problems: boolean; stuckMinutes?: number };
+  /**
+   * What the page keeps that changes what an agent is sent, what Git or the Mac does, or what is asked first, by the page's
+   * own names (`PAGE_SETTINGS_KEYS`): one choice for the Mac's page and every paired phone's. A patch's names replace, null
+   * clears one.
+   */
+  page?: Partial<Record<(typeof PAGE_SETTINGS_KEYS)[number], unknown>>;
   /** How many messages chats may send each other with no message from a person between, before the next is refused; 0, or absent, never. */
   chatMessageLimit?: number;
   sitrep?: { on: boolean; url: string };
@@ -1455,6 +1462,13 @@ export const SHARED_SETTINGS_KEYS = [
   'autoDeleteWorktrees', 'worktreesToKeep', 'upstreamRefresh', 'forcePush', 'deleteAgentHistory', 'resumeOnRestart',
 ] as const;
 
+/** The names `Settings.page` takes (`public/core.js` `SHARED`); `moved`: the Mac app's page has given those it kept before. */
+export const PAGE_SETTINGS_KEYS = [
+  'moved',
+  'follow-up', 'switch-defaults', 'prompts', 'hidden-efforts', 'review-delivery', 'review-disabled', 'branch-prefix', 'pr-draft', 'pr-merge-method', 'review-bases',
+  'files-auto-save', 'terminal-shell', 'voice-auto-send', 'ask-delete-worktrees', 'full-access-confirmed', 'full-access-warning-until', 'clear-unreads-ask',
+] as const;
+
 /**
  * User settings persisted in `settings.json`. `GLOBAL_HARNESS_SETTINGS_KEYS` always copy from the primary Mac.
  * Other `SHARED_SETTINGS_KEYS` copy unless named in that machine's `localOverrides`. Local to each machine:
@@ -1649,6 +1663,8 @@ export type EngineEvent =
     notice?: string }
   /** The list of projects or chats changed. One chat's change comes as `summary`, not as this. */
   | { type: 'index' }
+  /** The settings changed, from whichever page: every other reads them again. */
+  | { type: 'settings' }
   /** One chat's summary changed: the page redraws that row and nothing else. */
   | { type: 'summary'; summary: ChatSummary }
   /** A terminal wrote: `data` is what it wrote since `seq` (a count of bytes kept); batches come every few ms. */
@@ -1659,6 +1675,8 @@ export type EngineEvent =
   | { type: 'terminal-wait'; chat: string; waiting: TerminalWait | null }
   /** A terminal's burst backlog exceeded the flood cap; clients resync from `GET /api/terminals/:id`. */
   | { type: 'terminal-reset'; id: string; chat: string; seq: number }
+  /** A window gave it another size, which a phone showing it follows. */
+  | { type: 'terminal-resized'; id: string; chat: string; cols: number; rows: number }
   /**
    * An agent's CLI reported its plan usage. `connection`: the machine whose CLI it was, where it was another
    * machine's; the Mac's engine adds it to what that machine's engine sends.
@@ -1753,6 +1771,8 @@ export interface TerminalProgramStatus {
 /** A shell in a chat. `running`: the command the shell runs now, else null (`exited` is its code). */
 export interface TerminalInfo {
   id: string; chat: string; title: string; cwd: string; cols: number; rows: number; running: string | null; exited: number | null;
+  /** Opened on a phone, and sized by no window since: it fits the phone. Any other keeps the size its window gave it. */
+  phone?: boolean;
   programStatus?: TerminalProgramStatus | null;
   foregroundApp?: string | null;
   lastCwd?: string;
@@ -1768,7 +1788,7 @@ export interface Terminals {
    * by the engine), the tab's program is Bash running it, as the Codex app runs a setup script, with `env` added to the
    * environment and `title` its name; a Restart runs it again.
    */
-  open(chatId: string, options: { cwd: string; cols: number; rows: number; command?: string; script?: string; env?: Record<string, string>; title?: string; shell?: string }): TerminalInfo;
+  open(chatId: string, options: { cwd: string; cols: number; rows: number; command?: string; script?: string; env?: Record<string, string>; title?: string; shell?: string; phone?: boolean }): TerminalInfo;
   /**
    * Opens an ephemeral host-level shell in the user's home directory (not tied to a chat or project and never persisted
    * across restarts), used by Settings for interactive sign-in, logout, provider setup, and CLI installation on this Mac
@@ -1776,7 +1796,8 @@ export interface Terminals {
    */
   openHost(options: { cols: number; rows: number; command?: string; title?: string; shell?: string }): TerminalInfo;
   write(id: string, data: string): void;
-  resize(id: string, cols: number, rows: number): void;
+  /** `phone`: a phone's page asks, which sizes only a shell that is `TerminalInfo.phone`. */
+  resize(id: string, cols: number, rows: number, phone?: boolean): void;
   /**
    * Ends the shell and its children, and forgets the tab. `removeChat`: requests that a chat created for a terminal,
    * with no draft in its box, go with its last terminal where it holds nothing else (`Engine`'s `lastTerminalClosed`).
@@ -1802,7 +1823,7 @@ export interface Terminals {
   endAll(): Promise<void>;
   /** First active `blocked` or `error` OSC 7501 wait across this chat's live terminals, else null. */
   waitingFor(chatId: string): TerminalWait | null;
-  on(listener: (event: Extract<EngineEvent, { type: 'terminal' | 'terminals' | 'terminal-wait' | 'terminal-reset' }>) => void): () => void;
+  on(listener: (event: Extract<EngineEvent, { type: 'terminal' | 'terminals' | 'terminal-wait' | 'terminal-reset' | 'terminal-resized' }>) => void): () => void;
 }
 
 /**
@@ -2073,7 +2094,7 @@ export interface ProjectPorts { ports: { address: string; port: number; pid: num
 export interface Engine { projectPorts(project: string): Promise<ProjectPorts> }
 export interface HostAgent extends Omit<AgentInfo, 'version'> { version: string | null; versionError: string | null }
 export interface Engine { hostAgents(): Promise<HostAgent[]> }
-export interface Engine { discoverHosts(): Promise<{ hosts: string[]; warnings: string[] }> }
+export interface Engine { discoverHosts(): Promise<{ hosts: string[]; warnings: string[] }>; cliConfigChanged(agent: 'claude' | 'codex' | 'antigravity'): void }
 export interface Connection { port?: number | null; identityFile?: string | null }
 export interface AgentCommand { name: string; description: string; hint: string; aliases: string[]; disabled?: true;
   /**

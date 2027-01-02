@@ -123,7 +123,6 @@ export function createCards(view) {
   // an older chat has it only in its turn's summary.
   let review = null;
   function hookRequest(chat) {
-    if (poly.state.remoteSession?.remote === true) { review = null; return null; }
     if ((chat?.turn?.agent || chat?.selection?.agent || chat?.last?.agent) !== 'codex') { review = null; return null; }
     const live = chat.turn;
     const failed = poly.state.records?.findLast(row => row.agent === 'codex' && (row.hooks?.some(approvalFailed) || approvalFailed(row.hook)))?.turn;
@@ -184,13 +183,14 @@ export function createCards(view) {
   }
 
   // Whether the user is currently typing: the composer has text, or focus is in another text input. The rich box
-  // (`final-compose/rich.js`) holds its words in its editor, not in a field's value; empty, it is not typing either.
+  // (`final-compose/rich.js`) holds its words in its editor, not in a field's value; empty, it is not typing either, but on
+  // a phone, whose keyboard would go with the focus.
   function typing() {
     const active = document.activeElement;
     if (!active || active === document.body) return false;
-    if (active.classList?.contains('composer-input')) return Boolean(active.value.trim());
+    if (active.classList?.contains('composer-input')) return shell.phone || Boolean(active.value.trim());
     const rich = active.closest?.('.composer-rich');
-    if (rich) return Boolean(rich.textContent.trim());
+    if (rich) return shell.phone || Boolean(rich.textContent.trim());
     return Boolean(active.closest?.('input, textarea, [contenteditable="true"], .xterm, .cm-editor'));
   }
 

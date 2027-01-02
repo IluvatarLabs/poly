@@ -10,6 +10,7 @@ import {
 import { checkOut, gitIn, gitTurnPatch, refusal, turnTrees } from '../git.ts';
 import { onDisk, removeTree } from '../log.ts';
 import type { ClaudeRewindFiles } from '../worker-types.ts';
+import type { ChatIndex } from './chat-index.ts';
 import { invalid, isDirectory, isTranscript, type ChatEntry, type Of } from './engine-types.ts';
 import { carried, checkouts, derive, splitTurnPatch, type Derived } from './log-derive.ts';
 
@@ -19,6 +20,7 @@ export interface RewindHost {
   unarchivedEntry: (chatId: string) => ChatEntry;
   cwd: (entry: ChatEntry) => string;
   load: (entry: ChatEntry) => Promise<LogRecord[]>;
+  chatIndex: (entry: ChatEntry) => Promise<ChatIndex>;
   append: (entry: ChatEntry, body: RecordBody) => void;
   touched: (entry: ChatEntry) => void;
   writeIn: <T>(chatId: string | null, write: () => Promise<T> | T) => Promise<T>;
@@ -202,15 +204,7 @@ export class RewindService {
   async checkpoints(chatId: string): Promise<Checkpoint[]> {
     const entry = this.host.entry(chatId);
     await entry.listing;
-    const records = await this.host.load(entry);
-    const { files } = this.changesOf(records, this.host.cwd(entry));
-    return derive(records).turns.filter(info => info.rec.cause !== 'import').map(info => {
-      const message = promptOf(records, info.rec);
-      return {
-        turn: info.rec.turn, message: message?.id ?? null, text: (message?.text ?? (info.rec.cause === 'continue' ? 'Continue' : '')).split('\n')[0].slice(0, 200), at: info.rec.at, agent: info.rec.agent,
-        files: files(info.rec.turn), ready: !entry.run,
-      };
-    });
+    return (await this.host.chatIndex(entry)).checkpoints(!entry.run);
   }
 
   /** Claude's turns whose code Claude Code's own checkpoints restore, each with the session it ran in, and the turns that ran in the chat's present folder. */
@@ -297,8 +291,6 @@ export class RewindService {
     };
     // A rewind Redo put back changed nothing.
     const undone = new Set(records.flatMap(record => (record.type === 'rewind-undo' ? [record.rewind] : [])));
-    const inGit = new Map<string, number>();
-    const inSteps = new Map<string, Set<string>>();
     let latest: { session: string; turn: string } | null = null;
     for (const [index, record] of records.entries()) {
       if (record.type === 'turn') {
@@ -315,7 +307,6 @@ export class RewindService {
       } else if (record.type === 'meta' && record.turnFiles) {
         const rec = turns.get(record.turnFiles.turn);
         if (!rec) continue;
-        inGit.set(rec.turn, record.turnFiles.files.length);
         for (const { path: file, to } of record.turnFiles.files) for (const one of to ? [file, to] : [file]) during.push({ file: carried(one, now), seq: rec.seq });
         if (!began.has(rec.seq)) for (const { folder, from } of record.turnFiles.trees ?? []) read({ folder, tree: from, seq: rec.seq });
       } else if (record.type === 'restore' && !undone.has(record.rewind)) {
@@ -329,10 +320,7 @@ export class RewindService {
         if (!folder) continue;
         const sub = Boolean(record.sub) || record.kind === 'agent';
         const ownSession = !sub && rec.agent === 'claude' ? latest : null;
-        const seen = inSteps.get(rec.turn) ?? new Set<string>();
-        inSteps.set(rec.turn, seen);
         for (const file of record.files) {
-          seen.add(file.to || file.path);
           // A sub-agent's change came after the last record before its time; from its turn's start on where that is not known.
           let past = index;
           while (sub && records[past].seq > rec.seq && !(file.at && records[past].at <= file.at)) past -= 1;
@@ -340,7 +328,6 @@ export class RewindService {
         }
       }
     }
-    const files = (turn: string) => inGit.get(turn) ?? inSteps.get(turn)?.size ?? 0;
     // Never as a later turn found it. But an older log has a folder's tree only for a turn that changed something there
     // (`turnFiles`): the next one holds each file nothing in the log changed before it (`codePlan`).
     const treesAt = (seq: number) => {
@@ -348,7 +335,7 @@ export class RewindService {
       for (const one of trees) if (began.has(seq) ? one.seq === seq : one.seq >= seq) if (!at.has(one.folder)) at.set(one.folder, one);
       return at;
     };
-    return { changes, trees, treesAt, during, native, sessionOf, files };
+    return { changes, trees, treesAt, during, native, sessionOf };
   }
 
   /** The code part of a rewind to before the first of `later`, with the `others` picked (`also`), read before anything changes (`CodePlan`). */
@@ -430,14 +417,17 @@ export class RewindService {
       for (const [index, { key, change, name }] of edited.entries()) {
         const there = await exists(key), tree = found[index];
         if (tree) {
-          plan.others.delete(key);
           if (there) {
             // Claude Code's copy is from right before its own edit.
             if (change.session && sessions.has(change.session)) continue;
             first.delete(key);
-            if ((await diffOf(tree)).has(name)) take(key, name, 'restore', tree);
+            if ((await diffOf(tree)).has(name)) {
+              plan.others.delete(key);
+              take(key, name, 'restore', tree);
+            }
           } else {
             first.delete(key);
+            plan.others.delete(key);
             take(key, name, 'recreate', tree);
           }
           continue;
@@ -480,7 +470,7 @@ export class RewindService {
         plan.refused.push(dry.error?.trim() || 'it gave no reason');
         for (const key of owned) {
           const change = first.get(key);
-          if (change) plan.lost.add(change.file);
+          if (change && !plan.others.has(key)) plan.lost.add(change.file);
         }
         continue;
       }
@@ -498,7 +488,7 @@ export class RewindService {
       for (const key of owned) {
         if (!restoredByClaude.has(key)) {
           const change = first.get(key);
-          if (change) plan.lost.add(change.file);
+          if (change && !plan.others.has(key)) plan.lost.add(change.file);
         }
       }
       if (files.length) plan.claude.push({ session, checkpoint: checkpoint!, files });
@@ -673,7 +663,7 @@ export class RewindService {
               throw new PolyError('unavailable', 'Files changed since the preview. Preview again before rewinding.');
             }
           }
-          files = await this.restoreCode(entry, plan, id);
+          files = await this.restoreCode(entry, records, plan, id);
         }
         if (input.conversation) for (const info of later) this.host.append(entry, { type: 'rewind', turn: info.rec.turn, by: id });
         this.host.append(entry, { type: 'restore', rewind: id, turn: input.turn, code: input.code, conversation: input.conversation, trees: [], ...(files.length ? { files } : {}) });
@@ -701,7 +691,7 @@ export class RewindService {
    * file whose state is not known or not put back stays kept, its folder marked `UNFINISHED` and named. Answers each file the
    * rewind changed with what it left.
    */
-  private async restoreCode(entry: ChatEntry, plan: CodePlan, id: string): Promise<RewoundFile[]> {
+  private async restoreCode(entry: ChatEntry, records: LogRecord[], plan: CodePlan, id: string): Promise<RewoundFile[]> {
     const come = [...plan.changes].filter(([, { action }]) => action !== 'remove');
     for (const [otherKey, { path: other, action }] of plan.others) {
       const match = action === 'remove' && come.find(([key]) => key.startsWith(`${otherKey}${path.sep}`) || otherKey.startsWith(`${key}${path.sep}`));
@@ -709,7 +699,7 @@ export class RewindService {
     }
     const cwd = this.host.cwd(entry);
     const dir = this.keptDir(entry.id, id);
-    const roots = await this.rootsOf(entry);
+    const roots = await this.rootsOf(entry, records);
     const touched = new Set([...plan.claude.flatMap(part => part.files), ...plan.changes.keys()]);
     let kept: Kept[];
     try {
@@ -775,8 +765,8 @@ export class RewindService {
   }
 
   /** The chat's folders by their real paths, each ending in `/`. */
-  private async rootsOf(entry: ChatEntry): Promise<string[]> {
-    const records = await this.host.load(entry);
+  private async rootsOf(entry: ChatEntry, loaded?: LogRecord[]): Promise<string[]> {
+    const records = loaded ?? await this.host.load(entry);
     const folders = new Set([
       this.host.cwd(entry),
       ...records.flatMap(record => (record.type === 'turn-trees' ? record.trees.map(one => one.folder)
@@ -874,10 +864,11 @@ export class RewindService {
       const entry = this.host.unarchivedEntry(chatId);
       await entry.listing;
       if (entry.run) throw new PolyError('running', 'Stop the turn before you undo the rewind.');
-      const restore = derive(await this.host.load(entry)).restore;
+      const records = await this.host.load(entry);
+      const restore = derive(records).restore;
       if (!restore || restore.rewind !== rewind) throw new PolyError('unavailable', 'This rewind can no longer be undone: a message was sent after it.');
       const cwd = this.host.cwd(entry);
-      const roots = await this.rootsOf(entry);
+      const roots = await this.rootsOf(entry, records);
       const targets = new Set<string>([canon(cwd), ...restore.trees.map(one => canon(one.folder))]);
       for (const file of restore.files ?? []) {
         for (const root of roots) {

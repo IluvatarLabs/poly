@@ -349,7 +349,7 @@ export class SubagentService {
       }
       const index = await this.host.chatIndex(entry);
       const fact = index.facts.findLast(record => record.type === 'step' && record.kind === 'agent' && record.id === subId);
-      const step = fact ? keptRecord(index.one(fact.seq)) as Of<'step'> : undefined;
+      const step = fact ? keptRecord(await index.one(fact.seq)) as Of<'step'> : undefined;
       const fallback: SubagentRecord[] = [];
       const input = step?.input && typeof step.input === 'object' ? step.input as Record<string, unknown> : null;
       if (typeof input?.task === 'string' && input.task.trim()) fallback.push({ type: 'message', role: 'user', text: input.task, at: step?.at ?? null });
@@ -370,7 +370,7 @@ export class SubagentService {
     if (agent === 'opencode' || agent === 'kilo') {
       const index = await this.host.chatIndex(entry);
       const fact = index.facts.findLast(record => record.type === 'step' && record.kind === 'agent' && record.id === subId);
-      const step = fact ? keptRecord(index.one(fact.seq)) as Of<'step'> : undefined;
+      const step = fact ? keptRecord(await index.one(fact.seq)) as Of<'step'> : undefined;
       const fallback: SubagentRecord[] = [];
       const input = step?.input && typeof step.input === 'object' ? step.input as Record<string, unknown> : null;
       if (typeof input?.task === 'string' && input.task.trim()) fallback.push({ type: 'message', role: 'user', text: input.task, at: step?.at ?? null });

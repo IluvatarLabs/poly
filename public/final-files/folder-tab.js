@@ -20,54 +20,7 @@ export function createFolderTab({
 }) {
   const { make, button, iconButton } = kit;
   const isRemote = Boolean(hostName);
-  const isRemoteSession = () => poly.state.remoteSession?.remote === true;
-
-  function confinementRoot(absPath) {
-    const clean = trimPath(absPath);
-    const active = currentScope();
-    const candidates = [];
-    if (active?.folder) candidates.push(trimPath(active.folder));
-    if (!active?.foreign) {
-      for (const item of poly.state.project?.folders || []) {
-        const p = trimPath(item?.path);
-        if (p && !candidates.includes(p)) candidates.push(p);
-      }
-    }
-    const matching = candidates
-      .filter(root => root && (clean === root || clean.startsWith(`${root}/`)))
-      .sort((a, b) => b.length - a.length);
-    return matching[0] || (active?.folder ? trimPath(active.folder) : '');
-  }
-
-  function apiParamsFor(absPath) {
-    const clean = trimPath(absPath);
-    if (!isRemoteSession()) return { path: clean };
-    const active = currentScope();
-    const scopeRoot = trimPath(active?.folder || '');
-    const root = confinementRoot(clean);
-    if (!root) return { path: clean };
-    const rel = clean === root ? '' : clean.startsWith(`${root}/`) ? clean.slice(root.length + 1) : clean;
-    const folder = root !== scopeRoot ? root : undefined;
-    return { path: rel, ...(folder ? { folder } : {}) };
-  }
-
-  function allowedParent(absPath) {
-    const up = parentFolder(absPath);
-    if (!up) return null;
-    if (!isRemoteSession()) return up;
-    const root = confinementRoot(absPath);
-    if (!root) return null;
-    return (up === root || up.startsWith(`${root}/`)) ? up : null;
-  }
-
-  function confinedCrumbs(absPath) {
-    const parts = crumbParts(absPath);
-    if (!isRemoteSession()) return parts;
-    const root = confinementRoot(absPath);
-    if (!root) return parts;
-    const filtered = parts.filter(part => part.path === root || part.path.startsWith(`${root}/`));
-    return filtered.length ? filtered : [{ label: folderTitle(absPath), path: trimPath(absPath) }];
-  }
+  const apiParamsFor = absPath => ({ path: trimPath(absPath) });
 
   // ---- Tab state ------------------------------------------------------------------------------------------------------
   let currentPath = trimPath(initialPath);
@@ -127,7 +80,7 @@ export function createFolderTab({
   const backBtn = iconButton('arrow-left', 'Back (⌘[)', () => stepBack());
   const forwardBtn = iconButton('arrow-right', 'Forward (⌘])', () => stepForward());
   const upBtn = iconButton('chevron-up', 'Parent folder (⌘↑)', () => {
-    const up = allowedParent(currentPath);
+    const up = parentFolder(currentPath);
     if (up) go(up);
   });
   navGroup.append(backBtn, forwardBtn, upBtn);
@@ -286,15 +239,8 @@ export function createFolderTab({
     rootsBtn.hidden = true;
     pathInput.hidden = false;
     pathKeyHint.textContent = '⏎ Go · Esc';
-    if (isRemoteSession()) {
-      const root = confinementRoot(currentPath);
-      const rel = root && currentPath.startsWith(`${root}/`) ? currentPath.slice(root.length + 1) : '';
-      pathInput.value = rel;
-      pathInput.placeholder = 'Relative path in project…';
-    } else {
-      pathInput.value = currentPath;
-      pathInput.placeholder = '/path/to/folder or ~/folder';
-    }
+    pathInput.value = currentPath;
+    pathInput.placeholder = '/path/to/folder or ~/folder';
     pathInput.focus();
     pathInput.select();
   }
@@ -312,15 +258,6 @@ export function createFolderTab({
 
   function resolveTypedPath(raw) {
     const typed = String(raw || '').trim().replace(/\\/g, '/');
-    if (isRemoteSession()) {
-      const root = confinementRoot(currentPath);
-      if (!root) return null;
-      if (!typed || typed === '.' || typed === '/') return root;
-      const clean = typed.replace(/^\/+/, '');
-      const resolved = resolveDots(`${root}/${clean}`);
-      if (!resolved || (resolved !== root && !resolved.startsWith(`${root}/`))) return null;
-      return resolved;
-    }
     if (!typed) return currentPath;
     if (typed === '~' || typed === '/') return typed;
     if (typed.startsWith('~/') || typed.startsWith('/')) {
@@ -340,7 +277,7 @@ export function createFolderTab({
       event.stopPropagation();
       const target = resolveTypedPath(pathInput.value);
       if (!target) {
-        poly.ui.toast(isRemoteSession() ? 'Path must stay inside the project folder.' : 'Enter a valid folder path.');
+        poly.ui.toast('Enter a valid folder path.');
         return;
       }
       exitPathEdit(true);
@@ -416,10 +353,9 @@ export function createFolderTab({
     const items = [
       { label: 'New folder…', mark: kit.icon('folder'), run: () => promptNew('folder', currentPath) },
       { label: 'New file…', mark: kit.icon('file-plus'), run: () => promptNew('file', currentPath) },
+      '-',
+      { label: 'Upload files…', mark: kit.icon('upload'), run: () => triggerUpload() },
     ];
-    if (!isRemoteSession()) {
-      items.push('-', { label: 'Upload files…', mark: kit.icon('upload'), run: () => triggerUpload() });
-    }
     poly.ui.menu(anchor, items);
   }
 
@@ -441,14 +377,14 @@ export function createFolderTab({
 
   function openMoreMenu(anchor) {
     const items = [];
-    if (!isRemote && !isRemoteSession()) {
+    if (!isRemote && poly.offers('open')) {
       items.push({ label: 'Reveal in Finder', run: () => revealInFinder(currentPath) });
     }
     items.push({ label: 'Copy path', run: () => copyText(currentPath) });
     if (canOpenTerminal) {
       items.push({ label: 'Open terminal here', run: () => openTerminal(currentPath) });
     }
-    if (!isRemoteSession() && hasCopied()) {
+    if (hasCopied()) {
       items.push('-', { label: 'Paste into folder', key: '⌘V', run: () => doPaste(currentPath) });
     }
     poly.ui.menu(anchor, items);
@@ -461,13 +397,13 @@ export function createFolderTab({
     const items = [
       { label: 'New folder…', run: () => promptNew('folder', currentPath) },
       { label: 'New file…', run: () => promptNew('file', currentPath) },
-      ...(!isRemoteSession() ? [{ label: 'Upload files…', run: () => triggerUpload() }] : []),
+      { label: 'Upload files…', run: () => triggerUpload() },
       '-',
-      ...(!isRemoteSession() && hasCopied() ? [{ label: 'Paste', key: '⌘V', run: () => doPaste(currentPath) }] : []),
+      ...(hasCopied() ? [{ label: 'Paste', key: '⌘V', run: () => doPaste(currentPath) }] : []),
       { label: 'Refresh', run: () => load(0) },
       '-',
       ...(canOpenTerminal ? [{ label: 'Open terminal here', run: () => openTerminal(currentPath) }] : []),
-      ...(!isRemote && !isRemoteSession() ? [{ label: 'Reveal in Finder', run: () => revealInFinder(currentPath) }] : []),
+      ...(!isRemote && poly.offers('open') ? [{ label: 'Reveal in Finder', run: () => revealInFinder(currentPath) }] : []),
       { label: 'Copy path', run: () => copyText(currentPath) },
     ];
     poly.ui.menu(at, items);
@@ -544,7 +480,7 @@ export function createFolderTab({
   }
 
   async function doPaste(targetDir = currentPath) {
-    if (isRemoteSession() || !hasCopied()) return;
+    if (!hasCopied()) return;
     try {
       await pasteInto(targetDir);
       if (trimPath(targetDir) === currentPath) await load(0);
@@ -554,8 +490,7 @@ export function createFolderTab({
   }
 
   async function triggerUpload() {
-    if (isRemoteSession()) return;
-    if (!poly.app.native) {
+    if (!poly.app.native && !poly.state.remoteSession?.remote) {
       poly.ui.toast('Upload files is available in the Poly Mac app');
       return;
     }
@@ -622,10 +557,10 @@ export function createFolderTab({
   function renderCrumbs() {
     backBtn.disabled = backStack.length === 0;
     forwardBtn.disabled = forwardStack.length === 0;
-    upBtn.disabled = !allowedParent(currentPath);
+    upBtn.disabled = !parentFolder(currentPath);
     facts.title = currentPath;
     syncRootsButton();
-    const parts = confinedCrumbs(currentPath);
+    const parts = crumbParts(currentPath);
     const nodes = [];
     const MAX_SHOWN = 4;
     let shown = parts;
@@ -785,7 +720,7 @@ export function createFolderTab({
       const paths = chosen.map(item => item.absPath);
       const items = [
         { label: `Attach ${chosen.length} items to chat`, run: () => attachToChat(paths) },
-        ...(isRemote && !isRemoteSession() ? [{ label: `Download ${chosen.length} items`, run: () => downloadEntries(paths) }] : []),
+        ...(isRemote && poly.offers('open') ? [{ label: `Download ${chosen.length} items`, run: () => downloadEntries(paths) }] : []),
         { label: `Copy ${chosen.length} paths`, run: () => copyText(paths.join('\n')) },
         '-',
         { label: `Move ${chosen.length} items to Trash`, key: '⌘⌫', danger: true, run: () => handleTrash(chosen) },
@@ -841,14 +776,14 @@ export function createFolderTab({
       return;
     }
     if (mod && key.toLowerCase() === 'v') {
-      if (isRemoteSession() || !hasCopied()) return;
+      if (!hasCopied()) return;
       event.preventDefault();
       doPaste(currentPath);
       return;
     }
     if (mod && key === 'ArrowUp') {
       event.preventDefault();
-      const up = allowedParent(currentPath);
+      const up = parentFolder(currentPath);
       if (up) go(up);
       return;
     }
@@ -861,7 +796,7 @@ export function createFolderTab({
     }
     if (!mod && !event.altKey && key === 'Backspace') {
       event.preventDefault();
-      const up = allowedParent(currentPath);
+      const up = parentFolder(currentPath);
       if (up) go(up);
       return;
     }
@@ -931,7 +866,7 @@ export function createFolderTab({
   const clearDrop = () => body.classList.remove('wb-drop');
   for (const type of ['dragenter', 'dragover']) {
     body.addEventListener(type, event => {
-      if (isRemoteSession()) return;
+      if (!poly.offers('open')) return;
       const types = [...(event.dataTransfer?.types || [])];
       if (!types.includes('Files')) return;
       event.preventDefault();
@@ -945,7 +880,7 @@ export function createFolderTab({
   });
   body.addEventListener('drop', async event => {
     clearDrop();
-    if (isRemoteSession()) return;
+    if (!poly.offers('open')) return;
     const types = [...(event.dataTransfer?.types || [])];
     if (!types.includes('Files')) return;
     event.preventDefault();
@@ -982,7 +917,6 @@ export function createFolderTab({
       if (dirs > 0 && dirs < total) parts.push(`${dirs} ${dirs === 1 ? 'folder' : 'folders'}`);
       if (imgs > 0) parts.push(`${imgs} ${imgs === 1 ? 'image' : 'images'}`);
     }
-    if (isRemoteSession()) parts.push('Confined to project');
     return parts.join(' · ');
   }
 
@@ -1007,7 +941,7 @@ export function createFolderTab({
       };
       selBar.replaceChildren(countSpan,
         act('paperclip', 'Attach to chat', ' wb-sel-attach', () => attachToChat(paths)),
-        ...(isRemote && !isRemoteSession() ? [act('download', 'Download', '', () => downloadEntries(paths))] : []),
+        ...(isRemote && poly.offers('open') ? [act('download', 'Download', '', () => downloadEntries(paths))] : []),
         act('copy', chosen.length === 1 ? 'Copy path' : 'Copy paths', '', () => copyText(paths.join('\n'))),
         act('trash', 'Trash', ' wb-sel-danger', () => handleTrash(chosen)));
       return;
@@ -1034,7 +968,7 @@ export function createFolderTab({
       const words = make('p', 'wb-placeholder-words wb-folder-error-text', loadError);
       const actions = make('div', 'wb-placeholder-actions');
       actions.append(button('Retry', 'btn', () => load(0)));
-      const up = allowedParent(currentPath);
+      const up = parentFolder(currentPath);
       if (up) actions.append(button('Go up', 'btn', () => go(up)));
       box.append(words, actions);
       body.replaceChildren(box);
@@ -1063,7 +997,7 @@ export function createFolderTab({
         iconNode.classList.add('wb-placeholder-icon');
         const actions = make('div', 'wb-placeholder-actions');
         actions.append(button('New folder', 'btn', () => promptNew('folder', currentPath)));
-        if (!isRemoteSession()) actions.append(button('Upload files…', 'btn', () => triggerUpload()));
+        actions.append(button('Upload files…', 'btn', () => triggerUpload()));
         box.append(iconNode, make('p', 'wb-placeholder-words', 'This folder is empty.'), actions);
       }
       body.replaceChildren(box);
@@ -1329,10 +1263,6 @@ export function createFolderTab({
   function go(nextPath, { pushHistory = true, keepForward = false } = {}) {
     const clean = trimPath(nextPath);
     if (!clean || clean === currentPath) { load(0, { keepState: true }); return; }
-    if (isRemoteSession()) {
-      const targetRoot = confinementRoot(clean);
-      if (!targetRoot || (clean !== targetRoot && !clean.startsWith(`${targetRoot}/`))) return;
-    }
     hasNavigated = true;
     exitPathEdit();
     if (pushHistory && currentPath) backStack.push(currentPath);

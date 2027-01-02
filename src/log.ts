@@ -152,6 +152,72 @@ let made = 0;
 let held = 0;
 let moved = 0;
 
+/** Maximum total bytes retained by the decoded legacy-gzip cache, and its per-entry idle TTL. */
+const DECODED_CACHE_BYTES = 64 * 1024 * 1024;
+const DECODED_CACHE_TTL_MS = 30_000;
+const decodedCache = new Map<string, { version: string; bytes: Buffer; timer: NodeJS.Timeout }>();
+let decodedCacheBytes = 0;
+const decoding = new Map<string, Promise<Buffer>>();
+
+const statVersion = (stat: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number }): string =>
+  `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+
+function evictDecoded(key: string): void {
+  const entry = decodedCache.get(key);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  decodedCache.delete(key);
+  decodedCacheBytes -= entry.bytes.length;
+}
+
+function cacheDecoded(key: string, version: string, bytes: Buffer): void {
+  if (tails.has(key)) return;
+  if (bytes.length > DECODED_CACHE_BYTES) {
+    evictDecoded(key);
+    return;
+  }
+  evictDecoded(key);
+  while (decodedCacheBytes + bytes.length > DECODED_CACHE_BYTES && decodedCache.size > 0) {
+    evictDecoded(decodedCache.keys().next().value!);
+  }
+  const timer = setTimeout(() => evictDecoded(key), DECODED_CACHE_TTL_MS).unref();
+  decodedCache.set(key, { version, bytes, timer });
+  decodedCacheBytes += bytes.length;
+}
+
+function getCachedDecoded(key: string, version: string): Buffer | null {
+  const entry = decodedCache.get(key);
+  if (!entry) return null;
+  if (entry.version !== version) {
+    evictDecoded(key);
+    return null;
+  }
+  clearTimeout(entry.timer);
+  decodedCache.delete(key);
+  entry.timer = setTimeout(() => evictDecoded(key), DECODED_CACHE_TTL_MS).unref();
+  decodedCache.set(key, entry);
+  return entry.bytes;
+}
+
+async function decodeCachedAsync(key: string, version: string, handle: fs.promises.FileHandle): Promise<Buffer> {
+  const cached = getCachedDecoded(key, version);
+  if (cached) return cached;
+  const decodeKey = `${key}\0${version}`;
+  const inflight = decoding.get(decodeKey);
+  if (inflight) return inflight;
+  const pending = handle.readFile()
+    .then(raw => decodeLogAsync(raw))
+    .then(plain => {
+      if (!tails.has(key)) cacheDecoded(key, version, plain);
+      return plain;
+    })
+    .finally(() => {
+      if (decoding.get(decodeKey) === pending) decoding.delete(decodeKey);
+    });
+  decoding.set(decodeKey, pending);
+  return pending;
+}
+
 function tailOf(file: string, from = file): Tail {
   const key = path.resolve(file);
   const kept = tails.get(key);
@@ -160,6 +226,8 @@ function tailOf(file: string, from = file): Tail {
   const size = stat?.size ?? 0;
   // A legacy compressed log is made plain before its first append; new logs are always stored uncompressed.
   const plain = size >= 2 ? look(from, view => (view.compressed ? view.read(0, view.size) : null)) : null;
+  evictDecoded(key);
+  if (from !== file) evictDecoded(path.resolve(from));
   const tail: Tail = {
     file, id: ++made, taken: plain ? 0 : size, lines: [], waiting: 0, whole: plain ? temporaryOf(file) : null, from: from === file ? null : from,
     fromDev: stat?.dev ?? 0, fromIno: stat?.ino ?? 0,
@@ -176,6 +244,8 @@ export function moveLog(from: string, file: string): void {
   const key = path.resolve(file);
   tails.delete(key);
   replaced.delete(key);
+  evictDecoded(key);
+  evictDecoded(path.resolve(from));
   const tail = tailOf(file, from);
   if (!tail.writing) void write(tail);
   tail.syncing ??= sync(tail);
@@ -347,6 +417,7 @@ export async function closeLog(file: string): Promise<void> {
   const error = await written(file);
   const key = path.resolve(file);
   replaced.delete(key);
+  evictDecoded(key);
   const tail = tails.get(key);
   if (!error || !tail) return;
   console.error(`Poly lets go of ${tail.waiting} bytes of the chat log ${file} the disk did not take: ${error.message}`);
@@ -465,19 +536,29 @@ interface View {
 
 /** Opens a log for one reading, a handle for all of it. One whose first record is not written yet has no file. */
 function look<T>(file: string, visit: (view: View) => T): T {
-  const tail = tails.get(path.resolve(file));
+  const key = path.resolve(file);
+  const tail = tails.get(key);
   let fd: number | null = null;
   if (tail?.from) try { fd = openRead(tail.from); } catch { /* Here by now. */ }
   try { fd ??= openRead(file); } catch (error) {
     if (!tail || tail.taken || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
   try {
-    const { dev, ino, size } = fd === null ? { dev: 0, ino: 0, size: 0 } : fs.fstatSync(fd);
+    const stat = fd === null ? null : fs.fstatSync(fd);
+    const { dev, ino, size } = stat ?? { dev: 0, ino: 0, size: 0 };
     const head = (length: number) => readAt(fd!, 0, Math.min(length, size));
     if (!tail) {
       const compressed = size >= 2 && gzipped(readAt(fd!, 0, 2));
+      const version = stat ? statVersion(stat) : '';
       let plain: Buffer | null = null;
-      const decoded = () => (plain ??= decodeLog(head(size)));
+      const decoded = () => {
+        if (plain) return plain;
+        plain = getCachedDecoded(key, version);
+        if (plain) return plain;
+        plain = decodeLog(head(size));
+        cacheDecoded(key, version, plain);
+        return plain;
+      };
       return visit({
         dev, ino, compressed, head,
         get size() { return compressed ? decoded().length : size; },
@@ -631,6 +712,75 @@ export function readLogAt<T>(file: string, visit: (read: (start: number, length:
   return look(file, view => visit(view.read));
 }
 
+/**
+ * Async slice reader: serves in-memory tails without blocking, serves legacy gzipped logs from the versioned
+ * decoded cache (or decodes off-thread via `decodeLogAsync`, coalesced), and reads plain slices directly via `FileHandle`.
+ */
+export async function readLogAtAsync<T>(
+  file: string,
+  visit: (read: (start: number, length: number) => Promise<Buffer>) => Promise<T> | T,
+): Promise<T> {
+  const key = path.resolve(file);
+  const tail = tails.get(key);
+  if (tail) {
+    const whole = tail.whole !== null;
+    const taken = whole ? 0 : tail.taken;
+    const lines = [...pieces(tail)];
+    let handle: fs.promises.FileHandle | null = null;
+    if (taken > 0) {
+      if (tail.from) try { handle = await openReadAsync(tail.from); } catch { /* Moved into place meanwhile. */ }
+      handle ??= await openReadAsync(file);
+    }
+    try {
+      return await visit(async (position, length) => {
+        const end = position + length;
+        const parts = position < taken ? [await readHandleExact(handle!, position, Math.min(length, taken - position), file)] : [];
+        let at = taken;
+        for (const line of lines) {
+          if (at >= end) break;
+          if (at + line.length > position) parts.push(line.subarray(Math.max(position - at, 0), end - at));
+          at += line.length;
+        }
+        if (at < end) throw new Error(`The chat log ${file} ended during a read.`);
+        return parts.length === 1 ? parts[0] : Buffer.concat(parts);
+      });
+    } finally {
+      await handle?.close();
+    }
+  }
+  let handle: fs.promises.FileHandle | null = await openReadAsync(file);
+  try {
+    const stat = await handle.stat();
+    const version = statVersion(stat);
+    const cached = getCachedDecoded(key, version);
+    if (cached) {
+      await handle.close();
+      handle = null;
+      return await visit(async (start, length) => {
+        if (start < 0 || length < 0 || start + length > cached.length) {
+          throw new Error(`The chat log ${file} ended during a read.`);
+        }
+        return cached.subarray(start, start + length);
+      });
+    }
+    if (await compressedLog(handle, stat.size)) {
+      const plain = await decodeCachedAsync(key, version, handle);
+      await handle.close();
+      handle = null;
+      return await visit(async (start, length) => {
+        if (start < 0 || length < 0 || start + length > plain.length) {
+          throw new Error(`The chat log ${file} ended during a read.`);
+        }
+        return plain.subarray(start, start + length);
+      });
+    }
+    const open = handle;
+    return await visit((start, length) => readHandleExact(open, start, length, file));
+  } finally {
+    await handle?.close();
+  }
+}
+
 /** A line's record type, read from its first bytes: every record is written with `type` first (`appendRecord`). */
 export function typeOf(line: Buffer): string | null {
   return /^\{"type":"([a-z-]+)"/.exec(line.subarray(0, 32).toString('latin1'))?.[1] ?? null;
@@ -762,10 +912,17 @@ export async function scanLogAsync(file: string, visit: AsyncLineVisitor): Promi
     if (tails.has(key)) continue;
     const handle = await openReadAsync(file);
     try {
-      const { size, dev, ino } = await handle.stat();
+      const stat = await handle.stat();
+      const { size, dev, ino } = stat;
+      const version = statVersion(stat);
       const feed = forwardLinesAsync(visit);
+      const cached = getCachedDecoded(key, version);
+      if (cached) {
+        await feedBuffersAsync([cached], 0, feed);
+        return { bytes: cached.length, dev, ino };
+      }
       if (await compressedLog(handle, size)) {
-        const plain = await decodeLogAsync(await handle.readFile());
+        const plain = await decodeCachedAsync(key, version, handle);
         await feedBuffersAsync([plain], 0, feed);
         return { bytes: plain.length, dev, ino };
       }

@@ -258,7 +258,9 @@ final class Bridge: NSObject, WKURLSchemeHandler {
             {
                 isBackgroundDeny = payload["action"] as? String == "deny"
             }
-            if !isBackgroundDeny && !["browser.event", "mac.update", "mac.whatsNew", "mac.zoom"].contains(id) {
+            if !isBackgroundDeny
+                && !["browser.event", "mac.download", "mac.update", "mac.whatsNew", "mac.zoom"].contains(id)
+            {
                 window.makeFirstResponder(view)
             }
         }

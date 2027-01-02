@@ -180,7 +180,8 @@ export function terminals(poly, kit) {
   readPrefs();
   // A terminal tab's font: Settings › Terminal's size times the tab's own zoom (⌘= / ⌘- / ⌘0, `zoom`, below), in whole
   // pixels, as Terminal.app and iTerm2 step a window's or a session's font by a point.
-  const sizeOf = view => Math.max(1, Math.round(prefs.size * kit.tabZoom.of(`terminal:${view.id}`) / 100));
+  // A phone's text stands a step larger, as all its code does (`mobile.css`, Sizes).
+  const sizeOf = view => Math.max(1, Math.round((prefs.size + (page.phone ? 1 : 0)) * kit.tabZoom.of(`terminal:${view.id}`) / 100));
   const PREFS = new Set(['code-font', 'terminal-font-size', 'terminal-option-meta', 'terminal-copy-on-select', 'terminal-osc52-clipboard',
     'terminal-font-family', 'terminal-line-height', 'terminal-cursor-style', 'terminal-cursor-blink', 'terminal-scrollback']);
   poly.on('prefs', event => {
@@ -295,12 +296,16 @@ export function terminals(poly, kit) {
     || (poly.state.remoteSession?.remote === true
       && window.matchMedia('(max-width: 768px), (pointer: coarse) and (orientation: landscape) and (max-height: 768px)').matches)
   );
+  // One opened on a phone fits it, as a window's fits the window, until a window shows it (`TerminalInfo.phone`). Any other
+  // keeps the size its window gave it, and a phone follows that (`terminal-resized`).
+  const keepsSize = view => isMobileTerminalViewport() && !infos.get(view.id)?.phone;
+  const onPhone = () => (isMobileTerminalViewport() ? { phone: true } : {});
   function sendResize(view, cols, rows) {
-    if (isMobileTerminalViewport()) return;
+    if (keepsSize(view)) return;
     if (view.gone || exited(view.id)) return;
     if (view.lastSentSize && view.lastSentSize.cols === cols && view.lastSentSize.rows === rows) return;
     view.lastSentSize = { cols, rows };
-    poly.post(`/api/terminals/${enc(view.id)}/resize`, { cols, rows }).catch(() => {
+    poly.post(`/api/terminals/${enc(view.id)}/resize`, { cols, rows, ...onPhone() }).catch(() => {
       if (view.lastSentSize?.cols === cols && view.lastSentSize?.rows === rows) view.lastSentSize = null;
     });
   }
@@ -475,7 +480,7 @@ export function terminals(poly, kit) {
   // On mobile viewports (and iOS shell), skip `view.fit.fit()` as well as `/resize` so Mac PTY dimensions are preserved.
   function fit(view) {
     if (!view.term || view.replaying || !view.host.clientWidth || !view.host.clientHeight) return;
-    if (isMobileTerminalViewport()) return;
+    if (keepsSize(view)) return;
     try { view.fit.fit(); } catch { /* not laid out yet: the next resize fits it */ }
   }
   // Pending focus target once a shell finishes mounting: at most one at a time, cleared if focus moves elsewhere first
@@ -639,13 +644,13 @@ export function terminals(poly, kit) {
         view.replaying = false;
       }
       view.lastSentSize = lastSize ? { cols: lastSize.cols, rows: lastSize.rows } : null;
+      if (shot.info && !view.parked) infos.set(view.id, shot.info);
       if (!view.parked) fit(view);
       view.pane.dataset.cols = String(term.cols);
       view.pane.dataset.rows = String(term.rows);
       page.emit('terminal-size', { id: view.id, cols: term.cols, rows: term.rows });
       view.base = shot.seq;
       for (const event of view.buffer) after(view, event);
-      if (shot.info && !view.parked) infos.set(view.id, shot.info);
       if (!view.parked) {
         showState(view);
         retitle(view.id);
@@ -668,6 +673,17 @@ export function terminals(poly, kit) {
     if (view.syncing) view.buffer.push(event);
     else if (typeof event.data === 'string') after(view, event);
   });
+  poly.on('terminal-resized', event => {
+    const { id, cols, rows } = event || {};
+    const info = infos.get(id);
+    if (info) Object.assign(info, { cols, rows, phone: false });
+    const view = views.get(id) || parked.get(id);
+    if (!view?.term || !keepsSize(view)) return;
+    if (view.syncing) { view.resyncNeeded = true; return; }
+    view.replaying = true;
+    view.term.resize(cols, rows);
+    view.replaying = false;
+  });
   poly.on('terminal-reset', event => {
     const id = event?.id;
     if (!id) return;
@@ -687,8 +703,42 @@ export function terminals(poly, kit) {
   });
   // Serialize outgoing keystrokes in order, batching input typed while a request is in flight. Ignore input generated
   // during replay (`sync`), such as xterm's replies to historical terminal query sequences.
+  // A phone has no Ctrl: its key row (`mobile-pages.js`) holds it for the next key, typed there or on the keyboard.
+  let ctrl = false;
+  let ctrlDrawn = () => {};
+  const holdCtrl = held => { ctrl = held; ctrlDrawn(held); };
+  const controlOf = letter => { const code = letter.toUpperCase().charCodeAt(0); return letter === ' ' ? '\0' : letter === '?' ? '\x7f' : code > 63 && code < 96 ? String.fromCharCode(code & 31) : letter; };
+  const keys = {
+    // `key`: a character, or an arrow by its letter in xterm's own sequences (A up, B down, C right, D left).
+    press(id, key, arrow = false) {
+      const view = views.get(id);
+      if (!view?.term) return;
+      const words = !arrow ? key : ctrl ? `\x1b[1;5${key}` : `\x1b${view.term.modes.applicationCursorKeysMode ? 'O' : '['}${key}`;
+      view.term.input(words);
+      if (ctrl) holdCtrl(false);
+    },
+    ctrl: (held = !ctrl) => holdCtrl(held),
+    onCtrl(drawn) { ctrlDrawn = drawn; },
+    paste(id) { const view = views.get(id); navigator.clipboard.readText().then(text => pasteText(view, text), page.fail); },
+    // The keyboard up, or down.
+    keyboard(id) { const view = views.get(id); if (view?.pane.contains(document.activeElement)) document.activeElement.blur(); else view?.term?.focus(); },
+    // Its rows under a finger that moved `by` px at `at`: the history, or, in a program that takes the whole screen or the
+    // mouse, one turn of xterm's wheel a row.
+    roll(id, by, at) {
+      const view = views.get(id);
+      const screen = view?.term?.element?.querySelector('.xterm-screen');
+      const row = screen && screen.offsetHeight / view.term.rows;
+      if (!row) return;
+      const moved = (view.rolled || 0) + by;
+      const rows = Math.trunc(moved / row);
+      view.rolled = moved - rows * row;
+      if (view.term.buffer.active.type === 'normal' && view.term.modes.mouseTrackingMode === 'none') view.term.scrollLines(rows);
+      else for (let left = Math.abs(rows); left > 0; left -= 1) screen.dispatchEvent(new WheelEvent('wheel', { deltaMode: 1, deltaY: Math.sign(rows), bubbles: true, cancelable: true, clientX: at.x, clientY: at.y }));
+    },
+  };
   function input(view, data) {
     if (view.parked || exited(view.id) || view.replaying) return;
+    if (ctrl && data.length === 1) { data = controlOf(data); holdCtrl(false); }
     view.queue += data;
     send(view);
   }
@@ -1115,7 +1165,7 @@ export function terminals(poly, kit) {
       { label: 'Paste', key: '⌘V', focus: here, run: () => navigator.clipboard.readText().then(text => { if (text) return pasteText(view, text); here(); }, page.fail) },
       { label: 'Select All', key: '⌘A', focus: here, run: () => view.term.selectAll() },
       { label: 'Find', key: '⌘F', run: () => findCode().then(found => found.openFind(view)).catch(page.fail) },
-      '-', split('right'), split('down'),
+      ...(page.phone ? [] : ['-', split('right'), split('down')]),
       '-', { label: 'Clear', focus: here, run: () => view.term.clear() },
     ]);
   }
@@ -1591,10 +1641,7 @@ export function terminals(poly, kit) {
       let info;
       opening.set(id, (opening.get(id) || 0) + 1);
       try {
-        const isRemote = poly.state.remoteSession?.remote === true;
-        const body = isRemote
-          ? { ...size, ...(folder ? { folder } : {}) }
-          : { ...size, shell: poly.store.get('terminal-shell', ''), ...(command ? { command } : {}), ...(folder ? { folder } : {}) };
+        const body = { ...size, ...onPhone(), shell: poly.store.get('terminal-shell', ''), ...(command ? { command } : {}), ...(folder ? { folder } : {}) };
         info = await poly.post(`/api/chats/${enc(id)}/terminals`, body);
       } finally {
         const left = opening.get(id) - 1;
@@ -1616,7 +1663,8 @@ export function terminals(poly, kit) {
     }
     return null;
   }
-  const create = (options = {}) => openShell(options, true);
+  // A phone's keyboard comes up at a tap in the terminal, never by itself.
+  const create = (options = {}) => openShell(options, !page.phone);
   // Target terminal for Split Terminal: the active terminal tab in the most recently focused pane holding one.
   const activeTab = () => { const id = poly.tabs.active('terminal'); return tabs.find(tab => tab.id === id) || null; };
   // A terminal split as VS Code splits one in the editor area (`terminalEditorService.ts` `splitInstance`): a new shell,
@@ -1663,5 +1711,5 @@ export function terminals(poly, kit) {
     return true;
   }
 
-  return { create, split, toggle, zoom };
+  return { create, split, toggle, zoom, keys };
 }

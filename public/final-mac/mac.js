@@ -17,8 +17,12 @@ function parsePayload(raw) {
 function focusApprovalCard(requestId) {
   let attempts = 0;
   const tryFocus = () => {
+    const visible = node => Boolean(node && !node.closest('[hidden]'));
+    const pickVisible = sel => [...document.querySelectorAll(sel)].find(visible) || null;
     const selector = requestId ? `.approval-card[data-request-id="${CSS.escape(requestId)}"]` : '.approval-card';
-    const card = document.querySelector(selector) || document.querySelector('.approval-card');
+    const card = requestId
+      ? (pickVisible(selector) || (attempts >= 40 ? pickVisible('.approval-card') : null))
+      : pickVisible('.approval-card');
     if (card) {
       card.scrollIntoView({ block: 'center' });
       const target = card.dataset.defaultDeny === '1'
@@ -27,7 +31,7 @@ function focusApprovalCard(requestId) {
       target.focus({ preventScroll: true });
       return;
     }
-    if (attempts < 20) {
+    if (attempts < 40) {
       attempts += 1;
       setTimeout(tryFocus, 50);
     }
@@ -68,11 +72,11 @@ export async function handleNotificationAction(raw) {
       } catch { /* fall through to focus chat if already stale */ }
     }
     if (native) await mac('show').catch(() => {});
-    await poly.openChat(chat, { reveal: true });
+    await poly.openThread(chat, { reveal: true });
     return true;
   }
 
-  await poly.openChat(chat, { reveal: true, focus: true });
+  await poly.openThread(chat, { reveal: true, focus: true, requestId: requestId || null });
   if (action === 'allow') focusApprovalCard(requestId);
   return true;
 }

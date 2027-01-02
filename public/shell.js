@@ -143,8 +143,8 @@ function fit() {
   // sidebar showing and hiding without end.
   const least = shell.tabs.least({ lead: false, unfolded: true });
   const leastGiven = shell.tabs.least({ lead: true, unfolded: true });
-  drawer = !poly.app.native && innerWidth < 240 + least;
-  panelSheet = !poly.app.native && (innerWidth <= 600 || frame.classList.contains('phone-ui'));
+  drawer = !poly.app.native && !shell.phone && innerWidth < 240 + least;
+  panelSheet = !poly.app.native && (innerWidth <= 600 || shell.phone);
   frame.classList.toggle('sidebar-drawer', drawer);
   frame.classList.toggle('panel-sheet', panelSheet);
   rightDivider.hidden = panelSheet;
@@ -192,7 +192,8 @@ new ResizeObserver(fit).observe(frame);
 // Sidebar visibility (⌘B, persisted), separate from temporary yield (`fit`). Updates `poly.state.sidebarShown` and
 // emits `sidebar-view` on change.
 function showSidebar() {
-  const hidden = drawer ? !drawerOpen : sidebarHidden || sidebarGave;
+  // On the phone the sidebar is Home, the screen under the chat's (`mobile-shell.js`).
+  const hidden = shell.phone ? false : drawer ? !drawerOpen : sidebarHidden || sidebarGave;
   scrim.hidden = !(drawer && drawerOpen);
   if (poly.state.sidebarShown === !hidden) return;
   frame.classList.toggle('sidebar-hidden', hidden);
@@ -232,7 +233,7 @@ const readEditors = () => (editorsAsked ||= poly.get('/api/editors').then(list =
 async function openInItem({ chatId = null, projectId = null } = {}) {
   const project = projectId ? shell.projectById(projectId)
     : (chatId === poly.state.chatId ? poly.state.project : null) || (poly.state.projects || []).find(item => (item.chats || []).some(chat => chat.id === chatId)) || null;
-  if (!project || project.standalone) return null;
+  if (!project || project.standalone || !poly.offers('open')) return null;
   let place = null;
   if (chatId && chatId === poly.state.chatId) { try { place = poly.worktree.place(); } catch { place = null; } }
   const why = place?.kind === 'missing' ? place.words : project.available === false && !notConnected(project) ? 'This project folder was deleted or moved' : null;
@@ -540,7 +541,7 @@ shell.chatWidthItem = (chatId, body = null) => {
   };
 };
 poly.on('route', () => { if (poly.state.chatId && !sideModule) loadSide(); });
-shell.columns.items = chatId => (shell.chatTabs.onScreen(chatId) || !shell.chatSummary(chatId) ? []
+shell.columns.items = chatId => (shell.phone || shell.chatTabs.onScreen(chatId) || !shell.chatSummary(chatId) ? []
   : [{ label: 'Open to the side', run: () => shell.chatTabs.openToSide(chatId) }]);
 
 // ---- Empty window ----------------------------------------------------------------------------------------------------
@@ -613,7 +614,7 @@ async function openCuaViewer({ chat, itself = false } = {}) {
   }
   if (chat === undefined) chat = cuaStatus?.active ? cuaStatus.chat || null : null;
   const mod = await loadCuaViewer();
-  const cuaApi = { get: poly.get, post: poly.post, on: poly.on, toast: poly.ui.toast };
+  const cuaApi = { get: poly.get, post: poly.post, on: poly.on, toast: poly.ui.toast, offers: poly.offers };
   const home = cuaHome(chat);
   let tabs = home ? shell.chatTabs.tabsOf(home) : null;
   if (itself && !tabs) return null;
@@ -797,6 +798,7 @@ poly.on('chat', renderHeader);
 poly.on('summary', summary => { if (summary.id === poly.state.chatId) renderHeader(); });
 poly.on('index', () => { listed = true; renderEmpty(); renderHeader(); });
 poly.on('layout', () => { renderHeader(); fit(); });
+poly.on('phone', fit);
 poly.on('prefs', event => {
   if (event?.key === 'chat-width' || event?.key === 'chat-widths') applyChatWidths();
   else if (event?.key === 'show-message-rail') applyJumpRail();
@@ -812,7 +814,7 @@ poly.on('agents', () => renderHeader());
 poly.on('tabs', () => { renderEmpty(); renderHeader(); fit(); });
 poly.on('cua', event => followCua(event.status));
 // A session already running as the page loads is followed as one that starts now.
-shell.ready.then(() => (poly.state.remoteSession?.remote === true ? null : poly.get('/api/cua/status')))
+shell.ready.then(() => poly.get('/api/cua/status'))
   .then(status => { if (status && typeof status === 'object' && !cuaStatus) followCua(status); }, () => {});
 poly.on('keys', () => { drawTitles(); renderHeader(); });
 drawTitles();

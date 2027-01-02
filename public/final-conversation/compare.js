@@ -925,7 +925,8 @@ export function mountCompare(scopePoly, kit) {
     const peers = (info.compare.peers || []).filter(id => shell.chatSummary(id) && !shell.chatSummary(id).archived);
     const missingFromScreen = peers.filter(id => !shell.chatTabs.onScreen(id));
     page.ui.menu(event.currentTarget, [
-      ...(missingFromScreen.length ? [{
+      // A phone shows one chat at a time.
+      ...(missingFromScreen.length && !shell.phone ? [{
         label: 'Show all compare panes',
         run: () => openCompareLayout(peers, { group, connection }).catch(shell.fail),
       }] : []),

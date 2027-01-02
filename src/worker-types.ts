@@ -402,7 +402,7 @@ export interface WorkerCallbacks {
    * After each permission choice given to a live Claude session, `taken` or refused: the last choice it took, and the mode
    * it is in now, which an approval for the session, or Claude itself, can have moved from that choice.
    */
-  holds(choice: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>, mode: string | null, taken: boolean): void;
+  holds(choice: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>, mode: string | null, taken: boolean, ownFrom?: string | null): void;
   /** A live session refused a turn's settings, and the turn never ran (Claude's). */
   refused(): void;
   /**
@@ -561,7 +561,7 @@ export type ChildMessage =
   | { type: 'tasks'; list: TaskInfo[] }
   | { type: 'scheduled'; count: number | null }
   | { type: 'mode'; mode: string }
-  | { type: 'holds'; choice: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>; mode: string | null; taken: boolean }
+  | { type: 'holds'; choice: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>; mode: string | null; taken: boolean; ownFrom?: string | null }
   | { type: 'refused' }
   | { type: 'selectors'; list: AgentSelector[]; opened?: true }
   | { type: 'usage'; reading: PlanUsage }

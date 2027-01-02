@@ -99,6 +99,7 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
     /// never uses.
     var store = WKWebsiteDataStore.nonPersistent()
     var emit: (([String: Any]) -> Void)?
+    weak var downloads: WebView.DownloadTracker?
     /// Read-only GET stream hooks wired to `Bridge` (`WebView.Coordinator`) for `poly-remote:` assets.
     var readStream: ((_ path: String, _ range: String?, _ receive: @escaping (Engine.Part) -> Void) -> Int?)?
     var cancelStream: ((Int) -> Void)?
@@ -1346,16 +1347,24 @@ final class BrowserHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloa
                 }
                 tab.allowMultipleDownloads = true
             }
-            return DownloadPreferences.uniqueDestination(in: folder, filename: suggestedFilename)
+            let url = DownloadPreferences.uniqueDestination(in: folder, filename: suggestedFilename)
+            downloads?.track(download, filename: url.lastPathComponent, destination: url)
+            return url
         }
         let panel = NSSavePanel()
         panel.canCreateDirectories = true
         if let dir = DownloadPreferences.panelDirectoryURL() { panel.directoryURL = dir }
         panel.accessoryView = stop
         panel.nameFieldStringValue = DownloadPreferences.sanitizedFilename(suggestedFilename)
-        return await WebView.Coordinator.destination(panel, for: window)
+        guard let url = await WebView.Coordinator.destination(panel, for: window) else { return nil }
+        downloads?.track(download, filename: url.lastPathComponent, destination: url)
+        return url
+    }
+    func downloadDidFinish(_ download: WKDownload) {
+        downloads?.finish(download)
     }
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        downloads?.fail(download, error: error)
         // One refused or cancelled above is no failure to tell.
         let error = error as NSError
         if error.domain == NSURLErrorDomain, error.code == NSURLErrorCancelled { return }

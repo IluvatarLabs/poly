@@ -45,7 +45,7 @@ export function endKind(chat: ChatSummary): AlertKind | null {
   return chat.last === 'completed' || chat.last === 'cut' ? (chat.wakes ? null : 'finished') : null;
 }
 
-export const NOTIFICATIONS: NonNullable<Settings['notifications']> = { finished: 'background', approvals: true, questions: true, problems: true };
+export const NOTIFICATIONS: Required<NonNullable<Settings['notifications']>> = { finished: 'background', approvals: true, questions: true, problems: true, stuckMinutes: 45 };
 
 /** Whether the person's settings let this alert through; Claude's own message (`message`) is Claude Code's setting to silence. */
 export function wanted(kind: AlertKind, chat: ChatSummary | undefined, settings: Settings): boolean {

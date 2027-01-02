@@ -182,6 +182,12 @@ export function claudeAllowsBypass(cwd: string | null): boolean {
   return start.mode === 'bypassPermissions' && start.bypass !== false;
 }
 
+/** Whether a Claude process started with `approval` in `cwd` needs `--allow-dangerously-skip-permissions`. */
+export function claudeWantsBypass(approval: string, cwd: string | null): boolean {
+  const start = claudeStarting(cwd);
+  return start.bypass !== false && (approval === 'full' || (approval === 'cli' && start.mode === 'bypassPermissions'));
+}
+
 /**
  * Claude Code's starting mode written into the user's settings, as its `/config` writes the file: read whole, the one key
  * set (or taken out with `null`, the CLI's own default), written whole as JSON with two spaces through a file renamed into
@@ -217,6 +223,62 @@ export function codexStartingSettings(config: Record<string, unknown> | null | u
   const serviceTier = (tier === 'fast' ? 'priority' : tier)
     ?? ((config.notice as { fast_default_opt_out?: unknown } | null | undefined)?.fast_default_opt_out === true ? 'default' : null);
   return { model: text(config.model), effort: text(config.model_reasoning_effort), serviceTier };
+}
+
+const CODEX_SANDBOX_MODE: Record<string, string> = {
+  readOnly: 'read-only',
+  'read-only': 'read-only',
+  workspaceWrite: 'workspace-write',
+  'workspace-write': 'workspace-write',
+  dangerFullAccess: 'danger-full-access',
+  'danger-full-access': 'danger-full-access',
+};
+
+/**
+ * Codex's configured permission mode key from a merged `config/read` object, matching `codexStarting`:
+ * `'ask' | 'auto' | 'full' | 'read-only' | <profileId> | 'Custom (config.toml)' | null` (unset).
+ */
+export function codexConfigMode(config: Record<string, unknown> | null | undefined): string | null {
+  if (!config || typeof config !== 'object') return null;
+  const profile = text(config.default_permissions);
+  if (profile) {
+    if (profile === ':read-only') return 'read-only';
+    if (profile === ':danger-full-access') return 'full';
+    if (profile === ':workspace') return config.approvals_reviewer === 'auto_review' ? 'auto' : 'ask';
+    return profile;
+  }
+  const values = { approval_policy: config.approval_policy, sandbox_mode: config.sandbox_mode, approvals_reviewer: config.approvals_reviewer ?? 'user' };
+  if (values.approval_policy === undefined && values.sandbox_mode === undefined) return null;
+  const found = Object.entries(CODEX_CHOICES).find(([, choice]) => choice.approval_policy === values.approval_policy
+    && choice.sandbox_mode === values.sandbox_mode && choice.approvals_reviewer === values.approvals_reviewer);
+  return found ? found[0] : 'Custom (config.toml)';
+}
+
+/**
+ * Maps Codex's resolved turn permissions (`{ permissions | sandboxPolicy, approvalPolicy, approvalsReviewer }`)
+ * to Codex's mode key (`'ask' | 'auto' | 'full' | 'read-only' | <profileId> | 'Custom (config.toml)'`).
+ */
+export function codexModeOf(perms: { permissions?: unknown; sandboxPolicy?: unknown; approvalPolicy?: unknown; approvalsReviewer?: unknown } | null | undefined): string | null {
+  if (!perms || typeof perms !== 'object') return null;
+  const reviewer = typeof perms.approvalsReviewer === 'string' && perms.approvalsReviewer ? perms.approvalsReviewer : 'user';
+  const profile = text(perms.permissions);
+  if (profile) {
+    if (profile === ':read-only') return 'read-only';
+    if (profile === ':danger-full-access') return 'full';
+    if (profile === ':workspace') return reviewer === 'auto_review' ? 'auto' : 'ask';
+    return profile;
+  }
+  const rawSandbox = typeof perms.sandboxPolicy === 'string'
+    ? perms.sandboxPolicy
+    : perms.sandboxPolicy && typeof perms.sandboxPolicy === 'object'
+      ? text((perms.sandboxPolicy as { type?: unknown }).type)
+      : null;
+  const sandboxMode = rawSandbox ? CODEX_SANDBOX_MODE[rawSandbox] ?? rawSandbox : undefined;
+  const approvalPolicy = typeof perms.approvalPolicy === 'string' ? perms.approvalPolicy : undefined;
+  if (sandboxMode === undefined && approvalPolicy === undefined) return null;
+  const found = Object.entries(CODEX_CHOICES).find(([, choice]) => choice.approval_policy === approvalPolicy
+    && choice.sandbox_mode === sandboxMode && choice.approvals_reviewer === reviewer);
+  return found ? found[0] : 'Custom (config.toml)';
 }
 
 /** Codex's starting permissions for `cwd`, by its own `config/read` (every layer merged as Codex merges them). */

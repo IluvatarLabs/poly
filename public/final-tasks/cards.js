@@ -30,7 +30,10 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
         if (pending.includes(hook)) {
           const input = make('input'); input.type = 'checkbox';
           input.setAttribute('aria-label', `Allow ${label}: ${hook.command || hook.tool || hook.key}`);
-          heading.prepend(input);
+          // Its label is the finger's target on a phone (`mobile.css`).
+          const check = make('label', 'card-check');
+          check.append(input);
+          heading.prepend(check);
           checked.push({ input, hook });
         }
         row.append(heading, make('pre', '', JSON.stringify(hook, null, 2)));
@@ -392,23 +395,11 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
     const onceDigit = fits(plan ? choices.indexOf(once) + 1 : 1);
     const rowDigit = (choice, index) => fits(plan ? choices.indexOf(choice) + 1 : index + 2 < denyDigit ? index + 2 : 0);
     const controls = [];
-    const armedControls = [];
-    let resolved = false;
-    let arming = false;
-    const take = async (choice, allow) => {
-      resolved = true;
-      const ok = await answer(
-        request.id,
-        { allow, ...(choice ? { choice: choice.id } : {}), ...(!allow && note?.value.trim() ? { note: note.value.trim() } : {}) },
-        [...controls, ...(note ? [note] : [])],
-      );
-      if (!ok) {
-        resolved = false;
-        if (arming) {
-          for (const control of armedControls) control.disabled = true;
-        }
-      }
-    };
+    const take = (choice, allow) => answer(
+      request.id,
+      { allow, ...(choice ? { choice: choice.id } : {}), ...(!allow && note?.value.trim() ? { note: note.value.trim() } : {}) },
+      [...controls, ...(note ? [note] : [])],
+    );
     const digitHint = digit => (digit ? [keyHint(String(digit))] : []);
     const words = choice => { const span = make('span'); span.append(...codeSpans(choice.label)); return span; };
     // A Claude plan's "3. No, keep planning" is a field in Claude Code ("Tell Claude what to change"): its digit opens the
@@ -424,7 +415,6 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
     controls.push(denyButton);
     const allowButton = button('btn btn-primary card-allow', '', () => { void take(once, true); });
     allowButton.append(plan && once ? words(once) : make('span', '', 'Allow once'), keyHint('⏎'), ...digitHint(onceDigit));
-    armedControls.push(allowButton);
     // Every other choice the agent offers is a row of a list above the buttons, in its order, as the CLIs' prompts and
     // Zed's list them: Claude Code's and Codex's lasting ones, an ACP agent's "always" options to allow and to reject
     // alike, a plan's other ways to go ahead. The agent's words, with what it marks in backticks (a rule, a folder, a
@@ -441,7 +431,6 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
         control.setAttribute('aria-keyshortcuts', String(digit));
         byDigit.set(digit, control);
       }
-      if (choice.kind !== 'deny') armedControls.push(control);
       controls.push(control);
       return control;
     });
@@ -456,31 +445,6 @@ export function cardBuilders(view, { planActions, dismissOffer, markResolved = (
     actions.append(make('span', 'spacer'), ...(note ? [note, noteButton] : []), denyButton, allowButton);
     card.append(actions);
     tabbable(controls);
-    // Remote and iOS approval cards disable affirmative controls for 500 ms on mount to prevent accidental pocket or
-    // layout-shift taps; Deny remains immediately enabled and desktop Mac / local `npm start` stay 0 ms instant at all
-    // widths. Fail closed for non-native browsers if `remoteSession` has not settled yet.
-    const isRemote = poly.state.remoteSession ? poly.state.remoteSession.remote === true : !poly.app.native;
-    const tapArm = Boolean(!poly.app.native && (isRemote || poly.app.ios));
-    if (tapArm) {
-      arming = true;
-      for (const control of armedControls) control.disabled = true;
-      const armNote = make('div', 'card-arm-note');
-      const armState = make('span', 'card-arm-state', 'Arming… (0.5 s)');
-      const armInstant = make('span', 'card-arm-instant', 'Deny is instant');
-      armNote.append(armState, armInstant);
-      card.append(armNote);
-      setTimeout(() => {
-        arming = false;
-        if (card.isConnected) {
-          armNote.dataset.armed = '1';
-          armState.textContent = '✓ Tap-guard armed';
-          armInstant.textContent = 'Deny is instant';
-          if (!resolved) {
-            for (const control of armedControls) control.disabled = false;
-          }
-        }
-      }, 500);
-    }
     if (onceDigit) byDigit.set(onceDigit, allowButton);
     if (denyDigit) byDigit.set(denyDigit, noteDigit ? noteButton : denyButton);
     allowButton.setAttribute('aria-keyshortcuts', onceDigit ? `Enter ${onceDigit}` : 'Enter');

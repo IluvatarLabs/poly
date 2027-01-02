@@ -37,11 +37,12 @@ interface CatalogueModel { slug: string; display_name?: string; description?: st
  *  `agents`: each agent that carries providers of its own (Poly's id) whose setup the maker's own page documents, with that
  *  page and the day read, and `keyPage` where that page links a key page other than the maker's first option's;
  *  Settings names the maker where it runs that agent's own connect command (`AgentInfo.connect`). */
-interface Maker { id: string; name: string; earns?: boolean | { link?: string; gives?: string; page?: string; read?: string; notes?: string[] }; claude?: ClaudeOption[]; codex?: CodexOption[]; agents?: { id: string; page: string; read: string; keyPage?: string; notes?: string[] }[]; agentNotes?: string[] }
+export interface Maker { id: string; name: string; earns?: boolean | { link?: string; gives?: string; page?: string; read?: string; notes?: string[] }; claude?: ClaudeOption[]; codex?: CodexOption[]; agents?: { id: string; page: string; read: string; keyPage?: string; notes?: string[] }[]; agentNotes?: string[] }
 type OptionOf<C extends Cli> = C extends 'claude' ? ClaudeOption : CodexOption;
 
 let loaded: Maker[] | null = null;
 const makers = (): Maker[] => (loaded ??= (JSON.parse(fs.readFileSync(new URL('./provider-catalogue.json', import.meta.url), 'utf8')) as { makers: Maker[] }).makers);
+export const catalogueMakers = (): readonly Maker[] => makers();
 const marked = (maker: Maker): boolean => maker.earns === true || (Boolean(maker.earns) && typeof maker.earns === 'object');
 /** The makers, the one that earns first, as Kilo lists its own gateway "always at the top" and OpenCode its own plan first. */
 const ordered = (): Maker[] => [...makers()].sort((a, b) => Number(marked(b)) - Number(marked(a)));

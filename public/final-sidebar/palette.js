@@ -272,7 +272,9 @@ export function open() {
     else await poly.newChat(hit.project.id, { reveal: true });
     poly.workbench.openFile(hit.path, { folder: hit.folder });
   } });
-  const actions = () => poly.commands.list().filter(command => command.title).sort((a, b) => a.title.localeCompare(b.title));
+  // What divides or widens a window does nothing on a phone, which has one page at a time.
+  const WIDE = /^(?:view\.(?:sidebar|full|right|layout|chat-tabs|status-bar)|terminal\.split|chat\.width-.*|tab\.(?:split|move)-.*)$/;
+  const actions = () => poly.commands.list().filter(command => command.title && !(shell.phone && WIDE.test(command.id))).sort((a, b) => a.title.localeCompare(b.title));
   // Issue/PR/MR lookup results: any chat linked to that PR, an "Add to message" insertion row, and an external browser link.
   const HOSTS = { github: 'GitHub', gitlab: 'GitLab' };
   const KIND_WORDS = { issue: 'Issue', pull: 'Pull request', merge: 'Merge request' };

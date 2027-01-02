@@ -5,7 +5,7 @@ import { createBackground } from './background.js';
 import { createBrief } from './brief.js';
 import { createCards } from './cards.js';
 import { createComposer, phoneIcon, taskCount, taskSteps } from './composer.js';
-import { plural, poly as page, settingsForHost, shell, trimChatRecords } from './core.js';
+import { asRead, messageParts, plural, poly as page, settingsForHost, shell, trimChatRecords } from './core.js';
 import { fileIcon } from './files.js';
 import { createFind } from './find.js';
 import { subagentName } from './final-frame/agents.js';
@@ -2312,6 +2312,8 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     }
     return shown;
   }
+  // A file attached to a message (`core.js` `messageParts`): a link to it, by its name.
+  const fileLink = ({ name, path }) => `[${name.replace(/[\\`*_[\]<&~$]/g, found => `&#${found.charCodeAt(0)};`)}](${path.split('/').map(part => enc(part).replace(/[()]/g, found => `%${found.charCodeAt(0).toString(16)}`)).join('/')})`;
   // The images of messages this conversation drew, by address, each with the element that showed it, least recently drawn
   // first. A message drawn again (its chat opened again, its turn drawn anew) shows its image by the element that already
   // holds it: an image put back in the page is not loaded again (WebKit and Chromium load an image when its source is set,
@@ -2472,12 +2474,21 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     // Render user messages with the shared Markdown renderer so code blocks, lists, and links match the composer.
     const body = make('div', 'message-text markdown');
     const plan = !user && record.plan ? planParts(record.text) : null;
-    view.markdown(body, plan ? plan.body : (user ? chatsByTitle(words) : record.text) || (user ? '' : 'No text response.'), writing);
+    const said = user ? messageParts(words) : null;
+    view.markdown(body, plan ? plan.body : said ? chatsByTitle(said.words) : record.text || 'No text response.', writing);
     // Wrap user text in a collapsible bubble ("Show more"); omit the bubble for image-only messages.
     const bubble = user && words ? make('div', 'message-bubble') : null;
-    if (bubble) { bubble.append(body); row.append(bubble); } else if (plan) row.append(planCard(plan, body, record)); else if (!user) row.append(body);
+    if (bubble) {
+      if (said.words) bubble.append(body);
+      if (said.files.length) {
+        const files = make('div', 'message-text message-files markdown');
+        view.markdown(files, said.files.map(fileLink).join('\n'));
+        bubble.append(files);
+      }
+      row.append(bubble);
+    } else if (plan) row.append(planCard(plan, body, record)); else if (!user) row.append(body);
     if (record.images?.length) row.append(imagesNode(record));
-    if (user && !record.steer && ((words || '').split('\n').length > 6 || (words || '').length > 520)) {
+    if (said && !record.steer && (said.words.split('\n').length > 6 || said.words.length > 520)) {
       const open = expandedPrompts.has(record.id);
       row.classList.add('long');
       row.classList.toggle('expanded', open);
@@ -2498,7 +2509,7 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
       time.dateTime = record.at;
       actions.append(time);
     }
-    if (words) actions.append(view.copyButton('Copy message', words));
+    if (words) actions.append(view.copyButton('Copy message', user ? asRead(words) : words));
     row.append(actions);
     return row;
   }
@@ -3154,8 +3165,8 @@ export function createTurns(view, { steps, composer, brief = null, cards = null,
     // OpenCode's, Kilo's or Pi's key expired or refused: "Change key…" for the provider the turn ran on, opening Settings'
     // key window at it (`poly.settings.editKey`), never the agent's whole login.
     const keyed = refused && KEYED.has(turn.agent) ? poly.models?.provider?.(turn.agent, turn.model || turn.end?.effectiveModel || null, view.connection?.() || null) || null : null;
-    const signIn = refused && !keyed ? view.agents?.().find(agent => agent.id === turn.agent)?.signIn || null : null;
-    const signInActions = keyed?.id ? [{ label: 'Change key…', run: () => poly.settings.editKey(turn.agent, keyed.id, view.connection?.() || null).catch(view.fail) }]
+    const signIn = refused && !keyed && (view.connection?.() || poly.offers('sign-in')) ? view.agents?.().find(agent => agent.id === turn.agent)?.signIn || null : null;
+    const signInActions = keyed?.id ? poly.offers('keys') ? [{ label: 'Change key…', run: () => poly.settings.editKey(turn.agent, keyed.id, view.connection?.() || null).catch(view.fail) }] : []
       : signIn?.command ? [{ label: 'Sign in…', run: () => signInTo(turn.agent, signIn).catch(view.fail) }] : [];
     // Keep sub-agent rows updated in place as their task state changes after the parent turn finishes.
     const agentStates = turn.items.filter(item => item.type === 'step' && item.kind === 'agent').map(item => chat?.background?.find(task => task.id === item.id)?.state || '');
@@ -3618,7 +3629,7 @@ const plainRows = new WeakMap();
 function plainOfRow(row) {
   let plain = plainRows.get(row);
   if (!plain) {
-    plain = { words: plainText(row.text), reply: plainText(row.reply) };
+    plain = { words: plainText(asRead(row.text)), reply: plainText(row.reply) };
     if (globalThis.marked) plainRows.set(row, plain);
   }
   return plain;
@@ -4278,6 +4289,8 @@ export function mount(poly) {
   editButton.title = 'Edit message';
   editButton.setAttribute('aria-label', 'Edit message');
   editButton.append(svg('pencil'));
+  // The phone closes Find by Back (`mobile-shell.js`).
+  view.findShown = close => shell.emit('find', close);
   const find = createFind(view);
   const brief = createBrief(view);
   view.brief = brief;
@@ -4500,7 +4513,7 @@ export function mount(poly) {
     const message = records.findLast(record => record.type === 'message' && record.role === 'user' && record.turn === rewound.turn && !record.steer)
       || records.findLast(record => record.type === 'message' && record.role === 'user' && record.turn === rewound.turn);
     const what = rewound.code && rewound.conversation ? 'Code and conversation' : rewound.conversation ? 'Conversation' : 'Code';
-    const first = String(message?.text || '').split('\n')[0].trim();
+    const first = asRead(message?.text).split('\n')[0].trim();
     const node = make('div', 'note rewound-note');
     const words = make('span', '', `${what} rewound to before ${first ? `“${first.length > 80 ? `${first.slice(0, 80)}…` : first}”` : 'a message'}`);
     const redo = button('link-btn', 'Redo', () => rewinding().then(module => module.undoRewind(view, rewound)).catch(view.fail));
@@ -4719,6 +4732,7 @@ export function mount(poly) {
     onHeightShrinkFollowing: () => {
       follow(passed());
     },
+    holdsEnd: () => shell.phone,
     onProgrammaticScroll: () => {
       toBottom.hidden = !hasLater() && scroll.fromEnd() < 240;
       if (!pinFrame) pinFrame = requestAnimationFrame(pin);
@@ -4773,7 +4787,7 @@ export function mount(poly) {
   let barFrom = null;
   function barFor(section) {
     const prompt = (section && turns.blocks().get(section.dataset.turn)?.prompt) || null;
-    const text = (prompt?.from ? prompt.from.text : prompt?.text) || '';
+    const text = asRead(prompt?.from ? prompt.from.text : prompt?.text);
     const from = prompt?.from && text ? `From ${prompt.from.name}` : '';
     if (barText.textContent !== text) barText.textContent = text;
     if (from && !barFrom) { barFrom = make('div', 'pin-bar-from'); barText.parentElement.before(barFrom); }
@@ -5094,7 +5108,10 @@ export function mount(poly) {
     }
     cards.update(view.asking(chat));
     // In Trace View the waiting messages and the send in flight stand under its cards.
-    setChildren(tail, showingTrace ? [...kids, cards.node] : [cards.node]);
+    // On the phone they stand over the message box (`mobile.css`), in sight wherever the conversation is scrolled.
+    const over = shell.phone ? composer.node : null;
+    setChildren(tail, [...(showingTrace ? kids : []), ...(over ? [] : [cards.node])]);
+    if (over && cards.node.parentElement !== over) over.prepend(cards.node);
     // Withdrawn turns do not count as started conversation content.
     const started = entries.some(entry => !entry.loose || entry.loose.type === 'message') || Boolean(currentSending);
     const loadingChat = Boolean(project && chatId && !chat && !off && !failed && holdsConversation(openSummary()));
@@ -5676,6 +5693,8 @@ export function mount(poly) {
     setBroadcastHandler: handler => composer.setBroadcastHandler(handler),
     update: () => composer.update(),
     picker: composer.picker,
+    box: composer,
+    chooseProject: anchor => { if (composer.projectChoosable()) view.chooseProject(anchor); },
     memories: chatId => composer.memories(chatId),
     // Compare mode on in this box (`compare.js` `compareInBox`: ⌥⌘C, the header's Compare, the chat menus).
     compareOn: options => composer.compareOn(options),

@@ -15,7 +15,7 @@ import { askClaude, claudeWindow, cleanClaudeEnv, offered } from './providers.ts
 import { cannotShow, claudeAnswers, claudeQuestions, elicitationQuestions, type ElicitationParams } from './questions.ts';
 import { isTimeoutError, withTccTimeoutHint } from './tcc-check.ts';
 import { cutOutput, resultText } from './turn.ts';
-import { claudeAllowsBypass, claudeStarting } from './final-machines/permissions.ts';
+import { claudeAllowsBypass, claudeStarting, claudeWantsBypass } from './final-machines/permissions.ts';
 import { claudeMode } from './permission-modes.ts';
 import { claudeRecords, claudeTranscript, withNarration } from './session-records.ts';
 import { POLY_VERSION } from './version.ts';
@@ -37,16 +37,18 @@ const permissionMode = (turn: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'
 /** A speed as Claude Code's `fastMode` (`sdk.d.ts`, `Settings.fastMode`): `fast` on, any other off, none uses the user's own setting. */
 const fastMode = (speed: string | null | undefined): boolean | null => (speed ? speed === 'fast' : null);
 
-/** Claude launch options: user/project/local settings, Claude Code preset, permission mode, log read rule, and `allowDangerouslySkipPermissions` for explicit Full access or CLI settings resolving to `bypassPermissions`. */
+/** Claude launch options: user/project/local settings, Claude Code preset, permission mode, log read rule, and `allowDangerouslySkipPermissions` when bypass is enabled and requested (explicit Full access or CLI settings resolving to `bypassPermissions`). */
 const bypassAllowed = (config: Pick<WorkerConfig, 'approvalPolicy'> & { workspace?: string | null }): boolean =>
-  config.approvalPolicy === 'full' || (config.approvalPolicy === 'cli' && claudeAllowsBypass(config.workspace ?? null));
+  claudeWantsBypass(config.approvalPolicy, config.workspace ?? null);
 export function launchOptions(config: Pick<WorkerConfig, 'mode' | 'approvalPolicy' | 'logPath' | 'parentLog' | 'plan'> & { workspace?: string | null }): Partial<Options> {
-  const mode = permissionMode(config);
+  const allowBypass = bypassAllowed(config);
+  const rawMode = permissionMode(config);
+  const mode = rawMode === 'bypassPermissions' && !allowBypass ? 'default' : rawMode;
   return {
     settingSources: ['user', 'project', 'local'],
     systemPrompt: { type: 'preset', preset: 'claude_code' },
     ...(mode ? { permissionMode: mode } : {}),
-    ...(bypassAllowed(config) ? { allowDangerouslySkipPermissions: true } : {}),
+    ...(allowBypass ? { allowDangerouslySkipPermissions: true } : {}),
     allowedTools: [`Read(/${config.logPath})`, ...(config.parentLog ? [`Read(/${config.parentLog})`] : [])],
   };
 }
@@ -703,17 +705,22 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
   let settling = false;
   // The last choice given was refused.
   let turnedDown = false;
-  // The mode the settings files named when the session last took its own: another there since is given with the next turn.
-  let ownFrom = claudeStarting(config.workspace).mode;
+  // The mode and bypass availability the settings files named when the session last took its own: another there since is given with the next turn.
+  const initialStart = claudeStarting(config.workspace);
+  let ownFrom = initialStart.mode;
+  let ownBypass = initialStart.bypass !== false;
   const choose = (choice: Pick<TurnInput, 'mode' | 'approvalPolicy' | 'plan'>, picked = false): Promise<void> => (choosing = choosing.catch(() => {}).then(async () => {
     const [before, was, given] = [current, named ?? permissionMode(current), permissionMode(choice)];
-    const from = claudeStarting(config.workspace).mode;
-    const changed = !given && from !== ownFrom;
+    const start = claudeStarting(config.workspace);
+    const from = start.mode;
+    const bypassOn = start.bypass !== false;
+    const bypassDisabled = !bypassOn && (was === 'bypassPermissions' || given === 'bypassPermissions' || (!given && ownBypass));
+    const changed = (!given && (from !== ownFrom || bypassOn !== ownBypass)) || bypassDisabled;
     if (!picked && !turnedDown && given === permissionMode(before) && !changed) return;
     // Bypass takes a process started with it (`engine.ts` `keeps`): one kept for its work asks until it ends.
-    if (!picked && changed && from === 'bypassPermissions' && !startedBypass && given === permissionMode(before)) return;
-    let next = given;
-    const looser = !given && was && !['default', 'plan', 'dontAsk'].includes(was);
+    if (!picked && changed && from === 'bypassPermissions' && bypassOn && !startedBypass && given === permissionMode(before)) return;
+    let next: PermissionMode | null = given === 'bypassPermissions' && !bypassOn ? 'default' : given;
+    const looser = (!given || !bypassOn) && was && !['default', 'plan', 'dontAsk'].includes(was);
     let reset = false;
     settling = true;
     current = { ...before, mode: choice.mode, approvalPolicy: choice.approvalPolicy, plan: choice.plan };
@@ -725,13 +732,15 @@ export async function runClaude(config: WorkerConfig, callbacks: WorkerCallbacks
         reset = true;
       }
       next ??= (await starts(before.model)).mode ?? null;
+      if (!bypassOn && next === 'bypassPermissions') next = 'default';
       if (!next) throw new Error('This Claude Code does not say which permission mode its own settings give: update Claude Code, or pick a mode.');
       named = (await stream!.setPermissionMode(next))?.mode ?? next;
-      if (!given) [reported, ownFrom] = [named, from];
+      if (!given) [reported, ownFrom, ownBypass] = [named, from, bypassOn];
+      else ownBypass = bypassOn;
     } catch (error) {
       current = before;
       turnedDown = true;
-      if (reset && was) {
+      if (reset && was && !(was === 'bypassPermissions' && (!bypassOn || (!given && !claudeAllowsBypass(config.workspace))))) {
         try { named = (await stream!.setPermissionMode(was))?.mode ?? was; } catch { /* stays default */ }
       }
       if (next !== 'bypassPermissions' || startedBypass) throw error;

@@ -36,6 +36,8 @@ export function createChatScroll(scroller, opts = {}) {
     onRestore = null,
     onHeightShrinkFollowing = null,
     onProgrammaticScroll = null,
+    // Whether a change of height keeps the distance from the end, as where a phone's keyboard comes and goes.
+    holdsEnd = () => false,
   } = opts;
 
   let disposed = false;
@@ -49,6 +51,8 @@ export function createChatScroll(scroller, opts = {}) {
   let lastScrollHeight = scroller.scrollHeight;
   let lastMaxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
   let lastHeight = scroller.clientHeight;
+  // The distance from the end at that height (`holdsEnd`).
+  let gap = 0;
   let lastContentWidth = 0;
   let visible = scroller.clientHeight > 0;
   let touchStartY = null;
@@ -56,6 +60,7 @@ export function createChatScroll(scroller, opts = {}) {
 
   const endOffset = () => Math.max(0, scroller.scrollHeight - scroller.clientHeight);
   const fromEnd = () => Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
+  const noteGap = () => { if (scroller.clientHeight === lastHeight) gap = fromEnd(); };
   const canScrollUp = () => scroller.scrollTop > 0 || hasEarlier();
 
   const clearExpected = () => {
@@ -87,6 +92,7 @@ export function createChatScroll(scroller, opts = {}) {
     lastTop = scroller.scrollTop;
     lastScrollHeight = sh;
     lastMaxScroll = Math.max(0, sh - ch);
+    noteGap();
   }
 
   function writeScroll(fn) {
@@ -98,6 +104,7 @@ export function createChatScroll(scroller, opts = {}) {
     lastTop = after;
     lastScrollHeight = sh;
     lastMaxScroll = max;
+    noteGap();
     if (Math.abs(after - before) > 0.5) {
       armExpected(after);
       onProgrammaticScroll?.(after);
@@ -217,6 +224,7 @@ export function createChatScroll(scroller, opts = {}) {
     lastScrollHeight = sh;
     lastMaxScroll = maxScroll;
     if (!ch) return;
+    noteGap();
 
     if (expectedTop !== null && Math.abs(top - expectedTop) <= 1.5) {
       clearExpected();
@@ -360,7 +368,14 @@ export function createChatScroll(scroller, opts = {}) {
     if (contentWidth > 0) lastContentWidth = contentWidth;
     if (height === lastHeight) return;
     const shrank = height < lastHeight;
+    const by = lastHeight - height;
     lastHeight = height;
+    if (holdsEnd()) {
+      // A view that grew may have been held back at its end by the browser already: then the distance is the one noted.
+      const kept = !shrank && fromEnd() <= 1 ? Math.min(gap, -by) : Math.max(0, fromEnd() - by);
+      if (!pendingRestore) writeScroll(() => { scroller.scrollTop = endOffset() - kept; });
+      return;
+    }
     if (shrank && following && !selectionHeld() && !pendingRestore) {
       onHeightShrinkFollowing?.();
     }

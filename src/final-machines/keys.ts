@@ -244,11 +244,7 @@ export class ProviderKeys {
   /** The keys of each of Codex's tables saved by a maker's name. */
   private codexHeld(): Held[] {
     const held: Held[] = [];
-    let tables: Record<string, Record<string, unknown> | null> = {};
-    try {
-      const parsed = parseToml(fs.readFileSync(path.join(codexHome(), 'config.toml'), 'utf8')) as { model_providers?: unknown };
-      if (parsed.model_providers && typeof parsed.model_providers === 'object') tables = parsed.model_providers as typeof tables;
-    } catch { /* No file, or not TOML: Codex holds none Poly can read. */ }
+    const { tables } = readCodexConfigTables();
     for (const [id, table] of Object.entries(tables)) {
       const key = table?.experimental_bearer_token;
       if (typeof key !== 'string' || !key.trim() || table!.env_key !== undefined || table!.auth !== undefined) continue;
@@ -626,3 +622,52 @@ export class ProviderKeys {
 }
 
 const heldId = (one: Held): string => `held:${one.cli}${one.provider ? `:${one.provider}` : ''}`;
+
+/** Read-only snapshot of `~/.codex/config.toml`'s default model/provider and `model_providers` tables. */
+export function readCodexConfigTables(): {
+  defaultProvider: string | null;
+  defaultModel: string | null;
+  tables: Record<string, Record<string, unknown>>;
+} {
+  try {
+    const parsed = parseToml(fs.readFileSync(path.join(codexHome(), 'config.toml'), 'utf8')) as {
+      model?: unknown; model_provider?: unknown; model_providers?: unknown;
+    };
+    const tables: Record<string, Record<string, unknown>> = {};
+    if (plain(parsed.model_providers)) {
+      for (const [id, value] of Object.entries(parsed.model_providers)) {
+        if (plain(value)) tables[id] = value;
+      }
+    }
+    return {
+      defaultProvider: typeof parsed.model_provider === 'string' ? parsed.model_provider.trim() || null : null,
+      defaultModel: typeof parsed.model === 'string' ? parsed.model.trim() || null : null,
+      tables,
+    };
+  } catch {
+    return { defaultProvider: null, defaultModel: null, tables: {} };
+  }
+}
+
+/** Read-only snapshot of `provider-keys.json` groups (normalized via `merged`, skipping symlinks/malformed files) with each group's first triable key and refused keys. */
+export function readTriableKeyGroups(dataDir: string): { triable: Record<string, string>; refused: Record<string, Set<string>> } {
+  const file = path.join(dataDir, 'provider-keys.json');
+  let raw: string;
+  try {
+    const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+    try { raw = fs.readFileSync(fd, 'utf8'); } finally { fs.closeSync(fd); }
+  } catch { return { triable: {}, refused: {} }; }
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return { triable: {}, refused: {} }; }
+  if (!wellFormed(parsed)) return { triable: {}, refused: {} };
+  const data = merged(parsed) ?? parsed;
+  const triableMap: Record<string, string> = {};
+  const refusedMap: Record<string, Set<string>> = {};
+  for (const [group, list] of Object.entries(data.groups)) {
+    const picked = firstIn(list.filter(triable));
+    if (picked) triableMap[group] = picked.key;
+    const bad = list.filter(item => item.out?.why === 'refused').map(item => item.key);
+    if (bad.length) refusedMap[group] = new Set(bad);
+  }
+  return { triable: triableMap, refused: refusedMap };
+}

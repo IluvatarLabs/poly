@@ -19,12 +19,42 @@ export function quotePathForPrompt(path) {
   const pad = value.startsWith('`') || value.endsWith('`') || (value.startsWith(' ') && value.endsWith(' ')) ? ' ' : '';
   return `${ticks}${pad}${value}${pad}${ticks}`;
 }
+// A file attached from a page that has no path of its own for it (`app.stage`), or copied to a chat's machine
+// (`/api/connections/:id/upload`), is kept in a folder of its own, and a message names it by its path alone on a line, after
+// its words (`attachedTexts`). `messageParts` reads that form back: the words, and those files; `asRead`, a message in one
+// piece, its files by their names.
+const KEPT_IN = /\/(?:staged|staged-remote|\.poly\/drops)\/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+function keptFile(line) {
+  const ticks = /^`+/.exec(line)?.[0].length || 0;
+  const own = ticks ? line.slice(ticks, -ticks) : line;
+  // As `quotePathForPrompt` writes that path and no other way: words on its line, or a second path, make it no file.
+  const path = [own, own.slice(1, -1)].find(each => each.startsWith('/') && quotePathForPrompt(each) === line);
+  const at = path ? path.lastIndexOf('/') : -1;
+  return path && at < path.length - 1 && KEPT_IN.test(path.slice(0, at)) ? { path, name: path.slice(at + 1) } : null;
+}
+export function messageParts(text) {
+  let words = String(text || '');
+  const files = [];
+  for (let file; (file = keptFile(words.slice(words.lastIndexOf('\n') + 1)));) {
+    files.unshift(file);
+    words = words.slice(0, Math.max(0, words.lastIndexOf('\n')));
+  }
+  return { words, files };
+}
+export const asRead = text => { const { words, files } = messageParts(text); return [words, ...files.map(file => file.name)].filter(Boolean).join('\n'); };
+export const attachedTexts = items => [false, true].flatMap(kept => items.filter(item => typeof item?.text === 'string' && Boolean(item.kept) === kept).map(item => item.text));
 export const isGenericAcp = (id, agents = state.agents) => Boolean(id) && id !== 'antigravity' && (Array.isArray(agents) ? agents : []).find(item => item.id === id)?.kind === 'acp';
 
 // ---- The page's own storage -------------------------------------------------------------------------------------------
 // localStorage, as today's page keeps its drafts and choices (`public/app.js:51-54` on `main`): values are JSON under
 // `poly:`. Storage is a convenience: the page works without it, so a refusal falls back to the default.
 const PREFIX = 'poly:';
+// What the page keeps that changes what an agent is sent, what Git or the Mac does, or what is asked first: one choice for
+// the Mac and every phone paired with it, so the engine keeps it too (`Settings.page`; its names there in
+// `src/contract.ts` `PAGE_SETTINGS_KEYS`) and each page follows it (`followPage`). Looks, sizes, orders, drafts and what
+// belongs to one device (its microphone, its keys) stay the page's own.
+const SHARED = new Set(['follow-up', 'switch-defaults', 'prompts', 'hidden-efforts', 'review-delivery', 'review-disabled', 'branch-prefix', 'pr-draft',
+  'pr-merge-method', 'review-bases', 'files-auto-save', 'terminal-shell', 'voice-auto-send', 'ask-delete-worktrees', 'full-access-confirmed', 'full-access-warning-until', 'clear-unreads-ask']);
 const store = {
   get(key, fallback = null) {
     try {
@@ -35,6 +65,11 @@ const store = {
   // Answers whether the value is kept: false where storage refused it (a full one), for a caller that must know
   // (Files' untitled documents, `final-files/pane.js` `backUp`).
   set(key, value) {
+    if (SHARED.has(key)) share(key, value);
+    return store.keep(key, value);
+  },
+  // In this page alone.
+  keep(key, value) {
     try {
       if (value === undefined) localStorage.removeItem(PREFIX + key);
       else localStorage.setItem(PREFIX + key, JSON.stringify(value));
@@ -106,6 +141,7 @@ function ordered(projects) {
 // request, and as `?token=` on GET requests that cannot set headers (EventSource, images). The Mac app passes none.
 // POST requests also carry `X-Poly: 1`.
 const token = new URLSearchParams(location.search).get('token');
+const NO_ANSWER = 'Poly is not responding.';
 const withQuery = (path, query) => `${path}${path.includes('?') ? '&' : '?'}${query}`;
 const url = path => (token ? withQuery(path, `token=${enc(token)}`) : path);
 // Files, Git and `/api/open` work in a folder: the chat's on screen (`?chatId=`), else the project's (`?projectId=`),
@@ -159,17 +195,18 @@ let redirectingToPair = false;
 function redirectToPair() {
   if (redirectingToPair || app.native || location.pathname === '/pair') return;
   redirectingToPair = true;
-  state.remoteRevoked = true;
   if (eventSource) {
     try { eventSource.close(); } catch { /* ignore close errors */ }
     eventSource = null;
   }
   setConnected(false);
-  emit('remote-revoked', { status: 401 });
+  // The native shell checks its own sign-in first. A tunnel's 401 should show only its offline screen.
   if (app.ios && typeof window.polyIOS?.onSessionRevoked === 'function') {
     Promise.resolve(window.polyIOS.onSessionRevoked()).catch(() => {});
     return;
   }
+  state.remoteRevoked = true;
+  emit('remote-revoked', { status: 401 });
   const target = state.chatId ? `/pair?chat=${enc(state.chatId)}` : '/pair';
   location.replace(target);
 }
@@ -188,19 +225,23 @@ async function call(path, init = {}) {
   if (init.body !== undefined) headers['Content-Type'] = 'application/json';
   if (init.method && init.method !== 'GET') headers['X-Poly'] = '1';
   if (token) headers['X-Poly-Token'] = token;
-  const unloadSignal = unloading.signal;
-  const own = init.signal ? combineSignals(init.signal, unloadSignal) : { signal: unloadSignal, cleanup: () => {} };
+  const unloadSignal = init.keepalive ? null : unloading.signal;
+  const own = init.signal && unloadSignal
+    ? combineSignals(init.signal, unloadSignal)
+    : { signal: init.signal || unloadSignal, cleanup: () => {} };
   const read = headers['X-Poly'] ? null : { at: performance.now(), stop: new AbortController(), over: null };
-  const combined = read ? combineSignals(read.stop.signal, own.signal) : own;
+  const combined = read
+    ? (own.signal ? combineSignals(read.stop.signal, own.signal) : { signal: read.stop.signal, cleanup: () => {} })
+    : own;
   if (read) waiting.add(read);
   let response;
-  try { response = await fetch(address(path), { ...init, headers, signal: combined.signal }); }
+  try { response = await fetch(address(path), { ...init, headers, ...(combined.signal ? { signal: combined.signal } : {}) }); }
   catch (error) {
     // The page is going and tells nobody; one still here after all (a link another app took, the browser's Back) does.
-    if (unloadSignal.aborted && !init.signal?.aborted) await new Promise(back => setTimeout(back, 1000));
+    if (unloadSignal?.aborted && !init.signal?.aborted) await new Promise(back => setTimeout(back, 1000));
     else if (read?.over && !init.signal?.aborted) return read.over.then(() => call(path, init));
     else if (error?.name === 'AbortError') throw Object.assign(new Error('Cancelled.'), { name: 'AbortError', aborted: true, status: 0 });
-    throw Object.assign(new Error('Poly is not responding.'), { status: 0 });
+    throw Object.assign(new Error(NO_ANSWER), { status: 0 });
   } finally {
     waiting.delete(read);
     combined.cleanup();
@@ -388,6 +429,55 @@ export function untipped(compare) {
   held.node.title = held.title;
   try { return compare(); } finally { held.title = held.node.title; held.node.title = ''; }
 }
+// Runs a DOM rebuild `fn` while preserving the scroll position of `scroller` (an Element or a getter `() => Element | null`
+// when `fn` replaces the scroll container itself). When `options.keep` is false, resets scroll to top-left instead.
+// When `options.anchor` is provided (a CSS selector, `{ resolve(scroller), find(scroller, key) }`, or a function
+// returning `{ el, find }`), pins the resolved visible element to its exact pre-rebuild viewport offset so height
+// changes above it never cause a jump.
+export function preserveScroll(scroller, fn, options = {}) {
+  const resolveScroller = typeof scroller === 'function' ? scroller : () => scroller;
+  const before = resolveScroller();
+  const { keep = true, anchor = null } = options || {};
+  if (!before) return fn();
+
+  const savedTop = before.scrollTop;
+  const savedLeft = before.scrollLeft;
+  let held = null;
+  if (keep && anchor && typeof anchor.resolve === 'function' && typeof anchor.find === 'function') {
+    const scrollerRect = before.getBoundingClientRect();
+    const res = anchor.resolve(before);
+    if (res?.el) {
+      const rect = res.el.getBoundingClientRect();
+      if (rect.height > 0) held = { offset: rect.top - scrollerRect.top, find: host => anchor.find(host, res.key) };
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    const after = resolveScroller();
+    if (after) {
+      if (!keep) {
+        if (after.scrollTop !== 0) after.scrollTop = 0;
+        if (after.scrollLeft !== 0) after.scrollLeft = 0;
+      } else {
+        if (after.scrollTop !== savedTop) after.scrollTop = savedTop;
+        if (after.scrollLeft !== savedLeft) after.scrollLeft = savedLeft;
+        if (held) {
+          const next = held.find(after);
+          if (next) {
+            const nextRect = next.getBoundingClientRect();
+            if (nextRect.height > 0) {
+              const afterRect = after.getBoundingClientRect();
+              const delta = (nextRect.top - afterRect.top) - held.offset;
+              if (Math.abs(delta) > 0.5) after.scrollTop = Math.max(0, after.scrollTop + delta);
+            }
+          }
+        }
+      }
+    }
+  }
+}
 
 // Line icons on a 24-unit grid drawn in the current text colour. An unknown name returns an empty icon, never an error.
 // Shared icon registry for the whole page, including chat glyphs and Revert's arrow.
@@ -464,6 +554,16 @@ const ICONS = {
   shield: 'M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z',
   list: 'M4 6.2l1.6 1.6 2.9-2.9M4 12.2l1.6 1.6 2.9-2.9M4 18.2l1.6 1.6 2.9-2.9M12 6h8M12 12h8M12 18h8',
   sort: 'M7 5v14M4 8l3-3 3 3M17 19V5M14 16l3 3 3-3',
+  view: 'M4 7h16M7 12h10M10 17h4',
+  // The phone's chat menu (`mobile-shell.js`).
+  people: 'M9 4.8a3.2 3.2 0 1 1 0 6.4 3.2 3.2 0 0 1 0-6.4zM3.5 19a5.5 5.5 0 0 1 11 0M17 6.4a2.6 2.6 0 1 1 0 5.2 2.6 2.6 0 0 1 0-5.2zM16 14.2A4.6 4.6 0 0 1 21 19',
+  'check-round': 'M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17zM8.5 12.3l2.4 2.4 4.8-5',
+  plug: 'M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4',
+  unread: 'M12 4a8 8 0 1 1 0 16 8 8 0 0 1 0-16zM12 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z',
+  'folder-move': 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7zM10 13h6M13.5 10.5 16 13l-2.5 2.5',
+  contrast: 'M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17zM12 3.5v17M13.7 4v16M15.4 4.6v14.8M17.1 5.6v12.8M18.8 7.5v9',
+  laptop: 'M5.6 5h12.8A1.6 1.6 0 0 1 20 6.6V16H4V6.6A1.6 1.6 0 0 1 5.6 5zM2 19h20',
+  'sign-out': 'M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h4M15 16l4-4-4-4M19 12H9',
   undo: 'M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11',
   keyboard: 'M4 6h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1zM7 10h.01M11 10h.01M15 10h.01M7 14h10',
   lock: 'M7 11V8a5 5 0 0 1 10 0v3M6 11h12a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1z',
@@ -624,9 +724,11 @@ function placeToasts() {
   // Over a message box in that corner they stand above it: its microphone and Send are what the next click is for.
   const { left, right, height } = toastHost.getBoundingClientRect();
   const floor = innerHeight - above;
-  const boxes = height ? [...document.querySelectorAll('.composer')].map(node => node.getBoundingClientRect())
-    .filter(box => box.height && box.left < right && box.right > left && box.bottom > floor - 48) : [];
-  const lift = Math.max(above, ...boxes.map(box => Math.round(innerHeight - box.top)));
+  // On a phone the box is at the foot of the view, which the keyboard moves (`mobile.css` adds its height); at Home, New
+  // chat and Search are.
+  const boxes = height ? [...document.querySelectorAll(shell.phone ? '.composer, .phone-dock' : '.composer')].filter(node => !shell.phone || node.checkVisibility({ visibilityProperty: true })).map(node => node.getBoundingClientRect())
+    .filter(box => box.height && box.left < right && box.right > left && (shell.phone || box.bottom > floor - 48)) : [];
+  const lift = Math.max(above, ...boxes.map(box => Math.round(shell.phone ? box.height : innerHeight - box.top)));
   toastHost.style.setProperty('bottom', `calc(var(--space-${boxes.length ? 2 : 4}) + ${lift}px)`);
 }
 window.addEventListener('resize', () => placeToasts());
@@ -636,10 +738,12 @@ function toast(text, { action = null, run = null, error = false, actions = null,
   if (!host) return () => {};
   const buttons = [...(action && run ? [{ label: action, run }] : []), ...(Array.isArray(actions) ? actions : [])].filter(item => item?.label && item.run).slice(0, 2);
   const failure = error || action === 'Retry';
+  // A phone's link comes and goes: the same words stand there once, and go as Poly answers again (`setConnected`).
+  if (shell.phone) dismissToasts(text);
   const slot = el('div', { class: 'toast' });
   host.append(slot);
   const life = failure ? ERROR_TOAST_LIFE : buttons.length ? ACTION_TOAST_LIFE : TOAST_LIFE;
-  const entry = { slot, sticky: sticky === true, left: life, timer: 0, started: 0, dismiss: null };
+  const entry = { slot, text, sticky: sticky === true, left: life, timer: 0, started: 0, dismiss: null };
   let closed = false;
   entry.dismiss = notice(slot, text, { actions: buttons, error: failure, gone: () => {
     if (closed) return;
@@ -659,7 +763,7 @@ function toast(text, { action = null, run = null, error = false, actions = null,
   armToast(entry);
   return entry.dismiss;
 }
-const dismissToasts = () => { for (const entry of [...toasts]) entry.dismiss(); };
+const dismissToasts = (words = null) => { for (const entry of [...toasts]) if (words === null || entry.text === words) entry.dismiss(); };
 const fail = error => toast(error?.message || String(error), { error: true });
 
 // Page-wide uncaught error catch: deduplicate distinct runtime errors/rejections per session, surface one concise
@@ -762,9 +866,10 @@ function menu(anchor, items, options = {}) {
 // opens closes every other menu or popover that is open. The browser closes auto popovers for an auto popover or a modal
 // dialog, but never a manual one, and a manual one closes none; every one of them fires `beforetoggle` (WebKit 27.2).
 document.addEventListener('beforetoggle', event => {
-  if (event.newState !== 'open' || event.target === toastHost || event.target?.id === 'toasts') return;
+  if (event.newState !== 'open' || event.target === toastHost || event.target?.id === 'toasts' || event.target.matches('.phone-ghost')) return;
   for (const other of document.querySelectorAll(':popover-open')) {
-    if (other !== event.target && other !== toastHost && other.id !== 'toasts') other.hidePopover();
+    // The phone's Chat options stay under the menu one of their rows opens, and the picture of a sheet closing goes by itself.
+    if (other !== event.target && other !== toastHost && other.id !== 'toasts' && !other.matches('.phone-options, .phone-ghost')) other.hidePopover();
   }
 }, true);
 // Room-aware anchored overlay placement: clears stale max-height before measuring, chooses below vs above by
@@ -778,6 +883,15 @@ function anchorRectOf(anchor, edge) {
   const y = anchor?.clientY ?? anchor?.y ?? edge;
   return { left: x, right: x, top: y, bottom: y, width: 0, height: 0 };
 }
+// Where a menu may stand, from top to bottom. On a phone neither under the island nor on the home bar, and what the
+// keyboard covers is no room; where Safari has pushed the page up, a fixed place counts from `push` above it.
+function viewRoom() {
+  if (!shell.phone) return { top: 0, bottom: innerHeight, push: 0 };
+  const { height, offsetTop } = visualViewport;
+  const look = getComputedStyle(document.documentElement);
+  const safe = name => Math.max(0, (parseFloat(look.getPropertyValue(name)) || 0) - 8);
+  return { top: safe('--safe-top'), bottom: height - (document.documentElement.clientHeight - height > 1 ? 0 : safe('--safe-bottom')), push: offsetTop };
+}
 function place(node, anchor, opts = {}) {
   const { prefer = 'below', margin = 8, scrollEl = null, align = 'start', maxHeight = null } = opts;
   const isBox = anchor instanceof Element
@@ -785,14 +899,15 @@ function place(node, anchor, opts = {}) {
       && typeof anchor.left === 'number' && typeof anchor.right === 'number');
   const gap = opts.gap ?? (isBox ? 6 : 0);
   const target = scrollEl || node;
+  const room = viewRoom();
 
   target.style.removeProperty('max-height');
   node.style.setProperty('left', '0px');
   node.style.setProperty('top', '0px');
   const at = anchorRectOf(anchor, margin);
   const natural = node.getBoundingClientRect();
-  const availBelow = Math.max(0, innerHeight - at.bottom - gap - margin);
-  const availAbove = Math.max(0, at.top - gap - margin);
+  const availBelow = Math.max(0, room.bottom - at.bottom - gap - margin);
+  const availAbove = Math.max(0, at.top - room.top - gap - margin);
   const side = prefer === 'above'
     ? (natural.height <= availAbove || availAbove >= availBelow ? 'above' : 'below')
     : (natural.height <= availBelow || availBelow >= availAbove ? 'below' : 'above');
@@ -804,13 +919,13 @@ function place(node, anchor, opts = {}) {
 
   const box = node.getBoundingClientRect();
   const y = side === 'above'
-    ? Math.max(margin, at.top - gap - box.height)
-    : Math.max(margin, Math.min(at.bottom + gap, innerHeight - margin - box.height));
+    ? Math.max(room.top + margin, at.top - gap - box.height)
+    : Math.max(room.top + margin, Math.min(at.bottom + gap, room.bottom - margin - box.height));
   const width = at.width ?? (at.right - at.left);
   let x = align === 'end' ? at.right - box.width : align === 'center' ? at.left + (width - box.width) / 2 : at.left;
   x = Math.max(margin, Math.min(x, innerWidth - box.width - margin));
   node.style.setProperty('left', `${Math.round(x)}px`);
-  node.style.setProperty('top', `${Math.round(y)}px`);
+  node.style.setProperty('top', `${Math.round(y + room.push)}px`);
   return { side, x: Math.round(x), y: Math.round(y), maxHeight: maxScroll };
 }
 
@@ -847,6 +962,7 @@ function bindOverlay(node, anchor, {
   let disposed = false;
   let resizing = false;
   let resizeFrame = 0;
+  let pointerInside = false;
   const markResizing = () => {
     resizing = true;
     if (resizeFrame) cancelAnimationFrame(resizeFrame);
@@ -860,14 +976,16 @@ function bindOverlay(node, anchor, {
   const onPointerDown = event => {
     if (disposed || !node.isConnected) return;
     const target = event.target;
+    pointerInside = target instanceof Node && node.contains(target);
     const insideAnchor = anchor instanceof Element && target instanceof Node && anchor.contains(target);
     if (insideAnchor && closeOnOutside !== 'node-only') {
       noteToggleDismissed(anchor);
     }
     if (!closeOnOutside) return;
-    if (target instanceof Node && (node.contains(target) || (closeOnOutside !== 'node-only' && insideAnchor))) return;
+    if (pointerInside || (closeOnOutside !== 'node-only' && insideAnchor)) return;
     onClose?.();
   };
+  const clearPointerInside = () => { pointerInside = false; };
   const onResize = () => {
     if (disposed || !node.isConnected) return;
     markResizing();
@@ -910,7 +1028,7 @@ function bindOverlay(node, anchor, {
     onReposition?.();
   };
   const onFocusOut = event => {
-    if (disposed || !node.isConnected) return;
+    if (disposed || !node.isConnected || pointerInside) return;
     const next = event.relatedTarget;
     if (next === null) return;
     const allowAnchor = closeOnFocusOut !== 'node-only' && anchor instanceof Element && anchor.contains(next);
@@ -934,6 +1052,10 @@ function bindOverlay(node, anchor, {
     }
   };
   document.addEventListener('pointerdown', onPointerDown, true);
+  document.addEventListener('pointerup', clearPointerInside, true);
+  document.addEventListener('pointercancel', clearPointerInside, true);
+  document.addEventListener('contextmenu', clearPointerInside, true);
+  window.addEventListener('blur', clearPointerInside);
   window.addEventListener('resize', onResize);
   document.addEventListener('scroll', onScroll, { capture: true, passive: true });
   if (typeof onEscape === 'function') document.addEventListener('keydown', onEscapeKey, true);
@@ -942,9 +1064,14 @@ function bindOverlay(node, anchor, {
   return () => {
     if (disposed) return;
     disposed = true;
+    pointerInside = false;
     if (resizeFrame) { cancelAnimationFrame(resizeFrame); resizeFrame = 0; }
     ro?.disconnect();
     document.removeEventListener('pointerdown', onPointerDown, true);
+    document.removeEventListener('pointerup', clearPointerInside, true);
+    document.removeEventListener('pointercancel', clearPointerInside, true);
+    document.removeEventListener('contextmenu', clearPointerInside, true);
+    window.removeEventListener('blur', clearPointerInside);
     window.removeEventListener('resize', onResize);
     document.removeEventListener('scroll', onScroll, true);
     if (typeof onEscape === 'function') document.removeEventListener('keydown', onEscapeKey, true);
@@ -1575,10 +1702,15 @@ const app = {
     }
     const saved = [];
     for (const item of list) {
+      const id = `remote:${randomId()}`;
+      const displayName = cleanName(item.name || item.path);
+      emit('download-update', { id, source: 'remote', name: displayName, state: 'downloading' });
       try {
         const answer = await post(item.url, { path: item.path, ...targetBody });
         if (answer?.path) saved.push(answer.path);
+        emit('download-update', { id, source: 'remote', name: displayName, state: 'done', path: answer?.path || '' });
       } catch (error) {
+        emit('download-update', { id, source: 'remote', name: displayName, state: 'failed', error: error?.message || 'Download failed' });
         fail(error);
       }
     }
@@ -1604,9 +1736,30 @@ const app = {
     const paths = await ask('droppedPaths');
     return Array.isArray(paths) ? paths : [];
   },
+  // The files picked, by their paths: in the Mac's own panel, or a paired device's own files, each given a path by the
+  // engine (`stage`).
   async pickFiles() {
-    const paths = await ask('pickFiles');
-    return Array.isArray(paths) ? paths : [];
+    if (state.remoteSession?.remote !== true) {
+      const paths = await ask('pickFiles');
+      return Array.isArray(paths) ? paths : [];
+    }
+    const input = Object.assign(document.createElement('input'), { type: 'file', multiple: true });
+    const picked = await new Promise(resolve => {
+      input.onchange = () => resolve([...input.files]);
+      input.oncancel = () => resolve([]);
+      input.click();
+    });
+    const paths = [];
+    for (const file of picked) paths.push(await app.stage(file));
+    return paths;
+  },
+  // A file of this browser's, kept by the engine so that it has a path there (`POST /api/files/stage?name=`): its path.
+  async stage(file) {
+    const headers = { 'X-Poly': '1', 'Content-Type': 'application/octet-stream', ...(token ? { 'X-Poly-Token': token } : {}) };
+    const response = await fetch(`/api/files/stage?name=${enc(file.name || 'file')}`, { method: 'POST', headers, body: file });
+    const answer = await response.json().catch(() => ({}));
+    if (!response.ok || typeof answer.path !== 'string') throw new Error(typeof answer.error === 'string' ? answer.error : `${file.name || 'The file'} couldn't be attached.`);
+    return answer.path;
   },
   // Finder file paths currently on the macOS pasteboard (`pastedPaths` bridge handler); empty in a browser.
   async pastedPaths() {
@@ -1696,6 +1849,15 @@ document.addEventListener('contextmenu', event => {
   event.preventDefault();
   if (before) putBack(before);
 });
+// What stays on the Mac (`server/kept-on-mac.ts`, which refuses it), by the name its controls ask for here: a paired device
+// is not offered them.
+const KEPT_ON_MAC = new Set([
+  'open', // The Mac's own apps, Finder, its Downloads folder and macOS's permission panes.
+  'keys', // API keys, the providers they go to, and what holds or names one: a provider's form, a configuration file as written.
+  'sign-in', // An agent's Sign in and Sign out on this Mac; an SSH host's run in its own terminal.
+  'pairing', // Remote Access: its switch, its addresses and its devices.
+]);
+const offers = what => state.remoteSession?.remote !== true || !KEPT_ON_MAC.has(what);
 // `POST /api/open`: a web address in the browser, a file in the application "Open files in" names, or a path in Finder;
 // for the chat on screen, or for the project named. An empty `path` with `finder` is the folder itself.
 // On paired remote devices, external http(s) links open locally in a new browser tab instead of invoking `/api/open` on the Mac.
@@ -1828,6 +1990,8 @@ async function newChat(projectId, { reveal = false, focus = false } = {}) {
 // it; the chat takes it as that dialog closes (`returnFocus`), never the button the dialog came from.
 let openedUnder = null;
 function focusOpened() {
+  // On the phone a chat opens to be read: its box takes the keys, and the keyboard the screen, when it is tapped.
+  if (shell.phone) return;
   const holder = document.activeElement?.closest?.('dialog[open]');
   if (holder) { openedUnder = holder; return; }
   openedUnder = null;
@@ -1871,13 +2035,13 @@ function returnFocus(before = null) {
     before.focus({ preventScroll: true });
     if (document.activeElement === before) return before;
   }
-  if (canFocus(chatRecord.body)) {
+  if (!shell.phone && canFocus(chatRecord.body)) {
     poly.composer?.focus?.();
     if (chatRecord.body.contains(document.activeElement)) return document.activeElement;
   }
   const leaf = byRecency(currentLayout()).find(shownLeaf);
   const front = leaf && frontOf(leaf);
-  if (front && canFocus(tabRecords.get(front)?.body)) {
+  if (!shell.phone && front && canFocus(tabRecords.get(front)?.body)) {
     focusTab(front);
     if (canFocus(document.activeElement)) return document.activeElement;
   }
@@ -1891,6 +2055,7 @@ function returnFocus(before = null) {
 // (`ChatView.tsx`, `shouldRefocusComposerOnWindowFocus`): not over a selection being kept, a dialog, or Settings.
 window.addEventListener('focus', () => {
   requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (shell.phone) return;
     if (document.activeElement && document.activeElement !== document.body) return;
     if (document.getSelection()?.isCollapsed === false) return;
     if ([...document.body.children].some(node => (node.localName === 'dialog' && node.open) || node.classList.contains('settings-page'))) return;
@@ -2414,6 +2579,7 @@ async function takeProjects(projects) {
   if (home.project && !projectById(home.project.id)) {
     if (activeScope && activeScope !== scopes[0]) focusScope(scopes[0]);
     const next = ordered(state.projects)[0];
+    emit('chat-gone');
     if (next) await openProject(next.id, { reveal: false });
     else {
       ++route;
@@ -2423,9 +2589,50 @@ async function takeProjects(projects) {
     }
   }
 }
-async function readSettings() {
-  state.settings = await get('/api/settings');
+// `told`: another page may have changed them (the `settings` event), this one's own changes among them.
+async function readSettings(told = false) {
+  const settings = await get('/api/settings');
+  if (told && same(settings, state.settings)) return;
+  state.settings = settings;
+  if (!app.native && !state.remoteSession) await readRemoteSession().catch(() => {});
+  followPage();
   emit('settings', state.settings);
+  if (told) await readAgents();
+}
+const same = (a, b) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+// The choices of `SHARED`, whose change the engine has not answered yet.
+const sharing = new Map();
+function share(key, value) {
+  if (!sharing.has(key) && same(state.settings?.page?.[key], value)) return;
+  const asked = {};
+  sharing.set(key, asked);
+  post('/api/settings', { page: { [key]: value ?? null } }).then(saved => { state.settings = saved; }, fail).finally(() => {
+    if (sharing.get(key) !== asked) return;
+    sharing.delete(key);
+    followPage();
+  });
+}
+// The engine's choices taken by this page. Those made before the engine kept them are given to it once, by the Mac app's
+// page (`moved`), whose own win; until then a browser's page on the Mac gives the ones nobody has given. `page-choices`
+// tells what shows them that some are other than they were.
+function followPage() {
+  if (!state.settings) return;
+  const own = app.native || state.remoteSession?.remote === false;
+  const early = own && !state.settings.page?.moved;
+  const made = {};
+  let changed = false;
+  for (const key of SHARED) {
+    const kept = store.get(key, null);
+    const next = state.settings.page?.[key] ?? null;
+    if (sharing.has(key) || same(kept, next)) continue;
+    if (early && kept !== null && (app.native || next === null)) { made[key] = kept; continue; }
+    if (next === null && !own && !state.remoteSession) continue;
+    store.keep(key, next ?? undefined);
+    emit('prefs', { key });
+    changed = true;
+  }
+  if (changed) emit('page-choices');
+  if (early && (app.native || Object.keys(made).length)) post('/api/settings', { page: { ...made, ...(app.native ? { moved: true } : {}) } }).then(saved => { state.settings = saved; }, fail);
 }
 const settingsByHost = new Map(), settingsReadsByHost = new Map();
 // A remote owns its CLI configuration and credentials. Poly's harness preferences always come from this
@@ -2557,12 +2764,15 @@ function takeConnection(status, gone = false) {
 // Reconnection bar: "Reconnecting to Poly…" when the engine stream drops, or "Reconnecting to {name}…" when the open
 // chat's remote machine is reconnecting.
 function renderOffline() {
-  const bar = document.getElementById('offline');
-  if (!bar) return;
   const machine = state.project?.connection ? state.connections.find(status => status.id === state.project.connection) : null;
   const away = Boolean(machine) && (dropped.has(machine.id) || (machine.state !== 'connected' && machine.state !== 'off'));
-  bar.replaceChildren(state.connected ? (away ? `Reconnecting to ${machine.name}…` : '') : 'Reconnecting to Poly…');
-  bar.hidden = state.connected && !away;
+  const words = state.connected ? (away ? `Reconnecting to ${machine.name}…` : '') : 'Reconnecting to Poly…';
+  // The phone has one over Home's list too, each with Retry: a phone that slept or changed networks is asked to try now.
+  for (const bar of document.querySelectorAll('.offline')) {
+    bar.replaceChildren(...(shell.phone && !state.connected
+      ? [el('span', { class: 'spinner', 'aria-hidden': 'true' }), el('span', null, words), el('button', { type: 'button', class: 'btn', onclick: reconnect }, 'Retry')] : [words]));
+    bar.hidden = state.connected && !away;
+  }
 }
 on('route', renderOffline);
 on('index', renderOffline);
@@ -2580,14 +2790,15 @@ function focusRequestCard(requestId) {
   const selector = `[data-request-id="${CSS.escape(requestId)}"]`;
   const tryFocus = () => {
     if (ticket !== focusCardTicket) return true;
-    const target = document.querySelector(`#conversation ${selector}`) || document.querySelector(selector);
+    const matches = [...document.querySelectorAll(`#panes ${selector}`), ...document.querySelectorAll(selector)];
+    const target = matches.find(node => !node.closest('[hidden]')) || matches[0] || null;
     if (!target) return false;
     target.scrollIntoView({ behavior: 'smooth', block: 'center' });
     if (typeof target.focus === 'function') target.focus({ preventScroll: true });
     return true;
   };
   if (tryFocus()) return;
-  const host = document.getElementById('conversation') || document.body;
+  const host = document.getElementById('panes') || document.getElementById('conversation') || document.body;
   const observer = new MutationObserver(() => {
     if (tryFocus()) {
       observer.disconnect();
@@ -2610,23 +2821,42 @@ async function openDeepLinkChat(chatId, { reveal = true, focus = false, requestI
     summary = chatSummary(chatId);
     side = summary ? null : findSideChat(chatId);
   }
+  const hasRealParent = item => Boolean(item?.sideParent && !String(item.sideParent).startsWith('session:'));
+  const openSideUnderParent = async (parentId, sideInfo) => {
+    if (ownChatTab() === 'chat') reopenChat();
+    bringFront(ownChatTab());
+    // Ensure split view is active (never maximized/full-view or chat-only) so the main chat and side chat show together.
+    const layout = currentLayout();
+    if (!shell.phone && (layout.view !== 'split' || layout.fullDefault)) {
+      layout.view = 'split';
+      layout.fullDefault = false;
+      changed();
+    }
+    const { reopenSideChat } = await import('./final-conversation/side.js');
+    await reopenSideChat(poly, {
+      parentId,
+      sideId: sideInfo.id,
+      agent: sideInfo.agent || null,
+      title: sideInfo.title || null,
+      focus: !requestId && focus,
+      where: 'thread',
+    });
+  };
   // A notification or thread link names a conversation, even when its saved workspace left a file or terminal in front.
-  const owner = side?.sideParent || chatId;
-  await openChat(owner, { reveal, focus: side || requestId ? false : focus });
+  const owner = hasRealParent(side) ? side.sideParent : chatId;
+  await openChat(owner, { reveal, focus: hasRealParent(side) || requestId ? false : focus });
   if (state.chatId !== owner || (!summary && !side && !state.chat)) return;
   shell.closeOverlays();
-  if (!side && !state.chat?.archived && state.chat?.sideParent && !String(state.chat.sideParent).startsWith('session:')) {
+  if (!hasRealParent(side) && !state.chat?.archived && hasRealParent(state.chat)) {
     const parent = state.chat.sideParent;
     const loaded = state.chat;
     await openChat(parent, { reveal, focus: false });
-    if (state.chatId === parent) {
-      poly.background.open({ kind: 'side', id: loaded.id, agent: loaded.agent || null, title: loaded.title || null });
-    }
+    if (state.chatId === parent) await openSideUnderParent(parent, loaded);
     if (requestId) focusRequestCard(requestId);
     return;
   }
-  if (side?.sideParent) {
-    poly.background.open({ kind: 'side', id: side.id, agent: side.agent || null, title: side.title || null });
+  if (hasRealParent(side)) {
+    await openSideUnderParent(side.sideParent, side);
   } else {
     bringFront(ownChatTab());
   }
@@ -2637,8 +2867,7 @@ const openThread = (chatId, options = {}) => openDeepLinkChat(chatId, { reveal: 
 // Codex, Claude or T3 Code window's does, so the first letters typed are not lost (unless the person is already in a field).
 async function firstRoute() {
   const last = store.get('route', null) || {};
-  const isPhoneLayout = !app.native && (app.ios || (state.remoteSession?.remote === true && window.matchMedia?.('(max-width: 768px)').matches));
-  const focus = !isPhoneLayout && (!document.activeElement || document.activeElement === document.body);
+  const focus = !shell.phone && (!document.activeElement || document.activeElement === document.body);
   const params = new URLSearchParams(location.search);
   const requestedChat = params.get('chat');
   const focusApproval = params.get('focusApproval');
@@ -2647,13 +2876,11 @@ async function firstRoute() {
     params.delete('focusApproval');
     const nextSearch = params.toString();
     try {
-      history.replaceState(null, document.title, `${location.pathname}${nextSearch ? `?${nextSearch}` : ''}${location.hash}`);
+      history.replaceState(history.state, document.title, `${location.pathname}${nextSearch ? `?${nextSearch}` : ''}${location.hash}`);
     } catch { /* ignore history restrictions */ }
-    if (requestedChat) {
-      return openDeepLinkChat(requestedChat, { reveal: true, focus: !focusApproval && focus, requestId: focusApproval || null });
-    }
   }
-  // The chat's read is not waited for: its machine may be silent.
+  // A chat's read is not waited for: its machine may be silent.
+  if (requestedChat) { openDeepLinkChat(requestedChat, { reveal: true, focus: !focusApproval && focus, requestId: focusApproval || null }).catch(fail); return undefined; }
   if (last.chatId && chatSummary(last.chatId)) { openChat(last.chatId, { reveal: false, focus }); return undefined; }
   if (last.projectId && projectById(last.projectId)) { openProject(last.projectId, { reveal: false, focus }); return undefined; }
   const first = ordered(state.projects)[0];
@@ -2667,6 +2894,7 @@ function setConnected(value) {
   const changed = state.connected !== value;
   state.connected = value;
   renderOffline();
+  if (changed && value && shell.phone) dismissToasts(NO_ANSWER);
   if (changed) emit('chat', {});
 }
 const parse = event => { try { return JSON.parse(event.data); } catch { return null; } };
@@ -2708,7 +2936,8 @@ function sendPresence(force = true) {
   const key = JSON.stringify(presence);
   if (!force && lastPresence === key) return;
   lastPresence = key;
-  post('/api/presence', presence).catch(() => { lastPresence = ''; });
+  // On a reload WebKit can deliver the last visibility change after pagehide. Let that small POST finish.
+  post('/api/presence', presence, { keepalive: !app.native && document.hidden }).catch(() => { lastPresence = ''; });
 }
 function schedulePresence() {
   if (presenceQueued) return;
@@ -2808,7 +3037,8 @@ function connect() {
   events.addEventListener('chat', event => { if (!live()) return; touch(); const data = parse(event); chatLevels.get(data?.chat)?.owe(); emit('chat-changed', data); });
   events.addEventListener('index', () => { if (!live()) return; touch(); indexSeq += 1; readProjects().catch(() => {}); });
   events.addEventListener('summary', event => { if (!live()) return; touch(); applySummary(parse(event)?.summary); });
-  for (const type of ['terminal', 'terminals', 'terminal-reset', 'cua', 'agent-lists', 'unread', 'alert', 'remote-access', 'speech']) {
+  events.addEventListener('settings', () => { if (!live()) return; touch(); readSettings(true).catch(() => {}); });
+  for (const type of ['terminal', 'terminals', 'terminal-reset', 'terminal-resized', 'cua', 'agent-lists', 'unread', 'alert', 'remote-access', 'speech']) {
     events.addEventListener(type, event => {
       if (!live()) return;
       touch();
@@ -2896,14 +3126,16 @@ function start() {
     // Track mobile virtual keyboard height via `visualViewport` for composer inset.
     if (window.visualViewport) {
       const syncKeyboard = () => {
-        const narrow = app.ios || window.matchMedia('(max-width: 768px)').matches;
+        const narrow = shell.phone || window.matchMedia('(max-width: 768px)').matches;
         if (!narrow) {
           document.documentElement.style.setProperty('--vv-keyboard', '0px');
           return;
         }
         const vv = window.visualViewport;
-        const inset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
-        document.documentElement.style.setProperty('--vv-keyboard', `${inset}px`);
+        const inset = (shell.phone ? document.documentElement.clientHeight - vv.height * vv.scale : window.innerHeight - vv.height) - vv.offsetTop;
+        document.documentElement.style.setProperty('--vv-keyboard', `${Math.max(0, Math.round(inset))}px`);
+        // Safari pushes the whole page up over the keyboard, header and all: a phone's pages then begin where the view does.
+        if (shell.phone) document.documentElement.style.setProperty('--vv-top', `${Math.round(vv.offsetTop)}px`);
       };
       window.visualViewport.addEventListener('resize', syncKeyboard);
       window.visualViewport.addEventListener('scroll', syncKeyboard);
@@ -3042,6 +3274,8 @@ const shownLeaf = leaf => {
   const layout = currentLayout();
   const leaves = leavesOf(layout.root);
   if (!leaves.includes(leaf)) return true;
+  // A phone shows one pane, the last used, whatever a wider window of this device left open beside it.
+  if (shell.phone) return leaf === byRecency(layout).find(hasVisibleContent);
   if (layout.view === 'chat') return leaf === chatPaneOf(layout);
   if (layout.view !== 'full') return true;
   const kept = paneById(layout, layout.fullPane);
@@ -3603,6 +3837,8 @@ function placeFor(layout, record, owner = null, preference = null) {
   const chat = chatPaneOf(layout);
   const into = leaf => ({ type: 'into', leaf });
   if (!chat) return into(byRecency(layout).find(shownLeaf) || leavesOf(layout.root)[0]);
+  // The phone shows one tab at a time, a page over the chat: none stands beside it.
+  if (shell.phone) return into(chat);
   const same = leaf => leaf.tabs.some(entry => classOf(entry.kind, entry.id) === cls && (entry.owner || null) === owner);
   const beside = side => {
     const there = byRecency(layout).filter(leaf => leaf !== chat && sideOf(layout, leaf) === side);
@@ -4403,6 +4639,7 @@ function rescueFocus() {
   const host = hostOfPanes();
   const active = document.activeElement;
   if (!host || !active || !host.contains(active) || !active.closest('.pane[hidden], .tab-body[hidden], .tab-body.behind')) return;
+  if (shell.phone) { active.blur(); return; }
   const leaf = focusedPane();
   const front = leaf && shownLeaf(leaf) ? frontOf(leaf) : null;
   const item = front ? tabRecords.get(front)?.item : null;
@@ -5245,7 +5482,7 @@ export const poly = {
   ui: { el, icon, toast, notice, confirm, prompt, menu, place, noteToggleDismissed, wasToggleDismissed, bindOverlay, time, sash },
   panels, commands, store,
   nonce: document.querySelector('meta[name="poly-style-nonce"]')?.getAttribute('content') || '',
-  app, open,
+  app, open, offers,
   composer: null,
   workbench: null,
 };
@@ -5351,6 +5588,7 @@ poly.tabs = {
     if (dirty !== undefined) record.dirty = Boolean(dirty);
     if (agent !== undefined) record.agent = typeof agent === 'string' && agent ? agent : null;
     drawItem(record);
+    if (shell.phone) emit('tab-look', { id: record.id });
   },
   // Split a tab into a pane beside its current one and query whether a tab shares the chat pane.
   split(id, side = 'right') { splitTab(ownId(id), side); return true; },
@@ -5381,7 +5619,7 @@ poly.tabs = {
       const shown = shownLeaf(leaf);
       return liveIn(leaf).map(entry => {
         const record = tabRecords.get(entry.id);
-        return { id: record.id, kind: record.kind, title: shownTitle(record), tooltip: record.tooltip, pane: leaf.id, front: record.id === front, shown: shown && record.id === front, preview: Boolean(record.preview) };
+        return { id: record.id, kind: record.kind, title: shownTitle(record), tooltip: record.tooltip, pane: leaf.id, front: record.id === front, shown: shown && record.id === front, preview: Boolean(record.preview), closable: record.closable, dirty: Boolean(record.dirty) };
       });
     });
   },
@@ -6016,6 +6254,8 @@ function keepTab(record) {
 // Open a chat to the side in a half-width split beside the active pane (focusing it if already open), or at an explicit
 // drop `target` (`dropTargetAt`) via unified `placeTab` so existing chat tabs move in place rather than duplicating.
 function openToSide(chatId, { side = 'right', focus = true, target = null } = {}) {
+  // A phone has no side: the chat asked for takes the screen, and one opened beside others waits on Home.
+  if (shell.phone) { if (focus) void openChat(chatId).catch(fail); return true; }
   const holder = scopes.find(scope => scope.enabled && ownOf(scope).chatId === chatId);
   if (holder) {
     if (target) placeTab(holder.record.id, target, { focus: false });
@@ -6157,8 +6397,22 @@ const chatTabs = {
   use(make) { makeChatTab = make; },
 };
 
+// The phone's layout (`mobile-shell.js`, `mobile.css`): the iOS app, or a paired device with a phone's screen, upright or
+// on its side. Before the page is told which it is, one opened without the Mac's own `?token=` is a paired one, so that
+// the desktop's frame never shows first. `shell.phone` and the class on the root say so; `phone` tells of a change.
+const phoneScreen = window.matchMedia('(max-width: 768px), (max-height: 500px) and (pointer: coarse)');
+const wantsPhone = () => !app.native && (app.ios || (phoneScreen.matches && (state.remoteSession ? state.remoteSession.remote === true : !token)));
+function syncPhone() {
+  const on = wantsPhone();
+  if (on === shell.phone) return;
+  shell.phone = on;
+  document.documentElement.classList.toggle('phone-ui', on);
+  renderPanes();
+  emit('phone', on);
+}
 // The shell's own, for shell.js and the files it mounts.
 export const shell = {
+  phone: false,
   chatTabs,
   // The chat menu's first items for a chat, `items(chatId)`, given by shell.js, read by `projects.js` `chatMenu`.
   columns: {},
@@ -6170,6 +6424,9 @@ export const shell = {
   // Internal pane hooks exposed to `shell.js`: main chat body (`#conversation` + `#composer`), render trigger, ⌘W and
   // tab-cycle handlers, minimum center width, and chat tab context menu.
   tabs: {
+    // A tab's own menu, and its close as its × does it, asking where the tab asks: a phone's page has them (`mobile-pages.js`).
+    menu: tabMenu,
+    close: closeByOwner,
     toggleContent() {
       const layout = currentLayout();
       if (layout.view !== 'full') { this.setView(layout.view === 'chat' ? 'split' : 'chat'); return true; }
@@ -6232,6 +6489,9 @@ export const shell = {
     reopenChat: () => { if (activeScope && activeScope !== scopes[0]) focusScope(scopes[0]); return reopenChat(); },
   },
 };
+phoneScreen.addEventListener('change', syncPhone);
+on('remote-session', syncPhone);
+syncPhone();
 // Instant WKWebView hover tooltips — macOS WKWebView delays or drops native `title` tooltips, so interactive
 // toolbar/chrome controls use a single crisp floating tooltip (220ms open, 0ms when gliding across siblings), including
 // the "This chat" card (`.lower-section`) where MCP server counts and Reconnect details live, and the window's own
@@ -6257,6 +6517,7 @@ export const shell = {
     if (active) { restore(); active = null; }
   };
   const targetOf = node => {
+    if (shell.phone) return null;
     const found = node?.closest?.('[title], [data-tip]');
     if (!found || !found.closest(SCOPE)) return null;
     if (found.getAttribute('aria-expanded') === 'true') return null;
@@ -6338,4 +6599,4 @@ export const shell = {
 
 export { start };
 // Internal helpers passed to lazily loaded `final-frame/hand.js`.
-export { el, icon, keyLabel, place, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, closeOwnChat, canReopenTab, reopenTab, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast };
+export { el, icon, keyLabel, place, viewRoom, state, commands, fail, focusBefore, returnFocus, chatOfTab, tabRecords, paneHolding, recordLayout, liveIn, splitTab, maximizePane, restorePanes, frontOf, closableIn, closeMany, chatMenuOf, chatRenameOf, keepTab, contentPins, toggleContentPin, closeByOwner, closeOwnChat, canReopenTab, reopenTab, shownTitle, nameTab, drawItem, bringFront, currentLayout, leavesOf, placeTab, changed, openToSide, newChatToSide, openableChats, toast };

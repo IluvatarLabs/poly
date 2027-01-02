@@ -212,10 +212,6 @@ export function files(poly, kit, seen) {
   const placeOf = scope => (scope ? `${poly.state.project?.connection || ''}\n${trim(shell.chatSummary(poly.state.chatId)?.checkout?.folder || scope.folder)}` : null);
   async function readCli() {
     const scope = kit.scope(), key = scope?.key || null;
-    if (poly.state.remoteSession?.remote === true) {
-      cli = { key, folders: [], loading: false, error: null };
-      return;
-    }
     // The folder's last reading stands while it is read again, so that Refresh or another chat does not take its rows away.
     const place = placeOf(scope);
     const reading = cli = { key, place, folders: cli.place === place ? cli.folders : [], loading: Boolean(scope), error: null };
@@ -479,13 +475,13 @@ export function files(poly, kit, seen) {
       // Folders in the tree can open directly in a middle Folder Browser tab or terminal.
       ...(!file ? [{ label: 'Browse in tab', run: () => openFolder(pathOf(place), { mode: 'tab' }) }] : []),
       ...(file && !skipViews ? viewActions(place) : []),
-      openWithItem(place),
-      name ? { label: 'Reveal in Finder', disabled: true, title: `On ${name}` } : { label: 'Reveal in Finder', run: () => openWith('finder', place).catch(shell.fail) },
+      ...(poly.offers('open') ? [openWithItem(place),
+        name ? { label: 'Reveal in Finder', disabled: true, title: `On ${name}` } : { label: 'Reveal in Finder', run: () => openWith('finder', place).catch(shell.fail) }] : []),
       ...(!file ? [canOpenTerminalAt(place.scope)
         ? { label: 'Open terminal here', run: () => openTerminalAt(pathOf(place), place.scope) }
         : { label: 'Open terminal here', disabled: true, title: `On ${name || 'another host'}` }] : []),
     ];
-    if (file && !name) opening.push({ label: 'Open in terminal editor…', run: async () => {
+    if (file && !name && poly.offers('open')) opening.push({ label: 'Open in terminal editor…', run: async () => {
       try {
         const apps = (await poly.get('/api/editors')).filter(app => app.kind === 'terminal' && ['Terminal', 'iTerm'].includes(app.app));
         poly.ui.menu(document.activeElement, apps.length ? apps.map(app => ({ label: app.name, run: () => poly.post(kit.api('/api/files/terminal-editor', { folder: place.folder }, place.scope), { path: place.path, app: app.app }).catch(shell.fail) })) : [{ label: 'No supported terminal found', disabled: true }]);
@@ -499,7 +495,7 @@ export function files(poly, kit, seen) {
       } catch (error) { shell.fail(error); }
     } });
     // Download a remote file or folder (`remotes.download` via `scp`).
-    if (name && !poly.state.remoteSession?.remote) opening.push({ label: 'Download', run: () => download(place) });
+    if (name && poly.offers('open')) opening.push({ label: 'Download', run: () => download(place) });
     const items = [...opening, '-', ...copyItems(place, file)];
     // A CLI's single file (its `CLAUDE.md`, `settings.json` …) stands alone: nothing is made, copied or removed beside it.
     if (entry && !(entry.top && entry.kind === 'file')) {
@@ -2133,7 +2129,7 @@ export function files(poly, kit, seen) {
       actions.append(seg);
     }
     if (kind === 'Markdown' || kind === 'SVG') actions.append(iconButton('copy', `Copy ${kind}`, () => copyText(doc.editor?.text() || '')));
-    if (kind === 'HTML' && !remoteNameFor(doc.scope)) actions.append(iconButton('external', 'Open in default browser', () => openHtml(doc, 'default')));
+    if (kind === 'HTML' && !remoteNameFor(doc.scope) && poly.offers('open')) actions.append(iconButton('external', 'Open in default browser', () => openHtml(doc, 'default')));
     doc.head.hidden = false;
     doc.head.replaceChildren(crumb, actions);
   }
@@ -2690,6 +2686,7 @@ export function files(poly, kit, seen) {
   function failed(doc, error) {
     if (missing(error)) { gone(doc); return; }
     const opener = item => {
+      if (!poly.offers('open')) return '';
       const control = button(item.label, 'btn', () => item.run());
       control.disabled = Boolean(item.disabled);
       if (item.title) control.title = item.title;
@@ -3632,9 +3629,9 @@ export function files(poly, kit, seen) {
     const items = [
       ...openSection,
       ...(openSection.length ? ['-'] : []),
-      remoteName
+      ...(poly.offers('open') ? [remoteName
         ? { label: 'Reveal in Finder', disabled: true, title: `On ${remoteName}` }
-        : { label: 'Reveal in Finder', run: () => openWith('finder', { folder: null, path: resolved.abs, scope: resolved.scope }).catch(shell.fail) },
+        : { label: 'Reveal in Finder', run: () => openWith('finder', { folder: null, path: resolved.abs, scope: resolved.scope }).catch(shell.fail) }] : []),
       sameHost
         ? { label: 'Open terminal here', run: () => openTerminalAt(resolved.abs, resolved.scope) }
         : { label: 'Open terminal here', disabled: true, title: `On ${remoteName || 'another host'}` },

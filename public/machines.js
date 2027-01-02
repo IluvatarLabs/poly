@@ -192,7 +192,7 @@ export function machineItems(status, { place = 'sidebar', ...options } = {}) {
   const forceRestart = status.on && (connected || status.silent || ['connecting', 'reconnecting', 'cannot-connect'].includes(status.state))
     ? [{ label: 'Force restart…', run: () => forceRestartHost(status.id).catch(error => (options.fail || shell.fail)(error.message)) }] : [];
   const offWhile = status.on && !connected ? [{ label: 'Disconnect', run: () => disconnectMachine(status, options) }] : [];
-  const editor = !status.port && !status.identityFile && !/^ssh:\/\//.test(status.host)
+  const editor = poly.offers('open') && !status.port && !status.identityFile && !/^ssh:\/\//.test(status.host)
     ? [{ label: 'Open in VS Code…', disabled: !connected, title: away, run: () => openHostEditor(status).catch(error => (options.fail || shell.fail)(error.message)) }] : [];
   const update = connected && status.upgradePending && place !== 'settings' ? [{ label: 'Update now…', run: () => updateHost(status, options) }] : [];
   const items = place === 'settings'

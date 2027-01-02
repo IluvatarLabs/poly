@@ -2,6 +2,7 @@
 // Keeps agent turns, terminals, and background tasks alive across SSH disconnects, laptop sleep, and Mac Poly Quit.
 // Speaks the JSON-line protocol exclusively over a mode-0600 AF_UNIX socket authenticated by a 256-bit token file;
 // opens zero TCP/UDP ports. Thin `server/remote-bridge.ts` processes attach over SSH stdio and detach freely.
+import buffer from 'node:buffer';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
@@ -93,7 +94,15 @@ const HELLO_TIMEOUT_MS = 10_000;
 const FOREIGN_ACTIVE_MS = 20_000;
 const IDLE_CHECK_MS = 15_000;
 const MAILBOX_RPC_MS = 15_000;
+const MAX_STAGED_BODY = Math.min(buffer.constants.MAX_STRING_LENGTH, 128 * 1024 * 1024);
 const UNCACHEABLE_POST = /^\/api\/terminals\/[^/]+\/(?:write|resize)$/;
+
+interface IncomingRequest {
+  req: Record<string, unknown>;
+  chunks: string[];
+  bytes: number;
+  tooLarge: boolean;
+}
 
 interface ReplayEntry {
   seq: number;
@@ -112,6 +121,8 @@ interface BridgeClient {
   connectionId: string;
   lastHeardAt: number;
   inflight: Map<unknown, InflightEntry>;
+  incoming: Map<unknown, IncomingRequest>;
+  incomingBytes: number;
   writer: Writer;
 }
 
@@ -264,6 +275,8 @@ async function main(): Promise<void> {
       entry.body?.destroy();
     }
     bridge.inflight.clear();
+    bridge.incoming.clear();
+    bridge.incomingBytes = 0;
     if (destroySocket && !bridge.socket.destroyed) {
       bridge.socket.destroy();
     }
@@ -284,7 +297,7 @@ async function main(): Promise<void> {
 
   function sendToBridge(bridge: BridgeClient, message: Record<string, unknown>): void {
     if (activeBridge !== bridge || bridge.socket.destroyed || !bridge.socket.writable) return;
-    try { bridge.socket.write(`${JSON.stringify(message)}\n`); } catch { /* handled on socket error/close */ }
+    try { bridge.writer.line(`${JSON.stringify(message)}\n`); } catch { /* handled on socket error/close */ }
   }
 
   async function handleBridgeLine(bridge: BridgeClient, line: string): Promise<void> {
@@ -308,6 +321,11 @@ async function main(): Promise<void> {
       return;
     }
     if ('cancel' in request) {
+      const staged = bridge.incoming.get(request.cancel);
+      if (staged) {
+        bridge.incomingBytes = Math.max(0, bridge.incomingBytes - staged.bytes);
+        bridge.incoming.delete(request.cancel);
+      }
       const entry = bridge.inflight.get(request.cancel);
       if (entry) {
         entry.cancelled = true;
@@ -324,6 +342,50 @@ async function main(): Promise<void> {
         else waiting.reject(new Error(typeof request.error === 'string' ? request.error : 'The primary machine refused the mailbox request.'));
       }
       return;
+    }
+    // Chunked upstream request frames are staged synchronously before any await so arrival order is preserved.
+    if (request.more === true && 'method' in request && 'id' in request) {
+      const prev = bridge.incoming.get(request.id);
+      if (prev) bridge.incomingBytes = Math.max(0, bridge.incomingBytes - prev.bytes);
+      bridge.incoming.set(request.id, { req: request, chunks: [], bytes: 0, tooLarge: false });
+      return;
+    }
+    if (typeof request.piece === 'string' && 'id' in request) {
+      const staged = bridge.incoming.get(request.id);
+      if (staged && !staged.tooLarge) {
+        const pieceBytes = Buffer.byteLength(request.piece, 'utf8');
+        if (bridge.incomingBytes + pieceBytes > MAX_STAGED_BODY) {
+          bridge.incomingBytes = Math.max(0, bridge.incomingBytes - staged.bytes);
+          staged.chunks = [];
+          staged.bytes = 0;
+          staged.tooLarge = true;
+        } else {
+          staged.chunks.push(request.piece);
+          staged.bytes += pieceBytes;
+          bridge.incomingBytes += pieceBytes;
+        }
+      }
+      // Acknowledge every piece immediately so the sender's upload window stays balanced even after cancel or overflow.
+      sendToBridge(bridge, { ack: request.id });
+      return;
+    }
+    if (request.end === true && 'id' in request) {
+      const staged = bridge.incoming.get(request.id);
+      if (!staged) return;
+      bridge.incoming.delete(request.id);
+      bridge.incomingBytes = Math.max(0, bridge.incomingBytes - staged.bytes);
+      if (staged.tooLarge) {
+        sendToBridge(bridge, {
+          id: request.id,
+          status: 413,
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({ error: 'Request body is too large.' }),
+        });
+        return;
+      }
+      const assembled: Record<string, unknown> = { ...staged.req, body: staged.chunks.join('') };
+      delete assembled.more;
+      request = assembled;
     }
     // Keepalive `{}` or control line with no method.
     if (!('method' in request)) return;
@@ -574,6 +636,8 @@ async function main(): Promise<void> {
           connectionId: connId,
           lastHeardAt: Date.now(),
           inflight: new Map(),
+          incoming: new Map(),
+          incomingBytes: 0,
           writer,
         };
         activeBridge = bridge;
@@ -610,6 +674,7 @@ async function main(): Promise<void> {
           engineVersion,
           upgradePending,
           linger: lingerMonitor.current(),
+          chunkedRequests: true,
         };
         let lastSentSeq = toReplay.length > 0 ? toReplay[toReplay.length - 1].seq : eventSeq;
         try {
@@ -673,6 +738,8 @@ async function main(): Promise<void> {
         entry.body?.destroy();
       }
       current.inflight.clear();
+      current.incoming.clear();
+      current.incomingBytes = 0;
       if (!holdForControl) {
         try { current.socket.end(); } catch { /* ignore */ }
       }

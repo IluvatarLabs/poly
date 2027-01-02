@@ -2,7 +2,7 @@
 // transcription engine (local GPU/CPU models, Apple Speech, cloud BYOK, custom command),
 // recognition & opt-in AI cleanup (filler removal, project context, dictionary, LLM cleanup),
 // and inline Test Dictation.
-import { poly } from '../core.js';
+import { poly, shell } from '../core.js';
 import { button, prefer } from '../settings.js';
 import { chooseMicrophone, mediaCapabilities, mediaList } from '../final-media/controls.js';
 
@@ -122,15 +122,15 @@ function backendLabel(backends) {
   return [...new Set(names)].join(', ');
 }
 
-function formatEngineLabel(rawEngine) {
+function formatEngineLabel(rawEngine, localLabel) {
   const value = String(rawEngine || '');
   if (!value) return 'Unknown';
+  if (value === 'local' || value.startsWith('local:')) return localLabel;
   if (ENGINE_LABELS[value]) return ENGINE_LABELS[value];
   if (value.startsWith('cloud:')) {
     const sub = value.slice(6);
     return ENGINE_LABELS[sub] || sub;
   }
-  if (value.startsWith('local:')) return 'Local';
   return value;
 }
 
@@ -156,13 +156,35 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
   let localAdvancedOpen = false;
   let cleanupAdvancedOpen = false;
   let linkPathDraft = '';
+  let hfRepoDraft = '';
+  let hfInstalling = false;
+  let hfError = '';
   let dictTermDraft = '';
   let dictAliasesDraft = '';
   let busyModels = new Set();
   const downloadErrors = new Map();
+  const requestedCliModels = new Set();
+  const customCleanupModelTargets = new Set();
+
+  poly.on('models', agent => {
+    if (isVisible() && (agent === 'claude' || agent === 'codex')) draw();
+  });
+  poly.on('lists', () => {
+    if (isVisible() && status?.settings?.cleanup?.enabled) draw();
+  });
+
+  function ensureCliModels(agent) {
+    if (agent !== 'claude' && agent !== 'codex') return;
+    if (!poly.models?.read) return;
+    const existing = poly.models.list?.(agent);
+    if (existing?.models?.length) return;
+    if (requestedCliModels.has(agent)) return;
+    requestedCliModels.add(agent);
+    poly.models.read(agent).catch(() => {});
+  }
 
   // Inline test dictation state
-  let testGen = 0;
+  let testCapture = null;
   let testEscapeBound = false;
   let testState = 'idle'; // 'idle' | 'starting' | 'recording' | 'transcribing' | 'cleaning'
   let testController = null;
@@ -202,7 +224,8 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
   }
 
   function stopTestQuietly() {
-    testGen += 1;
+    testCapture?.abort();
+    testCapture = null;
     const ctrl = testController;
     const skip = testSkipFn;
     testController = null;
@@ -226,6 +249,9 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       microphones = null;
       busyModels.clear();
       downloadErrors.clear();
+      requestedCliModels.clear();
+      customCleanupModelTargets.clear();
+      hfError = '';
       testResult = null;
       testError = '';
     }
@@ -245,6 +271,10 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       status = nextStatus;
       if (Array.isArray(nextMics)) microphones = nextMics;
       loadError = null;
+      if (status.settings?.cleanup?.enabled) {
+        const prov = status.settings.cleanup.provider;
+        if (prov === 'claude' || prov === 'codex') ensureCliModels(prov);
+      }
     } catch (error) {
       if (current !== ticket) return;
       loadError = error?.message || 'Voice settings could not be read.';
@@ -392,6 +422,32 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     }
   }
 
+  async function installHuggingFaceModel(repoValue) {
+    const trimmed = String(repoValue || '').trim();
+    if (!trimmed) {
+      hfError = 'Enter a Hugging Face repo ID (org/repo) or huggingface.co URL.';
+      draw({ force: true });
+      return;
+    }
+    hfInstalling = true;
+    hfError = '';
+    draw({ force: true });
+    try {
+      const installed = await poly.post('/api/speech/models/download-hf', { repo: trimmed });
+      hfRepoDraft = '';
+      hfError = '';
+      await read();
+      tell(`${installed?.name || trimmed} downloaded`);
+    } catch (error) {
+      const msg = error?.message || String(error);
+      if (!/cancel/i.test(msg)) hfError = msg;
+      await read();
+    } finally {
+      hfInstalling = false;
+      draw({ force: true });
+    }
+  }
+
   function updateTestMeterDom() {
     if (!testLevelNode || !testLevelNode.isConnected) return;
     testLevelNode.querySelectorAll('i').forEach((bar, index) => {
@@ -402,7 +458,11 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
 
   async function startTest() {
     if (testState !== 'idle') return;
-    const gen = ++testGen;
+    testCapture?.abort();
+    testCapture = new AbortController();
+    const { signal } = testCapture;
+    // Phone Back returns to the list without closing Settings or selecting another section.
+    shell.phonePage?.signal.addEventListener('abort', cancelTest, { once: true, signal });
     testError = '';
     testResult = null;
     testPreview = '';
@@ -412,22 +472,23 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     draw({ force: true });
     try {
       const media = await import('../media.js');
-      if (gen !== testGen) return;
+      if (signal.aborted) return;
       const ctrl = await media.startTestDictation({
+        signal,
         onState: next => {
-          if (gen !== testGen) return;
+          if (signal.aborted) return;
           testState = next;
           syncTestEscape();
           if (next !== 'recording') testLevels = [];
           draw({ force: true });
         },
         onLevel: rms => {
-          if (gen !== testGen) return;
+          if (signal.aborted) return;
           testLevels = [...testLevels, rms].slice(-TEST_BARS);
           updateTestMeterDom();
         },
         onPreview: text => {
-          if (gen !== testGen) return;
+          if (signal.aborted) return;
           testPreview = String(text || '').trim();
           if (testPreviewNode && testPreviewNode.isConnected) {
             testPreviewNode.textContent = testPreview;
@@ -437,7 +498,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
           }
         },
         onRegisterSkip: fn => {
-          if (gen !== testGen) {
+          if (signal.aborted) {
             if (typeof fn === 'function') fn();
             return;
           }
@@ -445,7 +506,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
           syncTestEscape();
         },
       });
-      if (gen !== testGen) {
+      if (signal.aborted) {
         if (ctrl) void ctrl.cancel().catch(() => {});
         return;
       }
@@ -458,7 +519,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       testController = ctrl;
       syncTestEscape();
     } catch (error) {
-      if (gen !== testGen) return;
+      if (signal.aborted) return;
       testController = null;
       testSkipFn = null;
       testState = 'idle';
@@ -471,17 +532,17 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
   async function stopTest() {
     const ctrl = testController;
     if (!ctrl) return;
-    const gen = testGen;
+    const { signal } = testCapture;
     testController = null;
     try {
       const res = await ctrl.stop();
-      if (gen !== testGen) return;
+      if (signal.aborted) return;
       if (res) testResult = res;
     } catch (error) {
-      if (gen !== testGen) return;
+      if (signal.aborted) return;
       testError = error?.message || String(error);
     } finally {
-      if (gen === testGen) {
+      if (!signal.aborted) {
         testSkipFn = null;
         testState = 'idle';
         syncTestEscape();
@@ -493,6 +554,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
   }
 
   function cancelTest() {
+    if (testState === 'idle') return;
     stopTestQuietly();
     draw({ force: true });
   }
@@ -573,8 +635,10 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     const hasApple = Boolean(caps.appleSpeech);
     const app = nativeMedia();
 
+    const remote = poly.state.remoteSession?.remote;
+    const localLabel = remote ? 'Connected computer' : 'Local';
     const engineOptions = [
-      ['local', 'Local (on-device)'],
+      ['local', remote ? localLabel : 'Local (on-device)'],
       ...(hasApple
         ? [['apple', 'Apple Speech (macOS)']]
         : s.engine === 'apple'
@@ -591,7 +655,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         : currentEngine !== 'apple' && s.fallback === 'apple'
           ? [['apple', 'Apple Speech (Mac only)']]
           : []),
-      ...(currentEngine !== 'local' ? [['local', 'Local']] : []),
+      ...(currentEngine !== 'local' ? [['local', localLabel]] : []),
       ['none', 'None'],
     ];
     const currentFallback = fallbackOptions.some(([id]) => id === s.fallback) ? s.fallback : 'none';
@@ -620,7 +684,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       const v = poly.store.get('media-dictation-mode', 'auto');
       return v === 'hold' || v === 'toggle' || v === 'auto' ? v : 'auto';
     })();
-    inputRows.push({
+    if (!shell.phone) inputRows.push({
       id: 'voice-shortcut-mode',
       title: 'Shortcut behavior',
       hint: poly.commands.keyLabel('media.dictation'),
@@ -673,7 +737,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       });
     }
 
-    out.push({ heading: 'Input & Shortcut', rows: inputRows });
+    out.push({ heading: shell.phone ? 'Input' : 'Input & Shortcut', rows: inputRows });
 
     // ======== Section 2: Transcription Engine =======================================================================
     const engineRows = [];
@@ -719,7 +783,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         ),
       });
 
-      engineRows.push(apiKeyRow({
+      if (poly.offers('keys')) engineRows.push(apiKeyRow({
         id: 'voice-cloud-key',
         title: 'API key',
         keywords: `voice cloud api key secret ${providerId}`,
@@ -738,7 +802,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         onCommit: value => patchSettings('voice-cloud-model', { cloudModel: value }),
       }));
 
-      if (providerId === 'custom') {
+      if (providerId === 'custom' && poly.offers('keys')) {
         engineRows.push(textInputRow({
           id: 'voice-cloud-url',
           title: 'Base URL',
@@ -753,7 +817,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
 
     // ---- Conditional: Custom command engine ------------------------------------------------------------------------
     if (currentEngine === 'command') {
-      engineRows.push(textInputRow({
+      if (poly.offers('keys')) engineRows.push(textInputRow({
         id: 'voice-custom-command',
         title: 'Command',
         hint: 'Use {audio} where the recorded WAV path should be inserted',
@@ -793,15 +857,17 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       const anyInstalled = models.some(m => m.installed);
       engineRows.push({
         id: 'voice-local-models',
-        title: 'Local speech models',
-        keywords: 'voice local speech model gguf whisper parakeet download delete active streaming',
+        title: remote ? 'Speech models on connected computer' : 'Local speech models',
+        keywords: 'voice local speech model gguf whisper parakeet moonshine cohere granite qwen download delete active streaming huggingface',
         body: () => {
-          if (!models.length) return el('p', { class: 'settings-empty' }, 'No local models are cataloged.');
+          const extraDownloads = Object.values(downloads).filter(dl => dl?.modelId && !models.some(m => m.id === dl.modelId) && (dl.state === 'downloading' || dl.state === 'verifying'));
+          if (!models.length && !extraDownloads.length) return el('p', { class: 'settings-empty' }, 'No local models are cataloged.');
           return el('div', { class: 'voice-models' }, ...models.map(model => {
             const dl = downloads[model.id] || null;
             const isActive = Boolean(model.installed && s.localModelId === model.id);
             const isBusy = busyModels.has(model.id);
-            const isLinked = Boolean(model.reusedFrom || model.custom);
+            const isLinked = Boolean(model.reusedFrom);
+            const isHfCustom = Boolean(model.custom && !model.reusedFrom);
             const isDownloading = Boolean(dl && (dl.state === 'downloading' || dl.state === 'verifying'));
             const dlError = downloadErrors.get(model.id) || (dl?.state === 'error' ? (dl.error || 'Download failed.') : '');
 
@@ -817,6 +883,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
             if (model.recommended) pushBadge('Recommended', 'voice-badge-rec');
             if (model.supportsStreaming) pushBadge('Live', 'voice-badge-live');
             if (isLinked) pushBadge('Linked');
+            if (isHfCustom) pushBadge('Hugging Face');
 
             const metaParts = [formatBytes(model.size), model.languageSummary].filter(Boolean);
 
@@ -856,11 +923,26 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
                 metaParts.length ? el('div', { class: 'voice-model-meta' }, metaParts.join(' · ')) : null,
                 dlError ? el('div', { class: 'setting-error' }, dlError) : null),
               rightNode);
+          }), ...extraDownloads.map(dl => {
+            const { pct, label } = formatDownloadProgress(dl);
+            const displayName = String(dl.modelId).replace(/^hf:/, '');
+            return el('div', { class: 'voice-model-row' },
+              el('div', { class: 'voice-model-info' },
+                el('div', { class: 'voice-model-head' },
+                  el('span', { class: 'voice-model-name' }, displayName),
+                  el('span', { class: 'badge' }, 'Hugging Face')),
+                el('div', { class: 'voice-model-meta' }, 'Downloading SHA-256 verified GGUF')),
+              el('div', { class: 'voice-model-actions voice-progress-wrap', dataset: { voiceDl: dl.modelId } },
+                el('div', { class: 'voice-progress-col' },
+                  el('div', { class: 'voice-progress-bar' },
+                    el('div', { class: 'voice-progress-fill', style: { width: `${pct}%` } })),
+                  el('span', { class: 'voice-progress-text' }, label)),
+                button('Cancel', () => runModelAction('/api/speech/models/cancel', { modelId: dl.modelId }, dl.modelId))));
           }));
         },
       });
 
-      engineRows.push({
+      if (poly.offers('open')) engineRows.push({
         id: 'voice-local-link',
         title: 'Use existing GGUF model',
         keywords: 'voice link existing gguf local model file path handy huggingface',
@@ -902,7 +984,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         id: 'voice-local-advanced',
         title: 'Advanced local options',
         untitled: true,
-        keywords: 'voice advanced silero vad silence filter live preview streaming hardware metal gpu cpu unload idle model',
+        keywords: 'voice advanced silero vad silence filter live preview streaming hardware metal gpu cpu unload idle model huggingface gguf install',
         body: () => {
           const details = el('details', { class: 'voice-advanced', open: localAdvancedOpen });
           details.addEventListener('toggle', () => { localAdvancedOpen = details.open; });
@@ -911,6 +993,31 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
             el('div', { class: 'setting-text' }, el('span', { class: 'setting-name', title: tip }, name), hint ? el('span', { class: 'setting-hint' }, hint) : null),
             el('div', { class: 'setting-control' }, control));
           const save = patch => void patchSettings('voice-local-advanced', patch);
+
+          const hfInput = el('input', {
+            type: 'text',
+            class: 'input voice-link-input',
+            value: hfRepoDraft,
+            placeholder: 'org/repo or https://huggingface.co/…',
+            autocomplete: 'off',
+            spellcheck: 'false',
+            disabled: hfInstalling,
+            'aria-label': 'Hugging Face GGUF repository or URL',
+          });
+          hfInput.addEventListener('input', () => { hfRepoDraft = hfInput.value; });
+          hfInput.addEventListener('keydown', event => {
+            if (event.key === 'Enter' && !hfInstalling) { event.preventDefault(); void installHuggingFaceModel(hfInput.value); }
+          });
+
+          const hfRow = poly.offers('open') ? el('div', { class: 'voice-hf-wrap' },
+            el('div', { class: 'setting-text' },
+              el('span', { class: 'setting-name', title: 'Downloads any SHA-256-verified GGUF speech model from huggingface.co' }, 'Install from Hugging Face'),
+              el('span', { class: 'setting-hint' }, 'Repo ID or huggingface.co URL · SHA-256 verified')),
+            el('div', { class: 'voice-inline-form' },
+              hfInput,
+              button(hfInstalling ? 'Installing…' : 'Install', () => installHuggingFaceModel(hfInput.value), { disabled: hfInstalling })),
+            hfError ? el('div', { class: 'setting-error' }, hfError) : null) : null;
+
           const inner = el('div', { class: 'voice-advanced-list' },
             line('Filter silence (Silero VAD)', 'Skips silence, which can make a model invent words',
               toggle(s.vad !== false, 'Filter silence (Silero VAD)', checked => save({ vad: checked })), vadInstalled ? 'Installed' : ''),
@@ -920,7 +1027,8 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
               select([['auto', 'Auto (Metal GPU → CPU)'], ['gpu', 'Metal GPU'], ['cpu', 'CPU only']], s.hardware || 'auto',
                 value => save({ hardware: value }), 'Hardware acceleration'), hwDetected ? `Detected: ${hwDetected}` : ''),
             line('Unload idle model', 'Frees its memory between dictations',
-              select(UNLOAD_OPTIONS, String(s.unloadMinutes ?? 5), value => save({ unloadMinutes: Number(value) }), 'Unload idle model')));
+              select(UNLOAD_OPTIONS, String(s.unloadMinutes ?? 5), value => save({ unloadMinutes: Number(value) }), 'Unload idle model')),
+            ...(hfRow ? [hfRow] : []));
 
           details.append(el('summary', { class: 'voice-advanced-summary' }, 'Advanced local options'), inner);
           return details;
@@ -1034,44 +1142,175 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
     if (cleanup.enabled) {
       const agents = Array.isArray(poly.state.agents) ? poly.state.agents : [];
       const agentInfo = id => agents.find(a => a.id === id);
-      const claudeInstalled = agentInfo('claude')?.installed;
-      const codexInstalled = agentInfo('codex')?.installed;
+      const targets = Array.isArray(status.cleanupTargets) ? status.cleanupTargets : [];
+      const targetById = id => targets.find(t => t.id === id) || null;
+      const claudeInstalled = targetById('claude')?.installed ?? agentInfo('claude')?.installed;
+      const codexInstalled = targetById('codex')?.installed ?? agentInfo('codex')?.installed;
+      const configuredProviders = targets.filter(t => t.source === 'providers');
+
       const cleanupProviderOptions = [
         ['claude', `Claude Code${claudeInstalled === false ? ' — not installed' : ''}`],
         ['codex', `Codex${codexInstalled === false ? ' — not installed' : ''}`],
+        ...configuredProviders.map(t => [t.id, t.label]),
         ['cloud', 'Cloud / Local API'],
         ['command', 'Custom command'],
       ];
-      const cleanupProvider = cleanupProviderOptions.some(([id]) => id === cleanup.provider) ? cleanup.provider : 'claude';
+      const savedCleanupProvider = typeof cleanup.provider === 'string' && cleanup.provider ? cleanup.provider : 'claude';
+      if (savedCleanupProvider.startsWith('provider:') && !cleanupProviderOptions.some(([id]) => id === savedCleanupProvider)) {
+        cleanupProviderOptions.push([savedCleanupProvider, `${savedCleanupProvider.slice('provider:'.length)} — not configured`]);
+      }
+      const cleanupProvider = cleanupProviderOptions.some(([id]) => id === savedCleanupProvider) ? savedCleanupProvider : 'claude';
+      const activeTarget = targetById(cleanupProvider);
+      const cleanupModelsMap = cleanup.models && typeof cleanup.models === 'object' ? cleanup.models : {};
+      const activeCleanupModel = typeof cleanupModelsMap[cleanupProvider] === 'string'
+        ? cleanupModelsMap[cleanupProvider]
+        : (cleanup.provider === cleanupProvider ? (cleanup.model || '') : '');
+
+      const saveCleanupModel = value => patchSettings('voice-cleanup-model', {
+        cleanup: { model: value, models: { [cleanupProvider]: value } },
+      });
 
       recognitionRows.push({
         id: 'voice-cleanup-provider',
         title: 'Cleanup provider',
-        keywords: 'voice cleanup provider claude codex cloud ollama custom command',
+        hint: activeTarget?.source === 'providers' ? 'Uses key from Settings › Providers' : '',
+        keywords: 'voice cleanup provider claude codex providers openrouter deepseek zai alibaba kimi minimax cloud ollama custom command',
         controls: () => select(cleanupProviderOptions, cleanupProvider, value => {
-          void patchSettings('voice-cleanup-provider', { cleanup: { provider: value, model: '' } });
+          customCleanupModelTargets.delete(value);
+          if (value === 'claude' || value === 'codex') ensureCliModels(value);
+          void patchSettings('voice-cleanup-provider', { cleanup: { provider: value } });
         }, 'Cleanup provider'),
       });
 
       if (cleanupProvider === 'claude' || cleanupProvider === 'codex') {
-        const placeholder = cleanupProvider === 'claude' ? 'haiku' : 'default';
-        recognitionRows.push(textInputRow({
-          id: 'voice-cleanup-model',
-          title: 'Cleanup model',
-          keywords: 'voice cleanup model claude haiku codex',
-          value: cleanup.model || '',
-          placeholder,
-          onCommit: value => patchSettings('voice-cleanup-model', { cleanup: { model: value } }),
-        }));
+        const installed = cleanupProvider === 'claude' ? claudeInstalled : codexInstalled;
+        if (installed !== false) ensureCliModels(cleanupProvider);
+        const liveData = poly.models?.list?.(cleanupProvider) ?? null;
+        const liveRows = (Array.isArray(liveData?.models) ? liveData.models : []).filter(row => row && row.value !== 'default');
+        const pickFastCodex = () => {
+          if (activeTarget?.defaultModel) return activeTarget.defaultModel;
+          const nativeIds = liveRows.filter(r => !r.provider && !r.providerName).map(r => String(r.id || r.model || r.value || '').trim()).filter(Boolean);
+          for (const pat of [/spark/i, /\bnano\b|-nano/i, /\bmini\b|-mini/i, /flash|fast/i]) {
+            const hit = nativeIds.find(id => pat.test(id));
+            if (hit) return hit;
+          }
+          return '';
+        };
+        const fastLabel = cleanupProvider === 'claude'
+          ? 'Fast default (haiku)'
+          : (pickFastCodex() ? `Fast default (${pickFastCodex()})` : 'Fast default (low effort)');
+
+        if (liveRows.length > 0) {
+          const seen = new Set(['']);
+          const modelOptions = [['', fastLabel]];
+          for (const row of liveRows) {
+            const id = String(row.id || row.model || row.value || '').trim();
+            if (!id || seen.has(id)) continue;
+            seen.add(id);
+            const name = String(row.displayName || row.name || id);
+            const label = row.providerName ? `${name} · ${row.providerName}` : name;
+            modelOptions.push([id, label]);
+          }
+          if (activeCleanupModel && !seen.has(activeCleanupModel)) {
+            modelOptions.push([activeCleanupModel, activeCleanupModel]);
+          }
+          recognitionRows.push({
+            id: 'voice-cleanup-model',
+            title: 'Cleanup model',
+            keywords: 'voice cleanup model claude haiku codex spark mini nano dropdown',
+            controls: () => select(modelOptions, activeCleanupModel, value => {
+              void saveCleanupModel(value);
+            }, 'Cleanup model'),
+          });
+        } else {
+          const loading = Boolean(poly.models?.busy?.(cleanupProvider));
+          recognitionRows.push(textInputRow({
+            id: 'voice-cleanup-model',
+            title: 'Cleanup model',
+            hint: loading ? 'Loading models…' : '',
+            keywords: 'voice cleanup model claude haiku codex spark mini nano',
+            value: activeCleanupModel,
+            placeholder: cleanupProvider === 'claude' ? 'haiku' : (activeTarget?.defaultModel || 'Fast default (low effort)'),
+            onCommit: value => saveCleanupModel(value),
+          }));
+        }
+      }
+
+      if (cleanupProvider.startsWith('provider:')) {
+        const listedModels = Array.isArray(activeTarget?.models) ? activeTarget.models.filter(Boolean) : [];
+        const defaultModel = activeTarget?.defaultModel || '';
+        const customMode = customCleanupModelTargets.has(cleanupProvider);
+
+        if (listedModels.length > 0 && !customMode) {
+          const seen = new Set(['']);
+          const modelOptions = [['', defaultModel ? `Fast default (${defaultModel})` : 'Provider default']];
+          for (const m of listedModels) {
+            if (seen.has(m)) continue;
+            seen.add(m);
+            modelOptions.push([m, m]);
+          }
+          if (activeCleanupModel && !seen.has(activeCleanupModel)) {
+            modelOptions.push([activeCleanupModel, activeCleanupModel]);
+          }
+          modelOptions.push(['__custom__', 'Custom model…']);
+          recognitionRows.push({
+            id: 'voice-cleanup-model',
+            title: 'Cleanup model',
+            keywords: `voice cleanup model ${cleanupProvider} ${activeTarget?.label || ''}`,
+            controls: () => select(modelOptions, activeCleanupModel, value => {
+              if (value === '__custom__') {
+                customCleanupModelTargets.add(cleanupProvider);
+                draw({ force: true });
+                return;
+              }
+              void saveCleanupModel(value);
+            }, 'Cleanup model'),
+          });
+        } else {
+          recognitionRows.push({
+            id: 'voice-cleanup-model',
+            title: 'Cleanup model',
+            keywords: `voice cleanup model ${cleanupProvider} ${activeTarget?.label || ''}`,
+            controls: () => {
+              const input = el('input', {
+                type: 'text',
+                class: 'input voice-text-input',
+                value: activeCleanupModel,
+                placeholder: defaultModel || 'Model ID',
+                autocomplete: 'off',
+                spellcheck: 'false',
+                'aria-label': 'Cleanup model',
+              });
+              const commit = () => {
+                const next = input.value.trim();
+                if (next === activeCleanupModel) return;
+                void saveCleanupModel(next);
+              };
+              input.addEventListener('blur', commit);
+              input.addEventListener('keydown', event => {
+                if (event.key === 'Enter') { event.preventDefault(); input.blur(); }
+              });
+              return [
+                input,
+                listedModels.length > 0 ? button('List', () => {
+                  customCleanupModelTargets.delete(cleanupProvider);
+                  draw({ force: true });
+                }) : null,
+              ].filter(Boolean);
+            },
+          });
+        }
       }
 
       if (cleanupProvider === 'cloud') {
         const cProv = CLEANUP_CLOUD_PROVIDERS[cleanup.cloudProvider] ? cleanup.cloudProvider : 'groq';
         const cMeta = CLEANUP_CLOUD_PROVIDERS[cProv];
         const cleanupKeyProvider = cProv === 'custom' ? 'custom-cleanup' : cProv;
+        const sharedProviderKey = !keys[cleanupKeyProvider] && cProv !== 'custom' && Boolean(targetById(`provider:${cProv}`)?.hasKey);
         recognitionRows.push({
           id: 'voice-cleanup-cloud-provider',
           title: 'API provider',
+          hint: sharedProviderKey ? `Reusing ${cMeta.label} key from Settings › Providers` : '',
           keywords: 'voice cleanup api provider groq openai gemini anthropic openrouter ollama custom',
           controls: () => select(
             Object.entries(CLEANUP_CLOUD_PROVIDERS).map(([id, info]) => [id, info.label]),
@@ -1081,13 +1320,13 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
           ),
         });
 
-        recognitionRows.push(apiKeyRow({
+        if (poly.offers('keys')) recognitionRows.push(apiKeyRow({
           id: 'voice-cleanup-cloud-key',
           title: 'Cleanup API key',
           keywords: `voice cleanup api key secret ${cProv}`,
           provider: cleanupKeyProvider,
           saved: Boolean(keys[cleanupKeyProvider]),
-          placeholder: cMeta.keyHint,
+          placeholder: sharedProviderKey ? 'Using Settings › Providers key' : cMeta.keyHint,
         }));
 
         recognitionRows.push(textInputRow({
@@ -1095,12 +1334,12 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
           title: 'Cleanup model',
           hint: cMeta.hint,
           keywords: 'voice cleanup cloud model',
-          value: cleanup.model || '',
+          value: activeCleanupModel,
           placeholder: cMeta.placeholder,
-          onCommit: value => patchSettings('voice-cleanup-model', { cleanup: { model: value } }),
+          onCommit: value => saveCleanupModel(value),
         }));
 
-        if (cProv === 'custom') {
+        if (cProv === 'custom' && poly.offers('keys')) {
           recognitionRows.push(textInputRow({
             id: 'voice-cleanup-cloud-url',
             title: 'Base URL',
@@ -1113,7 +1352,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
         }
       }
 
-      if (cleanupProvider === 'command') {
+      if (cleanupProvider === 'command' && poly.offers('keys')) {
         recognitionRows.push(textInputRow({
           id: 'voice-cleanup-command',
           title: 'Cleanup command',
@@ -1125,6 +1364,60 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
           onCommit: value => patchSettings('voice-cleanup-command', { cleanup: { customCommand: value } }),
         }));
       }
+
+      const fallbackLabelOf = id => {
+        const found = targetById(id);
+        if (found) return found.label;
+        if (id === 'claude') return 'Claude Code';
+        if (id === 'codex') return 'Codex';
+        if (id === 'cloud') return 'Cloud / Local API';
+        if (id === 'command') return 'Custom command';
+        return String(id).replace(/^provider:/, '');
+      };
+      const fallbackOptions = [['takeover', 'Follow takeover order & providers']];
+      const seenFallback = new Set(['takeover', 'none', cleanupProvider]);
+      for (const t of targets) {
+        if (seenFallback.has(t.id) || t.id === 'command') continue;
+        if (t.source === 'providers' || t.available) {
+          seenFallback.add(t.id);
+          fallbackOptions.push([t.id, t.label]);
+        }
+      }
+      const rawFallback = cleanup.fallback ?? 'takeover';
+      let currentFallbackValue = 'takeover';
+      if (rawFallback === 'none') {
+        currentFallbackValue = 'none';
+      } else if (Array.isArray(rawFallback)) {
+        const filteredFallback = rawFallback.filter(id => id !== cleanupProvider);
+        if (filteredFallback.length === 0) {
+          currentFallbackValue = 'none';
+        } else if (filteredFallback.length === 1) {
+          currentFallbackValue = filteredFallback[0];
+          if (!fallbackOptions.some(([id]) => id === currentFallbackValue)) {
+            fallbackOptions.push([currentFallbackValue, fallbackLabelOf(currentFallbackValue)]);
+          }
+        } else {
+          currentFallbackValue = `list:${filteredFallback.join(',')}`;
+          fallbackOptions.push([currentFallbackValue, filteredFallback.map(fallbackLabelOf).join(' → ')]);
+        }
+      }
+      fallbackOptions.push(['none', 'None']);
+
+      recognitionRows.push({
+        id: 'voice-cleanup-fallback',
+        title: 'Backup cleanup',
+        tip: 'Tried in order if the primary cleanup provider fails or times out',
+        keywords: 'voice cleanup backup fallback takeover order provider retry',
+        controls: () => select(fallbackOptions, currentFallbackValue, value => {
+          if (value === 'takeover' || value === 'none') {
+            void patchSettings('voice-cleanup-fallback', { cleanup: { fallback: value } });
+          } else if (value.startsWith('list:')) {
+            void patchSettings('voice-cleanup-fallback', { cleanup: { fallback: value.slice(5).split(',').filter(Boolean) } });
+          } else {
+            void patchSettings('voice-cleanup-fallback', { cleanup: { fallback: [value] } });
+          }
+        }, 'Backup cleanup'),
+      });
 
       recognitionRows.push(textInputRow({
         id: 'voice-cleanup-cue',
@@ -1201,7 +1494,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
       rows: [{
         id: 'voice-test',
         title: 'Test dictation',
-        keywords: 'voice test dictation microphone sample latency preview check',
+        keywords: 'voice test dictation record microphone sample latency preview check',
         controls: () => {
           if (testState === 'recording') {
             testLevelNode = el('span', { class: 'voice-test-level', 'aria-hidden': 'true' },
@@ -1242,7 +1535,7 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
               parts.push(el('div', { class: 'setting-error' }, testError));
             }
             if (testResult) {
-              const engineName = formatEngineLabel(testResult.engine);
+              const engineName = formatEngineLabel(testResult.engine, localLabel);
               const engineDisplay = testResult.usedFallback ? `${engineName} (fallback)` : engineName;
               const latencyParts = [];
               if (Number.isFinite(testResult.totalMs)) latencyParts.push(`${testResult.totalMs} ms`);
@@ -1295,20 +1588,20 @@ export function createVoiceSettings({ draw, tell, rowOf, toggle, select, isVisib
   function searchRows() {
     return [
       { row: 'voice-microphone', title: 'Microphone', keywords: 'voice dictation microphone audio input device' },
-      { row: 'voice-shortcut-mode', title: 'Shortcut behavior', keywords: 'voice dictation shortcut auto hold tap toggle push to talk' },
+      ...(shell.phone ? [] : [{ row: 'voice-shortcut-mode', title: 'Shortcut behavior', keywords: 'voice dictation shortcut auto hold tap toggle push to talk' }]),
       { row: 'voice-auto-send', title: 'Auto-send after dictation', keywords: 'voice dictation auto send submit enter message automatically' },
       { row: 'voice-language', title: 'Dictation language', keywords: 'voice dictation speech language locale auto-detect' },
       ...(mediaCapabilities().appleSpeech ? [{ row: 'voice-noise-reduction', title: 'Reduce background noise', keywords: 'voice noise reduction isolation microphone dictation apple' }] : []),
       { row: 'voice-engine', title: 'Transcription engine', keywords: 'voice dictation speech engine local apple cloud api custom command stt' },
       { row: 'voice-fallback', title: 'Fallback engine', keywords: 'voice dictation fallback engine apple local' },
-      { row: 'voice-local-models', title: 'Speech models', keywords: 'voice local speech model gguf whisper parakeet download' },
+      { row: 'voice-local-models', title: 'Speech models', keywords: 'voice local speech model gguf whisper parakeet moonshine cohere granite qwen huggingface download' },
       { row: 'voice-remove-fillers', title: 'Remove filler words', keywords: 'voice dictation filler words um uh ah hmm stutters' },
       { row: 'voice-project-context', title: 'Use active project context', keywords: 'voice dictation project context tabs filenames' },
       { row: 'voice-dictionary', title: 'Personal dictionary', keywords: 'voice dictation personal dictionary vocabulary terms aliases' },
-      { row: 'voice-cleanup-enabled', title: 'AI cleanup', keywords: 'voice dictation ai cleanup llm polish grammar punctuation' },
-      { row: 'voice-test', title: 'Test dictation', keywords: 'voice test dictation microphone sample latency' },
+      { row: 'voice-cleanup-enabled', title: 'AI cleanup', keywords: 'voice dictation ai cleanup llm polish grammar punctuation backup fallback providers codex claude' },
+      { row: 'voice-test', title: 'Test dictation', keywords: 'voice test dictation record microphone sample latency' },
     ];
   }
 
-  return { page, read, onLeave, onEvent, searchRows };
+  return { page, read, onLeave, onEvent, searchRows, cancelTest };
 }

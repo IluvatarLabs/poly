@@ -17,7 +17,7 @@ import { worktreeStartOf } from './worktree.ts';
 import {
   IMAGE_TYPES, invalid, isDirectory, type ChatEntry, type Meta, type SendAnswer,
 } from './services/engine-types.ts';
-import { derive, titleOf } from './services/log-derive.ts';
+import { derive, titled, titleOf } from './services/log-derive.ts';
 import type { SettingsService } from './services/settings-service.ts';
 
 const MAX_TARGETS = 3;
@@ -71,7 +71,7 @@ const cleanModelLabel = (model: string | null | undefined): string => {
 };
 
 /** A comparison's name from its prompt, on one line. */
-const promptTitle = (text: string): string => titleOf(text.replace(/\s+/g, ' ')) || 'Compare';
+const promptTitle = (text: string): string => titleOf(titled(text).replace(/\s+/g, ' ')) || 'Compare';
 
 async function gitLine(folder: string, args: string[]): Promise<string | null> {
   if (!isDirectory(folder)) return null;

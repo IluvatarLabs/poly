@@ -13,12 +13,13 @@ const INTEGRATIONS_TIMEOUT_MS = 130_000;
 
 const STREAMING_PATHS = new Set(['/api/files/media', '/api/files/raw', '/api/files/asset', '/api/git/pdf']);
 const STREAMING_CHAT_MEDIA = /^\/api\/chats\/[^/]+\/(?:images|audio)\/.+$/;
-const FAST_POLL_PATHS = new Set(['/api/running', '/api/project-ports']);
+const FAST_POLL_PATHS = new Set(['/api/running']);
 const COALESCED_POLL_PATHS = new Set(['/api/git', '/api/project-ports', '/api/projects', '/api/agents', '/api/running']);
 const PROVIDER_USAGE_PATH = /^\/api\/providers\/[^/]+\/usage$/;
 
 function isSlowReadPath(pathname: string): boolean {
   return pathname === '/api/git' || pathname.startsWith('/api/git/')
+    || pathname === '/api/project-ports'
     || pathname === '/api/search'
     || pathname.startsWith('/api/history/')
     || pathname === '/api/files/search' || pathname === '/api/files/find'

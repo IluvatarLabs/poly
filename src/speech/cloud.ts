@@ -33,7 +33,7 @@ const DEFAULT_STT_MODELS: Record<SpeechCloudProvider, string> = {
   custom: 'whisper-1',
 };
 
-const DEFAULT_CLEANUP_MODELS: Record<SpeechCleanupCloudProvider, string> = {
+export const DEFAULT_CLEANUP_MODELS: Record<SpeechCleanupCloudProvider, string> = {
   groq: 'llama-3.1-8b-instant',
   openai: 'gpt-4.1-nano',
   gemini: 'gemini-2.5-flash-lite',
@@ -214,6 +214,35 @@ async function askChat(to: Ask, body: unknown): Promise<string> {
   return (data.choices?.[0]?.message?.content ?? '').trim();
 }
 
+/** An OpenAI Responses API completion: its `output_text` or concatenated message text blocks. */
+async function askResponses(to: Ask, body: unknown): Promise<string> {
+  const data = await askJson<{
+    status?: string;
+    incomplete_details?: { reason?: string };
+    output_text?: string;
+    output?: Array<{ type?: string; content?: Array<{ type?: string; text?: string }> }>;
+  }>({
+    ...to, headers: to.key ? { Authorization: `Bearer ${to.key}` } : {},
+  }, body);
+  if (data.status === 'incomplete' && data.incomplete_details?.reason === 'max_output_tokens') throw cutOff(to.what);
+  if (typeof data.output_text === 'string' && data.output_text.trim()) return data.output_text.trim();
+  const parts: string[] = [];
+  for (const item of data.output ?? []) {
+    for (const block of item.content ?? []) {
+      if (typeof block.text === 'string' && block.text) parts.push(block.text);
+    }
+  }
+  return parts.join('').trim();
+}
+
+function joinAnthropicMessages(baseUrl: string): string {
+  const parsed = validateEndpointUrl(baseUrl);
+  const clean = parsed.toString().replace(/\/+$/, '');
+  if (clean.endsWith('/v1/messages')) return clean;
+  if (clean.endsWith('/v1')) return `${clean}/messages`;
+  return `${clean}/v1/messages`;
+}
+
 function buildVocabularyPrompt(terms: string[], removeFillers: boolean): string {
   const parts: string[] = [];
   if (removeFillers) {
@@ -381,49 +410,124 @@ export async function cleanupCloudLlm(input: CloudCleanupInput): Promise<string>
     throw new PolyError('invalid', 'Enter a model name for your custom cleanup endpoint.');
   }
 
+  if (input.provider === 'gemini') {
+    const timeout = AbortSignal.timeout(input.timeoutMs);
+    const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
+    try {
+      return await askGemini({ what: 'Gemini cleanup', key, signal }, model, {
+        system_instruction: { parts: [{ text: input.systemPrompt }] },
+        contents: [{ role: 'user', parts: [{ text: input.userPrompt }] }],
+        generationConfig: { temperature: 0 },
+      });
+    } catch (error) {
+      throw new Error(scrubApiKey(error instanceof Error ? error.message : String(error), key));
+    }
+  }
+
+  const baseUrl = input.provider === 'anthropic'
+    ? 'https://api.anthropic.com'
+    : input.provider === 'groq'
+      ? 'https://api.groq.com/openai/v1'
+      : input.provider === 'openai'
+        ? 'https://api.openai.com/v1'
+        : input.provider === 'openrouter'
+          ? 'https://openrouter.ai/api/v1'
+          : input.baseUrl;
+
+  return cleanupProviderLlm({
+    label: input.provider,
+    protocol: input.provider === 'anthropic' ? 'anthropic' : 'openai',
+    baseUrl,
+    authScheme: input.provider === 'anthropic' ? 'x-api-key' : 'bearer',
+    apiKey: key ?? '',
+    allowKeyless: input.provider === 'custom',
+    model,
+    systemPrompt: input.systemPrompt,
+    userPrompt: input.userPrompt,
+    ...(input.provider === 'openrouter' ? { extraBody: { provider: { zdr: true } } } : {}),
+    signal: input.signal,
+    timeoutMs: input.timeoutMs,
+  });
+}
+
+export interface ProviderCleanupInput {
+  label: string;
+  protocol: 'anthropic' | 'openai' | 'openai-responses' | 'gemini';
+  baseUrl: string;
+  authScheme: 'bearer' | 'x-api-key';
+  apiKey: string;
+  allowKeyless?: boolean;
+  model: string;
+  systemPrompt: string;
+  userPrompt: string;
+  extraBody?: Record<string, unknown>;
+  signal?: AbortSignal;
+  timeoutMs: number;
+}
+
+/** Direct HTTPS cleanup call against a provider configured in Settings › Providers (Anthropic, OpenAI Chat/Responses, or Gemini). */
+export async function cleanupProviderLlm(input: ProviderCleanupInput): Promise<string> {
+  const key = input.apiKey.trim();
+  const model = input.model.trim();
+  if (!key && !input.allowKeyless) throw new PolyError('unavailable', `No API key configured for ${input.label}.`);
+  if (!model) throw new PolyError('invalid', `Choose a model for ${input.label} in Settings › Voice.`);
+
   const timeout = AbortSignal.timeout(input.timeoutMs);
   const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
 
-  if (input.provider === 'gemini') {
-    return askGemini({ what: 'Gemini cleanup', key, signal }, model, {
-      system_instruction: { parts: [{ text: input.systemPrompt }] },
-      contents: [{ role: 'user', parts: [{ text: input.userPrompt }] }],
-      generationConfig: { temperature: 0 },
-    });
-  }
+  try {
+    if (input.protocol === 'gemini') {
+      return await askGemini({ what: `${input.label} cleanup`, key: key || null, signal }, model, {
+        system_instruction: { parts: [{ text: input.systemPrompt }] },
+        contents: [{ role: 'user', parts: [{ text: input.userPrompt }] }],
+        generationConfig: { temperature: 0 },
+      });
+    }
 
-  if (input.provider === 'anthropic') {
-    const data = await askJson<{ stop_reason?: string; content?: Array<{ type?: string; text?: string }> }>({
-      what: 'Anthropic cleanup', url: 'https://api.anthropic.com/v1/messages', key,
-      headers: { 'x-api-key': key!, 'anthropic-version': '2023-06-01' }, signal,
-    }, {
+    if (input.protocol === 'anthropic') {
+      const endpoint = joinAnthropicMessages(input.baseUrl);
+      const headers: Record<string, string> = {
+        'anthropic-version': '2023-06-01',
+        ...(key ? (input.authScheme === 'x-api-key' ? { 'x-api-key': key } : { Authorization: `Bearer ${key}` }) : {}),
+      };
+      const isDirectAnthropic = /^https:\/\/api\.anthropic\.com\b/i.test(endpoint);
+      const cleanModel = model.replace(/\[1m\]$/i, '');
+      const data = await askJson<{ stop_reason?: string; content?: Array<{ type?: string; text?: string }> }>({
+        what: `${input.label} cleanup`, url: endpoint, key: key || null, headers, signal,
+      }, {
+        model: cleanModel,
+        max_tokens: isDirectAnthropic ? 16_000 : 4096,
+        ...(isDirectAnthropic && cleanModel === DEFAULT_CLEANUP_MODELS.anthropic ? { output_config: { effort: 'low' } } : {}),
+        system: input.systemPrompt,
+        messages: [{ role: 'user', content: input.userPrompt }],
+        ...(input.extraBody ?? {}),
+      });
+      if (data.stop_reason === 'max_tokens') throw cutOff(`${input.label} cleanup`);
+      return (data.content ?? []).filter(item => item.type === 'text').map(item => item.text ?? '').join('').trim();
+    }
+
+    if (input.protocol === 'openai-responses') {
+      const endpoint = joinEndpoint(input.baseUrl, '/responses');
+      return await askResponses({ what: `${input.label} cleanup`, url: endpoint, key: key || null, signal }, {
+        model,
+        instructions: input.systemPrompt,
+        input: input.userPrompt,
+        ...(input.extraBody ?? {}),
+      });
+    }
+
+    const endpoint = joinEndpoint(input.baseUrl, '/chat/completions');
+    return await askChat({ what: `${input.label} cleanup`, url: endpoint, key: key || null, signal }, {
       model,
-      max_tokens: 16_000,
-      // Claude's newer models refuse `temperature`; Haiku 5.5 thinks unless told to spend little (its migration guide).
-      ...(model === DEFAULT_CLEANUP_MODELS.anthropic ? { output_config: { effort: 'low' } } : {}),
-      system: input.systemPrompt,
-      messages: [{ role: 'user', content: input.userPrompt }],
+      temperature: 0,
+      messages: [
+        { role: 'system', content: input.systemPrompt },
+        { role: 'user', content: input.userPrompt },
+      ],
+      ...(input.extraBody ?? {}),
     });
-    if (data.stop_reason === 'max_tokens') throw cutOff('Anthropic cleanup');
-    return (data.content ?? []).filter(item => item.type === 'text').map(item => item.text ?? '').join('').trim();
+  } catch (error) {
+    if (error instanceof PolyError) throw error;
+    throw new Error(scrubApiKey(error instanceof Error ? error.message : String(error), key || null));
   }
-
-  // OpenAI-compatible chat completions: groq, openai, openrouter, custom.
-  const endpoint = input.provider === 'groq'
-    ? 'https://api.groq.com/openai/v1/chat/completions'
-    : input.provider === 'openai'
-      ? 'https://api.openai.com/v1/chat/completions'
-      : input.provider === 'openrouter'
-        ? 'https://openrouter.ai/api/v1/chat/completions'
-        : joinEndpoint(input.baseUrl, '/chat/completions');
-
-  return askChat({ what: `${input.provider} cleanup`, url: endpoint, key, signal }, {
-    model,
-    temperature: 0,
-    messages: [
-      { role: 'system', content: input.systemPrompt },
-      { role: 'user', content: input.userPrompt },
-    ],
-    ...(input.provider === 'openrouter' ? { provider: { zdr: true } } : {}),
-  });
 }

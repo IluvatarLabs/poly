@@ -30,6 +30,12 @@ const QWEN_30 = [
   'el', 'ro', 'hu', 'mk',
 ];
 
+const COHERE_14 = [
+  'en', 'fr', 'de', 'it', 'es', 'pt', 'el', 'nl', 'pl', 'zh', 'ja', 'ko', 'vi', 'ar',
+];
+
+const GRANITE_6 = ['en', 'fr', 'de', 'es', 'pt', 'ja'];
+
 export const SPEECH_CATALOG: readonly SpeechModelSpec[] = [
   {
     id: 'handy-computer/parakeet-unified-en-0.6b-gguf',
@@ -43,6 +49,54 @@ export const SPEECH_CATALOG: readonly SpeechModelSpec[] = [
     languageSummary: 'English · live streaming',
     recommended: true,
     supportsStreaming: true,
+  },
+  {
+    id: 'handy-computer/moonshine-streaming-medium-gguf',
+    revision: '56302cde2ae162d1357a833d91775bcd06e91e1b',
+    name: 'Moonshine Streaming Medium',
+    description: 'Tiny 245M ultra-low-latency streaming English model',
+    filename: 'moonshine-streaming-medium-Q8_0.gguf',
+    size: 295_793_568,
+    sha256: 'f7c9564249b508f6012927ec4f9e536087da53a7047f858ca9975bea5f75299e',
+    languages: ['en'],
+    languageSummary: 'English · 245M ultra-low-latency',
+    supportsStreaming: true,
+  },
+  {
+    id: 'handy-computer/cohere-transcribe-2.0-nano-gguf',
+    revision: 'e964315c3683c5c767418452ccce0819f455ac11',
+    name: 'Cohere Transcribe 2.0 Nano',
+    description: 'Compact 450M model with top accuracy (2.8% WER) across 14 languages',
+    filename: 'cohere-transcribe-2.0-nano-Q8_0.gguf',
+    size: 527_797_280,
+    sha256: '2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89',
+    languages: COHERE_14,
+    languageSummary: '14 languages · compact 450M',
+    supportsStreaming: false,
+  },
+  {
+    id: 'handy-computer/granite-speech-5.0-470m-turboctc-gguf',
+    revision: '0cf5be9f4bcd479989e6a24d142094d34d552daa',
+    name: 'Granite Speech 5.0 470M TurboCTC',
+    description: 'Fast Apache 2.0 470M non-autoregressive model for technical speech',
+    filename: 'granite-speech-5.0-470m-turboctc-Q8_0.gguf',
+    size: 505_606_496,
+    sha256: '0408fe0b33be19af5be423d8ba6b43768608b6f065e1ac97b78c84b55c140738',
+    languages: GRANITE_6,
+    languageSummary: '6 languages · fast technical speech',
+    supportsStreaming: false,
+  },
+  {
+    id: 'handy-computer/cohere-transcribe-2.0-gguf',
+    revision: 'c5ee570b152bafdede71a08da15a10526d889209',
+    name: 'Cohere Transcribe 2.0',
+    description: 'Flagship 2B multilingual model with punctuation and zero silence hallucinations',
+    filename: 'cohere-transcribe-2.0-Q4_K_M.gguf',
+    size: 1_404_711_296,
+    sha256: '27ce7f9d9a69bf00353e8d69a17a4a79f070fad993a3e836ab76514589da8890',
+    languages: COHERE_14,
+    languageSummary: '14 languages · flagship 2B',
+    supportsStreaming: false,
   },
   {
     id: 'handy-computer/parakeet-tdt-0.6b-v2-gguf',
@@ -136,6 +190,10 @@ interface CustomModelRecord {
   filename: string;
   path: string;
   size: number;
+  source?: 'local' | 'hf';
+  repoId?: string;
+  revision?: string;
+  sha256?: string;
 }
 
 interface DownloadEntry {
@@ -148,6 +206,10 @@ interface DownloadableSpec {
   id: string;
   revision: string;
   filename: string;
+  /** Optional HF repo ID when `id` differs from the repo slug (e.g. `hf:<org>/<repo>`). */
+  repoId?: string;
+  /** Optional repo-relative file path when different from local `filename`. */
+  remotePath?: string;
   size: number;
   sha256: string;
 }
@@ -155,6 +217,129 @@ interface DownloadableSpec {
 const GGUF_MAGIC = Buffer.from('GGUF', 'ascii');
 const MAX_SCAN_DEPTH = 4;
 const PROGRESS_EMIT_INTERVAL_MS = 120;
+const HF_META_TIMEOUT_MS = 20_000;
+const MAX_HF_GGUF_BYTES = 20 * 1024 * 1024 * 1024;
+const HF_SEGMENT = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})$/;
+
+interface ParsedHfTarget {
+  org: string;
+  repo: string;
+  repoId: string;
+  requestedFile: string | null;
+}
+
+/** Parses a Hugging Face repo ID (`org/repo`) or `https://huggingface.co/...` URL strictly; rejects any other host. */
+function parseHuggingFaceTarget(raw: string): ParsedHfTarget {
+  const input = raw.trim();
+  if (!input) {
+    throw new PolyError('invalid', 'Enter a Hugging Face repo ID (e.g. handy-computer/moonshine-streaming-small-gguf) or huggingface.co URL.');
+  }
+
+  let org = '';
+  let repo = '';
+  let requestedFile: string | null = null;
+
+  if (/^https?:\/\//i.test(input)) {
+    let url: URL;
+    try {
+      url = new URL(input);
+    } catch {
+      throw new PolyError('invalid', 'Enter a valid https://huggingface.co/ URL or org/repo ID.');
+    }
+    if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'huggingface.co') {
+      throw new PolyError('invalid', 'Only https://huggingface.co/ repositories are supported.');
+    }
+    if (url.username || url.password) {
+      throw new PolyError('invalid', 'Do not include credentials in the Hugging Face URL.');
+    }
+    const parts = url.pathname.split('/').filter(Boolean).map(seg => {
+      try { return decodeURIComponent(seg); } catch { return seg; }
+    });
+    if (parts.length < 2) {
+      throw new PolyError('invalid', 'Enter a full Hugging Face model repository URL (https://huggingface.co/<org>/<repo>).');
+    }
+    [org, repo] = parts;
+    if (parts.length >= 5 && (parts[2] === 'blob' || parts[2] === 'resolve')) {
+      const fileParts = parts.slice(4);
+      if (fileParts.some(p => !p || p === '.' || p === '..' || p.includes('\\'))) {
+        throw new PolyError('invalid', 'Invalid file path in Hugging Face URL.');
+      }
+      requestedFile = fileParts.join('/');
+      if (!requestedFile.toLowerCase().endsWith('.gguf')) {
+        throw new PolyError('invalid', 'Choose a .gguf file from the Hugging Face repository.');
+      }
+    }
+  } else {
+    const parts = input.replace(/^\/+|\/+$/g, '').split('/');
+    if (parts.length !== 2) {
+      throw new PolyError('invalid', 'Enter a Hugging Face repo ID as org/repo or a full https://huggingface.co/ URL.');
+    }
+    [org, repo] = parts;
+  }
+
+  if (!HF_SEGMENT.test(org) || !HF_SEGMENT.test(repo) || org === '..' || repo === '..') {
+    throw new PolyError('invalid', 'Enter a valid Hugging Face repository name (org/repo).');
+  }
+  return { org, repo, repoId: `${org}/${repo}`, requestedFile };
+}
+
+interface HfSibling {
+  rfilename?: unknown;
+  size?: unknown;
+  lfs?: { sha256?: unknown; size?: unknown } | null;
+}
+
+function pickHfGgufSibling(siblings: HfSibling[], requestedFile: string | null): { rfilename: string; sha256: string; size: number } {
+  const ggufs = siblings.filter(item => typeof item?.rfilename === 'string' && item.rfilename.toLowerCase().endsWith('.gguf'));
+  if (ggufs.length === 0) {
+    throw new PolyError('not-found', 'No .gguf model files were found in that Hugging Face repository.');
+  }
+
+  let chosen: HfSibling | undefined;
+  if (requestedFile) {
+    const want = requestedFile.toLowerCase();
+    const wantBase = path.posix.basename(want);
+    chosen = ggufs.find(item => String(item.rfilename).toLowerCase() === want)
+      ?? ggufs.find(item => path.posix.basename(String(item.rfilename).toLowerCase()) === wantBase);
+    if (!chosen) {
+      throw new PolyError('not-found', `File "${requestedFile}" was not found in that Hugging Face repository.`);
+    }
+  } else {
+    const pickPattern = (suffix: string) => ggufs.find(item => String(item.rfilename).toLowerCase().endsWith(suffix));
+    chosen = pickPattern('q8_0.gguf')
+      ?? pickPattern('q5_k_m.gguf')
+      ?? pickPattern('q4_k_m.gguf')
+      ?? ggufs[0];
+  }
+
+  const rfilename = String(chosen.rfilename);
+  const segments = rfilename.split('/');
+  if (!rfilename || rfilename.startsWith('/') || rfilename.includes('\\')
+    || segments.some(seg => !seg || seg === '.' || seg === '..')) {
+    throw new PolyError('invalid', `Refusing download: unsafe Hugging Face filename "${rfilename}".`);
+  }
+  const sha256 = typeof chosen.lfs?.sha256 === 'string' ? chosen.lfs.sha256.trim().toLowerCase() : '';
+  if (!/^[0-9a-f]{64}$/.test(sha256)) {
+    throw new PolyError('invalid', `Refusing download: Hugging Face did not provide a SHA-256 digest for ${rfilename}.`);
+  }
+  const rawSize = typeof chosen.lfs?.size === 'number' ? chosen.lfs.size : (typeof chosen.size === 'number' ? chosen.size : 0);
+  if (!Number.isFinite(rawSize) || rawSize <= 4 || rawSize > MAX_HF_GGUF_BYTES) {
+    throw new PolyError('invalid', `Invalid GGUF file size reported by Hugging Face for ${rfilename}.`);
+  }
+  return { rfilename, sha256, size: Math.trunc(rawSize) };
+}
+
+function safeHfDestFilename(org: string, repo: string, rfilename: string): string {
+  const base = path.posix.basename(rfilename).replace(/[^a-zA-Z0-9._-]+/g, '-');
+  const cleanBase = base.toLowerCase().endsWith('.gguf') ? base : `${base}.gguf`;
+  const prefix = `${org}--${repo}`.replace(/[^a-zA-Z0-9._-]+/g, '-').slice(0, 80);
+  return `${prefix}--${cleanBase}`;
+}
+
+function formatHfModelName(repo: string, rfilename: string): string {
+  const base = path.posix.basename(rfilename).replace(/\.gguf$/i, '');
+  return base || repo;
+}
 
 function expandHome(raw: string): string {
   const trimmed = raw.trim();
@@ -265,6 +450,10 @@ export class SpeechCatalog {
           filename: rec.filename,
           path: rec.path,
           size: typeof rec.size === 'number' ? rec.size : 0,
+          ...(rec.source === 'hf' || rec.source === 'local' ? { source: rec.source } : {}),
+          ...(typeof rec.repoId === 'string' ? { repoId: rec.repoId } : {}),
+          ...(typeof rec.revision === 'string' ? { revision: rec.revision } : {}),
+          ...(typeof rec.sha256 === 'string' ? { sha256: rec.sha256 } : {}),
         });
       }
     }
@@ -351,24 +540,28 @@ export class SpeechCatalog {
       } catch {
         installed = false;
       }
+      const isHf = custom.source === 'hf';
+      const active = this.downloads.get(custom.id);
       out.push({
         id: custom.id,
-        revision: 'local',
+        revision: custom.revision || 'local',
         name: custom.name,
-        description: `Linked local GGUF (${custom.path})`,
+        description: isHf
+          ? `Installed from Hugging Face (${custom.repoId || custom.id})`
+          : `Linked local GGUF (${custom.path})`,
         filename: custom.filename,
         size,
-        sha256: '',
+        sha256: custom.sha256 || '',
         languages: ['multi'],
-        languageSummary: 'Custom local GGUF',
+        languageSummary: isHf ? 'Hugging Face GGUF' : 'Custom local GGUF',
         supportsStreaming: false,
         custom: true,
         installed,
         path: installed ? custom.path : null,
-        reusedFrom: custom.path,
-        downloading: false,
-        downloadedBytes: installed ? size : 0,
-        totalBytes: size,
+        reusedFrom: isHf ? null : custom.path,
+        downloading: Boolean(active),
+        downloadedBytes: active ? active.progress.downloadedBytes : (installed ? size : 0),
+        totalBytes: active ? active.progress.totalBytes : size,
       });
     }
     return out;
@@ -441,14 +634,11 @@ export class SpeechCatalog {
     fs.symlinkSync(sourceRealPath, dest);
   }
 
-  /** Downloads a curated catalog model or Silero VAD (reusing local caches when found) with SHA-256 verification. */
-  async downloadModel(modelId: string): Promise<string> {
-    const spec = this.specFor(modelId);
-    if (!spec) throw new PolyError('not-found', `Unknown speech model: ${modelId}`);
-
-    const existing = this.resolveModelPath(modelId);
-    if (existing) return existing;
-
+  private enqueueDownload(
+    spec: DownloadableSpec,
+    work: (signal: AbortSignal, progress: SpeechDownloadProgress) => Promise<string>,
+  ): Promise<string> {
+    const modelId = spec.id;
     const inFlight = this.downloads.get(modelId);
     if (inFlight) return inFlight.promise;
 
@@ -459,14 +649,11 @@ export class SpeechCatalog {
       totalBytes: spec.size,
       state: 'downloading',
     };
-
     const { signal } = controller;
-    const run = async (): Promise<string> => {
+
+    const promise = (async (): Promise<string> => {
       try {
-        // Fast path: existing local caches (Handy / T3 Code / Hugging Face) before the network; one that cannot be read is no reason to stop.
-        const linked = await this.scanExistingModels(new Set([modelId]), signal).catch(() => []);
-        signal.throwIfAborted();
-        const dest = (linked.length ? this.resolveModelPath(modelId) : null) ?? await this.performDownload(spec, signal, progress);
+        const dest = await work(signal, progress);
         progress.downloadedBytes = spec.size;
         progress.totalBytes = spec.size;
         progress.state = 'installed';
@@ -479,9 +666,7 @@ export class SpeechCatalog {
       } finally {
         this.onProgress({ ...progress });
       }
-    };
-
-    const promise = run().finally(() => {
+    })().finally(() => {
       if (this.downloads.get(modelId)?.controller === controller) {
         this.downloads.delete(modelId);
       }
@@ -492,6 +677,98 @@ export class SpeechCatalog {
     return promise;
   }
 
+  /** Downloads a curated catalog model or Silero VAD (reusing local caches when found) with SHA-256 verification. */
+  async downloadModel(modelId: string): Promise<string> {
+    const spec = this.specFor(modelId);
+    if (!spec) throw new PolyError('not-found', `Unknown speech model: ${modelId}`);
+
+    const existing = this.resolveModelPath(modelId);
+    if (existing) return existing;
+
+    return this.enqueueDownload(spec, async (signal, progress) => {
+      // Fast path: existing local caches (Handy / T3 Code / Hugging Face) before the network; one that cannot be read is no reason to stop.
+      const linked = await this.scanExistingModels(new Set([modelId]), signal).catch(() => []);
+      signal.throwIfAborted();
+      return (linked.length ? this.resolveModelPath(modelId) : null) ?? await this.performDownload(spec, signal, progress);
+    });
+  }
+
+  /** Resolves a Hugging Face repo ID or URL, downloads the SHA-256-verified GGUF, and registers it in custom-models.json. */
+  async downloadHuggingFaceModel(repoOrUrl: string): Promise<{ modelId: string; path: string }> {
+    const target = parseHuggingFaceTarget(repoOrUrl);
+    const metaUrl = `https://huggingface.co/api/models/${encodeURIComponent(target.org)}/${encodeURIComponent(target.repo)}?blobs=true`;
+    const metaSignal = AbortSignal.timeout(HF_META_TIMEOUT_MS);
+
+    let meta: { sha?: unknown; siblings?: unknown };
+    try {
+      const response = await fetch(metaUrl, { signal: metaSignal, headers: { 'User-Agent': 'Poly/1.0', Accept: 'application/json' } });
+      if (response.status === 404) {
+        throw new PolyError('not-found', `Hugging Face repository "${target.repoId}" was not found.`);
+      }
+      if (!response.ok) {
+        throw new PolyError('unavailable', `Could not read Hugging Face repository metadata (HTTP ${response.status}).`);
+      }
+      meta = (await response.json()) as { sha?: unknown; siblings?: unknown };
+    } catch (error) {
+      if (error instanceof PolyError) throw error;
+      throw new PolyError('unavailable', `Could not query Hugging Face for ${target.repoId}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+
+    const revision = typeof meta.sha === 'string' ? meta.sha.trim() : '';
+    if (!/^[0-9a-f]{40}$/i.test(revision)) {
+      throw new PolyError('invalid', `Hugging Face did not return a valid commit revision for ${target.repoId}.`);
+    }
+    const siblings = Array.isArray(meta.siblings) ? (meta.siblings as HfSibling[]) : [];
+    const picked = pickHfGgufSibling(siblings, target.requestedFile);
+
+    // If this exact file matches a curated catalog model, use the curated entry directly.
+    const catalogMatch = SPEECH_CATALOG.find(item => item.sha256 === picked.sha256 || (item.id.toLowerCase() === target.repoId.toLowerCase() && item.filename === path.posix.basename(picked.rfilename)));
+    if (catalogMatch) {
+      const dest = await this.downloadModel(catalogMatch.id);
+      return { modelId: catalogMatch.id, path: dest };
+    }
+
+    const destFilename = safeHfDestFilename(target.org, target.repo, picked.rfilename);
+    const modelId = target.requestedFile
+      ? `hf:${target.repoId}:${path.posix.basename(picked.rfilename)}`
+      : `hf:${target.repoId}`;
+
+    const existing = this.resolveModelPath(modelId);
+    if (existing) return { modelId, path: existing };
+
+    const spec: DownloadableSpec = {
+      id: modelId,
+      repoId: target.repoId,
+      revision,
+      filename: destFilename,
+      remotePath: picked.rfilename,
+      size: picked.size,
+      sha256: picked.sha256,
+    };
+
+    const dest = await this.enqueueDownload(spec, async (signal, progress) => {
+      const saved = await this.performDownload(spec, signal, progress);
+      const custom = this.loadCustomModels();
+      const record: CustomModelRecord = {
+        id: modelId,
+        name: formatHfModelName(target.repo, picked.rfilename),
+        filename: destFilename,
+        path: saved,
+        size: spec.size,
+        source: 'hf',
+        repoId: target.repoId,
+        revision,
+        sha256: spec.sha256,
+      };
+      const idx = custom.findIndex(item => item.id === modelId || item.path === saved);
+      if (idx >= 0) custom[idx] = record;
+      else custom.push(record);
+      this.saveCustomModels(custom);
+      return saved;
+    });
+    return { modelId, path: dest };
+  }
+
   private async performDownload(
     spec: DownloadableSpec,
     signal: AbortSignal,
@@ -500,7 +777,9 @@ export class SpeechCatalog {
     this.ensureModelsDir();
     const dest = this.modelDestPath(spec.filename);
     const part = `${dest}.${process.pid}.${randomUUID()}.part`;
-    const url = `https://huggingface.co/${spec.id}/resolve/${spec.revision}/${spec.filename}`;
+    const repoPath = spec.repoId ?? spec.id;
+    const remotePath = (spec.remotePath ?? spec.filename).split('/').map(encodeURIComponent).join('/');
+    const url = `https://huggingface.co/${repoPath}/resolve/${spec.revision}/${remotePath}`;
 
     try {
       const response = await fetch(url, { signal, headers: { 'User-Agent': 'Poly/1.0' } });
@@ -544,6 +823,9 @@ export class SpeechCatalog {
       const digest = hash.digest('hex');
       if (digest !== spec.sha256) {
         throw new Error(`Downloaded file checksum mismatch for ${spec.filename}.`);
+      }
+      if (!isGgufFile(part)) {
+        throw new Error(`Downloaded file is not a valid GGUF model (${spec.filename}).`);
       }
 
       signal.throwIfAborted();
@@ -672,9 +954,16 @@ export class SpeechCatalog {
     }
 
     const custom = this.loadCustomModels();
+    const removed = custom.find(item => item.id === modelId);
     const next = custom.filter(item => item.id !== modelId);
     if (next.length === custom.length) return false;
     this.saveCustomModels(next);
+    if (removed?.source === 'hf') {
+      const resolvedPath = path.resolve(removed.path);
+      if (path.dirname(resolvedPath) === path.resolve(this.modelsDir)) {
+        try { fs.unlinkSync(resolvedPath); } catch { /* ignore */ }
+      }
+    }
     return true;
   }
 }

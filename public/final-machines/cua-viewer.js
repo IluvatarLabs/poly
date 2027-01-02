@@ -79,12 +79,13 @@ export function mountCuaViewer(container, api) {
   let error = null;
   let loaded = false;
   let mounted = true;
-  let fetchingFrame = false;
+  let fetchingFrame = false, frameOwed = false;
   let pollId = null;
   let escAttached = false;
 
   const isVisible = () => {
-    return document.visibilityState !== 'hidden' && container.offsetParent !== null;
+    // Laid out at all: a phone's page is fixed, which has no `offsetParent`.
+    return document.visibilityState !== 'hidden' && container.getClientRects().length > 0 && getComputedStyle(container).visibility !== 'hidden';
   };
 
   // ---- Persistent DOM scaffold (updated in place to keep focus, live-region calm, and smooth frame swaps) ----
@@ -245,7 +246,7 @@ export function mountCuaViewer(container, api) {
           'data-granted': String(granted),
           text: granted ? 'Granted' : `Turn on ${listed}`,
         })));
-    if (!granted) {
+    if (!granted && api.offers('open')) {
       card.append(makeEl('button', {
         type: 'button',
         className: 'btn btn-primary',
@@ -454,9 +455,11 @@ export function mountCuaViewer(container, api) {
     }
   }
 
+  // One read at a time; asked for again meanwhile, once more after it, so that the last picture is never missed.
   async function readFrame() {
-    if (fetchingFrame) return;
+    if (fetchingFrame) { frameOwed = true; return; }
     fetchingFrame = true;
+    frameOwed = false;
     try {
       const next = await api.get('/api/cua/frame');
       if (!mounted || !next) return;
@@ -468,6 +471,7 @@ export function mountCuaViewer(container, api) {
       // Frame fetches fail softly when no frame has been captured yet.
     } finally {
       fetchingFrame = false;
+      if (frameOwed && mounted) void readFrame();
     }
   }
 

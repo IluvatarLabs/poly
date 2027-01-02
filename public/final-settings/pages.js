@@ -1,5 +1,5 @@
 // Settings' pages, loaded lazily on first use.
-import { HARNESS_KEYS, poly, readSettingsForHost, rememberHostSettings, settingsForHost, shell, withHarnessSettings } from '../core.js';
+import { HARNESS_KEYS, poly, preserveScroll, readSettingsForHost, rememberHostSettings, settingsForHost, shell, withHarnessSettings } from '../core.js';
 import { setMenuKeysCapturing, sendMenuKeys } from '../keys.js';
 import { THEMES, resolveTheme, button, prefer, mac, macNative, splitChoices, splitOpens } from '../settings.js';
 import { SOUNDS, notificationRefusal, notifications, notificationStatus, openNotificationSettings, sound as chosenSound, taskNative, test as testNotification } from '../notify.js';
@@ -65,9 +65,8 @@ const EXTENSION_TABS = [
 ];
 let extensionsTab = 'mcp';
 let customizeSubTab = 'skills';
-const REMOTE_CLIENT_PAGES = new Set(['remote-access', 'appearance']);
-const isRemoteClient = () => poly.state.remoteSession?.remote === true;
-const visiblePages = () => (isRemoteClient() ? PAGES.filter(([key]) => REMOTE_CLIENT_PAGES.has(key)) : PAGES);
+// Providers is their keys and nothing else, which stay on the Mac (`poly.offers`).
+const visiblePages = () => PAGES.filter(([key]) => key !== 'providers' || poly.offers('keys'));
 const pageTitle = name => PAGES.find(([key]) => key === name)?.[1] || 'General';
 // Category assignments for Keyboard Shortcuts: explicit overrides plus prefix rules so every command lands in a clear,
 // scannable category rather than a single catch-all list. Fixed shortcuts and untitled commands are omitted.
@@ -403,7 +402,7 @@ async function resetRemoteOverride(key, hostId = settingsHost) {
       const saved = await poly.post(hostAddress('/api/settings', hostId), { ...shared, _clearOverride: key });
       hostSettings.set(hostId, saved);
       rememberHostSettings(hostId, saved);
-      if (page) for (const [name] of PAGES) draw(name);
+      if (page) for (const [name] of visiblePages()) draw(name);
       tell(`Reset to shared setting on ${hostNameOf(hostId)}`);
     } finally {
       pending -= 1;
@@ -468,7 +467,7 @@ async function applyPatchToAllMachines(patchOrFn, label = '') {
         if (result.status === 'fulfilled') ok.push(result.value);
         else failed.push(`${targets[idx].name} refused: ${result.reason?.message || String(result.reason)}`);
       });
-      if (page) for (const [name] of PAGES) draw(name);
+      if (page) for (const [name] of visiblePages()) draw(name);
       const prefix = label ? `${label} applied` : 'Applied';
       if (failed.length) tell(`${ok.length ? `${prefix} to ${ok.join(', ')} · ` : ''}${failed.join(' · ')}`);
       else if (ok.length) tell(`${prefix} to ${ok.join(', ')}`);
@@ -649,6 +648,7 @@ function general() {
       ...externalApps,
     ];
   };
+  const viewersFor = ext => viewerOptionsFor(ext).filter(([value]) => poly.offers('open') || !/^(?:external:|browser-external$)/.test(value));
   const fallbackViewerLabel = value => ({
     browser: poly.browser?.available ? 'Browser tab (in Poly)' : 'HTML preview (in Poly)',
     'browser-external': 'Default browser',
@@ -689,9 +689,9 @@ function general() {
           || ((/^(?:html|htm)$/.test(ext) || isJsonExt) && rawValue === 'source')
           ? ''
           : (isJsonExt && rawValue === 'preview' ? 'tree' : rawValue);
-        const options = viewerOptionsFor(ext);
+        const options = viewersFor(ext);
         if (value && !options.some(([key]) => key === value)) options.push([value, fallbackViewerLabel(value)]);
-        options.push(['\u0000other', 'Other…']);
+        if (poly.offers('open')) options.push(['\u0000other', 'Other…']);
         const picker = select(options, value, async (next, node) => {
           if (next === '\u0000other') {
             const name = await poly.ui.prompt({ title: `Viewer for .${ext}`, placeholder: "An application's name" });
@@ -769,7 +769,7 @@ function general() {
   // Chat and window behaviour, then files & storage.
   if (settingsHost && !settings) return [{ rows: [], note: unreadable('general') }];
   return [{ rows: [send, followUp, sidePlacement, splitOpensRow, plain, output, fullViewRow(), awake, resumeRestart].filter(Boolean), note: settings ? null : unreadable('general') },
-    { rows: [opener, fileViewers, autoSave, largeFile, ...downloadRows(), projectlessFolderRow(), storageRow()].filter(Boolean) }];
+    { rows: [poly.offers('open') ? opener : null, fileViewers, autoSave, largeFile, ...downloadRows(), projectlessFolderRow(), storageRow()].filter(Boolean) }];
 }
 
 // ---- Agents ----------------------------------------------------------------------------------------------------------
@@ -880,9 +880,25 @@ function readStarts() {
             defaultModel: answer?.defaultModel ?? null,
             defaultEffort: answer?.defaultEffort ?? null,
             defaultSpeed: answer?.defaultSpeed ?? null,
+            planEffort: answer?.planEffort ?? null,
             modelEfforts: answer?.modelEfforts && typeof answer.modelEfforts === 'object' ? answer.modelEfforts : null,
           });
-          shell.emit('cli-permissions', { agent, mode: answer?.mode ?? null, label: answer?.label ?? null, connection: selected || null });
+          shell.emit('cli-permissions', {
+            agent,
+            mode: answer?.mode ?? null,
+            label: answer?.label ?? null,
+            defaultModel: answer?.defaultModel ?? null,
+            defaultEffort: answer?.defaultEffort ?? null,
+            defaultSpeed: answer?.defaultSpeed ?? null,
+            planEffort: answer?.planEffort ?? null,
+            modelEfforts: answer?.modelEfforts && typeof answer.modelEfforts === 'object' ? answer.modelEfforts : null,
+            ...(answer?.auto !== undefined ? { auto: answer.auto } : {}),
+            ...(answer?.bypass !== undefined ? { bypass: answer.bypass } : {}),
+            ...(answer?.approveForMe !== undefined ? { approveForMe: answer.approveForMe } : {}),
+            ...(answer?.profiles !== undefined ? { profiles: answer.profiles } : {}),
+            ...(answer?.builtins !== undefined ? { builtins: answer.builtins } : {}),
+            connection: selected || null,
+          });
         }
       },
       error => { if (selected === settingsHost) starts.set(agent, { error: error.message }); },
@@ -972,10 +988,35 @@ function startRow(agent) {
         try {
           const answer = await poly.post(hostAddress('/api/integrations', host), { kind: 'permissions', agent, action: 'write', mode: value || null });
           if (host === settingsHost) {
-            starts.set(agent, { ...known, mode: answer?.mode ?? null, label: answer?.label ?? null, file: answer?.file ?? known.file ?? null });
+            starts.set(agent, {
+              ...known,
+              mode: answer?.mode ?? null,
+              label: answer?.label ?? null,
+              file: answer?.file ?? known.file ?? null,
+              defaultModel: answer?.defaultModel ?? null,
+              defaultEffort: answer?.defaultEffort ?? null,
+              defaultSpeed: answer?.defaultSpeed ?? null,
+              planEffort: answer?.planEffort ?? null,
+              modelEfforts: answer?.modelEfforts && typeof answer.modelEfforts === 'object' ? answer.modelEfforts : null,
+            });
             rowOf(`start-mode:${agent}`)?.showError('');
           }
-          shell.emit('cli-permissions', { agent, mode: answer?.mode ?? null, label: answer?.label ?? null, connection: host || null });
+          shell.emit('cli-permissions', {
+            agent,
+            mode: answer?.mode ?? null,
+            label: answer?.label ?? null,
+            defaultModel: answer?.defaultModel ?? null,
+            defaultEffort: answer?.defaultEffort ?? null,
+            defaultSpeed: answer?.defaultSpeed ?? null,
+            planEffort: answer?.planEffort ?? null,
+            modelEfforts: answer?.modelEfforts && typeof answer.modelEfforts === 'object' ? answer.modelEfforts : null,
+            ...(answer?.auto !== undefined ? { auto: answer.auto } : {}),
+            ...(answer?.bypass !== undefined ? { bypass: answer.bypass } : {}),
+            ...(answer?.approveForMe !== undefined ? { approveForMe: answer.approveForMe } : {}),
+            ...(answer?.profiles !== undefined ? { profiles: answer.profiles } : {}),
+            ...(answer?.builtins !== undefined ? { builtins: answer.builtins } : {}),
+            connection: host || null,
+          });
         } catch (error) {
           node.value = known.mode || '';
           if (host === settingsHost && page) rowOf(`start-mode:${agent}`)?.showError(error.message);
@@ -1084,6 +1125,9 @@ function readAgentConfigs() {
     }, () => {});
   }
 }
+// Whether a configuration file can be opened from here: in Files, which needs one of this Mac's projects on screen, else in
+// the Mac's own editor.
+const opensConfig = () => Boolean(poly.state.project && !poly.state.project.connection && poly.workbench?.openFile) || poly.offers('open');
 // `onError`: where a failure is said other than a row's (the MCP servers and Plugins panels' own error line).
 async function openConfigFile(filePath, rowId, onError = null) {
   const say = text => (onError ? onError(text) : rowOf(rowId)?.showError(text));
@@ -1100,7 +1144,7 @@ async function openConfigFile(filePath, rowId, onError = null) {
 }
 function configRow(agent) {
   const filePath = configFileFor(agent.id);
-  if (!filePath || settingsHost) return null;
+  if (!filePath || settingsHost || !opensConfig()) return null;
   const rowId = `config:${agent.id}`;
   const display = filePath.replace(/^\/Users\/[^/]+/, '~');
   return {
@@ -1109,7 +1153,7 @@ function configRow(agent) {
     keywords: `config configuration settings json toml edit open file ${agent.name} ${display}`,
     controls: () => [
       button('Edit config', () => openConfigFile(filePath, rowId), { title: `Open ${display}` }),
-      shell.isMac ? el('button', { type: 'button', class: 'icon-btn', title: 'Reveal in Finder', 'aria-label': `Reveal ${display} in Finder`,
+      shell.isMac && poly.offers('open') ? el('button', { type: 'button', class: 'icon-btn', title: 'Reveal in Finder', 'aria-label': `Reveal ${display} in Finder`,
         onclick: () => poly.post('/api/open?folder=', { target: 'finder', path: filePath }).catch(error => rowOf(rowId)?.showError(error.message)) }, icon('folder')) : null,
     ],
   };
@@ -1144,7 +1188,7 @@ function providerRow(agent) {
       hint: () => (!own ? 'Reading…' : own.error ? own.error
         : el('span', null, claudeProviderWords(own), warn ? el('span', { class: 'setting-error' }, ' · No gateway key: Claude Code sends your Claude sign-in to it') : null,
           legacyWords('claude') ? ` · ${legacyWords('claude')}` : null)),
-      controls: () => button('Change…', () => editClaudeProvider(), { disabled: !own || Boolean(own.error) }) };
+      controls: () => (poly.offers('keys') ? button('Change…', () => editClaudeProvider(), { disabled: !own || Boolean(own.error) }) : null) };
   }
   const view = codexConfig;
   const list = view && !view.error ? view.providers || [] : [];
@@ -1164,7 +1208,7 @@ function providerRow(agent) {
       const options = [['', 'OpenAI'], ...list.filter(item => item.id !== 'openai' && (!byName(item) || item.id === shown)).map(item => [item.id, codexProviderName(item)]), ...gone];
       const host = settingsHost;
       return [menuSelect(options, shown, id => writeCodexProvider({ operation: 'select', id }, 'provider:codex', host, view), 'Codex provider'),
-        button('Add…', () => editCodexProvider())];
+        poly.offers('keys') ? button('Add…', () => editCodexProvider()) : null];
     } };
 }
 // A Codex provider saved by its maker's name: at a maker's address, its key in its table and not in a shell variable. One
@@ -1186,7 +1230,7 @@ function codexProviderRows() {
       return item.baseUrl ? el('span', { class: 'settings-agent-line' }, cutPath(item.baseUrl), key ? el('span', { class: 'settings-runs-on' }, ` · ${key}`) : null)
         : ['Configured natively', key].filter(Boolean).join(' · ');
     },
-    controls: () => [button('Edit…', () => editCodexProvider(item)),
+    controls: () => poly.offers('keys') && [button('Edit…', () => editCodexProvider(item)),
       button('Remove…', async () => {
         // A maker's models leave the model menu with it: a chat on one shows it as unavailable and goes on with another
         // model (OpenCode's "{{model}} (unavailable)").
@@ -1747,7 +1791,7 @@ function connectCommand(agent) {
   return own ? { line: own.command, then: own.then || null } : agent.connect;
 }
 function connectRow(agent) {
-  if (!agent.connect || !agent.installed || agent.custom) return null;
+  if (!agent.connect || !agent.installed || agent.custom || !poly.offers('keys')) return null;
   const host = settingsHost;
   const here = terminalHere(host);
   const { line } = connectCommand(agent);
@@ -1888,6 +1932,9 @@ function signInRow(agent) {
   const signIn = signInOf(agent);
   if (!signIn?.command || !agent.installed) return null;
   const host = settingsHost;
+  // Where its providers' keys stay on the Mac, so does the sign-in that adds them.
+  if (!poly.offers('keys') && (KEY_AGENTS.has(agent.id) || (agent.connect && !agent.custom))) return null;
+  const offered = Boolean(host) || poly.offers('sign-in');
   const cmd = signInCommand(signIn, host);
   if (agent.connect && !agent.custom && sameLine(agent.connect.line, cmd) && !signIn.logout) return null;
   const here = terminalHere(host);
@@ -1899,10 +1946,10 @@ function signInRow(agent) {
     keywords: `account sign in signin sign out signout switch swap log in login logout auth authenticate ${agent.name} ${cmd} ${signIn.logout || ''} ${signIn.label || ''}`,
     controls: () => [
       refreshButton(agent),
-      signIn.logout ? button('Sign out', () => signOutAgent(agent, signIn.logout, host), { disabled: !here, title: here ? `Runs ${signIn.logout}` : 'Host is not connected' }) : null,
-      button(label, async () => {
+      offered && signIn.logout ? button('Sign out', () => signOutAgent(agent, signIn.logout, host), { disabled: !here, title: here ? `Runs ${signIn.logout}` : 'Host is not connected' }) : null,
+      offered ? button(label, async () => {
         if (await signInDialog(agent, signIn, host)) await runSignIn(agent, cmd, host);
-      }, { disabled: !here, title: here ? `Runs ${cmd}` : 'Host is not connected' }),
+      }, { disabled: !here, title: here ? `Runs ${cmd}` : 'Host is not connected' }) : null,
     ],
   };
 }
@@ -2037,7 +2084,7 @@ function refreshButton(agent) {
 // The agent's providers: its connected ones listed under the row, each with Change key… (an API key's) and Remove (its own
 // logout), and any it runs free with no key; Refresh and Add a provider… beside.
 function providersRow(agent) {
-  if (!KEY_AGENTS.has(agent.id) || !agent.installed || agent.custom) return null;
+  if (!KEY_AGENTS.has(agent.id) || !agent.installed || agent.custom || !poly.offers('keys')) return null;
   readAgentKeys(agent);
   const view = keyViews.get(`${settingsHost}:${agent.id}`);
   const connected = view?.connected || [];
@@ -2161,6 +2208,7 @@ const keyReads = new Map();
 const keyViewFreshAt = new Map();
 const keyGroupOf = provider => (provider === 'openrouter' ? 'openrouter https://openrouter.ai/keys' : `provider:${provider}`);
 function readAgentKeys(agent, host = settingsHost, again = false) {
+  if (!poly.offers('keys')) return Promise.resolve();
   const at = `${host}:${agent.id}`;
   if (!again && keyViews.has(at)) return Promise.resolve();
   if (keyReads.has(at)) return keyReads.get(at);
@@ -2225,6 +2273,7 @@ let providerGroups = null;
 // Providers chosen by Add a provider… here, listed with each agent's Set up… until Settings closes.
 const pickedProviders = new Map();
 function readProviderGroups(host = settingsHost) {
+  if (!poly.offers('keys')) return;
   readKeys(host || null).then(
     rows => { if (host === settingsHost) { providerGroups = rows; draw('providers'); } },
     error => { if (host === settingsHost) { providerGroups = { error: error.message }; draw('providers'); } },
@@ -2917,9 +2966,9 @@ function appearance() {
   const [colors, ...rest] = appearanceRows();
   return [
     { heading: 'Theme & Display', rows: [theme, light, dark, contrast, colors, marks, chatStyle, chatWidth, jumpRail, diffMarkerPreference(), ...rest.filter(row => row.section !== 'fonts')] },
-    ...(isRemoteClient() ? [] : [{ heading: 'Sidebar', className: 'settings-sidebar-section', rows: sidebarRows() }]),
+    { heading: 'Sidebar', className: 'settings-sidebar-section', rows: sidebarRows() },
     { heading: 'Fonts', rows: rest.filter(row => row.section === 'fonts').concat([font, size]) },
-    ...(isRemoteClient() ? [] : [{ heading: 'CSS snippets', className: 'settings-snippets-section', rows: [snippetsRow()] }]),
+    { heading: 'CSS snippets', className: 'settings-snippets-section', rows: [snippetsRow()] },
   ];
 }
 
@@ -3005,8 +3054,22 @@ function notificationsPage() {
     id: `notify-${kind}`, title, keywords: `notifications ${keywords}`,
     controls: () => toggle(notifications()[kind], title, checked => save(`notify-${kind}`, { [kind]: checked })),
   }));
+  const stuckAfter = {
+    id: 'notify-stuck-minutes', title: 'Mark stuck after', keywords: 'notifications stuck silent timeout minutes never',
+    controls: () => {
+      const current = notifications().stuckMinutes;
+      const value = Number.isInteger(current) && (current === 0 || (current >= 5 && current <= 1440)) ? current : 45;
+      const choices = [['15', '15 minutes'], ['30', '30 minutes'], ['45', '45 minutes'], ['60', '1 hour'], ['120', '2 hours'], ['0', 'Never']];
+      if (!choices.some(([key]) => key === String(value))) {
+        const label = value % 60 === 0 ? `${value / 60} ${value === 60 ? 'hour' : 'hours'}` : `${value} minutes`;
+        const at = choices.findIndex(([key]) => key === '0' || Number(key) > value);
+        choices.splice(at < 0 ? choices.length - 1 : at, 0, [String(value), label]);
+      }
+      return select(choices, String(value), chosen => save('notify-stuck-minutes', { stuckMinutes: Number(chosen) }), 'Mark stuck after');
+    },
+  };
   // In the Mac app only: browser notifications do not take a sound.
-  return [{ rows: [notificationPermissionRow(), finished, ...kinds, notificationSoundRow()].filter(Boolean) }];
+  return [{ rows: [poly.state.remoteSession?.remote ? null : notificationPermissionRow(), finished, ...kinds, stuckAfter, notificationSoundRow()].filter(Boolean) }];
 }
 
 // ---- Keyboard shortcuts ----------------------------------------------------------------------------------------------
@@ -3972,7 +4035,7 @@ function snippetsRow() {
     keywords: 'css snippets custom stylesheet appearance theme style overrides herdr obsidian',
     controls: () => [
       button('Reload', () => refresh(true)),
-      button('Open folder', async () => {
+      poly.offers('open') ? button('Open folder', async () => {
         const ticket = ++seq;
         try {
           const data = await poly.post('/api/appearance/snippets/open', {});
@@ -3980,7 +4043,7 @@ function snippetsRow() {
         } catch (error) {
           shell.fail(error);
         }
-      }),
+      }) : null,
     ],
     body: () => {
       list = el('div', { class: 'settings-snippets-list' }, el('p', { class: 'settings-snippets-empty' }, 'Loading…'));
@@ -4064,7 +4127,7 @@ function settingsNavigation() {
   // When a remote machine is selected, filter the navigation list to pages that apply to that host.
   clearHost = el('p', { class: 'settings-host-clear' },
     el('button', { type: 'button', onclick: () => chooseScope('all') }, 'All machines'), ' to view all settings');
-  if (!isRemoteClient()) list.append(clearHost);
+  list.append(clearHost);
   filterHostPages();
   return el('div', { class: 'settings-navigation' }, list);
 }
@@ -4285,12 +4348,14 @@ function buildIntegrationPanel(kind, connection) {
       };
       return;
     }
+    primaryBtn.hidden = !opensConfig();
     primaryBtn.replaceChildren('Edit config');
     primaryBtn.disabled = !data?.file;
     if (data?.file) primaryBtn.title = `Open ${data.file.replace(/^\/Users\/[^/]+/, '~')}`;
     primaryBtn.onclick = () => openConfigFile(data.file, null, setError);
   };
   const updatePrimary = () => {
+    primaryBtn.hidden = false;
     primaryBtn.disabled = false;
     primaryBtn.removeAttribute('title');
     // Pi's servers are saved through its own `pi mcp add` (`integrations.ts` `ownMcp`), so its form is the others'.
@@ -4349,15 +4414,16 @@ function buildIntegrationPanel(kind, connection) {
           finally { node.disabled = false; }
         }) : null;
         // Another agent's own server (`OWN_TABS`) is changed where it is written, its configuration file (`server.file`).
+        // One whose environment or headers stay on the Mac (`keptOnMac`) is edited there.
         const menuItems = server.editable ? [
-          { label: 'Edit…', run: () => editMcpDialog(selectedAgent, server, {
+          ...(server.keptOnMac ? [] : [{ label: 'Edit…', run: () => editMcpDialog(selectedAgent, server, {
             projectSelected: Boolean(project.value),
             save: async (name, value, scopeVal) => {
               const actAgent = selectedAgent, actGen = generation;
               const answer = await act('save', { name, value, ...(scopeVal ? { scope: scopeVal } : {}), ...(data.version !== undefined ? { version: data.version } : {}) });
               if (!applyMcpAnswer(answer, actAgent, actGen)) await read();
             },
-          }) },
+          }) }]),
           { label: 'Remove…', danger: true, run: async () => {
             if (!await poly.ui.confirm({ title: `Remove ${server.name}?`, body: `Remove this server from ${cli}’s configuration.`, confirm: 'Remove', danger: true })) return;
             const actAgent = selectedAgent, actGen = generation;
@@ -4371,7 +4437,7 @@ function buildIntegrationPanel(kind, connection) {
             } catch { /* Error shown in panel. */ }
           } },
         ] : [
-          ...(server.file ? [{ label: 'Edit in config', run: () => openConfigFile(server.file, null, setError) }] : []),
+          ...(server.file && !server.keptOnMac && opensConfig() ? [{ label: 'Edit in config', run: () => openConfigFile(server.file, null, setError) }] : []),
           // Pi's, removed through its own `pi mcp remove` (`integrations.ts` `ownMcp`).
           ...(server.removable ? [{ label: 'Remove…', danger: true, run: async () => {
             if (!await poly.ui.confirm({ title: `Remove ${server.name}?`, body: `Remove this server from ${cli}’s configuration.`, confirm: 'Remove', danger: true })) return;
@@ -4473,7 +4539,7 @@ function buildIntegrationPanel(kind, connection) {
           } });
         }
         // Another agent's own plugin (`OWN_TABS`) opens where it is named: its configuration file, or its own file.
-        if (plugin.file) {
+        if (plugin.file && opensConfig()) {
           actions.push({ label: plugin.source?.type === 'file' ? 'Open in Poly' : 'Edit in config', run: () => openConfigFile(plugin.file, null, setError) });
         }
         if (usable && plugin.installed && plugin.removable !== false) {
@@ -4685,7 +4751,7 @@ function hostPicker() {
   return scopeWrap;
 }
 function updateScopeChrome() {
-  const visible = !isRemoteClient() && pageName !== 'remote-access' && pageName !== 'voice' && hasRemoteMachines();
+  const visible = pageName !== 'remote-access' && pageName !== 'voice' && hasRemoteMachines();
   const remotes = connectedHosts();
   const host = settingsHost ? connections().find(item => item.id === settingsHost) || null : null;
   if (scopeWrap) scopeWrap.hidden = !visible;
@@ -4753,14 +4819,9 @@ function updateScopeChrome() {
   }
 }
 function filterHostPages() {
-  const remoteOnly = isRemoteClient();
-  for (const nav of navButtons) {
-    nav.hidden = remoteOnly
-      ? !REMOTE_CLIENT_PAGES.has(nav.dataset.page)
-      : Boolean(settingsHost) && !HOST_PAGES.has(nav.dataset.page);
-  }
+  for (const nav of navButtons) nav.hidden = Boolean(settingsHost) && !HOST_PAGES.has(nav.dataset.page);
   for (const group of clearHost?.parentElement?.querySelectorAll('section') || []) group.hidden = ![...group.querySelectorAll('.side-row')].some(nav => !nav.hidden);
-  if (clearHost) clearHost.hidden = remoteOnly || !settingsHost;
+  if (clearHost) clearHost.hidden = !settingsHost;
   updateScopeChrome();
 }
 async function chooseScope(nextScope) {
@@ -4781,13 +4842,13 @@ async function chooseScope(nextScope) {
   filterHostPages();
   if (page && settingsHost && !HOST_PAGES.has(pageName)) show('general');
   const reading = hostChanged ? readHostSettings(settingsHost) : null;
-  for (const [key] of PAGES) draw(key);
+  for (const [key] of visiblePages()) draw(key);
   if (reading) {
     const selected = settingsHost;
     try { await reading; } catch (error) { tell(error.message); }
     if (selected !== settingsHost) return;
     readModels();
-    for (const [key] of PAGES) draw(key);
+    for (const [key] of visiblePages()) draw(key);
     ON_SHOW[pageName]?.();
   }
   if (isAllMachinesScope()) warmRemoteSettings();
@@ -4804,6 +4865,9 @@ poly.on('connection', () => {
     if (isAllMachinesScope()) warmRemoteSettings();
   }
 });
+// What a phone has no use for: a wide window's panes, and the bars and rails it does not show.
+const WIDE_ROWS = new Set(['side-chat-open', 'split-opens', 'default-full-view', 'chat-width', 'show-message-rail', 'status-bar', 'translucent-sidebar', 'terminal-location']);
+const sectionsOf = name => (shell.phone ? DRAW[name]().map(part => ({ ...part, rows: part.rows.filter(row => !WIDE_ROWS.has(row.id)) })) : DRAW[name]());
 function hostSections(name, parts) {
   if (!settingsHost || name === 'extensions' || name === 'providers') return parts;
   if (!HOST_PAGES.has(name)) return [];
@@ -5149,7 +5213,7 @@ function readSitrep() {
 // Local-only General section for SITREP: address/toggle rows plus the dashboard link once reachable.
 function sitrepRows() {
   const settings = selectedSettings();
-  const kept = settings?.sitrep || {};
+  const kept = settings?.sitrep || { on: false, url: '' };
   const state = sitrep?.state || 'off';
   const words = { off: 'Off', connected: 'Connected', unreachable: 'Can’t reach SITREP' }[state] || state;
   const on = {
@@ -5373,7 +5437,6 @@ function draw(name, { force = false } = {}) {
   if (!force && sections.has(name) && busy(name)) { held.add(name); return; }
   held.delete(name);
   if (!held.size) said.clear();
-  if (isRemoteClient() && !REMOTE_CLIENT_PAGES.has(name)) return;
   closeFontPicker(false);
   const old = sections.get(name);
   let focusMeta = null;
@@ -5387,34 +5450,71 @@ function draw(name, { force = false } = {}) {
       focusMeta = { rowId, idx: idx >= 0 ? idx : 0 };
     }
   }
-  for (const dispose of disposers.get(name) || []) dispose();
-  disposers.set(name, []);
-  if (name === 'agents') runsOnNodes.clear();
-  const label = pageTitle(name);
-  const node = el('div', { class: 'settings-group', dataset: { page: name, label } },
-    el('h2', { class: 'settings-title settings-page-heading', hidden: true }, label),
-    ...hostSections(name, [...DRAW[name](), ...(name === 'general' ? [{ rows: macRows() }] : [])]).map(sectionNode));
-  if (old) old.replaceWith(node); else content.insertBefore(node, empty);
-  sections.set(name, node);
-  if (name === 'keys') filterKeys();
-  filter();
-  if (name === 'voice' && pendingVoiceRow && pageOpen && pageName === 'voice' && !search?.value.trim()) {
-    const targetLine = node.querySelector(`.setting[data-row="${CSS.escape(pendingVoiceRow)}"]`);
-    if (targetLine && !targetLine.hidden) {
-      pendingVoiceRow = null;
-      unmark();
-      targetLine.classList.add('marked');
-      targetLine.scrollIntoView({ block: 'center' });
-      focusIn(targetLine);
-      return;
-    } else if (!node.querySelector('.setting[data-row="voice-loading"]')) {
-      pendingVoiceRow = null;
+  const scroller = content?.parentElement || null;
+  let voiceTarget = null;
+  preserveScroll(scroller, () => {
+    for (const dispose of disposers.get(name) || []) dispose();
+    disposers.set(name, []);
+    if (name === 'agents') runsOnNodes.clear();
+    const label = pageTitle(name);
+    const node = el('div', { class: 'settings-group', dataset: { page: name, label } },
+      el('h2', { class: 'settings-title settings-page-heading', hidden: true }, label),
+      ...hostSections(name, [...sectionsOf(name), ...(name === 'general' ? [{ rows: macRows() }] : [])]).map(sectionNode));
+    if (old) {
+      node.hidden = old.hidden;
+      old.replaceWith(node);
+    } else {
+      content.insertBefore(node, empty);
     }
-  }
-  if (focusMeta) {
-    const targetRow = node.querySelector(`.setting[data-row="${CSS.escape(focusMeta.rowId)}"]`);
-    const controls = targetRow ? [...targetRow.querySelectorAll(CONTROLS)] : [];
-    (controls[Math.min(focusMeta.idx, controls.length - 1)] || controls[0])?.focus({ preventScroll: true });
+    sections.set(name, node);
+    if (name === 'keys') filterKeys();
+    filter();
+    if (name === 'voice' && pendingVoiceRow && pageOpen && pageName === 'voice' && !search?.value.trim()) {
+      const targetLine = node.querySelector(`.setting[data-row="${CSS.escape(pendingVoiceRow)}"]`);
+      if (targetLine && !targetLine.hidden) {
+        pendingVoiceRow = null;
+        voiceTarget = targetLine;
+        return;
+      }
+      if (!node.querySelector('.setting[data-row="voice-loading"]')) pendingVoiceRow = null;
+    }
+    if (focusMeta) {
+      const targetRow = node.querySelector(`.setting[data-row="${CSS.escape(focusMeta.rowId)}"]`);
+      const controls = targetRow ? [...targetRow.querySelectorAll(CONTROLS)] : [];
+      (controls[Math.min(focusMeta.idx, controls.length - 1)] || controls[0])?.focus({ preventScroll: true });
+    }
+  }, {
+    anchor: {
+      resolve(host) {
+        const box = host.getBoundingClientRect();
+        if (!box.height) return null;
+        const visible = row => {
+          if (!row || row.hidden || !host.contains(row)) return false;
+          const rect = row.getBoundingClientRect();
+          return rect.height > 0 && rect.bottom > box.top && rect.top < box.bottom;
+        };
+        const focused = focusMeta?.rowId
+          ? host.querySelector(`.settings-group:not([hidden]) .setting[data-row="${CSS.escape(focusMeta.rowId)}"]`)
+          : null;
+        const chosen = visible(focused)
+          ? focused
+          : [...host.querySelectorAll('.settings-group:not([hidden]) .setting[data-row]:not([hidden])')].find(visible) || null;
+        if (!chosen) return null;
+        const group = chosen.closest('.settings-group')?.dataset.page || '';
+        return { key: { group, row: chosen.dataset.row }, el: chosen };
+      },
+      find(host, key) {
+        if (!key?.row) return null;
+        const scope = key.group ? `.settings-group[data-page="${CSS.escape(key.group)}"]:not([hidden]) ` : '.settings-group:not([hidden]) ';
+        return host.querySelector(`${scope}.setting[data-row="${CSS.escape(key.row)}"]:not([hidden])`);
+      },
+    },
+  });
+  if (voiceTarget) {
+    unmark();
+    voiceTarget.classList.add('marked');
+    voiceTarget.scrollIntoView({ block: 'center' });
+    focusIn(voiceTarget);
   }
 }
 // Settings search: matches every row across all pages whose indexed text contains all typed terms.
@@ -5485,7 +5585,10 @@ function filter() {
     if (shown && words.length) remoteSearchTimer = setTimeout(() => remoteAccess.read(), 180);
     else if (shown) void remoteAccess.read();
   }
-  const voiceShown = pageOpen && !settingsHost && sections.get('voice')?.hidden === false;
+  const voice = sections.get('voice');
+  const voiceShown = pageOpen && !settingsHost && voice?.hidden === false;
+  // Search can hide just the recording controls while other Voice rows still match.
+  if (viewingVoice && (!voiceShown || voice.querySelector('[data-row="voice-test"]')?.hidden)) voiceSettings.cancelTest();
   if (voiceShown !== viewingVoice) {
     viewingVoice = voiceShown;
     clearTimeout(voiceSearchTimer);
@@ -5497,7 +5600,7 @@ function filter() {
 function unmark() { for (const node of page?.querySelectorAll('.setting.marked') || []) node.classList.remove('marked'); }
 function resetHostForLocalPage(name) {
   if (!settingsHost) return false;
-  if (!visiblePages().some(([key]) => key === name) || HOST_PAGES.has(name)) return false;
+  if (!PAGES.some(([key]) => key === name) || HOST_PAGES.has(name)) return false;
   settingsScope = 'all';
   settingsHost = '';
   starts.clear(); subagentDefaults.clear();
@@ -5506,7 +5609,7 @@ function resetHostForLocalPage(name) {
   resetCuaState();
   if (page) {
     filterHostPages();
-    for (const [key] of PAGES) draw(key);
+    for (const [key] of visiblePages()) draw(key);
   }
   return true;
 }
@@ -5530,7 +5633,7 @@ function show(rawName, rawRow = null) {
   const holder = row ? [...sections.values()].find(node => node.querySelector(`.setting[data-row="${CSS.escape(String(row))}"]`))?.dataset.page : null;
   if (holder && holder !== name && name !== 'connections') name = holder;
   const allowed = visiblePages();
-  const fallback = isRemoteClient() ? 'remote-access' : (name ? 'general' : allowed[0][0]);
+  const fallback = name ? 'general' : allowed[0][0];
   pageName = allowed.some(([key]) => key === name) && (!settingsHost || HOST_PAGES.has(name)) ? name : fallback;
   updateScopeChrome();
   pageOpen = true;
@@ -5551,6 +5654,8 @@ function show(rawName, rawRow = null) {
   unmark();
   ON_SHOW[pageName]?.();
   filter();
+  // A phone shows one page of Settings at a time, over the list of them (`mobile-shell.js`).
+  shell.emit('settings-page', { name: pageName, title: pageTitle(pageName), asked: Boolean(requested || rawRow) });
   content.parentElement.scrollTop = 0;
   const id = row && pageName === 'connections' && !String(row).startsWith('connection:') && !['add-connection'].includes(row) ? `connection:${row}` : row;
   if (id && pageName === 'keys') filterKeys({ clear: true });
@@ -5585,6 +5690,8 @@ function firstControlIn(line) {
   return candidates.find(node => !node.disabled && node.getAttribute('aria-disabled') !== 'true' && node.getClientRects().length > 0) || null;
 }
 function focusIn(line) {
+  // A phone's keyboard comes up at a tap, never by itself.
+  if (shell.phone) return;
   const control = firstControlIn(line);
   (control || search).focus({ preventScroll: true });
 }
@@ -5704,10 +5811,10 @@ function open(name = '', row = null, back = undefined) {
   const app = document.getElementById('shell');
   if (app) app.inert = true;
   shell.emit('settings-view', true);
-  const readingHost = !isRemoteClient() && settingsHost ? readHostSettings(settingsHost) : null;
+  const readingHost = settingsHost ? readHostSettings(settingsHost) : null;
   for (const [key] of shownPages) draw(key);
   if (readingHost) void readingHost.then(() => { if (page) { for (const [key] of shownPages) draw(key); readModels(); } }).catch(() => { if (page) for (const [key] of shownPages) draw(key); });
-  else if (!isRemoteClient() && isAllMachinesScope()) warmRemoteSettings();
+  else if (isAllMachinesScope()) warmRemoteSettings();
   focusIn(show(target, row));
   return true;
 }
@@ -5716,11 +5823,10 @@ function open(name = '', row = null, back = undefined) {
 function rows() {
   const out = [];
   for (const [name, label] of visiblePages()) {
-    for (const part of DRAW[name]()) {
+    for (const part of sectionsOf(name)) {
       for (const spec of part.rows) out.push({ page: name, pageTitle: label, row: spec.id, title: spec.label || spec.title, keywords: spec.keywords || '' });
     }
   }
-  if (isRemoteClient()) return out;
   // Include Voice settings rows for ⌘K quick search even before Settings › Voice has loaded backend status.
   for (const spec of voiceSettings.searchRows()) {
     if (!out.some(entry => entry.page === 'voice' && entry.row === spec.row)) {
@@ -5813,6 +5919,8 @@ poly.on('prefs', ({ key } = {}) => {
   if (!syncingSidebarPref && SIDEBAR_PREF_KEYS.has(key)) draw('appearance');
   if (key === 'media-microphone' || key === 'media-dictation-mode' || key === 'media-noise-reduction' || key === 'voice-auto-send') draw('voice');
 });
+// A choice made in another page, or not taken by the engine: each page shown as it stands now.
+poly.on('page-choices', () => { for (const name of [...sections.keys()]) if (name !== 'keys') draw(name); });
 poly.on('connection', data => { draw('connections'); afterConnect(data?.status); });
 poly.on('remote-access', () => { if (viewingRemote) void remoteAccess.read(); });
 window.addEventListener('focus', () => {

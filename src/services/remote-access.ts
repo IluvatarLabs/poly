@@ -42,6 +42,8 @@ const DEFAULT_SETTINGS: RemoteAccessSettings = {
 };
 
 const PAIRING_TTL_MS = 10 * 60_000;
+/** How long a file sent from a phone is kept for its message. */
+const STAGED_FOR = 30 * 24 * 60 * 60_000;
 const PENDING_APPROVAL_TTL_MS = 90_000;
 const APPROVAL_RESULT_TTL_MS = 30_000;
 const PAIRING_FAILURE_THRESHOLD = 5;
@@ -360,9 +362,17 @@ export class RemoteAccessService {
     this.desiredTailscale = loaded.settings.enabled && loaded.settings.tailscale;
     if (this.desiredTailscale) this.ownedTailscalePorts.add(loaded.settings.port);
     this.persistedTailscaleDns = loaded.lastTailscaleDns;
-    // Staged paths are part of active prompts and drafts and must survive listener restarts.
-    try { fs.rmSync(this.stagedDir, { recursive: true, force: true }); }
-    catch (error) { console.error('Poly could not clear staged remote files:', error); }
+    // A file sent from a phone is part of its message: drafts, queued messages and the chat itself go on naming it.
+    this.clearStaged();
+  }
+
+  private clearStaged(): void {
+    try {
+      for (const name of fs.existsSync(this.stagedDir) ? fs.readdirSync(this.stagedDir) : []) {
+        const dir = path.join(this.stagedDir, name);
+        if (Date.now() - fs.statSync(dir).mtimeMs > STAGED_FOR) fs.rmSync(dir, { recursive: true, force: true });
+      }
+    } catch (error) { console.error('Poly could not clear staged remote files:', error); }
   }
 
   private loadSettings(): { settings: RemoteAccessSettings; lastTailscaleDns: string | null } {

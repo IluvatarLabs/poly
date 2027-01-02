@@ -55,13 +55,14 @@ export function setDictationTarget(target, source = null) { recordingTarget = ta
 export function setDictationState(value) {
   dictation = value;
   if (value !== 'recording') levels = [];
-  if (value !== 'recording') livePreview = '';
+  if (value !== 'recording' && !(shell.phone && ['transcribing', 'cleaning'].includes(value))) livePreview = '';
   if (value !== 'cleaning') skipCleanupFn = null;
   sync();
 }
 export function setDictationPreview(text) {
   const next = String(text || '').trim();
-  if (next === livePreview) return;
+  // On a phone the words heard stand in the box itself till those written take their place (`setDictationState`).
+  if (next === livePreview || (!next && shell.phone)) return;
   livePreview = next;
   sync();
 }
@@ -125,7 +126,12 @@ async function implementation() {
   feature ||= import('../media.js').then(module => { module.mount(); return module; }).catch(error => { feature = null; throw error; });
   return feature;
 }
-const execute = (action, ...args) => implementation().then(module => module.perform(action, ...args)).catch(error => toast(error.message, { error: true }));
+function execute(action, ...args) {
+  const page = shell.phonePage;
+  return implementation().then(module => {
+    if (page === shell.phonePage) return module.perform(action, ...args);
+  }).catch(error => toast(error.message, { error: true }));
+}
 export const chooseMicrophone = () => implementation().then(module => module.chooseMicrophone());
 
 function registerDictation() {
@@ -168,8 +174,6 @@ async function toggleAiCleanup(enabled) {
   }
 }
 
-const isRemoteClient = () => poly.state.remoteSession?.remote === true;
-
 // The app's microphones as the button's menu lists them, a chosen one that is unplugged named too.
 function microphoneRows(items) {
   const saved = String(poly.store.get('media-microphone', ''));
@@ -198,21 +202,18 @@ async function openMicMenu(event) {
   if (dictation !== 'idle') return;
   const at = { x: event.clientX, y: event.clientY };
   const gen = ++menuGen;
-  const remote = isRemoteClient();
   let items, speechStatus;
-  try { [items, speechStatus] = await Promise.all([mediaList('microphones'), remote ? null : poly.get('/api/speech/status').catch(() => null)]); }
+  try { [items, speechStatus] = await Promise.all([mediaList('microphones'), poly.get('/api/speech/status').catch(() => null)]); }
   catch (error) { if (gen === menuGen) toast(error.message, { error: true }); return; }
   if (gen !== menuGen || dictation !== 'idle') return;
   const menuItems = items ? microphoneRows(items)
     : [{ label: 'Choose microphone…', run: () => chooseMicrophone().catch(error => toast(error.message, { error: true })) }];
-  if (!remote) {
-    menuItems.push('-');
-    if (speechStatus?.settings) {
-      const on = Boolean(speechStatus.settings.cleanup?.enabled);
-      menuItems.push({ label: 'AI cleanup', checked: on, run: () => toggleAiCleanup(!on) });
-    }
-    menuItems.push({ label: 'Voice settings…', run: () => poly.settings.open('voice') });
+  menuItems.push('-');
+  if (speechStatus?.settings) {
+    const on = Boolean(speechStatus.settings.cleanup?.enabled);
+    menuItems.push({ label: 'AI cleanup', checked: on, run: () => toggleAiCleanup(!on) });
   }
+  menuItems.push({ label: 'Voice settings…', run: () => poly.settings.open('voice') });
   poly.ui.menu(at, menuItems);
 }
 
@@ -268,7 +269,7 @@ function syncTarget(target, key, actions = target.actions()) {
     if (previewBox) {
       for (const stale of actions.querySelectorAll('.media-preview-live')) stale.remove();
     }
-    if (recording && preview) {
+    if ((recording || shell.phone) && preview) {
       if (!previewNode) {
         previewNode = el('span', { class: 'media-preview-live', 'aria-live': 'polite' });
         if (previewBox) bar.before(previewNode);

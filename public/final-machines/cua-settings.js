@@ -232,7 +232,7 @@ export function createCuaSettings({
       el('div', { class: 'cua-perm-info' },
         el('span', { class: `cua-perm-name ${granted ? 'ok' : 'warn'}` }, el('i'), label),
         el('span', { class: `cua-perm-status ${granted ? 'ok' : 'warn'}` }, granted ? 'Granted' : `Turn on ${listed}`)),
-      granted ? null : button('Open Settings', () => openMacPermission(kind)));
+      granted || !poly.offers('open') ? null : button('Open Settings', () => openMacPermission(kind)));
 
     const permissionsRow = !isRemote && isMac ? {
       id: 'cua-permissions', title: 'Permissions & live viewer',

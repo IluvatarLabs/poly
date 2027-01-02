@@ -120,6 +120,8 @@ export function files(poly, kit) {
   let pane = null;
   const open = () => load().then(module => (pane ||= module.files(poly, kit, seen)));
   kit.on('git', event => { if (!pane) seen.set(event.folder, event); });
+  // Turned on or off in another page (`core.js` `followPage`).
+  kit.on('prefs', event => { if (event?.key === 'files-auto-save') pane?.autoSaveChanged(autoSaveOn(poly)); });
   kit.on('route', () => {
     const key = kit.scope()?.key;
     // Files' code arrives where the chat on screen has file tabs to bring back, or untitled documents kept for it.

@@ -196,6 +196,7 @@ export function createFind(view) {
     input.select();
     if (!opening) return;
     if (canPaint) { CSS.highlights.set(allName, every); CSS.highlights.set(currentName, current); }
+    view.findShown?.(hide);
     run();
   }
   function hide(focusComposer = true) {
@@ -207,6 +208,7 @@ export function createFind(view) {
     generation += 1;
     counter.textContent = '';
     if (canPaint) { CSS.highlights.delete(allName); CSS.highlights.delete(currentName); every.clear(); current.clear(); }
+    view.findShown?.(null);
     if (focusComposer) view.composer.focus();
   }
   bar.addEventListener('keydown', event => {
